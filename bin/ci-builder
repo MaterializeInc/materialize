@@ -195,7 +195,12 @@ case "$cmd" in
         echo "$tag"
         ;;
     push)
-        docker login ghcr.io -u materialize-bot --password "$GITHUB_GHCR_TOKEN"
+        for delay in 1 2 4 8 16 32 60 60 60 ""; do
+            docker login ghcr.io -u materialize-bot --password "$GITHUB_GHCR_TOKEN" && break
+            [[ "$delay" ]] || die "docker login to ghcr.io failed"
+            echo "docker login failed, retrying in ${delay}s" >&2
+            sleep "$delay"
+        done
         for sleep_time in 5 10 20 40 60; do
             if build --push "$@"; then
                 exit 0
@@ -278,10 +283,20 @@ case "$cmd" in
             --env BUILDKITE_BRANCH
             --env BUILDKITE_ORGANIZATION_SLUG
             --env BUILDKITE_PULL_REQUEST
+            # Agents that route egress through a proxy set these. Elsewhere
+            # they are unset, and `--env VAR` skips unset variables.
+            --env HTTP_PROXY
+            --env HTTPS_PROXY
+            --env NO_PROXY
+            --env http_proxy
+            --env https_proxy
+            --env no_proxy
         )
 
         if [[ $secrets == "true" ]]; then
             args+=(
+                --env ANTITHESIS_API_KEY
+                --env ANTITHESIS_GCP_SERVICE_ACCOUNT_JSON
                 --env AWS_ACCESS_KEY_ID
                 --env AWS_DEFAULT_REGION
                 --env AWS_SECRET_ACCESS_KEY
@@ -498,10 +513,14 @@ case "$cmd" in
             trap 'rm -f "$cid_file"' EXIT
         fi
         image="$image_registry/ci-builder:$tag"
-        # Try downloading the image a few times in case of registry flakiness
+        # Retry for about 4 minutes, the same budget as `DependencySet.acquire`
+        # in mzbuild.py. `docker run` makes the final attempt.
         if [[ "${CI:-}" ]]; then
             if ! docker inspect "$image" > /dev/null 2>&1; then
-                docker pull "$image" || (sleep 3 && docker pull "$image") || (sleep 3 && docker pull "$image") || sleep 3
+                for delay in 1 2 4 8 16 32 60 60 60; do
+                    docker pull "$image" && break
+                    sleep "$delay"
+                done
             fi
         fi
         docker run "${args[@]}" "$image" eatmydata "${docker_command[@]}"

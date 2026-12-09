@@ -1,7 +1,7 @@
 [package]
 name = "mz-environmentd"
 description = "Manages a single Materialize environment."
-version = "26.53.0-dev.0"
+version = "26.54.0-dev.0"
 authors = ["Materialize, Inc."]
 license = "proprietary"
 edition.workspace = true
@@ -80,6 +80,7 @@ mz-service = { path = "../service" }
 mz-sql = { path = "../sql" }
 mz-sql-parser = { path = "../sql-parser" }
 mz-storage-types = { path = "../storage-types" }
+mz-tls-util = { path = "../tls-util" }
 mz-tracing = { path = "../tracing", optional = true }
 nix.workspace = true
 num_cpus.workspace = true

@@ -83,6 +83,7 @@ import {
   useFreshnessHydration,
   useLatestLag,
   useObjectLagPercentiles,
+  useSourceFedTableIds,
 } from "./queries";
 import {
   parsePredicate,
@@ -314,6 +315,7 @@ const FreshnessView = ({
   hydrationByObjectId: Map<string, HydrationCounts>;
 }) => {
   const { colors } = useTheme<MaterializeTheme>();
+  const { data: sourceFedTableIds } = useSourceFedTableIds();
   const { judged, rows, breaching } = useFreshnessRows({
     lines,
     latestByObjectId,
@@ -368,6 +370,7 @@ const FreshnessView = ({
               <FreshnessTable
                 rows={breaching}
                 scope={scope}
+                sourceFedTableIds={sourceFedTableIds}
                 itemLabel="objects"
                 placementPathname={placementPathname}
               />
@@ -386,6 +389,7 @@ const FreshnessView = ({
               <FreshnessTable
                 rows={rows}
                 scope={scope}
+                sourceFedTableIds={sourceFedTableIds}
                 itemLabel="objects"
                 placementPathname={placementPathname}
               />

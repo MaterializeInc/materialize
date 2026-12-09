@@ -15,12 +15,10 @@ distributor:
     otlp:
       protocols:
         grpc:
+          endpoint: 0.0.0.0:4317
           max_recv_msg_size_mib: 20
 
-ingester:
-  max_block_duration: 5m
-
-compactor:
+backend_worker:
   compaction:
     block_retention: 15m
 
@@ -44,4 +42,6 @@ storage:
       path: /tmp/tempo/blocks
 
 overrides:
-  metrics_generator_processors: [service-graphs, span-metrics]
+  defaults:
+    metrics_generator:
+      processors: [service-graphs, span-metrics]

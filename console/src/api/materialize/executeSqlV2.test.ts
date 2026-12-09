@@ -299,6 +299,7 @@ describe("executeSqlV2 Sentry spans", () => {
       dsn: "https://public@sentry.invalid/1",
       defaultIntegrations: false,
       tracesSampleRate: 1,
+      traceLifecycle: "static",
       beforeSendTransaction: (event) => {
         transactions.push(event);
         return null;

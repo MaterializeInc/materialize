@@ -17,6 +17,9 @@ multiple-versions = "deny"
 # dependencies.
 
 skip = [
+    # hickory-resolver uses 0.8 on macOS. Remove this once hyper-util ships
+    # https://github.com/hyperium/hyper-util/pull/343 and we update to it.
+    { name = "system-configuration", version = "=0.7.0" },
     # Materialize uses tower-http 0.7.1. reqwest still requires
     # 0.6, which currently resolves to 0.6.11. Temporarily exempt that exact
     # version from duplicate checks. Remove this exception once those
@@ -26,6 +29,12 @@ skip = [
     # (through 3.3.2), and mysql_async (through 0.37.1) still require ^0.18.2.
     # Remove this exception once those crates release with lru 0.19.
     { name = "lru", version = "=0.18.5" },
+    # kube-runtime 5.1+ uses parking_lot 0.13. tokio, tokio-postgres,
+    # prometheus, moka, and others still require 0.12. Remove these
+    # exceptions once they move to 0.13.
+    { name = "parking_lot", version = "=0.12.5" },
+    { name = "parking_lot_core", version = "=0.9.12" },
+    { name = "lock_api", version = "=0.4.14" },
 
     # arrayvec had a significant API change in 0.7
     { name = "arrayvec", version = "0.5.2" },
@@ -321,19 +330,6 @@ ignore = [
     # `basic-toml` is unmaintained with no safe upgrade. It is only used by the
     # askama_derive proc macro, at compile time.
     "RUSTSEC-2026-0374",
-    # zstd stream contexts leak data between streams when reused through the
-    # `with_context` constructors. No dependency calls them. The fix needs zstd
-    # 0.14, which parquet, iceberg, apache-avro, async-compression and
-    # mysql_common do not accept yet.
-    "RUSTSEC-2026-0391",
-    # zstd-safe `Seekable::decompress` sets a `Vec` length past its capacity.
-    # The `seekable` feature is not enabled. The fix needs zstd-safe 8.2.
-    "RUSTSEC-2026-0398",
-    # zstd-safe exposes uninitialized memory when streaming decompression of a
-    # legacy frame into a `Vec` fails. No dependency uses
-    # `zstd::stream::write::Decoder`, and async-compression decodes into slices
-    # and returns the error before advancing. The fix needs zstd-safe 8.2.
-    "RUSTSEC-2026-0403",
 ]
 
 # Must be manually kept in sync with about.toml.

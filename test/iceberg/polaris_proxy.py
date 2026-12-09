@@ -34,7 +34,7 @@ def _log(msg: str) -> None:
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):  # type: ignore[override]
+    def log_message(self, format, *args):
         return
 
     def _handle_control(self) -> bool:

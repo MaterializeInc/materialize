@@ -39,6 +39,7 @@ use mz_auth::password::Password;
 use mz_aws_secrets_controller::AwsSecretsController;
 use mz_build_info::BuildInfo;
 use mz_catalog::config::ClusterReplicaSizeMap;
+use mz_cloud_resources::crd::materialize::AdditionalTrustBundle;
 use mz_cloud_resources::{AwsExternalIdPrefix, CloudResourceController};
 use mz_controller::{ControllerConfig, ReplicaHttpLocator};
 use mz_frontegg_auth::{Authenticator as FronteggAuthenticator, FronteggCliArgs};
@@ -175,6 +176,10 @@ pub struct Args {
     /// TLS arguments.
     #[clap(flatten)]
     tls: TlsCliArgs,
+    /// A file of PEM-encoded CA certificates that outbound TLS connections
+    /// trust in addition to the system's CAs.
+    #[clap(long, env = "ADDITIONAL_TRUST_BUNDLE", value_name = "PATH")]
+    additional_trust_bundle: Option<PathBuf>,
     /// Frontegg arguments.
     #[clap(flatten)]
     frontegg: FronteggCliArgs,
@@ -263,6 +268,11 @@ pub struct Args {
     /// by setting `hostUsers: false` on their pod specs.
     #[clap(long, env = "ORCHESTRATOR_KUBERNETES_ENABLE_USER_NAMESPACES")]
     orchestrator_kubernetes_enable_user_namespaces: bool,
+    /// The Materialize resource's `additionalTrustBundle`, as JSON, to mount
+    /// into service (clusterd) pods and pass to their
+    /// `--additional-trust-bundle`.
+    #[clap(long, env = "ORCHESTRATOR_KUBERNETES_ADDITIONAL_TRUST_BUNDLE")]
+    orchestrator_kubernetes_additional_trust_bundle: Option<String>,
     #[clap(long, env = "ORCHESTRATOR_PROCESS_WRAPPER")]
     orchestrator_process_wrapper: Option<String>,
     /// Where the process orchestrator should store secrets.
@@ -354,6 +364,9 @@ pub struct Args {
     /// transition of power from the prior generation.
     #[clap(long, env = "DEPLOY_GENERATION", default_value = "0")]
     deploy_generation: u64,
+    /// Fetch every catalog part at startup, including parts that hold only audit log entries.
+    #[clap(long, env = "CATALOG_DISABLE_AUDIT_LOG_SKIP")]
+    catalog_disable_audit_log_skip: bool,
 
     /// Can be provided in place of both persist_consensus_url and
     /// timestamp_oracle_url in order to point both at the same backend
@@ -686,6 +699,13 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
     // idempotent, so ignore the result.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
+    if let Some(path) = &args.additional_trust_bundle {
+        // SAFETY: no threads exist yet. The enhanced panic handler spawns a
+        // thread only on panic, and the Tokio runtime is built below.
+        unsafe { mz_tls_util::install_additional_trust_bundle(path) }
+            .context("installing additional trust bundle")?;
+    }
+
     let envd_start = Instant::now();
 
     // Configure signal handling as soon as possible. We want signals to be
@@ -834,6 +854,17 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
                 );
             }
 
+            let additional_trust_bundle = args
+                .orchestrator_kubernetes_additional_trust_bundle
+                .as_deref()
+                .map(|json| {
+                    let bundle: AdditionalTrustBundle = serde_json::from_str(json)?;
+                    bundle.source()?;
+                    Ok::<_, anyhow::Error>(bundle)
+                })
+                .transpose()
+                .context("invalid --orchestrator-kubernetes-additional-trust-bundle")?;
+
             let orchestrator = Arc::new(
                 runtime
                     .block_on(KubernetesOrchestrator::new(
@@ -873,6 +904,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
                                 .orchestrator_kubernetes_enable_prometheus_scrape_annotations,
                             enable_user_namespaces: args
                                 .orchestrator_kubernetes_enable_user_namespaces,
+                            additional_trust_bundle,
                         },
                         &metrics_registry,
                     ))
@@ -1118,6 +1150,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
         let catalog_config = CatalogConfig {
             persist_clients,
             metrics: Arc::new(mz_catalog::durable::Metrics::new(&metrics_registry)),
+            skip_audit_log_parts: !args.catalog_disable_audit_log_skip,
         };
         let server = listeners
             .serve(crate::Config {

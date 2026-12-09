@@ -29,6 +29,7 @@ use mz_sql::ast::{
 use mz_sql::catalog::{CatalogItemType, SessionCatalog};
 use mz_sql::names::{FullItemName, QualifiedItemName};
 use mz_sql::normalize;
+use mz_sql::plan::TryFromValue;
 use mz_sql::session::vars::{FORCE_SOURCE_TABLE_SYNTAX, Var, VarInput};
 use mz_sql_parser::ast::{Raw, Statement};
 use mz_storage_client::controller::StorageTxn;
@@ -495,10 +496,7 @@ fn rewrite_sources_to_tables(
                         .iter()
                         .find(|o| matches!(o.name, KafkaSourceConfigOptionName::Topic))
                         .expect("kafka sources must have a topic");
-                    let topic = match &topic_option.value {
-                        Some(WithOptionValue::Value(Value::String(topic))) => topic,
-                        _ => unreachable!("topic must be a string"),
-                    };
+                    let topic = String::try_from_value(topic_option.value.clone())?;
                     let external_reference = UnresolvedItemName::qualified(&[Ident::new(topic)?]);
 
                     let new_source_stmt =
@@ -791,51 +789,75 @@ pub(crate) fn durable_migrate(
         tx.set_setting(MOCK_AUTHENTICATION_NONCE_KEY.to_string(), Some(nonce))?;
     }
 
-    migrate_builtin_tables_to_mvs(tx)?;
+    migrate_builtin_item_types(tx)?;
 
     Ok(())
 }
 
-/// Update system object mappings for builtins whose type changed from table to materialized view.
+/// Update system object mappings for builtins whose type changed: from table
+/// to materialized view, or from table or materialized view to view. If converting
+/// to a view, also drop the corresponding shard.
 ///
 /// Required for the work of making builtin tables views over `mz_catalog_raw`.
-fn migrate_builtin_tables_to_mvs(tx: &mut Transaction) -> Result<(), anyhow::Error> {
-    // Collect `(schema, name)` of all builtin MVs.
+fn migrate_builtin_item_types(tx: &mut Transaction) -> Result<(), anyhow::Error> {
     let expected_mvs: BTreeSet<_> = BUILTINS::materialized_views()
         .map(|mv| (mv.schema, mv.name))
         .collect();
+    let expected_views: BTreeSet<_> = BUILTINS::views().map(|v| (v.schema, v.name)).collect();
 
-    // Find persisted mappings for builtin tables that must be migrated.
-    let mut to_remove = BTreeSet::new();
-    let mut to_add = Vec::new();
+    let mut mappings_to_remove = BTreeSet::new();
+    let mut mappings_to_add = Vec::new();
+    let mut converted_to_views = BTreeSet::new();
     for mapping in tx.get_system_object_mappings() {
         let desc = &mapping.description;
-        if desc.object_type != CatalogItemType::Table {
-            continue;
-        }
-
         let key = (&*desc.schema_name, &*desc.object_name);
-        if expected_mvs.contains(&key) {
-            info!(
-                "migrate: builtin {}.{} changed type from table to MV",
-                desc.schema_name, desc.object_name,
-            );
-            to_remove.insert(desc.clone());
-            to_add.push(SystemObjectMapping {
-                description: SystemObjectDescription {
-                    schema_name: desc.schema_name.clone(),
-                    object_type: CatalogItemType::MaterializedView,
-                    object_name: desc.object_name.clone(),
-                },
-                unique_identifier: mapping.unique_identifier,
-            });
+        let new_type = match desc.object_type {
+            CatalogItemType::Table if expected_mvs.contains(&key) => {
+                CatalogItemType::MaterializedView
+            }
+            CatalogItemType::Table | CatalogItemType::MaterializedView
+                if expected_views.contains(&key) =>
+            {
+                CatalogItemType::View
+            }
+            _ => continue,
+        };
+        info!(
+            "migrate: builtin {}.{} changed type from {} to {}",
+            desc.schema_name, desc.object_name, desc.object_type, new_type
+        );
+        if new_type == CatalogItemType::View {
+            converted_to_views.insert(mapping.unique_identifier.global_id);
         }
+        mappings_to_remove.insert(desc.clone());
+        mappings_to_add.push(SystemObjectMapping {
+            description: SystemObjectDescription {
+                schema_name: desc.schema_name.clone(),
+                object_type: new_type,
+                object_name: desc.object_name.clone(),
+            },
+            unique_identifier: mapping.unique_identifier,
+        });
     }
 
-    if !to_remove.is_empty() {
-        tx.remove_system_object_mappings(to_remove)?;
-        tx.set_system_object_mappings(to_add)?;
+    if !mappings_to_remove.is_empty() {
+        tx.remove_system_object_mappings(mappings_to_remove)?;
+        tx.set_system_object_mappings(mappings_to_add)?;
     }
+
+    // Drop the corresponding shard of the builtins converted to views
+    let dropped_shards: BTreeSet<_> = tx
+        .delete_collection_metadata(converted_to_views)
+        .into_iter()
+        .map(|(_, shard)| shard)
+        .collect();
+    if !dropped_shards.is_empty() {
+        info!(
+            ?dropped_shards,
+            "migrate: finalizing the shards of builtins converted to views"
+        );
+    }
+    tx.insert_unfinalized_shards(dropped_shards)?;
 
     Ok(())
 }
@@ -1244,7 +1266,6 @@ fn rewrite_interval_option_floor_1s(
     label: &str,
 ) -> Result<(), anyhow::Error> {
     use mz_sql::ast::{Value, WithOptionValue};
-    use mz_sql::plan::TryFromValue;
 
     let dur = Duration::try_from_value(value.clone())
         .map_err(|e| anyhow::anyhow!("invalid value for {label}: {value:?}: {e}"))?;
@@ -1259,6 +1280,7 @@ fn rewrite_interval_option_floor_1s(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::Catalog;
 
     fn strip(sql: &str) -> String {
         let mut stmt = mz_sql::parse::parse(sql)
@@ -1319,6 +1341,90 @@ mod tests {
             stmt.to_ast_string_stable(),
             r#"CREATE TABLE "materialize"."public"."t" ("a" [s20 AS "pg_catalog"."text"], "b" [s21 AS "pg_catalog"."int4"], "c" [s20 AS "pg_catalog"."text"] COLLATE "pg_catalog"."default" NOT NULL)"#,
         );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
+    async fn builtin_type_change_keeps_ids_and_drops_only_a_views_shard() {
+        // Registers the builtin behind `mapping` as the table it was in an older version: the
+        // same ids under a table mapping, with a shard.
+        fn register_as_table(tx: &mut Transaction, mapping: &SystemObjectMapping) -> ShardId {
+            let global_id = mapping.unique_identifier.global_id;
+            let shard = ShardId::new();
+            tx.remove_system_object_mappings(btreeset! {mapping.description.clone()})
+                .expect("mapping exists");
+            tx.set_system_object_mappings(vec![SystemObjectMapping {
+                description: SystemObjectDescription {
+                    object_type: CatalogItemType::Table,
+                    ..mapping.description.clone()
+                },
+                unique_identifier: mapping.unique_identifier.clone(),
+            }])
+            .expect("mapping is unique");
+            tx.delete_collection_metadata(btreeset! {global_id});
+            tx.insert_collection_metadata([(global_id, shard)].into())
+                .expect("the id has no shard");
+            shard
+        }
+
+        Catalog::with_debug(|catalog| async move {
+            {
+                let mut storage = catalog.storage().await;
+                let mut tx = storage.transaction().await.expect("transaction");
+
+                let find = |tx: &Transaction, type_| {
+                    tx.get_system_object_mappings()
+                        .find(|m| m.description.object_type == type_)
+                        .expect("builtin exists")
+                };
+                let view = find(&tx, CatalogItemType::View);
+                let mv = find(&tx, CatalogItemType::MaterializedView);
+                let view_shard = register_as_table(&mut tx, &view);
+                let mv_shard = register_as_table(&mut tx, &mv);
+
+                migrate_builtin_item_types(&mut tx).expect("migration succeeds");
+
+                let mapping_of = |tx: &Transaction, mapping: &SystemObjectMapping| -> Vec<_> {
+                    let global_id = mapping.unique_identifier.global_id;
+                    tx.get_system_object_mappings()
+                        .filter(|m| m.unique_identifier.global_id == global_id)
+                        .collect()
+                };
+                assert_eq!(
+                    mapping_of(&tx, &view),
+                    vec![view.clone()],
+                    "the mapping must become a view under its ids"
+                );
+                assert_eq!(
+                    mapping_of(&tx, &mv),
+                    vec![mv.clone()],
+                    "the mapping must become a materialized view under its ids"
+                );
+
+                let metadata = tx.get_collection_metadata();
+                let unfinalized = tx.get_unfinalized_shards();
+                assert_eq!(
+                    metadata.get(&view.unique_identifier.global_id),
+                    None,
+                    "a view must not keep a shard"
+                );
+                assert!(
+                    unfinalized.contains(&view_shard),
+                    "the view's shard must be queued for finalization"
+                );
+                assert_eq!(
+                    metadata.get(&mv.unique_identifier.global_id),
+                    Some(&mv_shard),
+                    "a materialized view must keep its shard for its `Replacement` step"
+                );
+                assert!(
+                    !unfinalized.contains(&mv_shard),
+                    "the materialized view's shard is still in use"
+                );
+            }
+            catalog.expire().await;
+        })
+        .await;
     }
 
     fn add_doc_on_ids(

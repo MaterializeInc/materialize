@@ -15,9 +15,9 @@
 MZFROM debian-base
 
 # renovate: datasource=github-release-attachments depName=leanprover/elan
-ARG ELAN_AMD64=v4.4.0@0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2
+ARG ELAN_AMD64=v4.5.0@797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
 # renovate: datasource=github-release-attachments depName=leanprover/elan
-ARG ELAN_ARM64=v4.4.0@45cde3006f82f98804c94cf2ca4949d117060a5f3cc8afa62f523759947ee21f
+ARG ELAN_ARM64=v4.5.0@bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
 
 ENV ELAN_HOME=/opt/elan
 ENV PATH=$ELAN_HOME/bin:$PATH

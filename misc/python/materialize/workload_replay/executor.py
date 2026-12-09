@@ -22,7 +22,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
-from materialize.docker import image_registry
+from materialize.docker import mz_image
 from materialize.mzcompose.composition import Composition, Service
 from materialize.mzcompose.services.materialized import Materialized
 from materialize.mzcompose.test_result import (
@@ -148,8 +148,9 @@ def test(
 
     threads = []
     stop_event = threading.Event()
+    query_stats: dict[str, Any] = {"total": 0, "failed": 0, "slow": 0}
     stats: dict[str, Any] = {
-        "queries": {"total": 0, "failed": 0, "slow": 0},
+        "queries": query_stats,
         "ingestions": {"total": 0, "failed": 0, "slow": 0},
     }
     if create_objects:
@@ -394,12 +395,16 @@ def benchmark(
     if tag is None:
         raise ValueError(f"Could not resolve reference {compare_against}")
     filename = posixpath.relpath(file, LOCATION)
+    reference = mz_image("materialized", tag)
     pending: set[str] = set()
     tables = []
-    # A fast baseline can also produce a false regression, so rerun both versions.
     for attempt in range(1, 3):
-        stats_old, old_version = run(f"{image_registry()}/materialized:{tag}")
-        stats_new, new_version = run(None)
+        if attempt == 1:
+            stats_old, old_version = run(reference)
+            stats_new, new_version = run(None)
+        else:
+            stats_new, new_version = run(None)
+            stats_old, old_version = run(reference)
         print(f"-- Comparing {old_version} against {new_version}, attempt {attempt}")
         plot_docker_stats_compare(
             stats_old=stats_old,

@@ -18,11 +18,8 @@ asserting the exact Arrow type per column is what catches a regression here.
 import unittest
 from uuid import UUID
 
-# Pinned in `test/adbc/requirements.txt` and installed only inside this
-# composition's test container, so they are absent from the repo-wide virtualenv
-# that pyright resolves against.
-import adbc_driver_postgresql.dbapi  # pyright: ignore[reportMissingImports]
-import duckdb  # pyright: ignore[reportMissingImports]
+import adbc_driver_postgresql.dbapi
+import duckdb
 import pyarrow as pa
 
 MATERIALIZED_URL = "postgresql://materialize@materialized:6875/materialize"

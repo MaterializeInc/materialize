@@ -21,7 +21,7 @@ SERVICES = [
         name="python",
         config={
             # renovate: datasource=docker depName=python versioning=docker
-            "image": "python:3.15.2-trixie@sha256:cc8e02af50fcaf0944fd02158cd77abce78eb4b41ac0217a8434bbc475225e09",
+            "image": "python:3.15.2-trixie@sha256:48d072e2b3aa1ba9d15c03664beec534ade88d82de229a5dc18e360e688a9750",
             "volumes": [
                 "../../../:/workdir",
             ],

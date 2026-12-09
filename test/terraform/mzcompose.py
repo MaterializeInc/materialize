@@ -32,7 +32,8 @@ import psycopg
 import requests
 import yaml
 
-from materialize import MZ_ROOT, ci_util, gcp_oidc, spawn
+from materialize import MZ_ROOT, ci_util, gcp_oidc, spawn, ui
+from materialize.docker import is_internal_image_tag
 from materialize.mz_version import MzVersion
 from materialize.mzcompose.composition import (
     Composition,
@@ -40,6 +41,7 @@ from materialize.mzcompose.composition import (
     WorkflowArgumentParser,
 )
 from materialize.mzcompose.services.testdrive import Testdrive
+from materialize.ui import UIError
 from materialize.version_list import get_self_managed_versions
 
 SERVICES = [
@@ -187,6 +189,56 @@ def run_ignore_error(
         pass
 
 
+def run_terraform(
+    args: Sequence[Path | str],
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    stderr: IO[bytes] | None = None,
+) -> None:
+    """Run a terraform command that changes cloud resources, holding back
+    SIGTERM and SIGINT until terraform has stopped.
+
+    Terraform stops gracefully on its first interrupt and records in its state
+    the resources it was still creating, so that a destroy removes them.
+    Without this, the SIGTERM of a cancelled CI job ends this process and with
+    it the container, which kills terraform first. An EKS cluster lost that way
+    keeps its fixed name and fails every later run on "Cluster already exists".
+    """
+    print("$", ui.shell_quote(["terraform", *args]), file=sys.stderr)
+    # In its own session, neither terraform nor its provider plugins get the
+    # SIGTERM that `timeout` in the mzcompose plugin sends to its whole process
+    # group. A provider exits on SIGTERM and loses the resource it is creating,
+    # and terraform exits at once on a second interrupt, without writing state.
+    process = subprocess.Popen(
+        ["terraform", *args],
+        cwd=cwd,
+        env=env,
+        stderr=stderr,
+        start_new_session=True,
+    )
+    received: list[int] = []
+
+    def interrupt(signum: int, frame: object) -> None:
+        if not received:
+            process.send_signal(signal.SIGINT)
+        received.append(signum)
+
+    previous = {
+        signum: signal.signal(signum, interrupt)
+        for signum in (signal.SIGTERM, signal.SIGINT)
+        if signal.getsignal(signum) != signal.SIG_IGN
+    }
+    try:
+        returncode = process.wait()
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    if received:
+        signal.raise_signal(received[0])
+    if returncode:
+        raise subprocess.CalledProcessError(returncode, process.args)
+
+
 def testdrive(no_reset: bool, use_https: bool = True) -> Testdrive:
     return Testdrive(
         materialize_url="postgres://materialize@127.0.0.1:6875/materialize",
@@ -214,6 +266,21 @@ def pass_license_key(env: MutableMapping[str, str]) -> None:
 
 def get_tag(tag: str | None) -> str:
     return tag or ci_util.dev_docker_tag()
+
+
+def check_deployable(tag: str) -> None:
+    """Fail if the clusters cannot pull the images of `tag`.
+
+    Call this only when about to deploy. A cleanup-only run resolves the
+    default tag of the checkout, whatever the setup run deployed, and has to
+    reach its destroy.
+    """
+    # The clusters pull images by their plain names and without credentials.
+    if is_internal_image_tag(tag):
+        raise UIError(
+            f"cannot deploy the private images of {tag}",
+            hint="Pass --tag with a released version.",
+        )
 
 
 def get_operator_version() -> str:
@@ -519,8 +586,12 @@ class State:
         # Security groups may fail to delete if ENIs are still being released
         for attempt in range(3):
             try:
-                spawn.runv(
-                    ["terraform", "destroy", "-auto-approve"], cwd=self.path, env=env
+                # A cancelled job's cleanup starts this while the interrupted
+                # apply can still hold the state lock.
+                run_terraform(
+                    ["destroy", "-auto-approve", "-lock-timeout=5m"],
+                    cwd=self.path,
+                    env=env,
                 )
                 break
             except subprocess.CalledProcessError:
@@ -852,11 +923,11 @@ class AWS(State):
         spawn.runv(["terraform", "validate"], cwd=self.path)
         spawn.runv(["terraform", "plan", *vars], cwd=self.path)
         try:
-            spawn.runv(["terraform", "apply", "-auto-approve", *vars], cwd=self.path)
-        except:
+            run_terraform(["apply", "-auto-approve", *vars], cwd=self.path)
+        except subprocess.CalledProcessError:
             # Sometimes fails for unknown reason, so just retry:
             # > Error: namespaces is forbidden: User "arn:aws:sts::400121260767:assumed-role/ci/ci" cannot create resource "namespaces" in API group "" at the cluster scope
-            spawn.runv(["terraform", "apply", "-auto-approve", *vars], cwd=self.path)
+            run_terraform(["apply", "-auto-approve", *vars], cwd=self.path)
 
         spawn.runv(
             [
@@ -894,7 +965,7 @@ class AWS(State):
         ]
 
         # Run terraform apply to perform the upgrade
-        spawn.runv(["terraform", "apply", "-auto-approve", *vars], cwd=self.path)
+        run_terraform(["apply", "-auto-approve", *vars], cwd=self.path)
 
         # Wait for the Materialize CR to be updated
         for i in range(60):
@@ -1060,6 +1131,8 @@ def workflow_aws_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
     args = parser.parse_args()
 
     tag = get_tag(args.tag)
+    if args.setup:
+        check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "aws-temporary"
     aws = AWS(path)
     mz_debug_build_thread: threading.Thread | None = None
@@ -1104,6 +1177,8 @@ def workflow_aws_upgrade(c: Composition, parser: WorkflowArgumentParser) -> None
     for major in sorted({v.major for v in all_versions if v >= v26}):
         previous_tags.append(min(v for v in all_versions if v.major == major))
     tag = get_tag(args.tag)
+    if args.setup:
+        check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "aws-upgrade"
     aws = AWS(path)
     mz_debug_build_thread: threading.Thread | None = None
@@ -1181,6 +1256,7 @@ def workflow_aws_persistent_setup(
     args = parser.parse_args()
 
     tag = get_tag(args.tag)
+    check_deployable(tag)
     aws = AWS(PATH_AWS_PERSISTENT)
     try:
         aws.setup(PREFIX_AWS_PERSISTENT, True, tag)
@@ -1372,11 +1448,12 @@ def _terraform_apply_gcp(path: Path, vars: list[str], project: str) -> None:
     Terraform's progress (stdout) keeps streaming live; only its diagnostics
     (stderr) are captured so we can parse the instance name out of the 409.
     """
-    apply_cmd: list[Path | str] = ["terraform", "apply", "-auto-approve", *vars]
     for attempt in range(3):
         with tempfile.TemporaryFile() as stderr_file:
             try:
-                spawn.runv(apply_cmd, cwd=path, stderr=stderr_file)
+                run_terraform(
+                    ["apply", "-auto-approve", *vars], cwd=path, stderr=stderr_file
+                )
                 stderr_file.seek(0)
                 sys.stderr.write(stderr_file.read().decode("utf-8", "replace"))
                 return
@@ -1399,9 +1476,8 @@ def _terraform_apply_gcp(path: Path, vars: list[str], project: str) -> None:
             # Best effort: if the import fails (e.g. it raced into state
             # already), fall through to the retry regardless.
             try:
-                spawn.runv(
+                run_terraform(
                     [
-                        "terraform",
                         "import",
                         *vars,
                         "module.database.module.postgresql.google_sql_database_instance.default",
@@ -1421,6 +1497,8 @@ def workflow_gcp_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
     args = parser.parse_args()
 
     tag = get_tag(args.tag)
+    if args.setup:
+        check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "gcp-temporary"
     state = State(path, use_https=False)
     run_project = gcp_run_project()
@@ -1612,6 +1690,8 @@ def workflow_azure_temporary(c: Composition, parser: WorkflowArgumentParser) -> 
     args = parser.parse_args()
 
     tag = get_tag(args.tag)
+    if args.setup:
+        check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "azure-temporary"
     state = State(path)
     resource_group, name_prefix = azure_run_names()
@@ -1693,18 +1773,10 @@ def workflow_azure_temporary(c: Composition, parser: WorkflowArgumentParser) -> 
             spawn.runv(["terraform", "validate"], cwd=path, env=venv_env)
             spawn.runv(["terraform", "plan", *vars], cwd=path, env=venv_env)
             try:
-                spawn.runv(
-                    ["terraform", "apply", "-auto-approve", *vars],
-                    cwd=path,
-                    env=venv_env,
-                )
-            except:
+                run_terraform(["apply", "-auto-approve", *vars], cwd=path, env=venv_env)
+            except subprocess.CalledProcessError:
                 print("terraform apply failed, retrying")
-                spawn.runv(
-                    ["terraform", "apply", "-auto-approve", *vars],
-                    cwd=path,
-                    env=venv_env,
-                )
+                run_terraform(["apply", "-auto-approve", *vars], cwd=path, env=venv_env)
 
         aks_cluster = json.loads(
             spawn.capture(

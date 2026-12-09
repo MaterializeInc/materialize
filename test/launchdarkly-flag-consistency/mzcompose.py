@@ -65,6 +65,7 @@ from typing import Any
 import launchdarkly_api
 from launchdarkly_api.api import feature_flags_api
 
+from materialize.docker import mz_image
 from materialize.mzcompose.composition import (
     Composition,
     WorkflowArgumentParser,
@@ -420,7 +421,6 @@ KNOWN_MISSING_FROM_LD: set[str] = set("""
     statement_logging_use_reproducible_rng
     storage_cluster_shutdown_grace_period
     storage_downgrade_since_during_finalization
-    storage_persist_sink_description_lookahead
     storage_record_source_sink_namespaced_errors
     storage_rocksdb_cleanup_tries
     storage_server_maintenance_interval
@@ -595,6 +595,7 @@ KNOWN_CROSS_ENV_DIVERGENCES: set[str] = set("""
     persist_claim_compaction_min_version
     persist_claim_unclaimed_compactions
     persist_fetch_semaphore_permit_adjustment
+    persist_gc_remove_finalized_rollups
     persist_txns_data_shard_retryer_initial_backoff
     persist_validate_part_bounds_on_read
     statement_logging_max_data_credit
@@ -907,7 +908,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     #    still relies on. `MzVersion`'s string already carries the `v` prefix.
     try:
         previous_version = get_latest_published_version()
-        previous_image = f"materialize/materialized:{previous_version}"
+        previous_image = mz_image("materialized", previous_version)
         previous = collect_synced_parameters(
             c, image=previous_image, label=f"release {previous_version}"
         )

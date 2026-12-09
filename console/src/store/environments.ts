@@ -12,7 +12,8 @@ import { useSuspenseQuery } from "@tanstack/react-query";
 import { add, Duration, formatDuration, sub } from "date-fns";
 import deepEqual from "fast-deep-equal";
 import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
-import { atomFamily, loadable } from "jotai/utils";
+import { unwrap } from "jotai/utils";
+import { atomFamily } from "jotai-family";
 import { sql } from "kysely";
 import { PostgresError } from "pg-error-enum";
 import React from "react";
@@ -30,7 +31,7 @@ import NetworkPolicyError from "~/api/materialize/NetworkPolicyError";
 import { OpenApiFetchError } from "~/api/OpenApiFetchError";
 import { AppConfig } from "~/config/AppConfig";
 import { appConfigAtom } from "~/config/store";
-import { getStore } from "~/jotai";
+import { getStore, loadable } from "~/jotai";
 import {
   getRegionId,
   preferredCloudRegion,
@@ -157,9 +158,11 @@ export const maybeEnvironmentForRegion = atomFamily(
 export const fetchEnvironmentsWithHealth = async ({
   cloudRegions,
   appConfig,
+  canAccessDatabase,
 }: {
   cloudRegions: Map<string, CloudRegion>;
   appConfig: AppConfig;
+  canAccessDatabase: boolean;
 }) => {
   const result = new Map<string, Environment>();
 
@@ -198,6 +201,12 @@ export const fetchEnvironmentsWithHealth = async ({
 
   for (const region of cloudRegions.values()) {
     const regionId = getRegionId(region);
+    // Users without database access, such as Billing Admins, can't use a
+    // region, and the region API rejects them.
+    if (!canAccessDatabase) {
+      result.set(regionId, { state: "disabled", errors: [] });
+      continue;
+    }
     await Sentry.startSpan(
       {
         name: "fetch-environment-health",
@@ -372,7 +381,11 @@ const allEnvironmentsHealthy = (environments?: EnvironmentsWithHealth) => {
 /**
  * Polls for region information and environment health.
  */
-export const usePollEnvironmentHealth = (options: { intervalMs: number }) => {
+export const usePollEnvironmentHealth = (options: {
+  intervalMs: number;
+  canAccessDatabase: boolean;
+}) => {
+  const { canAccessDatabase } = options;
   const mergeEnvironments = useSetAtom(mergeEnvironmentsWithHealth);
   const cloudRegions = useAtomValue(cloudRegionsSelector);
   const appConfig = useAtomValue(appConfigAtom);
@@ -384,14 +397,19 @@ export const usePollEnvironmentHealth = (options: { intervalMs: number }) => {
   // reference.
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
   useSuspenseQuery({
-    queryKey: [...environmentQueryKeys.environmentHealth(cloudRegions)],
+    queryKey: [
+      ...environmentQueryKeys.environmentHealth(cloudRegions),
+      canAccessDatabase,
+    ],
     // Back off to the slower interval once healthy; a steady environment is
     // already proven reachable, so frequent health checks just burn connection
     // slots. Poll fast until then so bootstrap transitions surface promptly.
     refetchInterval: (query) =>
-      allEnvironmentsHealthy(query.state.data)
-        ? options.intervalMs
-        : BOOTSTRAP_POLL_INTERVAL_MS,
+      !canAccessDatabase
+        ? false
+        : allEnvironmentsHealthy(query.state.data)
+          ? options.intervalMs
+          : BOOTSTRAP_POLL_INTERVAL_MS,
     queryFn: async () => {
       return Sentry.startSpan(
         {
@@ -403,6 +421,7 @@ export const usePollEnvironmentHealth = (options: { intervalMs: number }) => {
           const result = await fetchEnvironmentsWithHealth({
             cloudRegions,
             appConfig,
+            canAccessDatabase,
           });
           mergeEnvironments(result);
           return result;
@@ -656,12 +675,17 @@ const _currentRegionIdAtom = atom<string | null>(null);
  */
 export const currentRegionIdSyncAtom = atom((get) => get(_currentRegionIdAtom));
 
+const resolvedDefaultRegion = unwrap(defaultRegionSelector);
+
 /** The ID of the currently selected region. */
 export const currentRegionIdAtom = atom(
-  async (get) => {
+  (get) => {
     const region = get(_currentRegionIdAtom);
     if (region) return region;
-    return get(defaultRegionSelector);
+    // NOTE: Only a promise while the default region loads. A settled promise
+    // still suspends a component that reads it for the first time, and
+    // `loadable` reports it as loading.
+    return get(resolvedDefaultRegion) ?? get(defaultRegionSelector);
   },
   (_get, set, newRegionId: string) => {
     set(_currentRegionIdAtom, newRegionId);
@@ -674,11 +698,15 @@ export const currentRegionIdAtom = atom(
 export const currentRegionIdAtomLoadable = loadable(currentRegionIdAtom);
 
 /** The state for the currently selected environment. */
-export const currentEnvironmentState = atom(async (get) => {
-  const currentRegionId = await get(currentRegionIdAtom);
+export const currentEnvironmentState = atom((get) => {
+  // Not async, so that components read it without suspending once the region
+  // is known.
   const envs = get(environmentsWithHealth);
-  if (!envs || !currentRegionId) return undefined;
-  return envs.get(currentRegionId);
+  const findEnvironment = (regionId: string) => envs?.get(regionId);
+  const currentRegionId = get(currentRegionIdAtom);
+  return typeof currentRegionId === "string"
+    ? findEnvironment(currentRegionId)
+    : currentRegionId.then(findEnvironment);
 });
 
 /** The current environment's http address */

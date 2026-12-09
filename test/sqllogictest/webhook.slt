@@ -270,6 +270,17 @@ CREATE SOURCE webhook_with_unknown_second_secret IN CLUSTER webhook_cluster FROM
     headers->'signature' = key AND body = non_existent_secret
   )
 
+statement ok
+CREATE TABLE webhook_check_table (f1 INTEGER);
+
+statement error materialize.public.webhook_check_table is not a secret
+CREATE SOURCE webhook_with_table_as_secret IN CLUSTER webhook_cluster FROM WEBHOOK
+  BODY FORMAT TEXT
+  CHECK (
+    WITH (BODY, SECRET webhook_check_table)
+    body = webhook_check_table
+  )
+
 statement error column reference "other_secret" is ambiguous
 CREATE SOURCE webhook_with_duplicate_secret_names IN CLUSTER webhook_cluster FROM WEBHOOK
   BODY FORMAT BYTES

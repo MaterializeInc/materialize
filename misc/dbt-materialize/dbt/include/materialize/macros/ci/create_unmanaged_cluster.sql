@@ -97,7 +97,7 @@ cloned and produce a compiler error.
                     {{ replica_clauses | join(",\n                    ") }}
                 )
                 {% if query_policy is not none %}
-                    , QUERY POLICY = {{ adapter.quote(query_policy | replace('"', '""')) }}
+                    , QUERY POLICY = {{ adapter.quote(query_policy) }}
                 {% endif %}
             {% endset %}
             {{ run_query(create_cluster_ddl) }}

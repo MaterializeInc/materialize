@@ -336,7 +336,7 @@ cleanup() {
   else
       ci_unimportant_heading "Running trufflehog to scan artifacts for secrets & uploading artifacts"
       {
-        bin/ci-builder run "$builder" trufflehog --no-update --no-verification --filter-entropy 5.0 --json --exclude-detectors=coda,dockerhub,box,npmtoken,github,snykkey,eightxeight,sumologickey,miro,fmfw,logzio,qase,cannyio,uplead,tatumio filesystem "${artifacts[@]}" | trufflehog_jq_filter_logs > trufflehog.log
+        bin/ci-builder run "$builder" trufflehog --no-update --no-verification --filter-entropy 5.0 --json --exclude-detectors=coda,dockerhub,box,npmtoken,github,snykkey,eightxeight,sumologickey,miro,fmfw,logzio,qase,cannyio,uplead,tatumio,tly filesystem "${artifacts[@]}" | trufflehog_jq_filter_logs > trufflehog.log
       } &
       TRUFFLEHOG_PID=$!
   fi
@@ -441,6 +441,7 @@ cleanup() {
 
   if [ ! -s services.log ] \
     && [ "$BUILDKITE_LABEL" != ":rust: cargo-fuzz" ] \
+    && [ "$BUILDKITE_LABEL" != "Antithesis results" ] \
     && [ "$BUILDKITE_LABEL" != "Maelstrom coverage of persist" ] \
     && [ "$BUILDKITE_LABEL" != "Long single-node Maelstrom coverage of persist" ] \
     && [ "$BUILDKITE_LABEL" != "Maelstrom coverage of txn-wal" ] \
@@ -482,5 +483,7 @@ TEST_RESULT=1
 } &
 pid=$!
 
-wait "$pid"
-TEST_RESULT=$?
+# NOTE: Under `set -e` a failing bare `wait` exits before its status is
+# recorded, so cleanup would report the default 1 and hide retryable exit codes
+# such as 128 from Buildkite's automatic retry rules.
+if wait "$pid"; then TEST_RESULT=0; else TEST_RESULT=$?; fi

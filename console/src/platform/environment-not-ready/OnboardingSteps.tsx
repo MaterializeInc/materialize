@@ -20,7 +20,7 @@ import {
 } from "@chakra-ui/react";
 import { useAtomValue } from "jotai";
 import React from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, Navigate, useParams } from "react-router-dom";
 
 import { useSegment } from "~/analytics/segment";
 import { MaterializeLogo } from "~/components/MaterializeLogo";
@@ -39,7 +39,6 @@ import { TutorialKey } from "./types";
 import { onboardingPath } from "./utils";
 
 export const OnboardingSteps = ({ user }: { user: User }) => {
-  const navigate = useNavigate();
   const { colors } = useTheme<MaterializeTheme>();
   const environment = useAtomValue(currentEnvironmentState);
   const { step } = useParams<{ step: TutorialKey }>();
@@ -49,8 +48,8 @@ export const OnboardingSteps = ({ user }: { user: User }) => {
 
   const tutorialIndex = TUTORIAL_KEYS.findIndex((k) => step === k);
   if (tutorialIndex === -1) {
-    navigate("..");
-    return;
+    // React Router ignores `navigate` calls made during the first render.
+    return <Navigate to=".." />;
   }
   const firstStep = tutorialIndex === 0;
   const lastStep = tutorialIndex === TUTORIAL_KEYS.length - 1;

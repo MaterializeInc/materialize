@@ -10,12 +10,12 @@
 import os
 from pathlib import Path
 
+from ci.deploy.deploy_util import rust_version
 from ci.tarball_uploader import TarballUploader
 from materialize import spawn
 from materialize.xcompile import Arch
 
-from ..deploy.deploy_util import rust_version
-from . import deploy_util
+from . import deploy_util  # ty: ignore[import-not-found]
 
 
 def main() -> None:

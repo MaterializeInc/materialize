@@ -657,6 +657,30 @@ has no replicas — needs operator action."
 | `schema`      | [`jsonb`]| JSON Schema describing the object's columns and types.                                   |
 | `hydration`   | [`jsonb`]| Readiness summary as a JSON object with `hydrated` (bool), `replica_count` (int), and `hydrated_replica_count` (int). `hydrated` is true only when the cluster has at least one replica and the dataflow is hydrated on every replica. Reads against a non-hydrated data product block until the dataflow catches up (they never return partial data). Check this before reading: if `hydrated` is false and `replica_count > 0`, wait and retry; if `replica_count` is 0, the cluster has no replicas and that needs operator action, not a retry. A null `cluster` means your role lacks USAGE on that cluster, and only materialized views appear that way, since a view is listed only with an index on a cluster you can use. A read of such a row runs on another cluster and returns the materialized view's stored results, so `hydration` then reports the materialized view's own cluster, the one that keeps those results current. |
 
+## `mz_mcp_data_product_reads`
+
+The `mz_mcp_data_product_reads` view lists each data product from
+[`mz_mcp_data_products`](#mz_mcp_data_products) once, with its columns and the
+one place the MCP server picks to read it. The server picks the cluster your
+role can use with an index on the object, preferring an index that is
+hydrated, then one that is hydrating. A materialized view with no such index,
+or whose only usable index is on a cluster with no replicas, reads its stored
+results from any cluster. Ties break by cluster name. The `/api/mcp` route's
+`list_data_products` and `get_data_product_details` tools read this view.
+
+<!-- RELATION_SPEC mz_internal.mz_mcp_data_product_reads -->
+| Field                   | Type          | Meaning |
+| ----------------------- | ------------- | ------- |
+| `object_name` | [`text`] | Fully qualified object name (database.schema.name). |
+| `object_type` | [`text`] | `materialized-view` or `view`. |
+| `description` | [`text`] | Object comment, otherwise the comment of an index on `cluster`. |
+| `columns` | [`jsonb`] | Each column's JSON Schema type and comment, keyed by column name. |
+| `cluster` | [`text`] | Cluster to read the object on, one you can use with an index on the object. Null when the read uses a materialized view's stored results: run it on any cluster. A hydrated read is picked first, and at equal readiness an index is picked over stored results. |
+| `uses_index` | [`boolean`] | Whether a read on `cluster` is served from an index. |
+| `index_keys` | [`jsonb`] | Keys of the indexes on `cluster`, as a JSON array with one array of key columns per index. An expression key part shows as its SQL text. Empty when `uses_index` is false. |
+| `hydration` | [`jsonb`] | Readiness of the read as a JSON object with `hydrated` (bool), `replica_count` (int), and `hydrated_replica_count` (int). It describes the indexes on `cluster`, or, when `cluster` is null, the materialized view's own cluster, which keeps the stored results current. `hydrated` is true only when that cluster has at least one replica and every replica is hydrated. A read that is not hydrated blocks until it is. If `replica_count` is 0, the read cannot make progress until a replica is added. |
+| `faster_read_available` | [`boolean`] | True when the read does not use an index, but an index on the object exists on a cluster your role cannot use. |
+
 ## `mz_object_dependencies`
 
 The `mz_object_dependencies` materialized view describes the dependency
@@ -835,8 +859,6 @@ The view is defined as the transitive closure of [`mz_object_dependencies`](#mz_
 
 ## `mz_notices`
 
-{{< public-preview />}}
-
 The `mz_notices` view contains a list of currently active notices emitted by the
 system. The view can be accessed by Materialize _superusers_.
 
@@ -862,8 +884,6 @@ system. The view can be accessed by Materialize _superusers_.
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_optimizer_notices -->
 
 ## `mz_notices_redacted`
-
-{{< public-preview />}}
 
 The `mz_notices_redacted` view contains a redacted list of currently active
 optimizer notices emitted by the system. The view can be accessed by Materialize
@@ -1082,9 +1102,61 @@ in the system.
 | `address`        | [`text`]   | The address the rule will take action on.                                                              |
 | `direction`      | [`text`]   | The direction of traffic the rule applies to. `ingress` is the only supported direction. |
 
+## `mz_query_policies`
+
+{{< private-preview />}}
+
+The `mz_query_policies` materialized view contains a row for each [query
+policy](/clusters/query-policies/) in the system.
+
+<!-- RELATION_SPEC mz_internal.mz_query_policies -->
+| Field        | Type                 | Meaning                                                                                                     |
+| ------------ | -------------------- | --------                                                                                                    |
+| `id`         | [`text`]             | The ID of the query policy.                                                                                 |
+| `name`       | [`text`]             | The name of the query policy.                                                                               |
+| `mode`       | [`text`]             | Whether matching rules warn or enforce rejection: `warn` or `enforce`.                                      |
+| `owner_id`   | [`text`]             | The role ID of the policy owner. Corresponds to [`mz_catalog.mz_roles.id`](../mz_catalog#mz_roles).         |
+| `privileges` | [`mz_aclitem array`] | The privileges belonging to the query policy.                                                               |
+| `oid`        | [`oid`]              | A [PostgreSQL-compatible OID][`oid`] for the query policy.                                                  |
+
+## `mz_query_policy_rules`
+
+{{< private-preview />}}
+
+The `mz_query_policy_rules` materialized view contains a row for each query
+policy rule in the system.
+
+<!-- RELATION_SPEC mz_internal.mz_query_policy_rules -->
+| Field       | Type     | Meaning                                                                                                   |
+| ----------- | -------- | --------                                                                                                  |
+| `policy_id` | [`text`] | The policy containing this rule. Corresponds to [`mz_internal.mz_query_policies.id`](#mz_query_policies). |
+| `name`      | [`text`] | The name of the rule within its policy.                                                                   |
+| `action`    | [`text`] | The rule action: `reject`.                                                                                |
+| `metric`    | [`text`] | The inspected metric: `query_plan_includes`.                                                              |
+| `value`     | [`text`] | The prohibited plan feature: `temporary_dataflow` or `storage_read`.                                      |
+
+## `mz_query_policy_attachments`
+
+{{< private-preview />}}
+
+The `mz_query_policy_attachments` materialized view contains a row for each
+cluster that has a query policy attached.
+
+<!-- RELATION_SPEC mz_internal.mz_query_policy_attachments -->
+| Field         | Type     | Meaning                                                                                                 |
+| ------------- | -------- | --------                                                                                                |
+| `policy_id`   | [`text`] | The attached policy. Corresponds to [`mz_internal.mz_query_policies.id`](#mz_query_policies).           |
+| `object_type` | [`text`] | The attachment target type: `cluster`.                                                                  |
+| `object_id`   | [`text`] | The attached cluster. Corresponds to [`mz_catalog.mz_clusters.id`](../mz_catalog#mz_clusters).          |
+
 ## `mz_show_network_policies`
 
 The `mz_show_show_network_policies` view contains a row for each network policy in the system.
+
+## `mz_show_query_policies`
+
+The `mz_show_query_policies` view contains a row for each query policy in the
+system.
 
 ## `mz_show_all_privileges`
 
@@ -1633,14 +1705,21 @@ The `mz_webhook_sources` table contains a row for each webhook source in the sys
 
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_activity_log_thinned -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_builtin_columns -->
+<!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_builtin_functions -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_builtin_index_columns -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_builtin_indexes -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_builtin_log_indexes -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_builtin_materialized_views -->
+<!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_builtin_object_mappings -->
+<!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_builtin_operators -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_builtin_sources -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_builtin_tables -->
+<!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_builtin_types -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_builtin_views -->
+<!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_catalog_item_metadata -->
+<!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_catalog_items -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_catalog_raw -->
+<!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_catalog_state -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_cluster_replica_size_internal -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_cluster_workload_classes -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_compute_error_counts_raw_unified -->
@@ -1648,9 +1727,6 @@ The `mz_webhook_sources` table contains a row for each webhook source in the sys
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_recent_activity_log_thinned -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_aggregates -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_prepared_statement_history -->
-<!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_query_policies -->
-<!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_query_policy_attachments -->
-<!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_query_policy_rules -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_recent_sql_text -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_recent_sql_text_redacted -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_replacements -->

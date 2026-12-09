@@ -172,7 +172,7 @@ impl Context {
             balancer.external_certificate_secret_name(),
             None,
             CertificatePrivateKeyAlgorithm::Ecdsa,
-            Some(256),
+            Some(384),
         )
     }
 
@@ -192,6 +192,7 @@ impl Context {
                     ..Default::default()
                 }),
                 allow_privilege_escalation: Some(false),
+                read_only_root_filesystem: Some(true),
                 ..Default::default()
             })
         } else {

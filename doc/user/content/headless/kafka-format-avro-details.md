@@ -12,7 +12,7 @@ selected by the `USING` clause:
   schema at decode time.
 
 - **[AWS Glue Schema Registry](/sql/create-connection/#aws-glue-schema-registry)**
-  (`USING AWS GLUE SCHEMA REGISTRY`) {{< private-preview-inline />}}: schemas are
+  (`USING AWS GLUE SCHEMA REGISTRY`): schemas are
   looked up by the `SCHEMA NAME` you provide, and the message's embedded schema
   version ID resolves the writer schema at decode time. Each `FORMAT AVRO USING
   AWS GLUE` clause resolves a single schema. To decode keys and values from

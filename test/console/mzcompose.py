@@ -12,7 +12,8 @@ import re
 import sys
 import time
 
-from materialize import MZ_ROOT
+from materialize import MZ_ROOT, buildkite
+from materialize.docker import mz_image
 from materialize.mzcompose.composition import (
     Composition,
     Service,
@@ -46,7 +47,7 @@ SERVICES = [
         name="console-runner",
         config={
             # renovate: datasource=docker depName=node versioning=docker
-            "image": "node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a",
+            "image": "node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54",
             "volumes": [
                 f"{MZ_ROOT}:/workdir",
                 "/var/run/docker.sock:/var/run/docker.sock",
@@ -105,6 +106,10 @@ def workflow_sql_tests(c: Composition) -> None:
     # so the non-root host user cannot reach it.
     c.exec("console-runner", "chmod", "o+rw", "/var/run/docker.sock")
 
+    test_cmd = "yarn test:sql --run"
+    if (shard_count := buildkite.get_parallelism_count()) > 1:
+        test_cmd += f" --shard={buildkite.get_parallelism_index() + 1}/{shard_count}"
+
     # Run yarn as the host user so it doesn't create root-owned files
     # in the bind-mounted node_modules directory.
     _env = {
@@ -127,7 +132,7 @@ def workflow_sql_tests(c: Composition) -> None:
         " && ".join(
             [
                 "yarn install --immutable --network-timeout 30000",
-                "yarn test:sql --run",
+                test_cmd,
             ]
         ),
     )
@@ -300,7 +305,7 @@ def workflow_start_version(c: Composition, parser: WorkflowArgumentParser) -> No
 
     print(f"Docker image: materialize/materialized:{version_str}")
     mz_service = Materialized(
-        image=f"materialize/materialized:{version_str}" if version_str else None,
+        image=mz_image("materialized", version_str) if version_str else None,
         system_parameter_defaults={"enable_rbac_checks": "false"},
     )
 

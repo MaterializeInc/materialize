@@ -145,7 +145,7 @@ provides and therefore the oldest version anything is tested against. It is also
 no newer than the default Python in the [most recent Ubuntu LTS
 release](https://wiki.ubuntu.com/Releases), which ships 3.14 as of Ubuntu 26.04
 "Resolute Raccoon", so a current LTS satisfies it. Earlier versions may work but
-are not supported. `bin/pyactivate` also refuses Python 3.15 and newer until our
+are not supported. `bin/pyactivate` also refuses Python 3.16 and newer until our
 pinned dependencies support it. If your package manager upgraded `python3` past
 that, install 3.13 with `uv python install 3.13` and put it first on your `PATH`.
 Our recommended installation methods are:
@@ -600,7 +600,7 @@ and will stay updated as any changes are made.
 To add the completions to bash, add the following to your `~/.bashrc`:
 
 ```shell
-source /path/to/materialize/misc/completions/bash/*
+for f in /path/to/materialize/misc/completions/bash/*; do source "$f"; done
 ```
 
 For zsh, add the following to your `~/.zshrc` **before** `compinit`:
@@ -608,6 +608,9 @@ For zsh, add the following to your `~/.zshrc` **before** `compinit`:
 ```shell
 fpath=(/path/to/materialize/misc/completions/zsh $fpath)
 ```
+
+If a system-wide zshrc already runs `compinit`, as Debian's does, add it to
+`~/.zshenv` instead.
 
 [Apache Kafka]: https://kafka.apache.org
 [Apache ZooKeeper]: https://zookeeper.apache.org

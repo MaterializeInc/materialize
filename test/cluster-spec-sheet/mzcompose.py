@@ -1940,12 +1940,18 @@ class QpsEnvdStrongScalingScenario(ClusterScalingScenario):
             runner.run_query(
                 "CREATE VIEW qps_gen_view AS SELECT generate_series AS x FROM generate_series(1, 10)"
             )
+            # On Docker, setup runs as mz_system and pgbench connects as materialize.
+            grant = isinstance(runner.target, DockerTarget)
+            if grant:
+                runner.run_query("GRANT SELECT ON qps_gen_view TO materialize")
             for i in range(self.options.clusters):
                 cluster = "c" if i == 0 else f"qps_{i}"
                 if i != 0:
                     runner.run_query(
                         f"CREATE CLUSTER {cluster} SIZE '{size}', REPLICATION FACTOR 1"
                     )
+                if grant:
+                    runner.run_query(f"GRANT USAGE ON CLUSTER {cluster} TO materialize")
                 runner.run_query(
                     f"CREATE INDEX qps_idx_{i} IN CLUSTER {cluster} ON qps_gen_view (x)"
                 )

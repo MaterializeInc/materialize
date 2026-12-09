@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from materialize import MZ_ROOT
 from materialize.checks.actions import Action
 from materialize.checks.executors import Executor
-from materialize.docker import image_registry
+from materialize.docker import mz_image
 from materialize.mz_version import MzVersion
 from materialize.mzcompose.helpers.iceberg import setup_polaris_for_iceberg
 from materialize.mzcompose.services.clusterd import Clusterd
@@ -84,11 +84,7 @@ class StartMz(MzcomposeAction):
     def execute(self, e: Executor) -> None:
         c = e.mzcompose_composition()
 
-        image = (
-            f"{image_registry()}/materialized:{self.tag}"
-            if self.tag is not None
-            else None
-        )
+        image = mz_image("materialized", self.tag) if self.tag is not None else None
         print(f"Starting Mz using image {image}, mz_service {self.mz_service}")
 
         # SASL listeners arrived in v0.158.0, so only newer versions get the
@@ -276,7 +272,7 @@ class KillMz(MzcomposeAction):
     def __init__(
         self, mz_service: str = "materialized", capture_logs: bool = False
     ) -> None:
-        self.mz_service = mz_service
+        self.mz_service: str = mz_service
         self.capture_logs = capture_logs
 
     def execute(self, e: Executor) -> None:
@@ -380,7 +376,7 @@ class StartClusterdCompute(MzcomposeAction):
         if self.tag:
             clusterd = Clusterd(
                 name="clusterd_compute_1",
-                image=f"materialize/clusterd:{self.tag}",
+                image=mz_image("clusterd", self.tag),
             )
         print(f"Starting Compute using image {clusterd.config.get('image')}")
 
@@ -447,7 +443,7 @@ class WaitReadyMz(MzcomposeAction):
     def __init__(
         self, mz_service: str = "materialized", timeout: int | None = None
     ) -> None:
-        self.mz_service = mz_service
+        self.mz_service: str = mz_service
         self.timeout = timeout
 
     def execute(self, e: Executor) -> None:
@@ -463,7 +459,7 @@ class PromoteMz(MzcomposeAction):
         self, mz_service: str = "materialized", *, retire_mz_service: str | None
     ) -> None:
         """See `Composition.promote_mz` for `retire_mz_service`."""
-        self.mz_service = mz_service
+        self.mz_service: str = mz_service
         self.retire_mz_service = retire_mz_service
 
     def execute(self, e: Executor) -> None:

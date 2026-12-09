@@ -7,7 +7,7 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 
-FROM node:26-trixie-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc AS node
+FROM node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS node
 
 # Node 25 dropped corepack from the distribution, but the console pins its
 # package manager through `packageManager` in console/package.json and CI drives
@@ -16,12 +16,12 @@ FROM node:26-trixie-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df
 RUN npm install -g corepack
 
 # CA bundle for apt's HTTPS transport, before ca-certificates is installed.
-FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:bdb634669ffbf44cdfef9495238b03ce33a02e9ef631fc718b7dd6d2531f4325 AS ca-certs
+FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:05f88e288b11f6194f6f962387816daf3e8f7f2436c7a3a405695585fa8d948b AS ca-certs
 
 # Stage 1: Build a minimum CI Builder image that we can use for the initial
 # steps like `mkpipeline` and `Build`, as well as any tests that are self
 # contained and use other Docker images.
-FROM debian:13-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS ci-builder-min
+FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS ci-builder-min
 
 WORKDIR /workdir
 
@@ -60,6 +60,7 @@ RUN apt-get update --fix-missing && TZ=UTC DEBIAN_FRONTEND=noninteractive apt-ge
     gdb \
     git \
     gnupg2 \
+    jq \
     pigz \
     python3 \
     python3-venv \
@@ -70,9 +71,9 @@ RUN apt-get update --fix-missing && TZ=UTC DEBIAN_FRONTEND=noninteractive apt-ge
     && sed -i 's/^UID_MIN.*/UID_MIN\t500/' /etc/login.defs
 
 # renovate: datasource=github-release-attachments depName=trufflesecurity/trufflehog
-ARG TRUFFLEHOG_AMD64=v3.99.9@12050095c8063bf4d34f9f6cbce6ba9fa8d0deea9d503d0570364feba093658e
+ARG TRUFFLEHOG_AMD64=v3.100.1@b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69
 # renovate: datasource=github-release-attachments depName=trufflesecurity/trufflehog
-ARG TRUFFLEHOG_ARM64=v3.99.9@778b1913196dc9b9234e8fd366f64387efeb08c01930a1d2110dcb2ffd07e68b
+ARG TRUFFLEHOG_ARM64=v3.100.1@017b4f2124199c164579caff85c07839be1c79f6e5908b0f1dd3bccc775c6452
 
 RUN TRUFFLEHOG_VERSION=${TRUFFLEHOG_AMD64%@*} \
     && curl -fsSL https://github.com/trufflesecurity/trufflehog/releases/download/${TRUFFLEHOG_VERSION}/trufflehog_${TRUFFLEHOG_VERSION#v}_linux_$ARCH_GO.tar.gz > trufflehog.tar.gz \
@@ -84,7 +85,7 @@ RUN TRUFFLEHOG_VERSION=${TRUFFLEHOG_AMD64%@*} \
 # Install Python dependencies. These are necessary to run some of our base tooling.
 COPY requirements.txt /workdir/
 # renovate: datasource=github-releases depName=astral-sh/uv
-ARG UV_VERSION=0.13.9
+ARG UV_VERSION=0.13.12
 RUN curl -LsSf https://astral.sh/uv/$UV_VERSION/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_UNMANAGED_INSTALL=1 sh \
     && uv pip install --system --break-system-packages -r /workdir/requirements.txt && rm /workdir/requirements*.txt \
     && rm -rf /root/.cache/uv
@@ -102,7 +103,7 @@ ARG RUST_VERSION
 # renovate: datasource=github-releases depName=MaterializeInc/autouseradd
 ARG AUTOUSERADD_VERSION=1.3.0
 # renovate: datasource=github-releases depName=docker/compose
-ARG DOCKER_COMPOSE_VERSION=v5.8.0
+ARG DOCKER_COMPOSE_VERSION=v5.8.1
 # renovate: datasource=github-releases depName=christian-korneck/docker-pushrm
 ARG DOCKER_PUSHRM_VERSION=v1.9.0
 # renovate: datasource=github-releases depName=docker/buildx
@@ -213,8 +214,7 @@ RUN gpg --dearmor < apt-llvm.asc > /etc/apt/keyrings/apt-llvm.gpg \
 RUN printf '#!/bin/sh\nexec /usr/bin/clang-22 --ld-path=/usr/bin/ld.lld-22 "$@"\n' > /usr/local/bin/clang-lld-22 \
     && chmod +x /usr/local/bin/clang-lld-22
 
-# Install Node.js LTS, for our Python typechecker. This is up here because we don't
-# expect it to change often.
+# Install Node.js LTS. This is up here because we don't expect it to change often.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack \
@@ -290,10 +290,10 @@ RUN mkdir rust \
     && rm -rf rust.asc rust.tar.gz rust \
     && cargo install --root /usr/local --version "=0.9.3" --locked --features=cli cargo-about \
     && cargo install --root /usr/local --version "=3.8.0" --locked cargo-deb \
-    && cargo install --root /usr/local --version "=0.22.0" --locked cargo-deny \
+    && cargo install --root /usr/local --version "=0.22.2" --locked cargo-deny \
     && cargo install --root /usr/local --version "=0.1.0" --locked cargo-deplint \
     && cargo install --root /usr/local --version "=0.9.152" --locked cargo-nextest \
-    && cargo install --root /usr/local --version "=0.9.1" --locked cargo-llvm-cov \
+    && cargo install --root /usr/local --version "=0.9.2" --locked cargo-llvm-cov \
     && cargo install --root /usr/local --version "=0.1.61" --locked --features=vendored-openssl cargo-udeps \
     && cargo install --root /usr/local --version "=0.4.0" --locked cargo-binutils \
     && cargo install --root /usr/local --version "=0.15.1" --locked wasm-pack \
@@ -310,21 +310,12 @@ RUN mkdir rust \
 # Shims for sanitizers
 COPY sanshim/$ARCH_GCC /sanshim
 
-# Install the locked version of our typechecker -- it'll be invoked via `npx`,
-# so using the same command here should ensure it's installed and cached in the
-# right place
-COPY pyright-version.sh /workdir/
-RUN npx pyright@$(sh /workdir/pyright-version.sh) --help \
-    && npm cache clean --force 2>/dev/null || true
-
 # Install APT repo generator.
 
 # renovate: datasource=rubygems depName=deb-s3
-ARG DEB_S3_VERSION=0.11.8
+ARG DEB_S3_VERSION=26.1.0
 
-RUN curl -fsSL https://github.com/deb-s3/deb-s3/releases/download/${DEB_S3_VERSION}/deb-s3-${DEB_S3_VERSION}.gem > deb-s3.gem \
-    && gem install ./deb-s3.gem --no-document \
-    && rm deb-s3.gem \
+RUN gem install deb-s3 --version ${DEB_S3_VERSION} --no-document \
     && rm -rf /root/.local/share/gem/cache
 
 # Install the AWS CLI.
@@ -341,7 +332,7 @@ RUN curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$ARCH_GCC-$AWS_CLI
 # Install the gcloud CLI.
 
 # renovate: datasource=custom.gcloud depName=gcloud
-ARG GCLOUD_VERSION=548.0.0
+ARG GCLOUD_VERSION=594.0.1
 RUN arch_gcloud=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm/" -e "s/amd64/x86_64/") \
     && curl -fsSL "https://storage.googleapis.com/cloud-sdk-release/google-cloud-cli-$GCLOUD_VERSION-linux-$arch_gcloud.tar.gz" > gcloud.tar.gz \
     && tar -xzf gcloud.tar.gz -C /opt \
@@ -364,7 +355,7 @@ RUN arch_gcloud=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm/" -e "s/amd64/x86_64/
 # renovate: datasource=github-release-attachments depName=wjdp/htmltest
 ARG HTMLTEST_AMD64=v0.17.0@775c597ee74899d6002cd2d93076f897f4ba68686bceabe2e5d72e84c57bc0fb
 # renovate: datasource=github-release-attachments depName=gohugoio/hugo
-ARG HUGO_AMD64=v0.170.1@a1c81c53a8bc789f1af9494a6b6be1a9b1aa7782e22a1398f919d5df50558433
+ARG HUGO_AMD64=v0.171.0@9496cf422f39c8911fc983857f3b98f643e6e21c29f4d89cde2fbe53cf96c821
 # renovate: datasource=github-release-attachments depName=sass/dart-sass
 ARG DART_SASS_AMD64=1.108.2@32d2eb5b83cbc180fce9657ff3c57401a9006c59eccfe0bfdde0aa755a66d42f
 
@@ -416,9 +407,9 @@ RUN curl -fsSL https://get.helm.sh/helm-${HELM_VERSION}-linux-$ARCH_GO.tar.gz > 
     && rm helm.tar.gz
 
 # renovate: datasource=github-release-attachments depName=norwoodj/helm-docs
-ARG HELM_DOCS_AMD64=v1.14.2@a8cf72ada34fad93285ba2a452b38bdc5bd52cc9a571236244ec31022928d6cc
+ARG HELM_DOCS_AMD64=v1.15.1@cf91a800baa3da3443ffb0842317b0f9d2ecffb2deb598ddefd2bc53cd634b88
 # renovate: datasource=github-release-attachments depName=norwoodj/helm-docs
-ARG HELM_DOCS_ARM64=v1.14.2@c3787212332386dcd122debef7848feb165aa701467ae3e3442df7638f3ac4e4
+ARG HELM_DOCS_ARM64=v1.15.1@fdaa292e52579a70b12af9c88c8c43707099d8d7fe924200c8cd762170d759e0
 
 RUN arch_helm_docs=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm64/" -e "s/amd64/x86_64/") \
     && HELM_DOCS_VERSION=${HELM_DOCS_AMD64%@*} \
@@ -429,9 +420,9 @@ RUN arch_helm_docs=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm64/" -e "s/amd64/x8
     && rm helm-docs.tar.gz
 
 # renovate: datasource=github-release-attachments depName=helm-unittest/helm-unittest
-ARG HELM_UNITTEST_AMD64=v1.2.1@48e86ecc1467b009630e5954375e5d8494139f73b466df5fe8c04fa45b634939
+ARG HELM_UNITTEST_AMD64=v1.3.0@086174ce86e866266a70d1144764a8eac7dc04b9825141df09df0900773b040a
 # renovate: datasource=github-release-attachments depName=helm-unittest/helm-unittest
-ARG HELM_UNITTEST_ARM64=v1.2.1@c66062713cd3cbb1a80d7098bd1d4a48db8438f56b43fb6377df65447f93f8de
+ARG HELM_UNITTEST_ARM64=v1.3.0@166bb056a03bd3d06bd7621157c01a3d386b17461a0a0f776311fe2670346e52
 
 RUN mkdir -p /usr/local/share/helm/plugins/unittest \
     && HELM_UNITTEST_VERSION=${HELM_UNITTEST_AMD64%@*} \
@@ -485,9 +476,9 @@ RUN curl -fsSL https://amazon-inspector-sbomgen.s3.amazonaws.com/$INSPECTOR_SBOM
     && rm -rf inspector-sbomgen.zip inspector-sbomgen-$INSPECTOR_SBOMGEN_VERSION
 
 # renovate: datasource=github-release-attachments depName=zizmorcore/zizmor
-ARG ZIZMOR_AMD64=v1.32.0@bb110cc765eca9cd7efb2e284a956be5974c60027b0970f16397d86208a9957b
+ARG ZIZMOR_AMD64=v1.33.1@3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
 # renovate: datasource=github-release-attachments depName=zizmorcore/zizmor
-ARG ZIZMOR_ARM64=v1.32.0@cb152b207f815116d7fa1c1ee4614f61578803351395052908095e79adfd9fd0
+ARG ZIZMOR_ARM64=v1.33.1@aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35
 
 RUN arch_zizmor=$(echo "$ARCH_GCC" | sed -e "s/amd64/x86_64/") \
     && ZIZMOR_VERSION=${ZIZMOR_AMD64%@*} \
@@ -531,7 +522,7 @@ RUN mkdir /cargo && chmod 777 /cargo
 VOLUME /cargo
 
 # Stage 3: Build a lightweight CI Builder image for console/playwright jobs.
-FROM debian:13-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS ci-builder-console
+FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS ci-builder-console
 
 ARG ARCH_GCC
 ARG ARCH_GO
@@ -627,7 +618,7 @@ RUN curl -fsSL https://github.com/MaterializeInc/autouseradd/releases/download/$
     | tar xz -C / --strip-components 1
 
 # renovate: datasource=github-releases depName=docker/compose
-ARG DOCKER_COMPOSE_VERSION=v5.8.0
+ARG DOCKER_COMPOSE_VERSION=v5.8.1
 # renovate: datasource=github-releases depName=docker/buildx
 ARG DOCKER_BUILDX_VERSION=v0.39.1
 

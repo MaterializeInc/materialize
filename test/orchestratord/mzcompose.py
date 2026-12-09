@@ -15,6 +15,7 @@ import argparse
 import base64
 import copy
 import datetime
+import ipaddress
 import json
 import os
 import random
@@ -25,18 +26,25 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from enum import Enum
+from itertools import pairwise
 from typing import Any
 
 import psycopg
 import requests
 import yaml
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from psycopg import sql as psycopg_sql
 from semver.version import Version
 
 from materialize import MZ_ROOT, buildkite, ci_util, spawn
+from materialize.docker import image_suffix, is_internal_image_tag, mz_image
 from materialize.mz_version import MzVersion
 from materialize.mzcompose.composition import (
     Composition,
@@ -122,7 +130,31 @@ def get_version(tag: str | None = None) -> MzVersion:
 
 
 def get_image(image: str, tag: str | None) -> str:
-    return f"{image.rsplit(':', 1)[0]}:{get_tag(tag)}"
+    name = image.rsplit(":", 1)[0].removesuffix(image_suffix())
+    return f"{name}:{get_tag(tag)}"
+
+
+def load_images_into_kind(c: Composition, tag: str | None = None) -> None:
+    """Load the images of this build, or of the internal build at `tag`, into
+    the kind cluster under the plain names the chart uses."""
+    services = [
+        "orchestratord",
+        "environmentd",
+        "clusterd",
+        "console",
+        "balancerd",
+    ]
+    if tag:
+        sources = [mz_image(service, tag) for service in services]
+        for source in sources:
+            spawn.runv(["docker", "pull", source])
+    else:
+        c.pull_images(*services)
+        sources = [c.compose["services"][service]["image"] for service in services]
+    images = [get_image(source, tag) for source in sources]
+    for source, image in zip(sources, images):
+        spawn.runv(["docker", "tag", source, image])
+    spawn.runv(["kind", "load", "docker-image", "--name", KIND_CLUSTER_NAME] + images)
 
 
 def get_upgrade_target(
@@ -322,7 +354,7 @@ def stop_and_remove_container(container_name: str) -> None:
 
 # renovate: datasource=docker depName=registry versioning=docker
 REGISTRY_PROXY_IMAGE = (
-    "registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373"
+    "registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c"
 )
 
 
@@ -489,7 +521,7 @@ def recreate_kind_cluster() -> None:
 def port_forward_environmentd(
     port: int = 6875,
     namespace: str = "materialize-environment",
-) -> Iterator[int]:
+) -> Generator[int]:
     """
     Context manager that sets up port forwarding to environmentd.
 
@@ -1056,6 +1088,9 @@ class EnvironmentdImageRef(Modification):
                 assert (
                     image == expected or f"ghcr.io/materializeinc/{image}" == expected
                 ), f"Expected environmentd image {expected}, but found {image}"
+                # The operator image pinned in the chart predates read-only roots.
+                if ORCHESTRATORD_OVERRIDE:
+                    validate_read_only_root(item)
 
             balancerd = get_balancerd_data()
             for item in balancerd["items"]:
@@ -1584,8 +1619,22 @@ EXPECTED_CLUSTERD_SYSCTLS = {
 }
 
 
+READ_ONLY_ROOT_VERSION = MzVersion.parse_mz("v26.53.0-dev.0")
+
+
+def validate_read_only_root(pod: dict[str, Any]) -> None:
+    container = pod["spec"]["containers"][0]
+    assert container["securityContext"]["readOnlyRootFilesystem"] is True
+    tmp = next(m for m in container["volumeMounts"] if m["mountPath"] == "/tmp")
+    assert not tmp.get("readOnly")
+    volumes = {v["name"]: v for v in pod["spec"]["volumes"]}
+    assert "emptyDir" in volumes[tmp["name"]]
+
+
 def validate_clusterd_pod(pod: dict[str, Any], version: MzVersion) -> None:
     """Validate always-on properties of a clusterd pod."""
+    if version >= READ_ONLY_ROOT_VERSION:
+        validate_read_only_root(pod)
     if version >= MzVersion.parse_mz("v26.24.0-dev.0"):
         sysctls = {
             s["name"]: s["value"]
@@ -2650,6 +2699,8 @@ def workflow_documentation_defaults(
             shutil.rmtree(dir)
         os.mkdir(dir)
         recreate_kind_cluster()
+        if image_suffix():
+            load_images_into_kind(c)
 
         helm_install_cert_manager()
 
@@ -2899,7 +2950,7 @@ def make_mod_source(
 
 
 # Bump this version if the upgrade-downtime workflow is changed in a way that changes the results uploaded to test analytics
-UPGRADE_DOWNTIME_SCENARIO_VERSION = "1.0.0"
+UPGRADE_DOWNTIME_SCENARIO_VERSION = "1.1.0"
 # Used for uploading test analytics results
 ORCHESTRATORD_TEST_VERSION = "1.0.0"
 
@@ -2957,19 +3008,21 @@ def workflow_upgrade_downtime(c: Composition, parser: WorkflowArgumentParser) ->
     )
     args = parser.parse_args()
 
+    probe_interval = 1
     running = True
-    downtimes: list[float] = []
+    # Completion time and outcome of each `SELECT 1` through balancerd.
+    probes: list[tuple[float, bool]] = []
 
-    def measure_downtime() -> None:
-        port_forward_process = None
-        connect_port_forward = True
+    def stop_port_forward(port_forward: subprocess.Popen | None) -> None:
+        if port_forward and port_forward.poll() is None:
+            os.killpg(os.getpgid(port_forward.pid), signal.SIGTERM)
+            port_forward.wait()
+
+    def probe() -> None:
+        port_forward = None
         try:
-            start_time = time.time()
             while running:
-                if connect_port_forward:
-                    if port_forward_process:
-                        os.killpg(os.getpgid(port_forward_process.pid), signal.SIGTERM)
-                        port_forward_process = None
+                if port_forward is None:
                     try:
                         balancerd_name = spawn.capture(
                             [
@@ -2984,75 +3037,89 @@ def workflow_upgrade_downtime(c: Composition, parser: WorkflowArgumentParser) ->
                                 "jsonpath={.items[0].metadata.name}",
                             ]
                         ).strip()
+                        port_forward = subprocess.Popen(
+                            [
+                                "kubectl",
+                                "port-forward",
+                                f"pod/{balancerd_name}",
+                                "-n",
+                                "materialize-environment",
+                                "--address",
+                                "127.0.0.1",
+                                "6875:6875",
+                            ],
+                            preexec_fn=os.setpgrp,
+                        )
                     except subprocess.CalledProcessError:
                         # balancerd can take a bit to start up
-                        time.sleep(1)
-                        continue
-                    port_forward_process = subprocess.Popen(
-                        [
-                            "kubectl",
-                            "port-forward",
-                            f"pod/{balancerd_name}",
-                            "-n",
-                            "materialize-environment",
-                            "6875:6875",
-                        ],
-                        preexec_fn=os.setpgrp,
-                    )
-                    connect_port_forward = False
-                time.sleep(1)
-                try:
-                    with psycopg.connect(
-                        "postgres://materialize@127.0.0.1:6875/materialize",
-                        autocommit=True,
-                    ) as conn:
-                        with conn.cursor() as cur:
-                            cur.execute("SELECT 1")
-                except psycopg.OperationalError:
-                    connect_port_forward = True
-                    continue
-                runtime = time.time() - start_time - 1
-                print(f"Time: {runtime}s")
-                if runtime > 1:
-                    downtimes.append(runtime)
-                start_time = time.time()
+                        pass
+                time.sleep(probe_interval)
+                ok = False
+                # Without a running port-forward, port 6875 can reach an
+                # unrelated local server.
+                if port_forward and port_forward.poll() is None:
+                    try:
+                        with psycopg.connect(
+                            "postgres://materialize@127.0.0.1:6875/materialize",
+                            autocommit=True,
+                        ) as conn:
+                            conn.execute("SELECT 1")
+                        ok = True
+                    except psycopg.OperationalError as e:
+                        print(f"SELECT 1 failed: {e}")
+                probes.append((time.time(), ok))
+                if not ok:
+                    # `kubectl port-forward` exits if the balancerd pod is not
+                    # running yet, so start it again.
+                    stop_port_forward(port_forward)
+                    port_forward = None
         finally:
-            if port_forward_process:
-                os.killpg(os.getpgid(port_forward_process.pid), signal.SIGTERM)
-        if len(downtimes) == 1:
-            downtimes.insert(0, 0)
+            stop_port_forward(port_forward)
 
     definition = setup(c, args)
     init(definition)
     run(definition, False)
-    thread = PropagatingThread(target=measure_downtime)
+    start = time.time()
+    thread = PropagatingThread(target=probe)
     thread.start()
-    time.sleep(10)  # some time to make sure the thread runs fine
-    request = str(uuid.uuid4())
-    if definition["materialize"]["apiVersion"] == "materialize.cloud/v1alpha1":
-        definition["materialize"]["spec"]["requestRollout"] = request
-    definition["materialize"]["spec"]["forceRollout"] = request
-    run(definition, False)
-    time.sleep(120)  # some time to make sure there is no downtime later
-    running = False
-    thread.join()
+    try:
+        while not any(ok for _, ok in probes):
+            assert (
+                time.time() - start < 120
+            ), "SELECT 1 never succeeded before the rollout"
+            time.sleep(1)
+        request = str(uuid.uuid4())
+        if definition["materialize"]["apiVersion"] == "materialize.cloud/v1alpha1":
+            definition["materialize"]["spec"]["requestRollout"] = request
+        definition["materialize"]["spec"]["forceRollout"] = request
+        run(definition, False)
+        time.sleep(120)  # some time to make sure there is no downtime later
+    finally:
+        running = False
+        thread.join()
 
-    assert len(downtimes) == 2, f"Wrong number of downtimes: {downtimes}"
+    assert probes[-1][1], "SELECT 1 still failing at the end"
+    successes = [t for t, ok in probes if ok]
+    # While Materialize is up, successful probes complete `probe_interval`
+    # apart, and downtime is the excess. Each failed probe adds a full
+    # interval of excess, so an excess above one interval marks an outage.
+    excesses = [b - a - probe_interval for a, b in pairwise(successes)]
+    outages = sum(1 for e in excesses if e > probe_interval)
+    assert outages <= 1, f"SELECT 1 failed in {outages} separate outages"
+    downtime_initial = successes[0] - start - probe_interval
+    downtime_upgrade = max(excesses)
+    print(
+        f"Downtime initial: {downtime_initial:.2f}s, upgrade: {downtime_upgrade:.2f}s"
+    )
 
-    test_failed = False
     # TODO: Reduce to 15 s when https://linear.app/materializeinc/issue/DB-106 is fixed
     max_downtime = 120
-    upgrade_downtime = downtimes[-1]
-    if upgrade_downtime > max_downtime:
-        print(
-            f"SELECT 1 after upgrade took more than {max_downtime}s: {upgrade_downtime}s"
-        )
-        test_failed = True
-
     upload_upgrade_downtime_to_test_analytics(
-        c, downtimes[0], downtimes[1], not test_failed
+        c, downtime_initial, downtime_upgrade, downtime_upgrade <= max_downtime
     )
-    assert not test_failed
+    assert (
+        downtime_upgrade <= max_downtime
+    ), f"SELECT 1 after upgrade took more than {max_downtime}s: {downtime_upgrade}s"
 
 
 def workflow_balancer(c: Composition, parser: WorkflowArgumentParser) -> None:
@@ -4009,6 +4076,170 @@ def workflow_failure_events(
     print("workflow_failure_events PASSED")
 
 
+def workflow_recreate_with_last_known_status(
+    c: Composition,
+    parser: WorkflowArgumentParser,
+) -> None:
+    """Test that a recreated Materialize resource takes its resource ID and
+    active generation from the last-known annotations.
+
+    This is what restoring a backup needs: the resource is deleted and
+    recreated on existing data, and it has to come back under the same resource
+    names, on the generation after the one its catalog recorded.
+    """
+    parser.add_argument(
+        "--recreate-cluster",
+        action=argparse.BooleanOptionalAction,
+        help="Recreate cluster if it exists already",
+    )
+    parser.add_argument(
+        "--tag",
+        type=str,
+        help="Custom version tag to use",
+    )
+    parser.add_argument(
+        "--orchestratord-override",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Override orchestratord tag",
+    )
+    args = parser.parse_args()
+
+    resource_id_annotation = "materialize.cloud/last-known-resource-id"
+    generation_annotation = "materialize.cloud/last-known-active-generation"
+    namespace = "materialize-environment"
+
+    def wait_for_generation(generation: int) -> None:
+        def check() -> None:
+            status = get_materialize_status_at_stored_version() or {}
+            conditions = status.get("conditions") or [{}]
+            assert (
+                status.get("activeGeneration") == generation
+                and conditions[0].get("type") == "UpToDate"
+                and conditions[0].get("status") == "True"
+            ), f"Not up to date on generation {generation}: {status}"
+
+        retry(check, 900)
+
+    def resources_named_after(resource_id: str) -> list[str]:
+        names = spawn.capture(
+            [
+                "kubectl",
+                "get",
+                "statefulsets,deployments,services,pods",
+                "-n",
+                namespace,
+                "-o",
+                "name",
+            ]
+        ).split()
+        return [name for name in names if f"/mz{resource_id}-" in name]
+
+    definition = setup(c, args)
+    init(definition)
+    run(definition, False)
+    wait_for_generation(1)
+
+    # Roll out once more. A recreated resource that starts over at generation
+    # 1 would then be fenced out by the catalog.
+    definition["materialize"]["spec"]["environmentdExtraEnv"] = [
+        {"name": "RECREATE_WITH_LAST_KNOWN_STATUS_TEST", "value": "true"},
+    ]
+    definition["materialize"]["spec"]["requestRollout"] = str(uuid.uuid4())
+    apply_materialize(definition)
+    wait_for_generation(2)
+
+    old = get_materialize_at_stored_version()
+    mz_name = old["metadata"]["name"]
+    resource_id = old["status"]["resourceId"]
+    assert resources_named_after(resource_id), "No resources named after the ID"
+    print(f"Resource ID {resource_id} is on generation 2")
+
+    # While the old resource exists, no other resource can take its ID, and it
+    # gets no status.
+    other = {"materialize": copy.deepcopy(definition["materialize"])}
+    other["materialize"]["metadata"]["name"] = "12345678-1234-1234-1234-123456789013"
+    other["materialize"]["metadata"]["annotations"] = {
+        resource_id_annotation: resource_id
+    }
+    kubectl_apply_retrying_webhook(
+        ["kubectl", "apply", "-f", "-"], [other["materialize"]]
+    )
+    note = wait_for_failure_note(other, lambda note: "already uses" in note)
+    print(f"Resource ID {resource_id} was refused: {note}")
+    other_name = other["materialize"]["metadata"]["name"]
+    other_status = json.loads(
+        spawn.capture(
+            [
+                "kubectl",
+                "get",
+                "materializes.v1alpha1.materialize.cloud",
+                other_name,
+                "-n",
+                namespace,
+                "-o",
+                "json",
+            ]
+        )
+    ).get("status")
+    assert other_status is None, other_status
+    spawn.runv(
+        [
+            "kubectl",
+            "delete",
+            "materializes.materialize.cloud",
+            other_name,
+            "-n",
+            namespace,
+            "--wait=true",
+            "--timeout=300s",
+        ]
+    )
+
+    # Delete the resource in the foreground, so that it only goes away once
+    # everything named after its ID has been garbage collected. A background
+    # delete removes the resource first, and a new resource with the same ID
+    # would then apply over the leftovers while they are being deleted.
+    spawn.runv(
+        [
+            "kubectl",
+            "delete",
+            "materializes.materialize.cloud",
+            mz_name,
+            "-n",
+            namespace,
+            "--cascade=foreground",
+            "--wait=true",
+            "--timeout=300s",
+        ]
+    )
+    remaining = resources_named_after(resource_id)
+    assert not remaining, f"Still exist after a foreground delete: {remaining}"
+
+    # Recreate it on the same data, with what its old status held.
+    definition["materialize"]["spec"]["environmentId"] = old["spec"]["environmentId"]
+    definition["materialize"]["metadata"]["annotations"] = {
+        resource_id_annotation: resource_id,
+        generation_annotation: "2",
+    }
+    apply_materialize(definition)
+    wait_for_generation(3)
+
+    new = get_materialize_at_stored_version()
+    assert new["metadata"]["uid"] != old["metadata"]["uid"], "Resource not recreated"
+    assert new["status"]["resourceId"] == resource_id, new["status"]
+
+    def check_environmentd() -> None:
+        pods = get_environmentd_data()["items"]
+        assert len(pods) == 1, [pod["metadata"]["name"] for pod in pods]
+        name = pods[0]["metadata"]["name"]
+        assert name.startswith(f"mz{resource_id}-environmentd-3-"), name
+        assert pods[0]["status"]["phase"] == "Running", pods[0]["status"]
+
+    retry(check_environmentd, 300)
+    print("workflow_recreate_with_last_known_status PASSED")
+
+
 def workflow_manually_promote(
     c: Composition,
     parser: WorkflowArgumentParser,
@@ -4058,6 +4289,9 @@ def workflow_manually_promote(
     apply_materialize(definition)
 
     wait_for_ready_to_promote()
+    # The new generation is running but not promoted, so the environment is
+    # still served by the old one.
+    retry(check_environment_metrics_agree_with_resource, 60)
 
     # Promote using v1alpha1 requestRollout.
     mz_v1 = get_materialize_v1alpha1()
@@ -4078,6 +4312,7 @@ def workflow_manually_promote(
         ],
     )
     wait_for_rollout_complete()
+    retry(check_environment_metrics_agree_with_resource, 60)
     print("Test 1 PASSED: Promotion via v1alpha1 requestRollout succeeded")
 
     # --- Test 2: Promote using v1 requestedRolloutHash ---
@@ -4144,6 +4379,8 @@ def apply_materialize(definition: dict[str, Any]) -> None:
         defs.append(definition["system_params_configmap"])
     if "balancerd_configmap" in definition:
         defs.append(definition["balancerd_configmap"])
+    if "trust_bundle_configmap" in definition:
+        defs.append(definition["trust_bundle_configmap"])
     kubectl_apply_retrying_webhook(["kubectl", "apply", "-f", "-"], defs)
 
 
@@ -4738,6 +4975,149 @@ def workflow_rollout_timeout(c: Composition, parser: WorkflowArgumentParser) -> 
     retry(check_single_generation, 120)
 
 
+def scale_operator(replicas: int) -> None:
+    spawn.runv(
+        [
+            "kubectl",
+            "scale",
+            "deployment",
+            OPERATOR_DEPLOYMENT,
+            "-n",
+            "materialize",
+            f"--replicas={replicas}",
+        ]
+    )
+
+
+def workflow_force_promote_without_skip(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    # Regression test: a force-promoted rollout must not depend on the one
+    # skip-catchup request orchestratord sends before it records `Promoting`.
+    # environmentd keeps the skip in memory only. If the process restarts
+    # before the promotion lands, the new process catches up from scratch and
+    # rejects promotion, and orchestratord, already past the point of no
+    # return, used to only retry the promotion. The rollout was then stuck
+    # until `with_0dt_deployment_max_wait` elapsed.
+    #
+    # The restart would have to hit the few milliseconds between the skip and
+    # the promotion, so we construct its outcome instead: with orchestratord
+    # scaled down, we mark the rollout as `Promoting` while the new generation
+    # is still catching up and has never been told to skip.
+    parser.add_argument(
+        "--recreate-cluster",
+        action=argparse.BooleanOptionalAction,
+        help="Recreate cluster if it exists already",
+    )
+    parser.add_argument("--tag", type=str, help="Custom version tag to use")
+    parser.add_argument(
+        "--orchestratord-override",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Override orchestratord tag",
+    )
+    args = parser.parse_args()
+
+    definition = setup(c, args)
+    init(definition)
+    run(definition, False)
+
+    operator_replicas = int(
+        spawn.capture(
+            [
+                "kubectl",
+                "get",
+                "deployment",
+                OPERATOR_DEPLOYMENT,
+                "-n",
+                "materialize",
+                "-o",
+                "jsonpath={.spec.replicas}",
+            ]
+        )
+    )
+
+    # Keep the new generation from catching up on its own, so that only a
+    # skip can make it promotable. The first caught-up check cannot pass
+    # because of the stability period, and the second never runs.
+    request_rollout = str(uuid.uuid4())
+    spec = definition["materialize"]["spec"]
+    spec["rolloutStrategy"] = "ManuallyPromote"
+    spec["requestRollout"] = request_rollout
+    spec["environmentdExtraArgs"] = [
+        "--system-parameter-default=with_0dt_caught_up_check_stability_period=1h",
+        "--system-parameter-default=0dt_deployment_hydration_check_interval=1h",
+    ]
+    apply_materialize(definition)
+
+    def check_new_generation_applied() -> None:
+        statefulsets = spawn.capture(
+            [
+                "kubectl",
+                "get",
+                "statefulset",
+                "-n",
+                "materialize-environment",
+                "-o",
+                "name",
+            ],
+            stderr=subprocess.DEVNULL,
+        ).split()
+        environmentd_statefulsets = [s for s in statefulsets if "-environmentd-" in s]
+        assert (
+            len(environmentd_statefulsets) == 2
+        ), f"expected two environmentd statefulsets, but found {environmentd_statefulsets}"
+
+    retry(check_new_generation_applied, 300)
+
+    scale_operator(0)
+
+    def check_operator_gone() -> None:
+        # Terminating pods count, they can still be reconciling.
+        pods = [
+            pod["metadata"]["name"]
+            for pod in get_pod_data(
+                labels={"app.kubernetes.io/instance": "operator"},
+                namespace="materialize",
+            )["items"]
+        ]
+        assert not pods, f"orchestratord pods still exist: {pods}"
+
+    retry(check_operator_gone, 120)
+
+    mz = get_materialize_at_stored_version()
+    mz_name = mz["metadata"]["name"]
+    condition = mz["status"]["conditions"][0]
+    assert condition["reason"] == "Applying", condition
+    condition["reason"] = "Promoting"
+    condition["message"] = "Attempting to promote"
+    for subresource, patch in [
+        (None, {"spec": {"forcePromote": request_rollout}}),
+        ("status", {"status": {"conditions": [condition]}}),
+    ]:
+        spawn.runv(
+            [
+                "kubectl",
+                "patch",
+                "materializes.v1alpha1.materialize.cloud",
+                mz_name,
+                "-n",
+                "materialize-environment",
+                "--type=merge",
+                *([f"--subresource={subresource}"] if subresource else []),
+                "-p",
+                json.dumps(patch),
+            ],
+        )
+
+    scale_operator(operator_replicas)
+
+    wait_for_rollout_complete()
+    status = get_materialize_status_at_stored_version()
+    assert status is not None
+    assert status["lastCompletedRolloutRequest"] == request_rollout, status
+
+
 OPERATOR_DEPLOYMENT = "operator-materialize-operator"
 # The lease name is fixed in the orchestratord binary. A single lease guards
 # all of its controllers, in the namespace orchestratord runs in.
@@ -4821,13 +5201,13 @@ def get_lease_transitions(lease_name: str) -> int:
     return int(transitions) if transitions else 0
 
 
-def get_operator_is_leader_metric(pod: str) -> float:
-    """The `orchestratord_is_leader` gauge scraped from an operator pod.
+def get_operator_metrics(pod: str) -> str:
+    """The metrics scraped from an operator pod, in the text exposition format.
 
     Scraped through the API server's pod proxy rather than a port-forward,
     since the operator image has no shell or HTTP client to exec into.
     """
-    metrics = spawn.capture(
+    return spawn.capture(
         [
             "kubectl",
             "get",
@@ -4835,10 +5215,70 @@ def get_operator_is_leader_metric(pod: str) -> float:
             f"/api/v1/namespaces/materialize/pods/{pod}:3100/proxy/metrics",
         ]
     )
-    for line in metrics.splitlines():
+
+
+def get_operator_is_leader_metric(pod: str) -> float:
+    """The `orchestratord_is_leader` gauge scraped from an operator pod."""
+    for line in get_operator_metrics(pod).splitlines():
         if line.startswith("orchestratord_is_leader "):
             return float(line.split(" ", 1)[1])
     raise AssertionError(f"operator pod {pod} does not report orchestratord_is_leader")
+
+
+ENVIRONMENT_METRICS = ("mz_environment_info", "mz_environment_active_generation")
+
+
+def get_operator_environment_series(
+    pod: str,
+) -> dict[str, list[tuple[dict[str, str], float]]]:
+    """The labels and value of each environment series an operator pod
+    reports, by metric name."""
+    series: dict[str, list[tuple[dict[str, str], float]]] = {}
+    for line in get_operator_metrics(pod).splitlines():
+        name, brace, rest = line.partition("{")
+        if name not in ENVIRONMENT_METRICS or not brace:
+            continue
+        labels, _, value = rest.rpartition("} ")
+        series.setdefault(name, []).append(
+            (dict(re.findall(r'(\w+)="([^"]*)"', labels)), float(value))
+        )
+    return series
+
+
+def check_environment_metrics_agree_with_resource() -> None:
+    """Assert that the lease holder, and no other operator replica, describes
+    the environment as its Materialize resource does.
+
+    `mz_environment_active_generation` must follow `status.activeGeneration`
+    rather than the newest generation running, since the node drain alerts
+    rely on it to tell the serving generation's pods from a rollout's.
+    """
+    mz = get_materialize_v1alpha1()
+    labels = {
+        "environment_id": mz["spec"]["environmentId"],
+        "environment_name": mz["metadata"]["name"],
+        "environment_namespace": mz["metadata"]["namespace"],
+    }
+    generation = mz["status"]["activeGeneration"]
+    expected = {
+        "mz_environment_info": [(labels, 1.0)],
+        "mz_environment_active_generation": [
+            ({**labels, "generation": str(generation)}, float(generation))
+        ],
+    }
+    holder = get_lease_holder(LEADER_ELECTION_LEASE)
+    assert holder is not None, f"lease {LEADER_ELECTION_LEASE} has no holder"
+    reported = {
+        pod: get_operator_environment_series(pod) for pod in get_operator_pod_names()
+    }
+    assert reported.get(holder) == expected, (
+        f"lease {LEADER_ELECTION_LEASE} is held by {holder!r}, expected it to "
+        f"report {expected}, but the replicas report {reported}"
+    )
+    for pod, series in reported.items():
+        assert (
+            pod == holder or not series
+        ), f"operator pod {pod} does not hold the lease, but reports {series}"
 
 
 def check_is_leader_metric_agrees_with_lease() -> None:
@@ -4962,9 +5402,23 @@ def workflow_leader_failover(
             assert pods and all(
                 pod["status"]["phase"] == "Running" for pod in pods
             ), f"expected all {name} pods to be running, got {[(pod['metadata']['name'], pod['status']['phase']) for pod in pods]}"
+            for pod in pods:
+                security_context = pod["spec"]["containers"][0]["securityContext"]
+                assert security_context.get(
+                    "readOnlyRootFilesystem"
+                ), f"expected {name} to run with a read-only root filesystem, got {security_context}"
+                # Ready means the HTTP probes pass, so nginx and balancerd are
+                # serving despite the read-only root.
+                ready = any(
+                    c["type"] == "Ready" and c["status"] == "True"
+                    for c in pod["status"].get("conditions", [])
+                )
+                assert (
+                    ready
+                ), f"expected {name} pod {pod['metadata']['name']} to be ready"
 
     retry(balancer_and_console_running, 300)
-    print("Balancerd and console pods are running")
+    print("Balancerd and console pods are ready")
 
     # The chart must create a PodDisruptionBudget so that node drains can't
     # take down all operator replicas at once.
@@ -4981,6 +5435,7 @@ def workflow_leader_failover(
     # Retried because the leader sets the gauge when it starts running the
     # controllers, which is just after it writes the lease.
     retry(check_is_leader_metric_agrees_with_lease, 60)
+    retry(check_environment_metrics_agree_with_resource, 60)
     print(
         "The controller lease is held by an operator pod, which reports itself leader"
     )
@@ -4992,6 +5447,18 @@ def workflow_leader_failover(
     spawn.runv(
         ["kubectl", "delete", "pod", old_leader, "-n", "materialize", "--wait=false"]
     )
+
+    # Following the logs blocks until the container exits. The lease is only
+    # released once every controller has stopped on the signal, so a controller
+    # that ignores it shows up as the timeout instead.
+    shutdown_logs = spawn.capture(
+        ["kubectl", "logs", "-f", old_leader, "-n", "materialize"]
+    )
+    assert (
+        "released leadership lease" in shutdown_logs
+        and "timed out stopping the controllers" not in shutdown_logs
+    ), f"leader {old_leader} did not shut down gracefully:\n{shutdown_logs}"
+    print("The deleted leader stopped its controllers and released the lease")
 
     # The dead leader stops renewing, so after the lease duration (15s by
     # default) a standby replica (or the replacement pod) must take over.
@@ -5013,6 +5480,7 @@ def workflow_leader_failover(
     # wait for it to complete.
     request_rollout_via_v1(definition)
     run(definition, expect_fail=False)
+    retry(check_environment_metrics_agree_with_resource, 60)
     print("Reconciliation works after leader pod deletion")
 
     # --- Case 2: rolling restart of the operator deployment ------------------
@@ -5082,10 +5550,12 @@ def workflow_leader_failover(
 
     retry(lease_taken_over_again, 120)
     retry(webhook_works, 60)
-    # This is the case that exercises clearing the gauge: unlike the failovers
+    # This is the case that exercises clearing the gauges: unlike the failovers
     # above, the replica that gave leadership up is still running, so it has to
-    # stop reporting itself leader rather than being replaced by a fresh pod.
+    # stop reporting itself leader, and stop describing the environment, rather
+    # than being replaced by a fresh pod.
     retry(check_is_leader_metric_agrees_with_lease, 60)
+    retry(check_environment_metrics_agree_with_resource, 60)
     request_rollout_via_v1(definition)
     run(definition, expect_fail=False)
 
@@ -5274,31 +5744,9 @@ def setup(c: Composition, args) -> dict[str, Any]:
             ]
         )
 
-    if not args.tag:
-        services = [
-            "orchestratord",
-            "environmentd",
-            "clusterd",
-            "console",
-            "balancerd",
-        ]
-        c.pull_images(*services)
-        for service in services:
-            spawn.runv(
-                [
-                    "docker",
-                    "tag",
-                    c.compose["services"][service]["image"],
-                    get_image(c.compose["services"][service]["image"], None),
-                ]
-            )
-        spawn.runv(
-            ["kind", "load", "docker-image", "--name", cluster]
-            + [
-                get_image(c.compose["services"][service]["image"], None)
-                for service in services
-            ]
-        )
+    # The cluster pulls released versions itself.
+    if not args.tag or is_internal_image_tag(args.tag):
+        load_images_into_kind(c, args.tag)
 
     definition: dict[str, Any] = {}
 
@@ -5942,10 +6390,12 @@ def post_run_check_balancer(definition: dict[str, Any], expect_fail: bool) -> No
 
 OIDC_HYDRA_NAMESPACE = "hydra"
 # renovate: datasource=docker depName=oryd/hydra versioning=docker
-OIDC_HYDRA_IMAGE = "oryd/hydra:v2.2.0@sha256:2c93beb5e5f260cb5ed5ab579d8a1c133b0ec503c933244370522a2a53695ce7"
+OIDC_HYDRA_IMAGE = "oryd/hydra:v26.2.0@sha256:ff67c7fb5f95074fa53374d41151713554960504b340cd3f95b09e65deaea2a9"
 OIDC_HYDRA_PUBLIC_PORT = 4444
 OIDC_HYDRA_ADMIN_PORT = 4445
-OIDC_HYDRA_ISSUER = f"http://hydra-public.{OIDC_HYDRA_NAMESPACE}.svc.cluster.local:{OIDC_HYDRA_PUBLIC_PORT}"
+OIDC_HYDRA_PUBLIC_HOST = f"hydra-public.{OIDC_HYDRA_NAMESPACE}.svc.cluster.local"
+OIDC_HYDRA_TLS_DIR = "/etc/hydra-tls"
+OIDC_TRUST_BUNDLE_CM = "oidc-trust-bundle"
 OIDC_CLIENT_ID = "mz-test-client"
 OIDC_CLIENT_SECRET = "mz-test-client-secret"
 OIDC_AUDIENCE = "mz-test-audience"
@@ -5953,28 +6403,176 @@ OIDC_SYSTEM_PARAMS_CM = "oidc-system-params"
 OIDC_MZ_SYSTEM_PASSWORD = "oidc-test-mz-system-password"
 
 
-def _hydra_manifests() -> list[dict[str, Any]]:
-    # `hydra serve all --dev` relaxes TLS requirements for the public/admin
-    # endpoints, which is required since the kind cluster has no TLS.
+@dataclass
+class HydraTls:
+    """A throwaway CA and the certificate it signs for Hydra to serve."""
+
+    ca_pem: str
+    cert_pem: str
+    key_pem: str
+    # The CA certificate on disk, for `requests` to verify Hydra against.
+    ca_file: str
+
+    @classmethod
+    def generate(cls) -> "HydraTls":
+        now = datetime.datetime.now(datetime.UTC)
+        not_before = now - datetime.timedelta(minutes=5)
+        not_after = now + datetime.timedelta(days=1)
+
+        ca_key = ec.generate_private_key(ec.SECP256R1())
+        ca_name = x509.Name(
+            [x509.NameAttribute(NameOID.COMMON_NAME, "mz-orchestratord-test-ca")]
+        )
+        ca_cert = (
+            x509.CertificateBuilder()
+            .subject_name(ca_name)
+            .issuer_name(ca_name)
+            .public_key(ca_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(not_before)
+            .not_valid_after(not_after)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                True,
+            )
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), False
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(
+                x509.Name(
+                    [x509.NameAttribute(NameOID.COMMON_NAME, OIDC_HYDRA_PUBLIC_HOST)]
+                )
+            )
+            .issuer_name(ca_name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(not_before)
+            .not_valid_after(not_after)
+            # environmentd reaches Hydra by its service name. The test reaches
+            # it through `kubectl port-forward` on 127.0.0.1.
+            .add_extension(
+                x509.SubjectAlternativeName(
+                    [
+                        x509.DNSName(OIDC_HYDRA_PUBLIC_HOST),
+                        x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                    ]
+                ),
+                False,
+            )
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), True)
+            .add_extension(
+                x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+                False,
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+
+        ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM).decode()
+        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as ca_file:
+            ca_file.write(ca_pem)
+        return cls(
+            ca_pem=ca_pem,
+            cert_pem=cert.public_bytes(serialization.Encoding.PEM).decode(),
+            key_pem=key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ).decode(),
+            ca_file=ca_file.name,
+        )
+
+
+def _hydra_scheme(tls: HydraTls | None) -> str:
+    return "https" if tls else "http"
+
+
+def _hydra_issuer(tls: HydraTls | None) -> str:
+    return f"{_hydra_scheme(tls)}://{OIDC_HYDRA_PUBLIC_HOST}:{OIDC_HYDRA_PUBLIC_PORT}"
+
+
+def _hydra_verify(tls: HydraTls | None) -> str | bool:
+    """The `verify` argument for `requests` calls to Hydra."""
+    return tls.ca_file if tls else True
+
+
+def _hydra_manifests(tls: HydraTls | None) -> list[dict[str, Any]]:
+    # NOTE: Hydra serves plain HTTP unless `serve.tls.enabled` is set. The
+    # certificate paths alone do not enable TLS (`driver/config/tls.go` in
+    # Hydra v2.2.0). With `serve.tls`, the public and admin endpoints both
+    # serve that certificate.
     # `secrets.system` must be >= 16 bytes; `dsn: memory` keeps everything
     # in-memory so no separate database is needed for the test.
-    hydra_config = yaml.dump(
+    config: dict[str, Any] = {
+        "dsn": "memory",
+        "secrets": {"system": ["mz-test-secret-please-change-me"]},
+        "urls": {
+            "self": {"issuer": _hydra_issuer(tls)},
+            "login": "http://unused/login",
+            "consent": "http://unused/consent",
+        },
+        "oauth2": {
+            "expose_internal_errors": True,
+        },
+        "strategies": {"access_token": "jwt"},
+        "log": {"level": "info", "leak_sensitive_values": True},
+        "ttl": {"access_token": "10m"},
+    }
+    volumes: list[dict[str, Any]] = [
         {
-            "dsn": "memory",
-            "secrets": {"system": ["mz-test-secret-please-change-me"]},
-            "urls": {
-                "self": {"issuer": OIDC_HYDRA_ISSUER},
-                "login": "http://unused/login",
-                "consent": "http://unused/consent",
-            },
-            "oauth2": {
-                "expose_internal_errors": True,
-            },
-            "strategies": {"access_token": "jwt"},
-            "log": {"level": "info", "leak_sensitive_values": True},
-            "ttl": {"access_token": "10m"},
+            "name": "config",
+            "configMap": {"name": "hydra-config"},
         }
-    )
+    ]
+    volume_mounts: list[dict[str, Any]] = [
+        {
+            "name": "config",
+            "mountPath": "/etc/hydra",
+            "readOnly": True,
+        }
+    ]
+    tls_manifests: list[dict[str, Any]] = []
+    if tls:
+        config["serve"] = {
+            "tls": {
+                "enabled": True,
+                "cert": {"path": f"{OIDC_HYDRA_TLS_DIR}/tls.crt"},
+                "key": {"path": f"{OIDC_HYDRA_TLS_DIR}/tls.key"},
+            }
+        }
+        volumes.append({"name": "tls", "secret": {"secretName": "hydra-tls"}})
+        volume_mounts.append(
+            {"name": "tls", "mountPath": OIDC_HYDRA_TLS_DIR, "readOnly": True}
+        )
+        tls_manifests.append(
+            {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "hydra-tls", "namespace": OIDC_HYDRA_NAMESPACE},
+                "type": "kubernetes.io/tls",
+                "stringData": {"tls.crt": tls.cert_pem, "tls.key": tls.key_pem},
+            }
+        )
+    hydra_config = yaml.dump(config)
     return [
         {
             "apiVersion": "v1",
@@ -5987,6 +6585,7 @@ def _hydra_manifests() -> list[dict[str, Any]]:
             "metadata": {"name": "hydra-config", "namespace": OIDC_HYDRA_NAMESPACE},
             "data": {"hydra.yaml": hydra_config},
         },
+        *tls_manifests,
         {
             "apiVersion": "apps/v1",
             "kind": "Deployment",
@@ -6017,25 +6616,15 @@ def _hydra_manifests() -> list[dict[str, Any]]:
                                     "httpGet": {
                                         "path": "/health/ready",
                                         "port": OIDC_HYDRA_ADMIN_PORT,
+                                        "scheme": _hydra_scheme(tls).upper(),
                                     },
                                     "initialDelaySeconds": 2,
                                     "periodSeconds": 2,
                                 },
-                                "volumeMounts": [
-                                    {
-                                        "name": "config",
-                                        "mountPath": "/etc/hydra",
-                                        "readOnly": True,
-                                    }
-                                ],
+                                "volumeMounts": volume_mounts,
                             }
                         ],
-                        "volumes": [
-                            {
-                                "name": "config",
-                                "configMap": {"name": "hydra-config"},
-                            }
-                        ],
+                        "volumes": volumes,
                     },
                 },
             },
@@ -6077,11 +6666,11 @@ def _hydra_manifests() -> list[dict[str, Any]]:
     ]
 
 
-def install_hydra() -> None:
+def install_hydra(tls: HydraTls | None) -> None:
     """Deploy Ory Hydra into the kind cluster and create the test client."""
     spawn.runv(
         ["kubectl", "apply", "-f", "-"],
-        stdin=yaml.dump_all(_hydra_manifests()).encode(),
+        stdin=yaml.dump_all(_hydra_manifests(tls)).encode(),
     )
     spawn.runv(
         [
@@ -6094,10 +6683,10 @@ def install_hydra() -> None:
             "--timeout=300s",
         ]
     )
-    _create_hydra_client()
+    _create_hydra_client(tls)
 
 
-def _create_hydra_client() -> None:
+def _create_hydra_client(tls: HydraTls | None) -> None:
     """Idempotently register the OAuth2 client used by the test."""
     with _port_forward(
         "deployment/hydra",
@@ -6107,15 +6696,16 @@ def _create_hydra_client() -> None:
         # Delete any pre-existing client of the same id (best effort).
         try:
             requests.delete(
-                f"http://127.0.0.1:{admin_port}/admin/clients/{OIDC_CLIENT_ID}",
+                f"{_hydra_scheme(tls)}://127.0.0.1:{admin_port}/admin/clients/{OIDC_CLIENT_ID}",
                 timeout=10,
+                verify=_hydra_verify(tls),
             )
         except requests.RequestException:
             pass
         # `audience` on the client constrains which audiences the client may
         # request; the `aud` claim is asserted in the token request below.
         resp = requests.post(
-            f"http://127.0.0.1:{admin_port}/admin/clients",
+            f"{_hydra_scheme(tls)}://127.0.0.1:{admin_port}/admin/clients",
             json={
                 "client_id": OIDC_CLIENT_ID,
                 "client_secret": OIDC_CLIENT_SECRET,
@@ -6125,6 +6715,7 @@ def _create_hydra_client() -> None:
                 "access_token_strategy": "jwt",
             },
             timeout=10,
+            verify=_hydra_verify(tls),
         )
         assert resp.status_code in (
             200,
@@ -6135,7 +6726,7 @@ def _create_hydra_client() -> None:
 @contextmanager
 def _port_forward(
     target: str, port: int, namespace: str, local_port: int | None = None
-) -> Iterator[int]:
+) -> Generator[int]:
     """Generic kubectl port-forward context manager."""
     local_port = local_port if local_port is not None else port
     process = subprocess.Popen(
@@ -6168,7 +6759,7 @@ def _port_forward(
             process.wait()
 
 
-def _fetch_hydra_jwt() -> str:
+def _fetch_hydra_jwt(tls: HydraTls | None) -> str:
     """Run a client_credentials grant against Hydra and return the access token."""
     with _port_forward(
         "deployment/hydra",
@@ -6176,7 +6767,7 @@ def _fetch_hydra_jwt() -> str:
         namespace=OIDC_HYDRA_NAMESPACE,
     ) as public_port:
         resp = requests.post(
-            f"http://127.0.0.1:{public_port}/oauth2/token",
+            f"{_hydra_scheme(tls)}://127.0.0.1:{public_port}/oauth2/token",
             data={
                 "grant_type": "client_credentials",
                 "client_id": OIDC_CLIENT_ID,
@@ -6184,6 +6775,7 @@ def _fetch_hydra_jwt() -> str:
                 "audience": OIDC_AUDIENCE,
             },
             timeout=10,
+            verify=_hydra_verify(tls),
         )
         assert (
             resp.status_code == 200
@@ -6198,7 +6790,7 @@ def _fetch_hydra_jwt() -> str:
         return token
 
 
-def _oidc_system_params_configmap() -> dict[str, Any]:
+def _oidc_system_params_configmap(tls: HydraTls | None) -> dict[str, Any]:
     return {
         "apiVersion": "v1",
         "kind": "ConfigMap",
@@ -6209,7 +6801,7 @@ def _oidc_system_params_configmap() -> dict[str, Any]:
         "data": {
             "system-params.json": json.dumps(
                 {
-                    "oidc_issuer": OIDC_HYDRA_ISSUER,
+                    "oidc_issuer": _hydra_issuer(tls),
                     "oidc_audience": [OIDC_AUDIENCE],
                     "oidc_authentication_claim": "sub",
                 }
@@ -6220,6 +6812,16 @@ def _oidc_system_params_configmap() -> dict[str, Any]:
 
 def workflow_oidc_auth(c: Composition, parser: WorkflowArgumentParser) -> None:
     """End-to-end OIDC auth test via orchestratord + Ory Hydra."""
+    run_oidc_auth(c, parser, tls=False)
+
+
+def workflow_oidc_auth_tls(c: Composition, parser: WorkflowArgumentParser) -> None:
+    """Like `workflow_oidc_auth`, but Hydra serves a certificate from a
+    private CA, which Materialize trusts through `additionalTrustBundle`."""
+    run_oidc_auth(c, parser, tls=True)
+
+
+def run_oidc_auth(c: Composition, parser: WorkflowArgumentParser, tls: bool) -> None:
     parser.add_argument(
         "--recreate-cluster",
         action=argparse.BooleanOptionalAction,
@@ -6239,15 +6841,30 @@ def workflow_oidc_auth(c: Composition, parser: WorkflowArgumentParser) -> None:
     args = parser.parse_args()
 
     version = get_version(args.tag)
-    min_version = MzVersion.parse_mz("v26.16.0-dev.0")
+    # `additionalTrustBundle` needs v26.54.
+    min_version = MzVersion.parse_mz("v26.54.0-dev.0" if tls else "v26.16.0-dev.0")
     if version < min_version:
         raise ValueError(
-            f"workflow_oidc_auth requires environmentd >= {min_version}, got {version}"
+            f"OIDC auth with tls={tls} requires environmentd >= {min_version}, got {version}"
         )
 
     definition = setup(c, args)
 
-    install_hydra()
+    hydra_tls = HydraTls.generate() if tls else None
+    install_hydra(hydra_tls)
+    if hydra_tls:
+        definition["trust_bundle_configmap"] = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": OIDC_TRUST_BUNDLE_CM,
+                "namespace": "materialize-environment",
+            },
+            "data": {"ca.crt": hydra_tls.ca_pem},
+        }
+        definition["materialize"]["spec"]["additionalTrustBundle"] = {
+            "configMapKeyRef": {"name": OIDC_TRUST_BUNDLE_CM, "key": "ca.crt"}
+        }
 
     definition["materialize"]["spec"]["authenticatorKind"] = "Oidc"
     definition["materialize"]["spec"][
@@ -6256,7 +6873,7 @@ def workflow_oidc_auth(c: Composition, parser: WorkflowArgumentParser) -> None:
     definition["secret"]["stringData"][
         "external_login_password_mz_system"
     ] = OIDC_MZ_SYSTEM_PASSWORD
-    definition["system_params_configmap"] = _oidc_system_params_configmap()
+    definition["system_params_configmap"] = _oidc_system_params_configmap(hydra_tls)
 
     init(definition)
     run(definition, expect_fail=False)
@@ -6279,7 +6896,7 @@ def workflow_oidc_auth(c: Composition, parser: WorkflowArgumentParser) -> None:
             assert row == ("mz_system",), f"unexpected current_user: {row}"
 
         print(f"Fetching JWT from Hydra for client {OIDC_CLIENT_ID}...")
-        token = _fetch_hydra_jwt()
+        token = _fetch_hydra_jwt(hydra_tls)
 
         print(f"Verifying OIDC pgwire login as {OIDC_CLIENT_ID}...")
         with (
@@ -6315,7 +6932,37 @@ def workflow_oidc_auth(c: Composition, parser: WorkflowArgumentParser) -> None:
                 "OIDC login with tampered token unexpectedly succeeded"
             )
 
+    if hydra_tls:
+        check_additional_trust_bundle(OIDC_TRUST_BUNDLE_CM)
+
     print("OIDC end-to-end auth test passed.")
+
+
+def check_additional_trust_bundle(configmap_name: str) -> None:
+    """Checks that environmentd and every clusterd pod mount the trust bundle
+    and are running, which they only do once they have installed it."""
+    path = "/etc/materialize/additional-trust-bundle/ca.crt"
+
+    def check() -> None:
+        pods = get_environmentd_data()["items"] + get_clusterd_data()["items"]
+        assert pods, "no environmentd or clusterd pods found"
+        for pod in pods:
+            name = pod["metadata"]["name"]
+            volumes = {volume["name"]: volume for volume in pod["spec"]["volumes"]}
+            volume = volumes.get("additional-trust-bundle")
+            assert volume, f"{name}: no additional-trust-bundle volume in {volumes}"
+            assert (
+                volume["configMap"]["name"] == configmap_name
+            ), f"{name}: unexpected volume {volume}"
+            container = pod["spec"]["containers"][0]
+            assert (
+                f"--additional-trust-bundle={path}" in container["args"]
+            ), f"{name}: missing --additional-trust-bundle in {container['args']}"
+            assert (
+                pod["status"]["phase"] == "Running"
+            ), f"{name}: phase {pod['status']['phase']}"
+
+    retry(check, 240)
 
 
 def workflow_clusterd_generation_scheduling(

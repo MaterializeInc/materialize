@@ -271,6 +271,16 @@ def setup_polaris_for_iceberg(
     # interfere with FOR ALL TABLES publications in PG CDC tests.
     c.up("postgres")
     c.exec("postgres", "psql", "-U", "postgres", "-c", "CREATE DATABASE polaris")
+    c.exec(
+        "postgres",
+        "psql",
+        "-U",
+        "postgres",
+        "-d",
+        "polaris",
+        "-c",
+        "CREATE SCHEMA polaris_schema",
+    )
 
     with c.override(
         Polaris(

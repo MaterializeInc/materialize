@@ -1014,27 +1014,34 @@ impl WallclockLagHistogramPeriod {
     /// Construct a `WallclockLagHistogramPeriod` from the given epoch timestamp and dyncfg.
     pub fn from_epoch_millis(epoch_ms: u64, dyncfg: &ConfigSet) -> Self {
         let interval = WALLCLOCK_LAG_HISTOGRAM_PERIOD_INTERVAL.get(dyncfg);
-        let interval_ms = u64::try_from(interval.as_millis()).unwrap_or_else(|_| {
+        Self::try_from_interval(epoch_ms, interval).unwrap_or_else(|| {
             soft_panic_or_log!("excessive wallclock lag histogram period interval: {interval:?}");
-            let default = WALLCLOCK_LAG_HISTOGRAM_PERIOD_INTERVAL.default();
-            u64::try_from(default.as_millis()).unwrap()
-        });
-        let interval_ms = std::cmp::max(interval_ms, 1);
+            let default = *WALLCLOCK_LAG_HISTOGRAM_PERIOD_INTERVAL.default();
+            Self::try_from_interval(epoch_ms, default).expect("default interval is valid")
+        })
+    }
+
+    /// Returns `None` if the period's bounds are not representable as timestamps.
+    fn try_from_interval(epoch_ms: u64, interval: Duration) -> Option<Self> {
+        let interval_ms = std::cmp::max(u64::try_from(interval.as_millis()).ok()?, 1);
+        let to_timestamp = |ms: u64| {
+            let dt = DateTime::from_timestamp_millis(i64::try_from(ms).ok()?)?;
+            dt.try_into().ok()
+        };
 
         let start_ms = epoch_ms - (epoch_ms % interval_ms);
-        let start_dt = mz_ore::now::to_datetime(start_ms);
-        let start = start_dt.try_into().expect("must fit");
-
-        let end_ms = start_ms + interval_ms;
-        let end_dt = mz_ore::now::to_datetime(end_ms);
-        let end = end_dt.try_into().expect("must fit");
-
-        Self { start, end }
+        let end_ms = start_ms.checked_add(interval_ms)?;
+        Some(Self {
+            start: to_timestamp(start_ms)?,
+            end: to_timestamp(end_ms)?,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use mz_ore::assert_none;
+
     use super::*;
 
     #[mz_ore::test]
@@ -1043,5 +1050,50 @@ mod tests {
             ReadPolicy::lag_writes_by(mz_repr::Timestamp::default(), mz_repr::Timestamp::default());
         let write_frontier = Antichain::from_elem(mz_repr::Timestamp::from(5));
         assert_eq!(policy.frontier(write_frontier.borrow()), write_frontier);
+    }
+
+    const NOW_MS: u64 = 1_700_000_000_000;
+    const DAY: Duration = Duration::from_secs(86_400);
+    /// `wallclock_lag_histogram_period_interval = '100000000d'`, which puts the period end past
+    /// the maximum representable timestamp.
+    const HUGE: Duration = Duration::from_secs(100_000_000 * 86_400);
+
+    fn histogram_dyncfg(interval: Duration) -> ConfigSet {
+        let set = ConfigSet::default().add(&WALLCLOCK_LAG_HISTOGRAM_PERIOD_INTERVAL);
+        let mut updates = ConfigUpdates::default();
+        updates.add(&WALLCLOCK_LAG_HISTOGRAM_PERIOD_INTERVAL, interval);
+        updates.apply(&set);
+        set
+    }
+
+    #[mz_ore::test]
+    fn histogram_period_try_from_interval() {
+        let period = WallclockLagHistogramPeriod::try_from_interval(NOW_MS, DAY)
+            .expect("one-day period is representable");
+        let day_ms = i64::try_from(DAY.as_millis()).unwrap();
+        assert_eq!(
+            period.end.timestamp_millis() - period.start.timestamp_millis(),
+            day_ms
+        );
+
+        assert_none!(WallclockLagHistogramPeriod::try_from_interval(NOW_MS, HUGE));
+        assert_none!(WallclockLagHistogramPeriod::try_from_interval(
+            NOW_MS,
+            Duration::MAX
+        ));
+    }
+
+    #[mz_ore::test]
+    fn histogram_period_from_epoch_millis() {
+        let period = WallclockLagHistogramPeriod::from_epoch_millis(NOW_MS, &histogram_dyncfg(DAY));
+        let expected = WallclockLagHistogramPeriod::try_from_interval(NOW_MS, DAY).unwrap();
+        assert_eq!(period, expected);
+    }
+
+    // With soft assertions off (release builds), this falls back to the default interval instead.
+    #[mz_ore::test]
+    #[should_panic(expected = "excessive wallclock lag histogram period interval")]
+    fn histogram_period_from_epoch_millis_out_of_range() {
+        WallclockLagHistogramPeriod::from_epoch_millis(NOW_MS, &histogram_dyncfg(HUGE));
     }
 }

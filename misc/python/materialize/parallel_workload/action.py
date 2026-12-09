@@ -121,7 +121,7 @@ if TYPE_CHECKING:
 
 
 def ws_connect(ws: websocket.WebSocket, host, port, user: str) -> tuple[int, int]:
-    thread_name = threading.current_thread().getName()
+    thread_name = threading.current_thread().name
     ws.connect(f"ws://{host}:{port}/api/experimental/sql", origin=thread_name)
     ws.send(
         json.dumps(
@@ -161,15 +161,28 @@ def ws_connect(ws: websocket.WebSocket, host, port, user: str) -> tuple[int, int
 
 
 def untrack_objects_in_schemas(exe: Executor, schemas: set[Schema]) -> None:
-    """Remove every tracked object living in one of the given schemas.
+    """Untrack everything a CASCADE drop of the given schemas removed.
 
-    Called after a CASCADE drop of a schema or database. Source executor
-    connections are closed. Cross-schema dependents are cascade-dropped
-    server-side but not pruned here, they later surface as "does not exist",
-    which is why the CASCADE actions only run in DDL complexity."""
+    That is every object living in one of them, plus the views and sinks in
+    other schemas that (transitively) read from one. Source executor
+    connections are closed."""
     with exe.db.lock:
+        dropped: set[DBObject] = {
+            obj for obj in exe.db.db_objects() if obj.schema in schemas
+        }
+        # Views read views, so the dependents are a fixpoint. A view left
+        # tracked here stays pickable for the rest of the run, and an action
+        # landing on it every time (CREATE REPLACEMENT for the only eligible
+        # materialized view) trips the broken-action check in print_stats.
+        while dependents := {
+            v
+            for v in exe.db.views
+            if v not in dropped
+            and (v.base_object in dropped or v.base_object2 in dropped)
+        }:
+            dropped |= dependents
         exe.db.tables[:] = [t for t in exe.db.tables if t.schema not in schemas]
-        exe.db.views[:] = [v for v in exe.db.views if v.schema not in schemas]
+        exe.db.views[:] = [v for v in exe.db.views if v not in dropped]
         # NOTE: Removed in place, like the lists above. DropIndexAction
         # discards from this set holding only the index's own lock, so
         # rebinding the attribute would resurrect an index that was dropped
@@ -213,10 +226,14 @@ def untrack_objects_in_schemas(exe: Executor, schemas: set[Schema]) -> None:
             s for s in exe.db.webhook_sources if s.schema not in schemas
         ]
         exe.db.kafka_sinks[:] = [
-            s for s in exe.db.kafka_sinks if s.schema not in schemas
+            s
+            for s in exe.db.kafka_sinks
+            if s.schema not in schemas and s.base_object not in dropped
         ]
         exe.db.iceberg_sinks[:] = [
-            s for s in exe.db.iceberg_sinks if s.schema not in schemas
+            s
+            for s in exe.db.iceberg_sinks
+            if s.schema not in schemas and s.base_object not in dropped
         ]
         exe.db.types[:] = [t for t in exe.db.types if t.schema not in schemas]
 
@@ -673,12 +690,13 @@ class Action:
 
         distinct_on_expr = None
         group_by = bool(exprs) and self.rng.random() < 0.2
+        select_types: list[type | None]
         if group_by:
             num_group = self.rng.randint(1, len(exprs))
             select_list = [expr for _, expr in exprs[:num_group]]
             # Only the group keys come from exprs. The aggregates that follow
             # get None, their result type is not exprs[i]'s.
-            select_types: list[type | None] = [dt for dt, _ in exprs[:num_group]]
+            select_types = [dt for dt, _ in exprs[:num_group]]
             for i in range(self.rng.randint(1, 3)):
                 agg_column = self.rng.choice(all_columns)
                 fn = self.rng.choice(self.aggregate_fns(agg_column))
@@ -913,7 +931,7 @@ class SelectAction(Action):
 
 
 class SQLsmithAction(Action):
-    composition: Composition
+    composition: Composition  # ty: ignore[incompatible-mutable-override]
     queries: list[str]
 
     def __init__(self, rng: random.Random, composition: Composition | None):
@@ -2048,9 +2066,7 @@ class CreateReplacementMaterializedViewAction(Action):
         # to be fully qualified. The replacement goes into the same schema as
         # the view it replaces.
         self.stmt_id += 1
-        tmp_name = (
-            f"{view.name()}_{threading.current_thread().getName()}_{self.stmt_id}"
-        )
+        tmp_name = f"{view.name()}_{threading.current_thread().name}_{self.stmt_id}"
         tmp_mv = f"{view.schema}.{identifier(tmp_name)}"
         exe.execute(
             f"CREATE REPLACEMENT MATERIALIZED VIEW {tmp_mv} FOR {view} AS {view.get_select()}",
@@ -2101,6 +2117,9 @@ class ApplyReplacementMaterializedViewAction(ResolveReplacementMaterializedViewA
         errors = [
             # A concurrent apply or drop won the race for this replacement
             "replacement materialized view does not exist",
+            # A concurrent CreateOrReplaceReplacementMaterializedViewAction
+            # turned the replacement into a plain materialized view
+            "cannot replace materialized view",
             # The target's shard sealed, which is legitimate for targets
             # whose query constant-folded to a plan without live inputs.
             # SealedCollectionCheckAction arbitrates whether a sealed shard
@@ -3528,6 +3547,8 @@ class FlipFlagsAction(Action):
             "kafka_sink_message_max_bytes",
             "kafka_sink_batch_size",
             "kafka_sink_batch_num_messages",
+            "kafka_source_fetch_message_max_bytes",
+            "kafka_source_receive_message_max_bytes",
             "pg_source_validate_timeline",
             "sql_server_source_validate_restore_history",
             "oidc_issuer",
@@ -5051,7 +5072,7 @@ class CancelAction(Action):
                 worker.exe.pg_pid
                 for worker in self.workers
                 if worker.exe and worker.exe.pg_pid != -1
-            ]  # type: ignore
+            ]
         )
         worker = None
         for i in range(len(self.workers)):
@@ -5169,7 +5190,7 @@ class ZeroDowntimeDeployAction(Action):
 
 # TODO: Don't restore immediately, keep copy of Database objects
 class BackupRestoreAction(Action):
-    composition: Composition
+    composition: Composition  # ty: ignore[incompatible-mutable-override]
     db: Database
     num: int
 
@@ -6053,9 +6074,9 @@ class AlterClusterSetAction(Action):
 class DropSchemaCascadeAction(Action):
     """DROP SCHEMA .. CASCADE, an atomic multi-object catalog mutation.
 
-    Only enabled in DDL complexity: cross-schema dependents are cascade-dropped
-    server-side but stay tracked until they surface as "does not exist", which
-    DDL complexity ignores."""
+    Only enabled in DDL complexity: actions that picked an object before the
+    drop fail with "unknown catalog item" or "unknown schema", which only DDL
+    complexity ignores."""
 
     def applicable(self, exe: Executor) -> bool:
         return exe.db.complexity in (Complexity.DDL, Complexity.DDLOnly)
@@ -6657,7 +6678,8 @@ ddl_action_list = ActionList(
         (CreateReplacementMaterializedViewAction, 10),
         (ApplyReplacementMaterializedViewAction, 5),
         (DropReplacementMaterializedViewAction, 5),
-        (CreateOrReplaceReplacementMaterializedViewAction, 5),
+        # TODO: Reenable when SQL-952 is fixed
+        # (CreateOrReplaceReplacementMaterializedViewAction, 5),
         (SealedCollectionCheckAction, 2),
         (TransactionIsolationAction, 1),
         (BoundedStalenessReadAction, 2),

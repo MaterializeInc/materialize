@@ -88,7 +88,7 @@ snapshot](/ingest-data/#snapshotting) of table `v1.T` will begin.
 
 {{< note >}}
 
-{{% include-headless "/headless/postgres-source-versioning-snapshotting-note" %}}
+{{% include-headless "/headless/concurrent-snapshotting-note" %}}
 
 {{< /note >}}
 
@@ -137,7 +137,7 @@ The [snapshotting](/ingest-data/#snapshotting) of table `v2.T` will begin.
 
 {{< note >}}
 
-{{% include-headless "/headless/postgres-source-versioning-snapshotting-note" %}}
+{{% include-headless "/headless/concurrent-snapshotting-note" %}}
 
 {{< /note >}}
 
@@ -169,7 +169,7 @@ CREATE TABLE v3.T
 
 {{< note >}}
 
-{{% include-headless "/headless/postgres-source-versioning-snapshotting-note" %}}
+{{% include-headless "/headless/concurrent-snapshotting-note" %}}
 
 {{< /note >}}
 
@@ -187,10 +187,6 @@ read from either, Materialize will report an error that the source table schema
 has been altered.
 
 ## Handle upstream constraint drop
-
-{{< public-preview >}}
-Excluding constraints with `EXCLUDE CONSTRAINTS`, `EXCLUDE ALL NOT NULL CONSTRAINTS`, or `EXCLUDE ALL CONSTRAINTS`
-{{< /public-preview >}}
 
 Materialize ignores the following constraints: foreign key, `CHECK`, and
 `EXCLUSION`. As such, you can add or drop them without affecting ingestion.
@@ -256,7 +252,7 @@ CREATE TABLE v4.T
 
 {{< note >}}
 
-{{% include-headless "/headless/postgres-source-versioning-snapshotting-note" %}}
+{{% include-headless "/headless/concurrent-snapshotting-note" %}}
 
 {{< /note >}}
 

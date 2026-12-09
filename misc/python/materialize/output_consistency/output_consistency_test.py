@@ -250,7 +250,7 @@ class OutputConsistencyTest:
         self,
         config: ConsistencyTestConfiguration,
         default_connection: Connection,
-        mz_system_connection: Connection | None,
+        mz_system_connection: Connection,
         output_printer: OutputPrinter,
     ) -> SqlExecutors:
         return SqlExecutors(

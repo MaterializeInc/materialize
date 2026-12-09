@@ -16,7 +16,7 @@ from materialize.cloudtest.k8s.api.k8s_resource import K8sResource
 
 
 class K8sConfigMap(K8sResource):
-    configmap = V1ConfigMap
+    configmap: V1ConfigMap
 
     def __init__(self, namespace: str = DEFAULT_K8S_NAMESPACE):
         super().__init__(namespace)
@@ -33,5 +33,5 @@ class K8sConfigMap(K8sResource):
         except ApiException:
             pass
         core_v1_api.create_namespaced_config_map(
-            body=self.configmap, namespace=self.namespace()  # type: ignore
+            body=self.configmap, namespace=self.namespace()
         )

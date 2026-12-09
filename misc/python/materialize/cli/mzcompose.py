@@ -32,7 +32,7 @@ import shlex
 import subprocess
 import sys
 import webbrowser
-from collections.abc import Sequence
+from collections.abc import Iterable
 from pathlib import Path
 from typing import IO, Any
 
@@ -41,7 +41,8 @@ import shtab
 from humanize import naturalsize
 from semver.version import Version
 
-from materialize import MZ_ROOT, ci_util, mzbuild, spawn, ui
+from materialize import MZ_ROOT, ci_util, mzbuild, shell_completion, spawn, ui
+from materialize.docker import image_suffix
 from materialize.mzcompose.composition import (
     Composition,
     UnknownCompositionError,
@@ -55,6 +56,73 @@ RECOMMENDED_MIN_MEM = 7 * 1024**3  # 7GiB
 RECOMMENDED_MIN_CPUS = 2
 
 JUNIT_ERROR_DETAILS_SEPARATOR = "###---###"
+
+# Prints shell completion candidates of kind $1 for the mzcompose command line
+# in the remaining arguments, for the checkout at `$top`. This repeats how
+# `mzbuild.Repository` finds compositions and how `Composition` names workflows
+# and its Docker Compose project, because asking Python is too slow for a
+# keypress: `list-compositions` took 4.8 s and building a `Repository` 0.3 s,
+# against 25 ms for this.
+_COMPLETION_CANDIDATES_SH = r"""
+_mzcompose_candidates() {
+  local kind=$1 find= project= workflow= file=mzcompose.py
+  shift
+  while [ $# -gt 0 ]; do
+    # bash splits `--find=X` into the words `--find`, `=` and `X`.
+    case $1 in
+      --find) [ "${2-}" = = ] && shift; find=${2-} ;;
+      --project-name) [ "${2-}" = = ] && shift; project=${2-} ;;
+      run) [ -z "$workflow" ] && workflow=${2-} ;;
+    esac
+    shift
+  done
+  [ -n "$find" ] && file=$top/$(git -C "$top" ls-files --cached --others --exclude-standard -- "*/$find/mzcompose.py")
+  case $kind in
+    compositions)
+      git -C "$top" ls-files --cached --others --exclude-standard -- '*/mzcompose.py' ':(exclude)misc/python' |
+        sed -e 's|/mzcompose\.py$||' -e 's|.*/||' ;;
+    workflows)
+      sed -n 's/^def workflow_\([A-Za-z0-9_]*\).*/\1/p' "$file" | tr _ - ;;
+    options)
+      python3 -I -c WORKFLOW_OPTIONS_PY "$file" "$workflow" ;;
+    services)
+      docker ps --all --filter "label=com.docker.compose.project=${project:-${find:-${PWD##*/}}}" \
+        --format '{{.Label "com.docker.compose.service"}}' | sort -u ;;
+  esac
+}
+"""
+_COMPLETE_COMPOSITION = shell_completion.completer(
+    "_mzcompose_compositions", "composition", '_mzcompose_candidates compositions "$@"'
+)
+_COMPLETE_WORKFLOW = shell_completion.completer(
+    "_mzcompose_workflows", "workflow", '_mzcompose_candidates workflows "$@"'
+)
+_COMPLETE_WORKFLOW_OPTION = shell_completion.completer(
+    "_mzcompose_workflow_options", "option", '_mzcompose_candidates options "$@"'
+)
+# Only services with containers, since listing the others requires loading the
+# composition in Python.
+_COMPLETE_SERVICE = shell_completion.completer(
+    "_mzcompose_services", "service", '_mzcompose_candidates services "$@"'
+)
+
+# Replacements in shtab's bash script. The first stops it from taking an
+# option's value for a subcommand, as `restart` in `--find restart`. The second
+# completes words starting with `-` for a REMAINDER positional too, as a
+# workflow's options after `run WORKFLOW`.
+_BASH_SCRIPT_FIXES = [
+    (
+        "if [[ -n $sub_parsers && ",
+        "if [[ $current_action_is_positional = true && -n $sub_parsers && ",
+    ),
+    (
+        '      compgen -W "${current_option_strings[*]}" -- "$completing_word")\n',
+        '      compgen -W "${current_option_strings[*]}" -- "$completing_word")\n'
+        "    [[ $current_action_nargs == *... && -n $current_action_compgen ]] &&\n"
+        '      while IFS= read -r line; do COMPREPLY+=("$line"); done < <(\n'
+        '        "$current_action_compgen" "$completing_word")\n',
+    ),
+]
 
 
 def main(argv: list[str]) -> None:
@@ -82,9 +150,9 @@ For additional details on mzcompose, consult doc/developer/mzbuild.md.""",
     )
     parser.add_argument(
         "--find",
-        metavar="DIR",
-        help="use the mzcompose.py file from DIR, rather than the current directory",
-    )
+        metavar="COMPOSITION",
+        help="use the named composition, rather than the one in the current directory",
+    ).complete = _COMPLETE_COMPOSITION  # type: ignore
     parser.add_argument(
         "--preserve-ports",
         action="store_true",
@@ -157,11 +225,7 @@ For additional details on mzcompose, consult doc/developer/mzbuild.md.""",
     UnpauseCommand.register(parser, subparsers)
     UpCommand.register(parser, subparsers)
     WebCommand().register(parser, subparsers)
-
-    completion_parser = subparsers.add_parser(
-        "completion", help="Generate shell completion script"
-    )
-    shtab.add_argument_to(completion_parser, "shell", parent=parser)
+    CompletionCommand().register(parser, subparsers)
 
     # shtab can't handle Enum classes as choices (it indexes with [0]).
     # Convert to a list of the members: shtab renders them via str(), and
@@ -304,6 +368,62 @@ class HelpCommand(Command):
 
     def run(self, args: argparse.Namespace) -> None:
         self.root_parser.print_help()
+
+
+class CompletionCommand(Command):
+    name = "completion"
+    help = "Generate shell completion script"
+
+    def configure(self, parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "shell", nargs="?", default="bash", choices=shtab.SUPPORTED_SHELLS
+        )
+
+    def run(self, args: argparse.Namespace) -> None:
+        (subparsers,) = (
+            a
+            for a in self.root_parser._actions
+            if isinstance(a, argparse._SubParsersAction)
+        )
+        # Docker Compose commands forward their arguments unparsed, so these
+        # arguments may only exist for the completion script. Aliases share a
+        # parser, which must get them once.
+        for parser in {id(p): p for p in subparsers.choices.values()}.values():
+            command = parser.get_default("command")
+            if isinstance(command, RunCommand):
+                # shtab's bash script never moves past a positional with
+                # nargs="?", so `option` would never complete after it.
+                action = parser.add_argument("workflow")
+                action.complete = _COMPLETE_WORKFLOW
+                action = parser.add_argument(
+                    "option", nargs=shell_completion.REST_NARGS
+                )
+                action.complete = _COMPLETE_WORKFLOW_OPTION
+            elif isinstance(command, DockerComposeCommand):
+                # Other arguments follow the one service of `exec` and `port`.
+                action = parser.add_argument(
+                    "service",
+                    nargs=(
+                        "?"
+                        if command.name in ("exec", "port")
+                        else shell_completion.REST_NARGS
+                    ),
+                )
+                action.complete = _COMPLETE_SERVICE
+        workflow_options = (
+            MZ_ROOT / "misc/python/materialize/mzcompose/workflow_options.py"
+        )
+        sh = _COMPLETION_CANDIDATES_SH.replace(
+            "WORKFLOW_OPTIONS_PY", shlex.quote(workflow_options.read_text())
+        )
+        script = shtab.complete(
+            self.root_parser, args.shell, preamble={"bash": sh, "zsh": sh}
+        )
+        if args.shell == "bash":
+            for old, new in _BASH_SCRIPT_FIXES:
+                assert old in script, f"shtab's bash script lacks {old!r}"
+                script = script.replace(old, new)
+        print(script)
 
 
 class GenShortcutsCommand(Command):
@@ -462,7 +582,7 @@ class SqlCommand(Command):
             nargs="?",
             default="materialized",
             help="the service to target",
-        )
+        ).complete = _COMPLETE_SERVICE  # type: ignore
 
     def run(self, args: argparse.Namespace) -> None:
         composition = load_composition(args)
@@ -479,6 +599,7 @@ class SqlCommand(Command):
         ghcr_prefix = "ghcr.io/materializeinc/"
         if image.startswith(ghcr_prefix):
             image = image.removeprefix(ghcr_prefix)
+        image = image.removesuffix(image_suffix())
 
         if image == "materialize/materialized":
             deps = composition.repo.resolve_dependencies(
@@ -639,7 +760,9 @@ class WebCommand(Command):
     help = "open a service's URL in a web browser"
 
     def configure(self, parser: argparse.ArgumentParser) -> None:
-        parser.add_argument("service", metavar="SERVICE", help="the service to target")
+        parser.add_argument(
+            "service", metavar="SERVICE", help="the service to target"
+        ).complete = _COMPLETE_SERVICE  # type: ignore
 
     def run(self, args: argparse.Namespace) -> None:
         composition = load_composition(args)
@@ -1067,7 +1190,7 @@ UpCommand = DockerComposeCommand(
 class ArgumentParser(argparse.ArgumentParser):
     def parse_known_args(
         self,
-        args: Sequence[str] | None = None,
+        args: Iterable[str] | None = None,
         namespace: argparse.Namespace | None = None,
     ) -> tuple[argparse.Namespace, list[str]]:
         namespace, unknown_args = super().parse_known_args(args, namespace)
@@ -1079,7 +1202,7 @@ class ArgumentParser(argparse.ArgumentParser):
 class ArgumentSubparser(argparse.ArgumentParser):
     def parse_known_args(
         self,
-        args: Sequence[str] | None = None,
+        args: Iterable[str] | None = None,
         namespace: argparse.Namespace | None = None,
     ) -> tuple[argparse.Namespace, list[str]]:
         new_namespace, unknown_args = super().parse_known_args(args, namespace)

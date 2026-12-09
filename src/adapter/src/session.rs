@@ -118,10 +118,9 @@ pub struct Session {
     #[derivative(Debug = "ignore")]
     qcell_owner: QCellOwner,
     session_oracles: BTreeMap<Timeline, InMemoryTimestampOracle>,
-    /// Incremented when session state that is relevant to prepared statement planning changes.
-    /// Currently, only changes to `portals` are tracked. Changes to `prepared_statements` don't
-    /// need to be tracked, because prepared statements can't depend on other prepared statements.
-    /// TODO: We might want to track changes also to session variables.
+    /// Incremented when session state that is relevant to prepared statement planning may have
+    /// changed: `portals`, `prepared_statements`, anything a statement execution can change, such
+    /// as session variables, and the end of a transaction, which reverts `SET LOCAL`.
     /// (`Catalog::transient_revision` similarly tracks changes on the catalog side.)
     state_revision: u64,
 }
@@ -434,6 +433,8 @@ impl Session {
 
     /// Starts either a single statement or implicit transaction based on the
     /// number of statements, but only if no transaction has been started already.
+    /// A `Started` transaction is upgraded to an implicit one for more than one
+    /// statement, like PostgreSQL's `BeginImplicitTransactionBlock`.
     pub fn start_transaction_implicit(&mut self, wall_time: DateTime<Utc>, stmts: usize) {
         if let TransactionStatus::Default = self.transaction {
             let id = self.next_transaction_id;
@@ -452,6 +453,16 @@ impl Session {
                 n if n > 1 => self.transaction = TransactionStatus::InTransactionImplicit(txn),
                 _ => {}
             }
+        } else if stmts > 1 {
+            // An unsynced extended-protocol message leaves the session `Started`. Kept that way,
+            // the statements of a multi-statement query do not run as one implicit transaction.
+            // For example, a second DDL tries to take the DDL lock the first one still holds, and
+            // two reads that pick different timestamps fail an `assert_eq!` in
+            // `TransactionStatus::add_ops`.
+            self.transaction = match std::mem::take(&mut self.transaction) {
+                TransactionStatus::Started(txn) => TransactionStatus::InTransactionImplicit(txn),
+                other => other,
+            };
         }
     }
 
@@ -759,6 +770,7 @@ impl Session {
         state_revision: StateRevision,
         now: EpochMillis,
     ) {
+        let state_revision = self.advance_state_revision_for_insert(state_revision);
         let logging = PreparedStatementLoggingInfo::still_to_log(
             raw_sql,
             stmt.as_ref(),
@@ -780,11 +792,16 @@ impl Session {
     ///
     /// Returns whether a statement previously existed.
     pub fn remove_prepared_statement(&mut self, name: &str) -> bool {
-        self.prepared_statements.remove(name).is_some()
+        let removed = self.prepared_statements.remove(name).is_some();
+        if removed {
+            self.state_revision += 1;
+        }
+        removed
     }
 
     /// Removes all prepared statements.
     pub fn remove_all_prepared_statements(&mut self) {
+        self.state_revision += 1;
         self.prepared_statements.clear();
     }
 
@@ -840,7 +857,7 @@ impl Session {
         if !portal_name.is_empty() && self.portals.contains_key(&portal_name) {
             return Err(AdapterError::DuplicateCursor(portal_name));
         }
-        self.state_revision += 1;
+        let state_revision = self.advance_state_revision_for_insert(state_revision);
         let param_types = desc.param_types.clone();
         self.portals.insert(
             portal_name,
@@ -906,10 +923,10 @@ impl Session {
         result_formats: Vec<Format>,
         state_revision: StateRevision,
     ) -> Result<String, AdapterError> {
-        self.state_revision += 1;
+        let state_revision = self.advance_state_revision_for_insert(state_revision);
 
         // See: https://github.com/postgres/postgres/blob/84f5c2908dad81e8622b0406beea580e40bb03ac/src/backend/utils/mmgr/portalmem.c#L234
-        for i in 0usize.. {
+        for i in self.portals.len().. {
             let name = format!("<unnamed portal {}>", i);
             match self.portals.entry(name.clone()) {
                 Entry::Occupied(_) => continue,
@@ -937,7 +954,7 @@ impl Session {
     /// Returns the parameters changed by [`SessionVars::reset_all`].
     pub fn reset(&mut self) -> BTreeMap<&'static str, String> {
         let _ = self.clear_transaction();
-        self.prepared_statements.clear();
+        self.remove_all_prepared_statements();
         self.vars.reset_all()
     }
 
@@ -1045,6 +1062,23 @@ impl Session {
     /// when to re-plan due to session state changes.
     pub fn state_revision(&self) -> u64 {
         self.state_revision
+    }
+
+    /// Advances the state revision after a statement execution.
+    pub(crate) fn advance_state_revision(&mut self) {
+        self.state_revision += 1;
+    }
+
+    /// Advances the state revision for inserting a prepared statement or portal verified at
+    /// `verified`, and returns the revision to record on it.
+    fn advance_state_revision_for_insert(&mut self, mut verified: StateRevision) -> StateRevision {
+        let was_current = verified.session_state_revision == self.state_revision;
+        self.state_revision += 1;
+        // An entry's own insertion does not invalidate it.
+        if was_current {
+            verified.session_state_revision = self.state_revision;
+        }
+        verified
     }
 }
 
@@ -1212,8 +1246,9 @@ pub enum TransactionStatus {
     /// may be upgraded into multi-statement implicit query (see [`Self::InTransactionImplicit`]).
     /// Additionally, some statements may trigger an eager commit of the implicit transaction,
     /// see: <https://git.postgresql.org/gitweb/?p=postgresql.git&a=commitdiff&h=f92944137>. In
-    /// Materialize we never upgrade it. We eagerly commit it unless it can take on further
-    /// statements of the same pipeline, see [`Self::may_span_pipeline`].
+    /// Materialize an extended-protocol pipeline does not upgrade it. We eagerly commit it unless
+    /// it can take on further statements of the same pipeline, see [`Self::may_span_pipeline`].
+    /// A multi-statement query does upgrade it (see [`Session::start_transaction_implicit`]).
     Started(Transaction),
     /// Currently in a transaction issued from a `BEGIN`. Matches `TBLOCK_INPROGRESS`.
     InTransaction(Transaction),

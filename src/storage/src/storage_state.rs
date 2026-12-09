@@ -81,6 +81,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use differential_dataflow::lattice::Lattice;
 use fail::fail_point;
 use mz_ore::now::NowFn;
 use mz_ore::soft_assert_or_log;
@@ -110,7 +111,7 @@ use timely::worker::Worker as TimelyWorker;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 
 use crate::internal_control::{
@@ -623,7 +624,23 @@ impl<'w> Worker<'w> {
                     },
                 );
             }
-            AsyncStorageWorkerResponse::ExportFrontiersUpdated { id, description } => {
+            AsyncStorageWorkerResponse::ExportUpperFetched { id, upper } => {
+                let Some(mut description) = self.storage_state.exports.get(&id).cloned() else {
+                    return;
+                };
+                // Choose an as-of frontier for this execution of the sink. If the write frontier
+                // of the sink is strictly larger than its read hold, it must have at least written
+                // out its snapshot, and we can skip reading it; otherwise assume we may have to
+                // replay from the beginning.
+                let mut as_of = Antichain::from_iter(
+                    upper
+                        .iter()
+                        .map(|t| t.step_back().unwrap_or_else(Timestamp::minimum)),
+                );
+                as_of.join_assign(&description.as_of);
+                description.with_snapshot = description.with_snapshot
+                    && !PartialOrder::less_than(&description.as_of, &upper);
+                description.as_of = as_of;
                 self.storage_state
                     .internal_cmd_tx
                     .send(InternalStorageCommand::RunSinkDataflow(id, description));
@@ -884,8 +901,28 @@ impl<'w> Worker<'w> {
 
                     let mut sink_write_frontier = sink_write_frontier.borrow_mut();
                     sink_write_frontier.clear();
-                    sink_write_frontier.insert(mz_repr::Timestamp::minimum());
+                    // The controller holds back the sink's input based on the reported write
+                    // frontier, so a sink that is not rendered must report the empty frontier.
+                    if !sink_description.as_of.is_empty() {
+                        sink_write_frontier.insert(mz_repr::Timestamp::minimum());
+                    }
                 }
+
+                // A restart takes its as-of from the upper of the sink's shard, which is empty
+                // once the sink has written all of its input, or once it was dropped and the
+                // shard finalized. A replica that lost its controller never hears about the
+                // drop, so the as-of is the only signal here, and `persist_source` panics on an
+                // empty one.
+                if sink_description.as_of.is_empty() {
+                    info!(
+                        "worker {}/{} skipping building sink dataflow for {sink_id} \
+                        because its as-of is empty",
+                        self.timely_worker.index(),
+                        self.timely_worker.peers(),
+                    );
+                    return;
+                }
+
                 self.storage_state
                     .aggregated_statistics
                     .initialize_sink(sink_id, || {
@@ -1152,7 +1189,12 @@ impl<'w> Worker<'w> {
                     }
                 }
                 StorageCommand::RunIngestion(ingestion) => {
-                    info!(%worker_id, ?ingestion, "reconcile: received RunIngestion command");
+                    info!(
+                        %worker_id,
+                        id = %ingestion.id,
+                        "reconcile: received RunIngestion command"
+                    );
+                    trace!(%worker_id, ?ingestion, "reconcile: received RunIngestion command");
 
                     // Ensure that ingestions are forward-rolling alter compatible.
                     let prev = running_ingestion_descriptions

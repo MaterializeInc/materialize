@@ -629,7 +629,7 @@ pub static MZ_COLUMNS: LazyLock<BuiltinMaterializedView> = LazyLock::new(|| {
     // can be joined against `mz_types.oid` to resolve the
     // ambiguity.
     //
-    // TODO(SQL-495): `mz_type_name` may be NULL if we ever forget to map an OID
+    // TODO(SQL-977): `mz_type_name` may be NULL if we ever forget to map an OID
     // to a name in `mz-pgrepr`. So a type it cannot name reads 'unknown' until
     // we replace `mz_type_name` with a join on `mz_builtin_types`.
     let sql = format!(
@@ -2109,10 +2109,10 @@ SELECT * FROM builtin_mvs").into_boxed_str()),
         }),
     }
 });
-pub static MZ_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_TYPES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_types",
     schema: MZ_CATALOG_SCHEMA,
-    oid: oid::TABLE_MZ_TYPES_OID,
+    oid: oid::VIEW_MZ_TYPES_OID,
     desc: RelationDesc::builder()
         .with_column("id", SqlScalarType::String.nullable(false))
         .with_column("oid", SqlScalarType::Oid.nullable(false))
@@ -2126,8 +2126,6 @@ pub static MZ_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
         )
         .with_column("create_sql", SqlScalarType::String.nullable(true))
         .with_column("redacted_create_sql", SqlScalarType::String.nullable(true))
-        .with_key(vec![0])
-        .with_key(vec![1])
         .finish(),
     column_comments: BTreeMap::from_iter([
         ("id", "Materialize's unique ID for the type."),
@@ -2149,7 +2147,47 @@ pub static MZ_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
             "The redacted `CREATE` SQL statement for the type.",
         ),
     ]),
-    is_retained_metrics_object: false,
+    sql: Box::leak(
+        format!(
+            "
+WITH
+    user_types AS (
+        SELECT
+            id,
+            oid,
+            schema_id,
+            name,
+            COALESCE(details->>'category', '') AS category,
+            owner_id,
+            privileges,
+            create_sql,
+            redacted_create_sql
+        FROM mz_internal.mz_catalog_items
+        WHERE type = 'type'
+    ),
+    builtin_types AS (
+        SELECT
+            m.id,
+            t.oid,
+            s.id AS schema_id,
+            t.name,
+            t.category,
+            '{MZ_SYSTEM_ROLE_ID}' AS owner_id,
+            t.privileges,
+            NULL::text AS create_sql,
+            NULL::text AS redacted_create_sql
+        FROM mz_internal.mz_builtin_types t
+        JOIN mz_internal.mz_builtin_object_mappings m
+            ON m.schema_name = t.schema_name AND m.name = t.name AND m.object_type = {object_type}
+        JOIN mz_catalog.mz_schemas s ON s.name = t.schema_name AND s.database_id IS NULL
+    )
+SELECT * FROM user_types
+UNION ALL
+SELECT * FROM builtin_types",
+            object_type = gid_mapping_object_type(CatalogItemType::Type),
+        )
+        .into_boxed_str(),
+    ),
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "type",
@@ -2180,10 +2218,11 @@ pub static MZ_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
         },
     }),
 });
-pub static MZ_ARRAY_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_ARRAY_TYPES: LazyLock<BuiltinView> = LazyLock::new(|| {
+    BuiltinView {
     name: "mz_array_types",
     schema: MZ_CATALOG_SCHEMA,
-    oid: oid::TABLE_MZ_ARRAY_TYPES_OID,
+    oid: oid::VIEW_MZ_ARRAY_TYPES_OID,
     desc: RelationDesc::builder()
         .with_column("id", SqlScalarType::String.nullable(false))
         .with_column("element_id", SqlScalarType::String.nullable(false))
@@ -2192,7 +2231,20 @@ pub static MZ_ARRAY_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTabl
         ("id", "The ID of the array type."),
         ("element_id", "The ID of the array's element type."),
     ]),
-    is_retained_metrics_object: false,
+    sql: Box::leak(
+        format!(
+            "
+SELECT m.id, e.id AS element_id
+FROM mz_internal.mz_builtin_types t
+JOIN mz_internal.mz_builtin_object_mappings m
+    ON m.schema_name = t.schema_name AND m.name = t.name AND m.object_type = {object_type}
+JOIN mz_internal.mz_builtin_object_mappings e
+    ON e.schema_name = t.element_schema_name AND e.name = t.element_name AND e.object_type = {object_type}
+WHERE t.type_kind = 'array'",
+            object_type = gid_mapping_object_type(CatalogItemType::Type),
+        )
+        .into_boxed_str(),
+    ),
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "array_type",
@@ -2218,16 +2270,36 @@ pub static MZ_ARRAY_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTabl
             ]
         },
     }),
+}
 });
-pub static MZ_BASE_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_BASE_TYPES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_base_types",
     schema: MZ_CATALOG_SCHEMA,
-    oid: oid::TABLE_MZ_BASE_TYPES_OID,
+    oid: oid::VIEW_MZ_BASE_TYPES_OID,
     desc: RelationDesc::builder()
         .with_column("id", SqlScalarType::String.nullable(false))
         .finish(),
     column_comments: BTreeMap::from_iter([("id", "The ID of the type.")]),
-    is_retained_metrics_object: false,
+    sql: Box::leak(
+        format!(
+            "
+WITH
+    user_types AS (
+        SELECT id, details
+        FROM mz_internal.mz_catalog_item_metadata
+        WHERE type = 'type'
+    )
+SELECT m.id
+FROM mz_internal.mz_builtin_types t
+JOIN mz_internal.mz_builtin_object_mappings m
+    ON m.schema_name = t.schema_name AND m.name = t.name AND m.object_type = {object_type}
+WHERE t.type_kind = 'base'
+UNION ALL
+SELECT id FROM user_types WHERE details->>'type_kind' = 'record'",
+            object_type = gid_mapping_object_type(CatalogItemType::Type),
+        )
+        .into_boxed_str(),
+    ),
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "base_type",
@@ -2236,10 +2308,10 @@ pub static MZ_BASE_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable
         column_semantic_types: &[("id", SemanticType::CatalogItemId)],
     }),
 });
-pub static MZ_LIST_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_LIST_TYPES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_list_types",
     schema: MZ_CATALOG_SCHEMA,
-    oid: oid::TABLE_MZ_LIST_TYPES_OID,
+    oid: oid::VIEW_MZ_LIST_TYPES_OID,
     desc: RelationDesc::builder()
         .with_column("id", SqlScalarType::String.nullable(false))
         .with_column("element_id", SqlScalarType::String.nullable(false))
@@ -2260,7 +2332,19 @@ pub static MZ_LIST_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable
             "The element type modifiers, or `NULL` if none.",
         ),
     ]),
-    is_retained_metrics_object: false,
+    sql: "
+WITH
+    user_types AS (
+        SELECT id, details
+        FROM mz_internal.mz_catalog_item_metadata
+        WHERE type = 'type'
+    )
+SELECT
+    id,
+    COALESCE(details->>'element_id', '') AS element_id,
+    (details->>'element_modifiers')::bigint list AS element_modifiers
+FROM user_types
+WHERE details->>'type_kind' = 'list'",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "list_type",
@@ -2287,10 +2371,10 @@ pub static MZ_LIST_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable
         },
     }),
 });
-pub static MZ_MAP_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_MAP_TYPES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_map_types",
     schema: MZ_CATALOG_SCHEMA,
-    oid: oid::TABLE_MZ_MAP_TYPES_OID,
+    oid: oid::VIEW_MZ_MAP_TYPES_OID,
     desc: RelationDesc::builder()
         .with_column("id", SqlScalarType::String.nullable(false))
         .with_column("key_id", SqlScalarType::String.nullable(false))
@@ -2325,7 +2409,21 @@ pub static MZ_MAP_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable 
             "The value type modifiers, or `NULL` if none.",
         ),
     ]),
-    is_retained_metrics_object: false,
+    sql: "
+WITH
+    user_types AS (
+        SELECT id, details
+        FROM mz_internal.mz_catalog_item_metadata
+        WHERE type = 'type'
+    )
+SELECT
+    id,
+    COALESCE(details->>'key_id', '') AS key_id,
+    COALESCE(details->>'value_id', '') AS value_id,
+    (details->>'key_modifiers')::bigint list AS key_modifiers,
+    (details->>'value_modifiers')::bigint list AS value_modifiers
+FROM user_types
+WHERE details->>'type_kind' = 'map'",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "map_type",
@@ -2595,15 +2693,26 @@ pub static MZ_ROLE_AUTH: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable 
     access: vec![rbac::owner_privilege(ObjectType::Table, MZ_SYSTEM_ROLE_ID)],
     ontology: None,
 });
-pub static MZ_PSEUDO_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_PSEUDO_TYPES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_pseudo_types",
     schema: MZ_CATALOG_SCHEMA,
-    oid: oid::TABLE_MZ_PSEUDO_TYPES_OID,
+    oid: oid::VIEW_MZ_PSEUDO_TYPES_OID,
     desc: RelationDesc::builder()
         .with_column("id", SqlScalarType::String.nullable(false))
         .finish(),
     column_comments: BTreeMap::from_iter([("id", "The ID of the type.")]),
-    is_retained_metrics_object: false,
+    sql: Box::leak(
+        format!(
+            "
+SELECT m.id
+FROM mz_internal.mz_builtin_types t
+JOIN mz_internal.mz_builtin_object_mappings m
+    ON m.schema_name = t.schema_name AND m.name = t.name AND m.object_type = {object_type}
+WHERE t.type_kind = 'pseudo'",
+            object_type = gid_mapping_object_type(CatalogItemType::Type),
+        )
+        .into_boxed_str(),
+    ),
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "pseudo_type",
@@ -2612,144 +2721,215 @@ pub static MZ_PSEUDO_TYPES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTab
         column_semantic_types: &[("id", SemanticType::CatalogItemId)],
     }),
 });
-pub static MZ_FUNCTIONS: LazyLock<BuiltinTable> = LazyLock::new(|| {
-    BuiltinTable {
-        name: "mz_functions",
-        schema: MZ_CATALOG_SCHEMA,
-        oid: oid::TABLE_MZ_FUNCTIONS_OID,
-        desc: RelationDesc::builder()
-            .with_column("id", SqlScalarType::String.nullable(false)) // not a key!
-            .with_column("oid", SqlScalarType::Oid.nullable(false))
-            .with_column("schema_id", SqlScalarType::String.nullable(false))
-            .with_column("name", SqlScalarType::String.nullable(false))
-            .with_column(
-                "argument_type_ids",
-                SqlScalarType::Array(Box::new(SqlScalarType::String)).nullable(false),
-            )
-            .with_column(
-                "variadic_argument_type_id",
-                SqlScalarType::String.nullable(true),
-            )
-            .with_column("return_type_id", SqlScalarType::String.nullable(true))
-            .with_column("returns_set", SqlScalarType::Bool.nullable(false))
-            .with_column("owner_id", SqlScalarType::String.nullable(false))
-            .finish(),
-        column_comments: BTreeMap::from_iter([
-            ("id", "Materialize's unique ID for the function."),
-            ("oid", "A PostgreSQL-compatible OID for the function."),
-            (
-                "schema_id",
-                "The ID of the schema to which the function belongs. Corresponds to `mz_schemas.id`.",
-            ),
-            ("name", "The name of the function."),
-            (
-                "argument_type_ids",
-                "The ID of each argument's type. Each entry refers to `mz_types.id`.",
-            ),
-            (
-                "variadic_argument_type_id",
-                "The ID of the variadic argument's type, or `NULL` if the function does not have a variadic argument. Refers to `mz_types.id`.",
-            ),
-            (
-                "return_type_id",
-                "The returned value's type, or `NULL` if the function does not return a value. Refers to `mz_types.id`. Note that for table functions with > 1 column, this type corresponds to [`record`].",
-            ),
-            (
-                "returns_set",
-                "Whether the function returns a set, i.e. the function is a table function.",
-            ),
-            (
-                "owner_id",
-                "The role ID of the owner of the function. Corresponds to `mz_roles.id`.",
-            ),
-        ]),
-        is_retained_metrics_object: false,
-        access: vec![PUBLIC_SELECT],
-        ontology: Some(Ontology {
-            entity_name: "function",
-            description: "A built-in or user-defined function",
-            links: &const {
-                [
-                    OntologyLink {
-                        name: "in_schema",
-                        target: "schema",
-                        properties: LinkProperties::fk("schema_id", "id", Cardinality::ManyToOne),
-                    },
-                    OntologyLink {
-                        name: "owned_by",
-                        target: "role",
-                        properties: LinkProperties::fk("owner_id", "id", Cardinality::ManyToOne),
-                    },
-                    OntologyLink {
-                        name: "returns_type",
-                        target: "type",
-                        properties: LinkProperties::fk_nullable(
-                            "return_type_id",
-                            "id",
-                            Cardinality::ManyToOne,
-                        ),
-                    },
-                    OntologyLink {
-                        name: "has_variadic_arg_type",
-                        target: "type",
-                        properties: LinkProperties::fk_nullable(
-                            "variadic_argument_type_id",
-                            "id",
-                            Cardinality::ManyToOne,
-                        ),
-                    },
-                ]
-            },
-            column_semantic_types: &const {
-                [
-                    ("id", SemanticType::CatalogItemId),
-                    ("oid", SemanticType::OID),
-                    ("schema_id", SemanticType::SchemaId),
-                    ("variadic_argument_type_id", SemanticType::CatalogItemId),
-                    ("return_type_id", SemanticType::CatalogItemId),
-                    ("owner_id", SemanticType::RoleId),
-                ]
-            },
-        }),
-    }
-});
-pub static MZ_OPERATORS: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
-    name: "mz_operators",
+pub static MZ_FUNCTIONS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+    name: "mz_functions",
     schema: MZ_CATALOG_SCHEMA,
-    oid: oid::TABLE_MZ_OPERATORS_OID,
+    oid: oid::VIEW_MZ_FUNCTIONS_OID,
     desc: RelationDesc::builder()
+        .with_column("id", SqlScalarType::String.nullable(false)) // not a key!
         .with_column("oid", SqlScalarType::Oid.nullable(false))
+        .with_column("schema_id", SqlScalarType::String.nullable(false))
         .with_column("name", SqlScalarType::String.nullable(false))
         .with_column(
             "argument_type_ids",
             SqlScalarType::Array(Box::new(SqlScalarType::String)).nullable(false),
         )
+        .with_column(
+            "variadic_argument_type_id",
+            SqlScalarType::String.nullable(true),
+        )
         .with_column("return_type_id", SqlScalarType::String.nullable(true))
+        .with_column("returns_set", SqlScalarType::Bool.nullable(false))
+        .with_column("owner_id", SqlScalarType::String.nullable(false))
         .finish(),
-    column_comments: BTreeMap::new(),
-    is_retained_metrics_object: false,
+    column_comments: BTreeMap::from_iter([
+        ("id", "Materialize's unique ID for the function."),
+        ("oid", "A PostgreSQL-compatible OID for the function."),
+        (
+            "schema_id",
+            "The ID of the schema to which the function belongs. Corresponds to `mz_schemas.id`.",
+        ),
+        ("name", "The name of the function."),
+        (
+            "argument_type_ids",
+            "The ID of each argument's type. Each entry refers to `mz_types.id`.",
+        ),
+        (
+            "variadic_argument_type_id",
+            "The ID of the variadic argument's type, or `NULL` if the function does not have a variadic argument. Refers to `mz_types.id`.",
+        ),
+        (
+            "return_type_id",
+            "The returned value's type, or `NULL` if the function does not return a value. Refers to `mz_types.id`. Note that for table functions with > 1 column, this type corresponds to [`record`].",
+        ),
+        (
+            "returns_set",
+            "Whether the function returns a set, i.e. the function is a table function.",
+        ),
+        (
+            "owner_id",
+            "The role ID of the owner of the function. Corresponds to `mz_roles.id`.",
+        ),
+    ]),
+    sql: Box::leak(
+        format!(
+            "
+WITH
+    argument_type_ids AS (
+        SELECT func.oid, array_agg(type_mapping.id ORDER BY arg.ordinality) AS argument_type_ids
+        FROM
+            mz_internal.mz_builtin_functions func,
+            unnest(func.argument_type_names) WITH ORDINALITY AS arg (name, ordinality),
+            mz_internal.mz_builtin_object_mappings type_mapping
+        WHERE type_mapping.object_type = {ty} AND type_mapping.name = arg.name
+        GROUP BY func.oid
+    )
+SELECT
+    func_mapping.id,
+    func.oid,
+    func_schema.id AS schema_id,
+    func.name,
+    -- A function without arguments must return a one-dimensional empty array,
+    -- however `ARRAY[]::text[]` is zero-dimensional and gives NULL. Thus we
+    -- use `array_remove` to create a one-dimensional empty array.
+    COALESCE(args.argument_type_ids, array_remove(ARRAY[NULL::text], NULL)) AS argument_type_ids,
+    variadic_type_mapping.id AS variadic_argument_type_id,
+    return_type_mapping.id AS return_type_id,
+    func.returns_set,
+    '{MZ_SYSTEM_ROLE_ID}' AS owner_id
+FROM mz_internal.mz_builtin_functions func
+JOIN mz_internal.mz_builtin_object_mappings func_mapping
+    ON func_mapping.schema_name = func.schema_name
+        AND func_mapping.name = func.name
+        AND func_mapping.object_type = {func}
+JOIN mz_catalog.mz_schemas func_schema
+    ON func_schema.name = func.schema_name AND func_schema.database_id IS NULL
+LEFT JOIN argument_type_ids args ON args.oid = func.oid
+LEFT JOIN mz_internal.mz_builtin_object_mappings variadic_type_mapping
+    ON variadic_type_mapping.object_type = {ty}
+        AND variadic_type_mapping.name = func.variadic_argument_type_name
+LEFT JOIN mz_internal.mz_builtin_object_mappings return_type_mapping
+    ON return_type_mapping.object_type = {ty}
+        AND return_type_mapping.name = func.return_type_name",
+            ty = gid_mapping_object_type(CatalogItemType::Type),
+            func = gid_mapping_object_type(CatalogItemType::Func),
+        )
+        .into_boxed_str(),
+    ),
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
-        entity_name: "operator",
-        description: "A built-in SQL operator",
+        entity_name: "function",
+        description: "A built-in or user-defined function",
         links: &const {
-            [OntologyLink {
-                name: "returns_type",
-                target: "type",
-                properties: LinkProperties::fk_nullable(
-                    "return_type_id",
-                    "id",
-                    Cardinality::ManyToOne,
-                ),
-            }]
+            [
+                OntologyLink {
+                    name: "in_schema",
+                    target: "schema",
+                    properties: LinkProperties::fk("schema_id", "id", Cardinality::ManyToOne),
+                },
+                OntologyLink {
+                    name: "owned_by",
+                    target: "role",
+                    properties: LinkProperties::fk("owner_id", "id", Cardinality::ManyToOne),
+                },
+                OntologyLink {
+                    name: "returns_type",
+                    target: "type",
+                    properties: LinkProperties::fk_nullable(
+                        "return_type_id",
+                        "id",
+                        Cardinality::ManyToOne,
+                    ),
+                },
+                OntologyLink {
+                    name: "has_variadic_arg_type",
+                    target: "type",
+                    properties: LinkProperties::fk_nullable(
+                        "variadic_argument_type_id",
+                        "id",
+                        Cardinality::ManyToOne,
+                    ),
+                },
+            ]
         },
         column_semantic_types: &const {
             [
+                ("id", SemanticType::CatalogItemId),
                 ("oid", SemanticType::OID),
+                ("schema_id", SemanticType::SchemaId),
+                ("variadic_argument_type_id", SemanticType::CatalogItemId),
                 ("return_type_id", SemanticType::CatalogItemId),
+                ("owner_id", SemanticType::RoleId),
             ]
         },
     }),
+});
+pub static MZ_OPERATORS: LazyLock<BuiltinView> = LazyLock::new(|| {
+    BuiltinView {
+        name: "mz_operators",
+        schema: MZ_CATALOG_SCHEMA,
+        oid: oid::VIEW_MZ_OPERATORS_OID,
+        desc: RelationDesc::builder()
+            .with_column("oid", SqlScalarType::Oid.nullable(false))
+            .with_column("name", SqlScalarType::String.nullable(false))
+            .with_column(
+                "argument_type_ids",
+                SqlScalarType::Array(Box::new(SqlScalarType::String)).nullable(false),
+            )
+            .with_column("return_type_id", SqlScalarType::String.nullable(true))
+            .finish(),
+        column_comments: BTreeMap::new(),
+        // See `make_builtin_operators`; type ids resolve as for `mz_functions`.
+        sql: Box::leak(
+            format!(
+                "
+WITH
+    argument_type_ids AS (
+        SELECT op.oid, array_agg(type_mapping.id ORDER BY arg.ordinality) AS argument_type_ids
+        FROM
+            mz_internal.mz_builtin_operators op,
+            unnest(op.argument_type_names) WITH ORDINALITY AS arg (name, ordinality),
+            mz_internal.mz_builtin_object_mappings type_mapping
+        WHERE type_mapping.object_type = {ty} AND type_mapping.name = arg.name
+        GROUP BY op.oid
+    )
+SELECT
+    op.oid,
+    op.name,
+    COALESCE(args.argument_type_ids, ARRAY[]::text[]) AS argument_type_ids,
+    return_type_mapping.id AS return_type_id
+FROM mz_internal.mz_builtin_operators op
+JOIN argument_type_ids args ON args.oid = op.oid
+LEFT JOIN mz_internal.mz_builtin_object_mappings return_type_mapping
+    ON return_type_mapping.object_type = {ty}
+        AND return_type_mapping.name = op.return_type_name",
+                ty = gid_mapping_object_type(CatalogItemType::Type),
+            )
+            .into_boxed_str(),
+        ),
+        access: vec![PUBLIC_SELECT],
+        ontology: Some(Ontology {
+            entity_name: "operator",
+            description: "A built-in SQL operator",
+            links: &const {
+                [OntologyLink {
+                    name: "returns_type",
+                    target: "type",
+                    properties: LinkProperties::fk_nullable(
+                        "return_type_id",
+                        "id",
+                        Cardinality::ManyToOne,
+                    ),
+                }]
+            },
+            column_semantic_types: &const {
+                [
+                    ("oid", SemanticType::OID),
+                    ("return_type_id", SemanticType::CatalogItemId),
+                ]
+            },
+        }),
+    }
 });
 
 pub static MZ_CLUSTERS: LazyLock<BuiltinMaterializedView> = LazyLock::new(|| {
@@ -4015,6 +4195,23 @@ pub const MZ_TYPES_IND: BuiltinIndex = BuiltinIndex {
     oid: oid::INDEX_MZ_TYPES_IND_OID,
     sql: "IN CLUSTER mz_catalog_server
 ON mz_catalog.mz_types (schema_id)",
+    is_retained_metrics_object: false,
+};
+pub const MZ_FUNCTIONS_IND: BuiltinIndex = BuiltinIndex {
+    name: "mz_functions_ind",
+    schema: MZ_CATALOG_SCHEMA,
+    oid: oid::INDEX_MZ_FUNCTIONS_IND_OID,
+    sql: "IN CLUSTER mz_catalog_server
+ON mz_catalog.mz_functions (oid)",
+    is_retained_metrics_object: false,
+};
+
+pub const MZ_OPERATORS_IND: BuiltinIndex = BuiltinIndex {
+    name: "mz_operators_ind",
+    schema: MZ_CATALOG_SCHEMA,
+    oid: oid::INDEX_MZ_OPERATORS_IND_OID,
+    sql: "IN CLUSTER mz_catalog_server
+ON mz_catalog.mz_operators (oid)",
     is_retained_metrics_object: false,
 };
 

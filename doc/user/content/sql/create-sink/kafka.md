@@ -156,8 +156,6 @@ generated Avro schema.
 
 #### Using [AWS Glue Schema Registry](/sql/create-connection/#aws-glue-schema-registry)
 
-{{< public-preview />}}
-
   * Materialize registers Avro schemas for the key, if present, and the value in
     the registry named by the connection. The registry must already exist.
 
@@ -227,6 +225,7 @@ SQL type                         | Avro type
 [`timestamp (p)`][`timestamp`]   | If precision `p` is less than or equal to 3:<br>`{"type": "long", "logicalType: "timestamp-millis"}`<br>Otherwise:<br>`{"type": "long", "logicalType: "timestamp-micros"}`
 [`timestamptz (p)`][`timestamp`] | Same as `timestamp (p)`.
 [Arrays]                         | `{"type": "array", "items": ...}`
+`"char"`                         | `{"type": "fixed", "size": 1, "name": "com.materialize.sink.uint1"}`
 
 If a SQL column is nullable, and its type converts to Avro type `t`
 according to the above table, the Avro type generated for that column
@@ -710,8 +709,6 @@ CREATE CONNECTION csr_basic_http
 {{< /tab >}}
 {{< tab "AWS Glue" >}}
 
-{{< public-preview />}}
-
 ```mzsql
 CREATE CONNECTION aws_conn TO AWS (
     ASSUME ROLE ARN = 'arn:aws:iam::123456789000:role/MaterializeGlue'
@@ -743,8 +740,6 @@ CREATE SINK avro_sink
 ```
 {{< /tab >}}
 {{< tab "Avro AWS Glue">}}
-
-{{< public-preview />}}
 
 The registry named by the connection must already exist. The IAM role assumed
 by the AWS connection must have the schema-write permissions listed under [AWS
@@ -796,7 +791,6 @@ CREATE SINK avro_sink
 {{< /tab >}}
 {{< tab "Avro AWS Glue">}}
 
-{{< public-preview />}}
 The registry named by the connection must already exist. The IAM role assumed
 by the AWS connection must have the schema-write permissions listed under [AWS
 Glue Schema Registry](/sql/create-connection/#aws-glue-schema-registry).
@@ -860,7 +854,6 @@ CREATE SINK compatibility_level_sink
 {{< /tab >}}
 {{< tab "Avro AWS Glue">}}
 
-{{< public-preview />}}
 ```mzsql
 CREATE SINK compatibility_level_sink
   IN CLUSTER my_io_cluster

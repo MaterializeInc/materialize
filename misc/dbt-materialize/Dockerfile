@@ -11,7 +11,7 @@
 # digest for security fixes.
 # NOTE: requirements.txt is compiled for this Python minor version. Bump
 # --python-version in its header and recompile when changing it.
-FROM python:3.14.10@sha256:e5de6bc932256f8138c2353023dc4fd24d010d72f6b5cb06be126f0a4cd53784
+FROM python:3.14.10@sha256:c25aa1372d901c84c14910f71760d29ba9feb091502e95ef6a83026257694c93
 
 # The official image can lag Debian security updates by weeks, so a digest bump
 # alone does not pick them up. libbrotli is CVE-2026-111497.

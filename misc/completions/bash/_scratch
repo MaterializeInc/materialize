@@ -22,7 +22,15 @@ _shtab_scratch_go_option_strings=(-h --help --instance-type --size-gb --max-age-
 _shtab_scratch_claude_option_strings=(-h --help --instance-type --size-gb --max-age-days --team)
 _shtab_scratch_option_strings=(-h --help)
 
-
+_shtab_scratch_create_pos_0_COMPGEN=_scratch_machines
+_shtab_scratch_create___git_rev_COMPGEN=_scratch_git_revs
+_shtab_scratch_ssh_pos_0_COMPGEN=_scratch_instances
+_shtab_scratch_sftp_pos_0_COMPGEN=_scratch_instances
+_shtab_scratch_push_pos_0_COMPGEN=_scratch_instances
+_shtab_scratch_push___rev_COMPGEN=_scratch_git_revs
+_shtab_scratch_forward_pos_0_COMPGEN=_scratch_instances
+_shtab_scratch_go_pos_0_COMPGEN=_scratch_machines
+_shtab_scratch_claude_pos_0_COMPGEN=_scratch_machines
 
 _shtab_scratch_create___output_format_choices=(table csv)
 _shtab_scratch_list___output_format_choices=(table csv)
@@ -77,6 +85,36 @@ _shtab_scratch_pos_0_nargs=A...
 _shtab_scratch__h_nargs=0
 _shtab_scratch___help_nargs=0
 
+
+# Custom Preamble
+
+_scratch_machines() {
+  local cur=$1 candidate
+  set -- "${COMP_WORDS[@]}"
+  while IFS= read -r candidate; do
+    [[ $candidate == "$cur"* ]] && printf '%q\n' "$candidate"
+  done < <({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); ls "$top/misc/scratch" | sed -n 's/\.json$//p'; } 2>/dev/null)
+}
+
+
+_scratch_git_revs() {
+  local cur=$1 candidate
+  set -- "${COMP_WORDS[@]}"
+  while IFS= read -r candidate; do
+    [[ $candidate == "$cur"* ]] && printf '%q\n' "$candidate"
+  done < <({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); git for-each-ref --format='%(refname:short)' refs/heads refs/remotes; } 2>/dev/null)
+}
+
+
+_scratch_instances() {
+  local cur=$1 candidate
+  set -- "${COMP_WORDS[@]}"
+  while IFS= read -r candidate; do
+    [[ $candidate == "$cur"* ]] && printf '%q\n' "$candidate"
+  done < <({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); echo mine; } 2>/dev/null)
+}
+
+# End Custom Preamble
 
 # $1=COMP_WORDS[1]
 _shtab_compgen_files() {

@@ -73,7 +73,7 @@ This macro creates a cluster with the specified properties.
             CREATE CLUSTER {{ adapter.quote(deploy_cluster) }} (
                 SIZE = {{ dbt.string_literal(size) }}
                 {% if query_policy is not none %}
-                    , QUERY POLICY = {{ adapter.quote(query_policy | replace('"', '""')) }}
+                    , QUERY POLICY = {{ adapter.quote(query_policy) }}
                 {% endif %}
                 {% if replication_factor is not none and ( schedule_type == 'manual' or schedule_type is none ) %}
                     , REPLICATION FACTOR = {{ replication_factor }}

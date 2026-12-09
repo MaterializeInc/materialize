@@ -166,9 +166,11 @@ use crate::render::sinks::{PkViolationWarner, SinkBatchStream, SinkRender};
 use crate::statistics::SinkStatistics;
 use crate::storage_state::StorageState;
 
-/// Set the default capacity for the array builders inside the ArrowBuilder. This is the
-/// number of items each builder can hold before it needs to allocate more memory.
-const DEFAULT_ARRAY_BUILDER_ITEM_CAPACITY: usize = 1024;
+/// The number of buffered rows at which they are written out as one record batch.
+const MAX_BUFFERED_ROWS: usize = 1024;
+/// The size of buffered rows, as measured by [`ArrowBuilder::buffered_bytes`], at which they
+/// are written out early. Bounds the memory a batch of very wide rows can hold.
+const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
 /// Set the default buffer capacity for the string and binary array builders inside the
 /// ArrowBuilder. This is the number of bytes each builder can hold before it needs to allocate
 /// more memory.
@@ -214,7 +216,166 @@ trait EnvelopeHandler: Send {
     /// this to disable memory-intensive optimisations like seen-rows deduplication.
     async fn create_writer(&self, is_snapshot: bool) -> anyhow::Result<Box<dyn IcebergWriter>>;
 
-    fn row_to_batch(&self, diff_pair: DiffPair<Row>, ts: Timestamp) -> anyhow::Result<RecordBatch>;
+    /// Create an empty [`RowBatchBuilder`] whose batches the writers from
+    /// [`Self::create_writer`] accept.
+    fn new_row_batch(&self) -> RowBatchBuilder;
+}
+
+/// Buffers the rows of consecutive diff pairs, so that they reach the writer in few
+/// [`RecordBatch`]es.
+struct RowBatchBuilder {
+    /// The buffered retractions, if they form a batch of their own that is written ahead of
+    /// `rows`.
+    retractions: Option<RowBatch>,
+    /// The buffered insertions. If `retractions` is `None`, also the retractions, in the
+    /// order the rows were pushed.
+    rows: RowBatch,
+    /// The key of the diff pair pushed last. Only tracked if `retractions` is `Some`.
+    last_key: Option<Row>,
+}
+
+impl RowBatchBuilder {
+    fn new(
+        row_schema: Arc<ArrowSchema>,
+        batch_schema: Arc<ArrowSchema>,
+        with_timestamps: bool,
+        retractions_first: bool,
+    ) -> Self {
+        let batch = || RowBatch {
+            row_schema: Arc::clone(&row_schema),
+            batch_schema: Arc::clone(&batch_schema),
+            rows: None,
+            diffs: Vec::new(),
+            timestamps: with_timestamps.then(Vec::new),
+        };
+        Self {
+            retractions: retractions_first.then(batch),
+            rows: batch(),
+            last_key: None,
+        }
+    }
+
+    /// Buffers the `before` half of `diff_pair` as a retraction and its `after` half as an
+    /// insertion, first writing the buffered rows to `writer` if `diff_pair` cannot join
+    /// them. Returns how many rows were written.
+    ///
+    /// All diff pairs of a `key` must be pushed consecutively.
+    async fn push(
+        &mut self,
+        key: &Option<Row>,
+        diff_pair: DiffPair<Row>,
+        ts: Timestamp,
+        writer: &mut Box<dyn IcebergWriter>,
+    ) -> anyhow::Result<u64> {
+        let mut must_flush = self.rows.is_full();
+        if let Some(retractions) = &mut self.retractions {
+            // Writing the retractions first moves the retraction of this diff pair ahead of
+            // the insertions buffered before it. A retraction written ahead of the insertion
+            // it retracts leaves that row in the table, so the two must not share a flush.
+            // They share a key, so it suffices to flush whenever the key repeats.
+            must_flush |= retractions.is_full() || self.last_key == *key;
+            self.last_key.clone_from(key);
+        }
+        let written = if must_flush {
+            self.flush(writer).await?
+        } else {
+            0
+        };
+
+        if let Some(before) = &diff_pair.before {
+            let retractions = self.retractions.as_mut().unwrap_or(&mut self.rows);
+            retractions.push(before, -1, ts)?;
+        }
+        if let Some(after) = &diff_pair.after {
+            self.rows.push(after, 1, ts)?;
+        }
+        Ok(written)
+    }
+
+    /// Writes the buffered rows to `writer`, returning how many there were.
+    async fn flush(&mut self, writer: &mut Box<dyn IcebergWriter>) -> anyhow::Result<u64> {
+        let mut written = 0;
+        if let Some(retractions) = &mut self.retractions {
+            written += retractions.flush(writer).await?;
+        }
+        written += self.rows.flush(writer).await?;
+        Ok(written)
+    }
+}
+
+/// The rows buffered for one [`RecordBatch`], in the order they were pushed.
+struct RowBatch {
+    /// Schema of the row data alone, without the columns [`Self::flush`] appends.
+    row_schema: Arc<ArrowSchema>,
+    /// Schema of the produced batch: the row columns, then a diff column, then a timestamp
+    /// column if `timestamps` is tracked.
+    batch_schema: Arc<ArrowSchema>,
+    /// `None` while no rows are buffered, so that an idle sink holds no column buffers.
+    rows: Option<ArrowBuilder>,
+    /// Per buffered row, -1 for a retraction and +1 for an insertion.
+    diffs: Vec<i32>,
+    /// Per buffered row, the timestamp of its diff pair. `None` if `batch_schema` has no
+    /// timestamp column.
+    timestamps: Option<Vec<i64>>,
+}
+
+impl RowBatch {
+    fn push(&mut self, row: &Row, diff: i32, ts: Timestamp) -> anyhow::Result<()> {
+        let rows = match &mut self.rows {
+            Some(rows) => rows,
+            None => self.rows.insert(
+                // A batch may end up with a single row, so the array builders start empty
+                // and grow with it. Preallocating `MAX_BUFFERED_ROWS` items was not
+                // measurably faster for full batches.
+                ArrowBuilder::new_with_schema(
+                    Arc::clone(&self.row_schema),
+                    0,
+                    DEFAULT_ARRAY_BUILDER_DATA_CAPACITY,
+                )
+                .context("Failed to create builder")?,
+            ),
+        };
+        rows.add_row(row)
+            .context("failed to convert row to recordbatch")?;
+        self.diffs.push(diff);
+        if let Some(timestamps) = &mut self.timestamps {
+            timestamps.push(i64::try_from(u64::from(ts)).unwrap_or(i64::MAX));
+        }
+        Ok(())
+    }
+
+    /// Whether the buffered rows should be written out before buffering more.
+    fn is_full(&mut self) -> bool {
+        let Some(rows) = &mut self.rows else {
+            return false;
+        };
+        self.diffs.len() >= MAX_BUFFERED_ROWS || rows.buffered_bytes() >= MAX_BUFFERED_BYTES
+    }
+
+    /// Writes the buffered rows to `writer` as one batch, returning how many there were.
+    async fn flush(&mut self, writer: &mut Box<dyn IcebergWriter>) -> anyhow::Result<u64> {
+        let Some(rows) = self.rows.take() else {
+            return Ok(0);
+        };
+        let batch = rows
+            .to_record_batch()
+            .context("Failed to create record batch")?;
+
+        let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+        columns.push(Arc::new(Int32Array::from(std::mem::take(&mut self.diffs))));
+        if let Some(timestamps) = &mut self.timestamps {
+            columns.push(Arc::new(Int64Array::from(std::mem::take(timestamps))));
+        }
+        let batch = RecordBatch::try_new(Arc::clone(&self.batch_schema), columns)
+            .context("Failed to append envelope columns to record batch")?;
+
+        let num_rows = u64::cast_from(batch.num_rows());
+        writer
+            .write(batch)
+            .await
+            .context("failed to write recordbatch")?;
+        Ok(num_rows)
+    }
 }
 
 struct UpsertEnvelopeHandler {
@@ -240,9 +401,7 @@ impl EnvelopeHandler for UpsertEnvelopeHandler {
         materialize_arrow_schema: &Arc<ArrowSchema>,
     ) -> anyhow::Result<Self> {
         let Some((_, equality_indices)) = &connection.key_desc_and_indices else {
-            return Err(anyhow::anyhow!(
-                "Iceberg sink requires key columns for equality deletes"
-            ));
+            return Err(StallingError::MissingKey.into());
         };
 
         let equality_ids = equality_ids_for_indices(
@@ -357,42 +516,18 @@ impl EnvelopeHandler for UpsertEnvelopeHandler {
 
     /// The `__op` column indicates whether each row is an insert (+1) or delete (-1),
     /// which the DeltaWriter uses to generate the appropriate Iceberg data/delete files.
-    fn row_to_batch(
-        &self,
-        diff_pair: DiffPair<Row>,
-        _ts: Timestamp,
-    ) -> anyhow::Result<RecordBatch> {
-        let mut builder = ArrowBuilder::new_with_schema(
+    fn new_row_batch(&self) -> RowBatchBuilder {
+        RowBatchBuilder::new(
             Arc::clone(&self.ctx.arrow_schema),
-            DEFAULT_ARRAY_BUILDER_ITEM_CAPACITY,
-            DEFAULT_ARRAY_BUILDER_DATA_CAPACITY,
+            Arc::clone(&self.schema_with_op),
+            false,
+            // The DeltaWriter hands each run of equal ops to its data or delete writers as a
+            // slice of the batch. A slice of a list or map column still references the
+            // elements of all rows of the batch, and the data writer counts the NaNs among
+            // all of them into the file's metrics, once per slice. Updates alternate ops,
+            // so only a batch of their own gives the retractions runs longer than a row.
+            true,
         )
-        .context("Failed to create builder")?;
-
-        let mut op_values = Vec::new();
-
-        if let Some(before) = diff_pair.before {
-            builder
-                .add_row(&before)
-                .context("Failed to add delete row to builder")?;
-            op_values.push(-1i32);
-        }
-        if let Some(after) = diff_pair.after {
-            builder
-                .add_row(&after)
-                .context("Failed to add insert row to builder")?;
-            op_values.push(1i32);
-        }
-
-        let batch = builder
-            .to_record_batch()
-            .context("Failed to create record batch")?;
-
-        let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-        columns.push(Arc::new(Int32Array::from(op_values)));
-
-        RecordBatch::try_new(Arc::clone(&self.schema_with_op), columns)
-            .context("Failed to create batch with op column")
     }
 }
 
@@ -445,41 +580,13 @@ impl EnvelopeHandler for AppendEnvelopeHandler {
 
     /// Every change is written as a plain data row: the `before` half (if present) gets
     /// `_mz_diff = -1` and the `after` half gets `_mz_diff = +1`. Both carry the same `_mz_timestamp`.
-    fn row_to_batch(&self, diff_pair: DiffPair<Row>, ts: Timestamp) -> anyhow::Result<RecordBatch> {
-        let mut builder = ArrowBuilder::new_with_schema(
+    fn new_row_batch(&self) -> RowBatchBuilder {
+        RowBatchBuilder::new(
             Arc::clone(&self.user_schema_for_append),
-            DEFAULT_ARRAY_BUILDER_ITEM_CAPACITY,
-            DEFAULT_ARRAY_BUILDER_DATA_CAPACITY,
+            Arc::clone(&self.ctx.arrow_schema),
+            true,
+            false,
         )
-        .context("Failed to create builder")?;
-
-        let mut diff_values: Vec<i32> = Vec::new();
-        let ts_i64 = i64::try_from(u64::from(ts)).unwrap_or(i64::MAX);
-
-        if let Some(before) = diff_pair.before {
-            builder
-                .add_row(&before)
-                .context("Failed to add before row to builder")?;
-            diff_values.push(-1i32);
-        }
-        if let Some(after) = diff_pair.after {
-            builder
-                .add_row(&after)
-                .context("Failed to add after row to builder")?;
-            diff_values.push(1i32);
-        }
-
-        let n = diff_values.len();
-        let batch = builder
-            .to_record_batch()
-            .context("Failed to create record batch")?;
-
-        let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-        columns.push(Arc::new(Int32Array::from(diff_values)));
-        columns.push(Arc::new(Int64Array::from(vec![ts_i64; n])));
-
-        RecordBatch::try_new(Arc::clone(&self.ctx.arrow_schema), columns)
-            .context("Failed to create append record batch")
     }
 }
 
@@ -881,7 +988,7 @@ async fn try_commit_batch(
     let mut snapshots: Vec<_> = table.metadata().snapshots().cloned().collect();
     let last = match retrieve_upper_from_snapshots(&mut snapshots) {
         Ok(last) => last,
-        Err(e) => return (table, RetryResult::RetryableErr(anyhow!(e))),
+        Err(e) => return (table, RetryResult::RetryableErr(e.into())),
     };
     if let Some((last_frontier, last_id, last_version)) = last {
         // Just in case the sink was recreated, check both sink ID and version to see if it was us.
@@ -902,14 +1009,14 @@ async fn try_commit_batch(
             // We've been superseded by a new version of the sink.
             return (
                 table,
-                RetryResult::FatalErr(anyhow!(
-                    "Iceberg table '{}' has been modified by another writer \
-                    with version {}. Current sink version: {}. \
-                    Frontiers may be out of sync, aborting to avoid data loss.",
-                    conn_table,
-                    last_version,
-                    sink_version,
-                )),
+                RetryResult::FatalErr(
+                    StallingError::FencedAtCommit {
+                        table: conn_table.to_string(),
+                        writer_version: last_version,
+                        sink_version,
+                    }
+                    .into(),
+                ),
             );
         }
 
@@ -1095,12 +1202,64 @@ fn type_name(ty: &Type) -> String {
     }
 }
 
-/// An existing table has a schema the sink cannot write into.
+/// An error a restart cannot clear, so the sink stalls without restarting until a user intervenes.
 #[derive(Debug, thiserror::Error)]
-#[error("Iceberg table '{table_name}' schema does not match expected schema: {mismatch}")]
-struct SchemaMismatchError {
-    table_name: String,
-    mismatch: String,
+enum StallingError {
+    #[error("Iceberg table '{table_name}' schema does not match expected schema: {mismatch}")]
+    SchemaMismatch {
+        table_name: String,
+        mismatch: String,
+    },
+    #[error("{0}")]
+    Overcompacted(String),
+    #[error(
+        "Fenced off by newer sink version: resume_version {resume_version}, sink_version {sink_version}"
+    )]
+    FencedAtStartup {
+        resume_version: u64,
+        sink_version: u64,
+    },
+    #[error(
+        "Iceberg table '{table}' has been modified by another writer with version \
+         {writer_version}. Current sink version: {sink_version}. Frontiers may be out of sync, \
+         aborting to avoid data loss."
+    )]
+    FencedAtCommit {
+        table: String,
+        writer_version: u64,
+        sink_version: u64,
+    },
+    #[error(
+        "Iceberg table is in an inconsistent state: snapshot {snapshot_id} has operation \
+         '{operation}' but is missing 'mz-frontier' property. Schema or partition spec evolution \
+         is not supported."
+    )]
+    MissingFrontier { snapshot_id: i64, operation: String },
+    #[error("Failed to parse {property} from snapshot properties")]
+    InvalidSnapshotProperty {
+        property: &'static str,
+        #[source]
+        source: anyhow::Error,
+    },
+    #[error(transparent)]
+    InvalidSchema(anyhow::Error),
+    #[error("Iceberg sink requires key columns for equality deletes")]
+    MissingKey,
+}
+
+/// The status an operator reports for `error`.
+fn error_status(error: &anyhow::Error) -> HealthStatusMessage {
+    let message = format!("{}", error.display_with_causes());
+    let update = if error.is::<StallingError>() {
+        HealthStatusUpdate::suspending(message, None)
+    } else {
+        HealthStatusUpdate::halting(message, None)
+    };
+    HealthStatusMessage {
+        id: None,
+        update,
+        namespace: StatusNamespace::Iceberg,
+    }
 }
 
 /// Load an existing Iceberg table or create it if it doesn't exist.
@@ -1120,7 +1279,7 @@ async fn load_or_create_table(
             // TODO: Add proper schema evolution/validation to ensure compatibility
             let current_schema = table.metadata().current_schema();
             if let Some(mismatch) = schema_mismatch(current_schema, schema) {
-                return Err(SchemaMismatchError {
+                return Err(StallingError::SchemaMismatch {
                     table_name,
                     mismatch,
                 }
@@ -1170,7 +1329,16 @@ async fn load_or_create_table(
 /// The input slice will be sorted by sequence number in descending order.
 fn retrieve_upper_from_snapshots(
     snapshots: &mut [Arc<Snapshot>],
-) -> anyhow::Result<Option<(Antichain<Timestamp>, GlobalId, u64)>> {
+) -> Result<Option<(Antichain<Timestamp>, GlobalId, u64)>, StallingError> {
+    fn invalid_property<E: Into<anyhow::Error>>(
+        property: &'static str,
+    ) -> impl FnOnce(E) -> StallingError {
+        move |source| StallingError::InvalidSnapshotProperty {
+            property,
+            source: source.into(),
+        }
+    }
+
     snapshots.sort_by(|a, b| Ord::cmp(&b.sequence_number(), &a.sequence_number()));
 
     for snapshot in snapshots {
@@ -1180,17 +1348,17 @@ fn retrieve_upper_from_snapshots(
             props.get("mz-sink-id"),
             props.get("mz-sink-version"),
         ) {
-            let frontier: Vec<Timestamp> = serde_json::from_str(frontier_json)
-                .context("Failed to deserialize frontier from snapshot properties")?;
+            let frontier: Vec<Timestamp> =
+                serde_json::from_str(frontier_json).map_err(invalid_property("mz-frontier"))?;
             let frontier = Antichain::from_iter(frontier);
 
             let sink_id = sink_id_str
                 .parse::<GlobalId>()
-                .context("Failed to parse mz-sink-id from snapshot properties")?;
+                .map_err(invalid_property("mz-sink-id"))?;
 
             let sink_version = sink_version_str
                 .parse::<u64>()
-                .context("Failed to parse mz-sink-version from snapshot properties")?;
+                .map_err(invalid_property("mz-sink-version"))?;
 
             return Ok(Some((frontier, sink_id, sink_version)));
         }
@@ -1199,11 +1367,10 @@ fn retrieve_upper_from_snapshots(
             // right now other than assume they will be the only operation writing "replace" operations.
             // That means if we find a snapshot with some other operation, but no mz-frontier, we are in an
             // inconsistent state and have to error out.
-            anyhow::bail!(
-                "Iceberg table is in an inconsistent state: snapshot {} has operation '{}' but is missing 'mz-frontier' property. Schema or partition spec evolution is not supported.",
-                snapshot.snapshot_id(),
-                snapshot.summary().operation.as_str(),
-            );
+            return Err(StallingError::MissingFrontier {
+                snapshot_id: snapshot.snapshot_id(),
+                operation: snapshot.summary().operation.as_str().to_string(),
+            });
         }
     }
 
@@ -1342,6 +1509,10 @@ fn mint_batch_descriptions<'scope>(
                 return Ok(());
             }
 
+            fail::fail_point!("iceberg_sink_creation_error", |_| Err(anyhow::anyhow!(
+                "synthetic error"
+            )));
+
             let table_ident = TableIdent::new(
                 NamespaceIdent::new(connection.namespace.clone()),
                 connection.table.clone(),
@@ -1405,14 +1576,15 @@ fn mint_batch_descriptions<'scope>(
                     &resume_upper,
                     "drop the Iceberg table and recreate the sink",
                 );
-                // This would normally be an assertion but because it can happen after a
-                // Materialize backup/restore we log an error so that it appears on Sentry but
-                // leaves the rest of the objects in the cluster unaffected.
-                return Err(anyhow::anyhow!("{err}"));
+                return Err(StallingError::Overcompacted(err).into());
             };
 
             if resume_version > sink_version {
-                anyhow::bail!("Fenced off by newer sink version: resume_version {}, sink_version {}", resume_version, sink_version);
+                return Err(StallingError::FencedAtStartup {
+                    resume_version,
+                    sink_version,
+                }
+                .into());
             }
 
             let mut initialized = false;
@@ -1574,20 +1746,7 @@ fn mint_batch_descriptions<'scope>(
         })
     });
 
-    let statuses = errors.map(|error| {
-        let message = format!("{}", error.display_with_causes());
-        let update = if error.is::<SchemaMismatchError>() {
-            // A restart would load the same table and fail the same way.
-            HealthStatusUpdate::suspending(message, None)
-        } else {
-            HealthStatusUpdate::halting(message, None)
-        };
-        HealthStatusMessage {
-            id: None,
-            update,
-            namespace: StatusNamespace::Iceberg,
-        }
-    });
+    let statuses = errors.map(|error| error_status(&error));
     (
         batch_desc_stream,
         table_ready_stream,
@@ -1801,7 +1960,8 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                         materialize_arrow_schema.as_ref(),
                         current_schema.as_ref(),
                     )
-                    .context("Failed to merge Materialize metadata into Iceberg schema")?,
+                    .context("Failed to merge Materialize metadata into Iceberg schema")
+                    .map_err(StallingError::InvalidSchema)?,
                 );
 
                 // A catalog that manages where data files live advertises it through
@@ -1846,6 +2006,8 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                     writer_properties,
                 };
                 let handler = H::new(ctx, &connection, &materialize_arrow_schema)?;
+                // Empty between `write_rows` calls.
+                let mut row_batch = handler.new_row_batch();
                 let mut pk_warner =
                     (!key_is_synthetic).then(|| PkViolationWarner::new(sink_id, from_id));
 
@@ -1987,15 +2149,8 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                                     warner.observe(key, time);
                                 }
 
-                                let record_batch = handler
-                                    .row_to_batch(diff_pair, time)
-                                    .context("failed to convert row to recordbatch")?;
                                 staged_messages_since_flush +=
-                                    u64::cast_from(record_batch.num_rows());
-                                batch_writer
-                                    .write(record_batch)
-                                    .await
-                                    .context("failed to write recordbatch")?;
+                                    row_batch.push(key, diff_pair, time, batch_writer).await?;
                                 if staged_messages_since_flush >= 10_000 {
                                     statistics.inc_messages_staged_by(staged_messages_since_flush);
                                     staged_messages_since_flush = 0;
@@ -2004,6 +2159,10 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                             },
                         )
                         .await?;
+                        // The next rows may belong to another writer, and the caller may
+                        // close this one as soon as we return. The next span may also repeat
+                        // keys of this one, which `push` expects consecutively.
+                        staged_messages_since_flush += row_batch.flush(batch_writer).await?;
                         // Flush after each batch so the final `(key, time)` group of the walk is
                         // resolved immediately — a PK violation in the last group is otherwise held
                         // until more data arrives or the operator shuts down.
@@ -2080,11 +2239,7 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
             })
         });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Iceberg,
-    });
+    let statuses = errors.map(|error| error_status(&error));
     (output_stream, statuses, button.press_on_drop())
 }
 
@@ -2194,6 +2349,25 @@ mod tests {
     use mz_storage_types::sinks::ICEBERG_UINT64_DECIMAL_PRECISION;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn error_status_suspends_only_stalling_errors() {
+        use crate::healthcheck::StallAction;
+
+        let wrapped = Err::<(), anyhow::Error>(StallingError::MissingKey.into())
+            .context("failed to commit batch")
+            .unwrap_err();
+        assert_eq!(
+            error_status(&wrapped).update.stall_action(),
+            StallAction::Suspend
+        );
+        assert_eq!(
+            error_status(&anyhow!("catalog unreachable"))
+                .update
+                .stall_action(),
+            StallAction::Restart
+        );
+    }
 
     /// The URI a data file is committed under, as the manifest records it.
     fn manifest_uri(configured_path: Option<&str>, location: &str) -> String {
@@ -3379,11 +3553,7 @@ fn commit_to_iceberg<'scope>(
         })
     });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Iceberg,
-    });
+    let statuses = errors.map(|error| error_status(&error));
 
     (statuses, button.press_on_drop())
 }
@@ -3458,15 +3628,9 @@ impl<'scope> SinkRender<'scope> for IcebergSinkConnection {
             })() {
                 Ok(schemas) => schemas,
                 Err(err) => {
-                    let error_stream = std::iter::once(HealthStatusMessage {
-                        id: None,
-                        update: HealthStatusUpdate::halting(
-                            format!("{}", err.display_with_causes()),
-                            None,
-                        ),
-                        namespace: StatusNamespace::Iceberg,
-                    })
-                    .to_stream(scope);
+                    // The schemas depend only on the sink's definition.
+                    let err = StallingError::InvalidSchema(err).into();
+                    let error_stream = std::iter::once(error_status(&err)).to_stream(scope);
                     return (error_stream, vec![]);
                 }
             };

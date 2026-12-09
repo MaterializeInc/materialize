@@ -52,7 +52,7 @@ _shtab_mzcompose_commands() {
 _shtab_mzcompose_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
   "--mz-quiet[suppress Materialize-specific informational messages]"
-  "--find[use the mzcompose.py file from DIR, rather than the current directory]:DIR:"
+  "--find[use the named composition, rather than the one in the current directory]:COMPOSITION:_mzcompose_compositions"
   "--preserve-ports[bind container ports to the same host ports rather than choosing random host ports]"
   "--project-name[Use a different project name than the directory name]:PROJECT_NAME:"
   "--host-network[Override networking to use host networking]"
@@ -63,7 +63,7 @@ _shtab_mzcompose_options=(
   "--optimized[build Rust binaries with the optimized profile (optimizations, no LTO, no debug symbols)]"
   "--coverage[whether to enable code coverage compilation flags]"
   "--sanitizer[whether to enable a sanitizer]:sanitizer:(address hwaddress cfi thread leak undefined none)"
-  "--arch[the CPU architecture to build for]:{x86_64,aarch64}:"
+  "--arch[the CPU architecture to build for]:arch:(x86_64 aarch64)"
   "--image-registry[the Docker image registry to pull images from and push images to]:image_registry:"
   "--image-prefix[a prefix to apply to all Docker image names]:image_prefix:"
 )
@@ -73,6 +73,7 @@ _shtab_mzcompose_defaults_added=0
 
 _shtab_mzcompose_build_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -80,7 +81,7 @@ _shtab_mzcompose_build_defaults_added=0
 
 _shtab_mzcompose_completion_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
-  ":print shell completion script:(bash zsh tcsh fish powershell)"
+  ":shell:(bash zsh tcsh fish powershell)"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -88,6 +89,7 @@ _shtab_mzcompose_completion_defaults_added=0
 
 _shtab_mzcompose_config_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -95,6 +97,7 @@ _shtab_mzcompose_config_defaults_added=0
 
 _shtab_mzcompose_cp_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -102,6 +105,7 @@ _shtab_mzcompose_cp_defaults_added=0
 
 _shtab_mzcompose_create_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -123,6 +127,7 @@ _shtab_mzcompose_description_defaults_added=0
 
 _shtab_mzcompose_down_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -130,6 +135,7 @@ _shtab_mzcompose_down_defaults_added=0
 
 _shtab_mzcompose_events_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -137,6 +143,7 @@ _shtab_mzcompose_events_defaults_added=0
 
 _shtab_mzcompose_exec_options=(
   {-h,--help}"[help]"
+  ":service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -158,6 +165,7 @@ _shtab_mzcompose_help_defaults_added=0
 
 _shtab_mzcompose_images_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -165,6 +173,7 @@ _shtab_mzcompose_images_defaults_added=0
 
 _shtab_mzcompose_kill_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -193,6 +202,7 @@ _shtab_mzcompose_list_workflows_defaults_added=0
 
 _shtab_mzcompose_logs_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -207,6 +217,7 @@ _shtab_mzcompose_ls_defaults_added=0
 
 _shtab_mzcompose_pause_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -214,6 +225,7 @@ _shtab_mzcompose_pause_defaults_added=0
 
 _shtab_mzcompose_port_options=(
   {-h,--help}"[help]"
+  ":service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -221,6 +233,7 @@ _shtab_mzcompose_port_defaults_added=0
 
 _shtab_mzcompose_ps_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -228,6 +241,7 @@ _shtab_mzcompose_ps_defaults_added=0
 
 _shtab_mzcompose_pull_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -235,6 +249,7 @@ _shtab_mzcompose_pull_defaults_added=0
 
 _shtab_mzcompose_push_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -242,6 +257,7 @@ _shtab_mzcompose_push_defaults_added=0
 
 _shtab_mzcompose_restart_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -249,13 +265,15 @@ _shtab_mzcompose_restart_defaults_added=0
 
 _shtab_mzcompose_rm_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
 _shtab_mzcompose_rm_defaults_added=0
 
 _shtab_mzcompose_run_options=(
-
+  ":workflow:_mzcompose_workflows"
+  "(-)*::option:_mzcompose_workflow_options"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -263,6 +281,7 @@ _shtab_mzcompose_run_defaults_added=0
 
 _shtab_mzcompose_scale_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -271,7 +290,7 @@ _shtab_mzcompose_scale_defaults_added=0
 _shtab_mzcompose_sql_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
   "--mz_system[mz_system]"
-  ":the service to target:"
+  ":the service to target:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -279,6 +298,7 @@ _shtab_mzcompose_sql_defaults_added=0
 
 _shtab_mzcompose_start_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -286,6 +306,7 @@ _shtab_mzcompose_start_defaults_added=0
 
 _shtab_mzcompose_stop_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -293,6 +314,7 @@ _shtab_mzcompose_stop_defaults_added=0
 
 _shtab_mzcompose_top_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -300,6 +322,7 @@ _shtab_mzcompose_top_defaults_added=0
 
 _shtab_mzcompose_unpause_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -307,6 +330,7 @@ _shtab_mzcompose_unpause_defaults_added=0
 
 _shtab_mzcompose_up_options=(
   {-h,--help}"[help]"
+  "(-)*::service:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -314,7 +338,7 @@ _shtab_mzcompose_up_defaults_added=0
 
 _shtab_mzcompose_web_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
-  ":the service to target:"
+  ":the service to target:_mzcompose_services"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -378,13 +402,148 @@ _shtab_mzcompose() {
   esac
 }
 
+# Custom Preamble
+
+_mzcompose_candidates() {
+  local kind=$1 find= project= workflow= file=mzcompose.py
+  shift
+  while [ $# -gt 0 ]; do
+    # bash splits `--find=X` into the words `--find`, `=` and `X`.
+    case $1 in
+      --find) [ "${2-}" = = ] && shift; find=${2-} ;;
+      --project-name) [ "${2-}" = = ] && shift; project=${2-} ;;
+      run) [ -z "$workflow" ] && workflow=${2-} ;;
+    esac
+    shift
+  done
+  [ -n "$find" ] && file=$top/$(git -C "$top" ls-files --cached --others --exclude-standard -- "*/$find/mzcompose.py")
+  case $kind in
+    compositions)
+      git -C "$top" ls-files --cached --others --exclude-standard -- '*/mzcompose.py' ':(exclude)misc/python' |
+        sed -e 's|/mzcompose\.py$||' -e 's|.*/||' ;;
+    workflows)
+      sed -n 's/^def workflow_\([A-Za-z0-9_]*\).*/\1/p' "$file" | tr _ - ;;
+    options)
+      python3 -I -c '# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+"""Prints the options that workflow $2 of the mzcompose.py file $1 adds.
+
+Shell completion runs this on a keypress, so it reads the source instead of
+importing it: importing a composition took up to 1.8 s, and some workflows run
+commands before they parse their arguments. It finds the `add_argument` calls
+in the workflow and in the functions of the same file that it calls.
+
+The completion script embeds this file, because running the copy in the
+checkout being completed would execute that checkout'"'"'s code on Tab.
+"""
+
+import ast
+import sys
+
+
+def main() -> None:
+    path, workflow = sys.argv[1:]
+    with open(path) as f:
+        functions = {
+            node.name: node
+            for node in ast.parse(f.read()).body
+            if isinstance(node, ast.FunctionDef)
+        }
+    todo = [f"workflow_{workflow.replace('"'"'-'"'"', '"'"'_'"'"')}"]
+    seen: set[str] = set()
+    while todo:
+        name = todo.pop()
+        if name in seen or name not in functions:
+            continue
+        seen.add(name)
+        for node in ast.walk(functions[name]):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name):
+                todo.append(node.func.id)
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add_argument"
+            ):
+                negatable = any(
+                    k.arg == "action"
+                    and ast.unparse(k.value).endswith("BooleanOptionalAction")
+                    for k in node.keywords
+                )
+                for arg in node.args:
+                    option = arg.value if isinstance(arg, ast.Constant) else None
+                    if isinstance(option, str) and option.startswith("-"):
+                        print(option)
+                        if negatable and option.startswith("--"):
+                            print(f"--no-{option[2:]}")
+
+
+if __name__ == "__main__":
+    main()
+' "$file" "$workflow" ;;
+    services)
+      docker ps --all --filter "label=com.docker.compose.project=${project:-${find:-${PWD##*/}}}" \
+        --format '{{.Label "com.docker.compose.service"}}' | sort -u ;;
+  esac
+}
+
+
+_mzcompose_compositions() {
+  local -a expl candidates w=(${(z)LBUFFER})
+  set -- ${(Q)w[${w[(I)[;&|]|[;&|][;&|]]}+1,-1]}
+  candidates=(${(f)"$({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); _mzcompose_candidates compositions "$@"; } 2>/dev/null)"})
+  _wanted composition expl composition compadd -a candidates
+}
+
+
+_mzcompose_services() {
+  local -a expl candidates w=(${(z)LBUFFER})
+  set -- ${(Q)w[${w[(I)[;&|]|[;&|][;&|]]}+1,-1]}
+  candidates=(${(f)"$({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); _mzcompose_candidates services "$@"; } 2>/dev/null)"})
+  _wanted service expl service compadd -a candidates
+}
+
+
+_mzcompose_workflows() {
+  local -a expl candidates w=(${(z)LBUFFER})
+  set -- ${(Q)w[${w[(I)[;&|]|[;&|][;&|]]}+1,-1]}
+  candidates=(${(f)"$({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); _mzcompose_candidates workflows "$@"; } 2>/dev/null)"})
+  _wanted workflow expl workflow compadd -a candidates
+}
+
+
+_mzcompose_workflow_options() {
+  local -a expl candidates w=(${(z)LBUFFER})
+  set -- ${(Q)w[${w[(I)[;&|]|[;&|][;&|]]}+1,-1]}
+  candidates=(${(f)"$({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); _mzcompose_candidates options "$@"; } 2>/dev/null)"})
+  _wanted option expl option compadd -a candidates
+}
+
+# End Custom Preamble
 
 
 typeset -A opt_args
 
 if [[ $zsh_eval_context[-1] == eval ]]; then
   # eval/source/. command, register function for later
-  compdef _shtab_mzcompose -N mzcompose
+  _shtab_mzcompose_register() {
+    # `compdef` is defined by `compinit`
+    if (( $+functions[compdef] )); then
+      compdef _shtab_mzcompose -N mzcompose
+      # drop registration hook (avoid multiple `compdef` calls)
+      add-zsh-hook -d precmd _shtab_mzcompose_register
+    fi
+  }
+  # register completer before next prompt
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd _shtab_mzcompose_register
 else
   # autoload from fpath, call function directly
   _shtab_mzcompose "$@"

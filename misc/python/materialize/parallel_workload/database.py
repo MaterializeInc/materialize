@@ -319,7 +319,7 @@ class View(DBObject):
         # seals once its last refresh has passed.
         refresh_options = [
             ("ON COMMIT", False),
-            # TODO: Restore minute-scale intervals when CPU-196 is fixed
+            # TODO: Restore minute-scale intervals when CPU-354 is fixed
             (f"EVERY '{rng.randint(1, 15)} seconds'", False),
             (f"EVERY '{rng.randint(1, 15)} seconds' ALIGNED TO (mz_now())", False),
             # Always in the future of all refreshes of previously generated MVs
@@ -582,7 +582,7 @@ class KafkaSource(DBObject):
     executor: KafkaExecutor
     generator: Iterator[Transaction]
     lock: threading.Lock
-    columns: list[KafkaColumn]
+    columns: list[KafkaColumn]  # ty: ignore[incompatible-attribute-override]
     schema: Schema
 
     def __init__(
@@ -811,7 +811,7 @@ class MySqlSource(DBObject):
     executor: MySqlExecutor
     generator: Iterator[Transaction]
     lock: threading.Lock
-    columns: list[MySqlColumn]
+    columns: list[MySqlColumn]  # ty: ignore[incompatible-attribute-override]
     schema: Schema
 
     def __init__(
@@ -873,7 +873,7 @@ class PostgresSource(DBObject):
     executor: PgExecutor
     generator: Iterator[Transaction]
     lock: threading.Lock
-    columns: list[PostgresColumn]
+    columns: list[PostgresColumn]  # ty: ignore[incompatible-attribute-override]
     schema: Schema
 
     def __init__(
@@ -926,7 +926,7 @@ class SqlServerSource(DBObject):
     executor: SqlServerExecutor
     generator: Iterator[Transaction]
     lock: threading.Lock
-    columns: list[SqlServerColumn]
+    columns: list[SqlServerColumn]  # ty: ignore[incompatible-attribute-override]
     schema: Schema
 
     def __init__(
@@ -988,7 +988,7 @@ class LoadGeneratorSource(DBObject):
     source_id: int
     cluster: "Cluster"
     schema: Schema
-    columns: list[LoadGeneratorColumn]
+    columns: list[LoadGeneratorColumn]  # ty: ignore[incompatible-attribute-override]
     tick_interval: str
     up_to: int
 

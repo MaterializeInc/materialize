@@ -90,7 +90,7 @@ class QueryTemplate:
         if include_select_expressions:
             all_expressions.extend(self.select_expressions)
 
-        if self.has_where_condition():
+        if self.where_expression is not None:
             all_expressions.append(self.where_expression)
 
         if self.custom_order_expressions is not None:

@@ -15,19 +15,24 @@
 //!
 //! - `/api/mcp/agent` - User data products for customer AI agents
 //! - `/api/mcp/developer` - System catalog (`mz_*`) for troubleshooting
+//! - `/api/mcp` - The unified route that replaces both
 //!
 //! ## Tools
 //!
 //! **Agent:** `get_data_products`, `get_data_product_details`, `read_data_product`, `query`
 //! **Developer:** `query_system_catalog`, `query`
+//! **Unified:** `list_data_products`, `get_data_product_details`, `query`
 //!
-//! `read_data_product` and both `query` tools are dyncfg-gated.
+//! `read_data_product` and the agent and developer `query` tools are
+//! dyncfg-gated. `list_data_products` and `get_data_products` are one tool, and
+//! either name works on the agent route and on `/api/mcp`.
 //!
-//! Data products are discovered via `mz_internal.mz_mcp_data_products` system view.
-
-use std::sync::Arc;
+//! The agent route discovers data products through `mz_internal.mz_mcp_data_products`,
+//! and `/api/mcp` through `mz_internal.mz_mcp_data_product_reads`.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use anyhow::anyhow;
 use axum::Extension;
@@ -45,12 +50,18 @@ use mz_adapter_types::dyncfgs::{
 };
 use mz_ore::cast::CastLossy;
 use mz_repr::namespaces::{self, SYSTEM_SCHEMAS};
+use mz_sql::names::ResolvedDatabaseSpecifier;
 use mz_sql::parse::{parse_item_name_with_limit, parse_with_limit};
+use mz_sql::plan::is_side_effecting_func_name;
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql::session::vars::{APPLICATION_NAME, Var, VarInput};
 use mz_sql_parser::ast::display::{AstDisplay, escaped_string_literal};
 use mz_sql_parser::ast::visit::{self, Visit};
-use mz_sql_parser::ast::{Raw, RawItemName};
+use mz_sql_parser::ast::visit_mut::{self, VisitMut};
+use mz_sql_parser::ast::{
+    CteBlock, Function, Ident, Raw, RawItemName, ShowStatement, Statement, UnresolvedItemName,
+    UnresolvedSchemaName,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
@@ -60,7 +71,9 @@ use crate::http::AuthedClient;
 use crate::http::mcp_metrics::{McpCallStatus, McpMetrics, ToolCallGuard};
 use crate::http::sql::{SqlRequest, SqlResponse, SqlResult, execute_request};
 
-// To add a new tool: add entry to tools/list, add handler function, add dispatch case.
+// To add a tool: a `ToolsCallParams` variant and its `route_name` arm, an entry in
+// `handle_tools_list`, a `handle_tools_call` arm, and a mention in each route's
+// `endpoint_instructions`. Nothing checks the instructions at compile time.
 
 /// JSON-RPC protocol version used in all MCP requests and responses.
 const JSONRPC_VERSION: &str = "2.0";
@@ -306,6 +319,12 @@ fn decode_mcp_name(value: &str) -> Result<Cow<'_, str>, McpRequestError> {
 const DISCOVERY_QUERY: &str = "SELECT * FROM mz_internal.mz_mcp_data_products";
 const DETAILS_QUERY_PREFIX: &str =
     "SELECT * FROM mz_internal.mz_mcp_data_product_details WHERE object_name = ";
+const UNIFIED_DISCOVERY_QUERY: &str = "SELECT object_name, cluster, description \
+     FROM mz_internal.mz_mcp_data_product_reads ORDER BY object_name";
+/// Selects the columns of [`DataProductReadRow`], in its field order.
+const UNIFIED_DETAILS_QUERY_PREFIX: &str = "SELECT object_name, object_type, description, \
+     columns, cluster, uses_index, index_keys, hydration, faster_read_available \
+     FROM mz_internal.mz_mcp_data_product_reads WHERE object_name = ";
 
 /// MCP request errors, mapped to JSON-RPC error codes.
 #[derive(Debug, Error)]
@@ -348,6 +367,19 @@ impl McpRequestError {
             Self::InvalidRequest(_) => error_codes::INVALID_REQUEST,
             Self::ParseError(_) => error_codes::PARSE_ERROR,
         }
+    }
+
+    /// Whether this is a failed tool run, which `tools/call` answers with an
+    /// `isError` result so the model reads the message and can correct its
+    /// call. The MCP spec keeps JSON-RPC errors for protocol problems, such as
+    /// an unknown tool or malformed params.
+    fn is_tool_error(&self) -> bool {
+        matches!(
+            self,
+            Self::DataProductNotFound(_)
+                | Self::QueryValidationFailed(_)
+                | Self::QueryExecutionFailed(_)
+        )
     }
 
     fn error_type(&self) -> &'static str {
@@ -403,7 +435,6 @@ fn invalid_id() -> McpRequestError {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "method", content = "params")]
 enum McpMethod {
-    /// Initialize method - params accepted but not currently used
     #[serde(rename = "initialize")]
     Initialize(#[allow(dead_code)] InitializeParams),
     /// `params` is accepted and ignored: clients may attach `_meta`, and a unit
@@ -441,17 +472,16 @@ impl std::fmt::Display for McpMethod {
     }
 }
 
+/// The client's `initialize` params. Deserialized so a malformed request fails,
+/// but no field is read.
 #[derive(Debug, Deserialize)]
 struct InitializeParams {
-    /// Protocol version from client. Not currently validated but accepted for MCP compliance.
     #[serde(rename = "protocolVersion")]
     #[allow(dead_code)]
     protocol_version: String,
-    /// Client capabilities. Not currently used but accepted for MCP compliance.
     #[serde(default)]
     #[allow(dead_code)]
     capabilities: serde_json::Value,
-    /// Client information (name, version). Not currently used but accepted for MCP compliance.
     #[serde(rename = "clientInfo")]
     #[allow(dead_code)]
     client_info: Option<ClientInfo>,
@@ -500,18 +530,31 @@ where
         if arguments.is_null() {
             *arguments = json!({});
         }
+        // Mapped here because `#[serde(alias)]` would add the new name to the
+        // "expected one of" list in the unknown tool error the old routes
+        // return, which they must keep unchanged.
+        if fields.get("name").and_then(serde_json::Value::as_str) == Some(LIST_DATA_PRODUCTS) {
+            fields.insert("name".to_string(), json!("get_data_products"));
+        }
     }
     serde_json::from_value(params).map_err(serde::de::Error::custom)
 }
 
-impl std::fmt::Display for ToolsCallParams {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ToolsCallParams::GetDataProducts(_) => write!(f, "get_data_products"),
-            ToolsCallParams::GetDataProductDetails(_) => write!(f, "get_data_product_details"),
-            ToolsCallParams::ReadDataProduct(_) => write!(f, "read_data_product"),
-            ToolsCallParams::Query(_) => write!(f, "query"),
-            ToolsCallParams::QuerySystemCatalog(_) => write!(f, "query_system_catalog"),
+/// The `/api/mcp` name of `get_data_products`.
+const LIST_DATA_PRODUCTS: &str = "list_data_products";
+
+impl ToolsCallParams {
+    /// The name `endpoint_type` shows for this tool, also used as the
+    /// `tool_name` metric label so a route's metric keeps its name whichever
+    /// name the client sent.
+    fn route_name(&self, endpoint_type: McpEndpointType) -> &'static str {
+        match (self, endpoint_type) {
+            (ToolsCallParams::GetDataProducts(_), McpEndpointType::Unified) => LIST_DATA_PRODUCTS,
+            (ToolsCallParams::GetDataProducts(_), _) => "get_data_products",
+            (ToolsCallParams::GetDataProductDetails(_), _) => "get_data_product_details",
+            (ToolsCallParams::ReadDataProduct(_), _) => "read_data_product",
+            (ToolsCallParams::Query(_), _) => "query",
+            (ToolsCallParams::QuerySystemCatalog(_), _) => "query_system_catalog",
         }
     }
 }
@@ -538,12 +581,13 @@ fn default_read_limit() -> u32 {
 
 #[derive(Debug, Deserialize)]
 struct QueryParams {
-    /// Required on the developer endpoint. The agent endpoint accepts `None`
-    /// (omitted or JSON null) so products whose cluster discovery hides stay
-    /// readable (DEX-71).
+    /// Required on the developer endpoint. The agent and unified endpoints
+    /// accept `None` (omitted or JSON null) so products whose cluster discovery
+    /// hides stay readable (DEX-71).
     cluster: Option<String>,
-    /// Only honored on the developer endpoint. The agent endpoint's dispatch
-    /// arm drops it, since replica pinning is not part of the agent surface.
+    /// Honored on the developer and unified endpoints. The agent endpoint's
+    /// dispatch arm drops it, since replica pinning is not part of the agent
+    /// surface.
     cluster_replica: Option<String>,
     sql_query: String,
 }
@@ -553,6 +597,19 @@ impl QueryParams {
         match (self.cluster.as_deref(), self.cluster_replica.as_deref()) {
             (None, _) => Err(McpRequestError::QueryValidationFailed(
                 "cluster is required".to_string(),
+            )),
+            (Some(cluster), None) => Ok(Placement::Cluster(cluster)),
+            (Some(cluster), Some(replica)) => Ok(Placement::Replica { cluster, replica }),
+        }
+    }
+
+    fn unified_placement(&self) -> Result<Placement<'_>, McpRequestError> {
+        match (self.cluster.as_deref(), self.cluster_replica.as_deref()) {
+            (None, None) => Ok(Placement::SessionDefault),
+            // A lone replica would pin a replica of the session's default
+            // cluster.
+            (None, Some(_)) => Err(McpRequestError::QueryValidationFailed(
+                "cluster_replica requires cluster".to_string(),
             )),
             (Some(cluster), None) => Ok(Placement::Cluster(cluster)),
             (Some(cluster), Some(replica)) => Ok(Placement::Replica { cluster, replica }),
@@ -806,9 +863,20 @@ const READ_ONLY_ANNOTATIONS: ToolAnnotations = ToolAnnotations {
 #[derive(Debug, Serialize)]
 struct ToolContentResult {
     content: Vec<ContentBlock>,
-    /// Always `false`: tool failures surface as JSON-RPC errors instead.
     #[serde(rename = "isError")]
     is_error: bool,
+}
+
+impl ToolContentResult {
+    fn error(err: McpRequestError) -> McpResult {
+        McpResult::ToolContent(ToolContentResult {
+            content: vec![ContentBlock {
+                content_type: "text".to_string(),
+                text: err.to_string(),
+            }],
+            is_error: true,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -852,8 +920,6 @@ impl From<McpRequestError> for McpError {
 enum McpEndpointType {
     Agent,
     Developer,
-    /// Serves the agent endpoint's tools and instructions until `/api/mcp`
-    /// gets its own (DEX-109, DEX-110).
     Unified,
 }
 
@@ -1089,15 +1155,17 @@ async fn handle_mcp_request(
     // signatures unchanged since each handler invocation is already bound to a
     // single endpoint.
     let query_tool_enabled = match endpoint_type {
-        McpEndpointType::Agent | McpEndpointType::Unified => {
-            ENABLE_MCP_AGENT_QUERY_TOOL.get(dyncfgs)
-        }
+        McpEndpointType::Agent => ENABLE_MCP_AGENT_QUERY_TOOL.get(dyncfgs),
         McpEndpointType::Developer => ENABLE_MCP_DEVELOPER_QUERY_TOOL.get(dyncfgs),
+        // `query` is one of the route's three tools. `enable_mcp_unified`
+        // gates the whole route.
+        McpEndpointType::Unified => true,
     };
-    // Only meaningful on the agent endpoint; the developer endpoint doesn't
-    // expose `read_data_product`. Read it unconditionally so the plumbing
-    // matches `query_tool_enabled` above.
-    let read_data_product_tool_enabled = ENABLE_MCP_AGENT_READ_DATA_PRODUCT_TOOL.get(dyncfgs);
+    // Only the agent route has `read_data_product`.
+    let read_data_product_tool_enabled = match endpoint_type {
+        McpEndpointType::Agent => ENABLE_MCP_AGENT_READ_DATA_PRODUCT_TOOL.get(dyncfgs),
+        McpEndpointType::Developer | McpEndpointType::Unified => false,
+    };
     let max_response_size = MCP_MAX_RESPONSE_SIZE.get(dyncfgs);
     let request_timeout = MCP_REQUEST_TIMEOUT.get(dyncfgs);
 
@@ -1162,6 +1230,7 @@ async fn handle_mcp_request(
     }
 
     let request_id = request.id.clone().unwrap_or(serde_json::Value::Null);
+    let is_tools_call = matches!(request.method, McpMethod::ToolsCall(_));
 
     // The transport leaves header rules for notification POSTs undefined, so
     // only requests are checked. A failed check is transport validation, so it
@@ -1207,14 +1276,18 @@ async fn handle_mcp_request(
                 timeout = ?request_timeout,
                 "MCP request timed out",
             );
-            let response = McpResponse::error(
-                request_id,
-                McpRequestError::QueryExecutionFailed(format!(
-                    "Request timed out after {} seconds.",
-                    request_timeout.as_secs(),
-                ))
-                .into(),
-            );
+            let err = McpRequestError::QueryExecutionFailed(format!(
+                "Request timed out after {} seconds.",
+                request_timeout.as_secs(),
+            ));
+            let response = if is_tools_call {
+                McpResponse::success(
+                    request_id,
+                    ToolContentResult::error(err).into_body(protocol, endpoint_type),
+                )
+            } else {
+                McpResponse::error(request_id, err.into())
+            };
             (response, McpCallStatus::Timeout)
         }
     };
@@ -1311,14 +1384,20 @@ async fn handle_mcp_request_inner(
             McpResponse::success(request_id, result_value.into_body(protocol, endpoint_type))
         }
         Err(e) => {
-            // Log non-trivial errors
             if !matches!(
                 e,
                 McpRequestError::MethodNotFound(_) | McpRequestError::InvalidJsonRpcVersion
             ) {
                 warn!(error = %e, method = %request.method, "MCP method execution failed");
             }
-            McpResponse::error(request_id, e.into())
+            if matches!(request.method, McpMethod::ToolsCall(_)) && e.is_tool_error() {
+                McpResponse::success(
+                    request_id,
+                    ToolContentResult::error(e).into_body(protocol, endpoint_type),
+                )
+            } else {
+                McpResponse::error(request_id, e.into())
+            }
         }
     };
 
@@ -1335,12 +1414,10 @@ async fn handle_mcp_method(
     max_response_size: usize,
     metrics: &McpMetrics,
 ) -> Result<McpResult, McpRequestError> {
-    // Validate JSON-RPC version
     if request.jsonrpc != JSONRPC_VERSION {
         return Err(McpRequestError::InvalidJsonRpcVersion);
     }
 
-    // Handle different MCP methods using pattern matching
     match &request.method {
         // 2026-07-28 removed the handshake.
         McpMethod::Initialize(_) if !protocol.is_modern() => {
@@ -1361,7 +1438,7 @@ async fn handle_mcp_method(
             )
         }
         McpMethod::ToolsCall(params) => {
-            debug!(tool = %params, endpoint = %endpoint_type, "Processing tools/call");
+            debug!(tool = params.route_name(endpoint_type), endpoint = %endpoint_type, "Processing tools/call");
             handle_tools_call(
                 client,
                 params,
@@ -1402,11 +1479,14 @@ fn endpoint_instructions(
     read_data_product_tool_enabled: bool,
 ) -> Option<String> {
     match endpoint_type {
-        McpEndpointType::Agent | McpEndpointType::Unified => {
+        // `/api/mcp` serves its three tools whatever the agent and developer
+        // tool flags say, so its text names all three.
+        McpEndpointType::Unified => Some(UNIFIED_INSTRUCTIONS.to_string()),
+        McpEndpointType::Agent => {
             // Only reference tools that are actually exposed by tools/list.
-            // Both flags off is a valid (if unusual) config where the agent
-            // can only discover products, not read them — we say so instead
-            // of pointing at a hidden tool.
+            // Both flags off is a valid config where the agent can only
+            // discover products, not read them. Say so instead of pointing at
+            // a hidden tool.
             let read_paragraph = match (read_data_product_tool_enabled, query_tool_enabled) {
                 (true, _) => {
                     "`read_data_product` automatically routes the \
@@ -1484,9 +1564,35 @@ fn endpoint_instructions(
     }
 }
 
+const UNIFIED_INSTRUCTIONS: &str = "\
+You are connected to the Materialize MCP server. It reads data products and the system catalog.
+
+Tools:
+- list_data_products: the data products your role can read. Start here.
+- get_data_product_details: one data product's columns and how to read it.
+- query: read-only SELECT, SHOW, or EXPLAIN against anything your role can read, data products and system catalog alike.
+
+Reading data products:
+- Pass `read.cluster` from get_data_product_details to query. It is the cluster where the read uses an index.
+- A null `read.cluster` means the read uses a materialized view's stored results. Omit `cluster`.
+- Check `read.hydration` before reading. Reads never return partial data: a read of a product that is not hydrated blocks until the dataflow catches up, and may hit the request timeout. If `hydrated` is false and `replica_count` is greater than 0, wait and retry. If `replica_count` is 0, the cluster has no replicas and the read cannot make progress until one is added.
+- `read.faster_read_available` means an index on the product exists on a cluster your role cannot use. If reads are slow, an admin can grant access to it.
+
+System catalog:
+- Write system object names with their schema, for example mz_internal.mz_source_statuses. query does not add the system schemas to the search path.
+- Before writing catalog queries, find tables, columns, and join paths in mz_internal.mz_ontology_entity_types, mz_internal.mz_ontology_link_types, mz_internal.mz_ontology_properties, and mz_internal.mz_ontology_semantic_types.
+- mz_introspection relations (for example mz_introspection.mz_dataflow_arrangement_sizes) are cluster-scoped: query them with `cluster` set, and `cluster_replica` on a cluster with more than one replica.
+- mz_internal.mz_source_statuses and mz_internal.mz_sink_statuses use `last_status_change_at`, not `updated_at`.
+- mz_internal.mz_cluster_replica_utilization only has `replica_id`: join mz_catalog.mz_cluster_replicas and mz_catalog.mz_clusters for names.
+- mz_introspection.mz_dataflow_arrangement_sizes.id and mz_introspection.mz_dataflows.id are dataflow ids (uint8), not catalog ids: join through mz_introspection.mz_compute_exports (dataflow_id to export_id), or match the name column, which reads Dataflow: <database>.<schema>.<object>.";
+
 fn server_info(endpoint_type: McpEndpointType) -> ServerInfo {
+    let name = match endpoint_type {
+        McpEndpointType::Unified => "materialize-mcp".to_string(),
+        other => format!("materialize-mcp-{other}"),
+    };
     ServerInfo {
-        name: format!("materialize-mcp-{}", endpoint_type),
+        name,
         version: env!("CARGO_PKG_VERSION").to_string(),
     }
 }
@@ -1527,6 +1633,12 @@ fn handle_discover(
     }))
 }
 
+const DATA_PRODUCTS_DESCRIPTION: &str = "Discover all available real-time data views (data products) that represent business entities like customers, orders, products, etc. Each data product provides fresh, queryable data with defined schemas. Use this first to see what data is available before querying specific information.";
+
+const UNIFIED_DATA_PRODUCT_DETAILS_DESCRIPTION: &str = "Get one data product's columns and how to read it. `read.cluster` is the cluster to pass to `query`, one your role can use with an index on the product. A null `read.cluster` means the read uses a materialized view's stored results: omit `cluster`. The server picks a hydrated read first, and at equal readiness an index over stored results. `read.uses_index` says whether the read is served from an index, and `read.index_keys` lists each index's key columns. `read.hydration` (`{hydrated, replica_count, hydrated_replica_count}`) describes that read. Reads never return partial data: if `hydrated` is false and `replica_count` is greater than 0, wait and retry. If `replica_count` is 0, the read cannot make progress until a replica is added. `read.faster_read_available` is true when an index on the product exists on a cluster your role cannot use.";
+
+const DATA_PRODUCT_DETAILS_DESCRIPTION: &str = "Get the complete schema and structure of a specific data product, plus a `hydration` object reporting whether the dataflow is ready across the cluster's replicas (`{hydrated, replica_count, hydrated_replica_count}`). This shows you exactly what fields are available, their types, and what data you can query. Reads never return partial data, so check `hydration` before reading: if `hydrated` is false and `replica_count` is greater than 0 the dataflow is still warming up (a read would block until it catches up, possibly hitting the request timeout), so wait and retry; if `replica_count` is 0 the cluster has no replicas and the read cannot make progress until one is added.";
+
 fn handle_tools_list(
     endpoint_type: McpEndpointType,
     query_tool_enabled: bool,
@@ -1539,12 +1651,12 @@ fn handle_tools_list(
     );
 
     let tools = match endpoint_type {
-        McpEndpointType::Agent | McpEndpointType::Unified => {
+        McpEndpointType::Agent => {
             let mut tools = vec![
                 ToolDefinition {
                     name: "get_data_products".to_string(),
                     title: Some("List Data Products".to_string()),
-                    description: "Discover all available real-time data views (data products) that represent business entities like customers, orders, products, etc. Each data product provides fresh, queryable data with defined schemas. Use this first to see what data is available before querying specific information.".to_string(),
+                    description: DATA_PRODUCTS_DESCRIPTION.to_string(),
                     input_schema: json!({
                         "type": "object",
                         "properties": {},
@@ -1555,7 +1667,7 @@ fn handle_tools_list(
                 ToolDefinition {
                     name: "get_data_product_details".to_string(),
                     title: Some("Get Data Product Details".to_string()),
-                    description: "Get the complete schema and structure of a specific data product, plus a `hydration` object reporting whether the dataflow is ready across the cluster's replicas (`{hydrated, replica_count, hydrated_replica_count}`). This shows you exactly what fields are available, their types, and what data you can query. Reads never return partial data, so check `hydration` before reading: if `hydrated` is false and `replica_count` is greater than 0 the dataflow is still warming up (a read would block until it catches up, possibly hitting the request timeout), so wait and retry; if `replica_count` is 0 the cluster has no replicas and the read cannot make progress until one is added.".to_string(),
+                    description: DATA_PRODUCT_DETAILS_DESCRIPTION.to_string(),
                     input_schema: json!({
                         "type": "object",
                         "properties": {
@@ -1620,6 +1732,61 @@ fn handle_tools_list(
             }
             tools
         }
+        McpEndpointType::Unified => vec![
+            ToolDefinition {
+                name: LIST_DATA_PRODUCTS.to_string(),
+                title: Some("List Data Products".to_string()),
+                description: DATA_PRODUCTS_DESCRIPTION.to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }),
+                annotations: Some(READ_ONLY_ANNOTATIONS),
+            },
+            ToolDefinition {
+                name: "get_data_product_details".to_string(),
+                title: Some("Get Data Product Details".to_string()),
+                description: UNIFIED_DATA_PRODUCT_DETAILS_DESCRIPTION.to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "Exact name of the data product from list_data_products() list"
+                        }
+                    },
+                    "required": ["name"]
+                }),
+                annotations: Some(READ_ONLY_ANNOTATIONS),
+            },
+            ToolDefinition {
+                name: "query".to_string(),
+                title: Some("Query".to_string()),
+                description: format!(
+                    "Execute a read-only SQL query (SELECT, SHOW, or EXPLAIN) against any object the role can access, including data products and the system catalog. Pass the cluster from the data product details so indexed reads hit the arrangement. Omit `cluster` to run on your session's default cluster, for example when the data product's cluster is null. Write system object names in full, such as `mz_catalog.mz_clusters`. {size_hint}",
+                ),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "cluster": {
+                            "type": "string",
+                            "description": "Exact cluster name the query should run on, such as the cluster from the data product details. Omit it to run on your session's default cluster. EXPLAIN ANALYZE needs a cluster."
+                        },
+                        "cluster_replica": {
+                            "type": "string",
+                            "description": "Optional replica name (e.g. 'r1') to target one replica of `cluster`. Requires `cluster`. Required for EXPLAIN ANALYZE on clusters with more than one replica. Find replica names in mz_catalog.mz_cluster_replicas."
+                        },
+                        "sql_query": {
+                            "type": "string",
+                            "description": "PostgreSQL-compatible SELECT, SHOW, or EXPLAIN statement. Use the fully qualified data product name exactly as provided (with double quotes). Multi-statement queries are rejected."
+                        }
+                    },
+                    "required": ["sql_query"]
+                }),
+                annotations: Some(READ_ONLY_ANNOTATIONS),
+            },
+        ],
         McpEndpointType::Developer => {
             let mut tools = vec![ToolDefinition {
                 name: "query_system_catalog".to_string(),
@@ -1686,18 +1853,21 @@ async fn handle_tools_call(
     metrics: &McpMetrics,
 ) -> Result<McpResult, McpRequestError> {
     // Drop-recording so metrics survive task cancellation.
-    let mut guard = ToolCallGuard::new(metrics, endpoint_type.as_label(), params.to_string());
+    let tool_name = params.route_name(endpoint_type);
+    let mut guard = ToolCallGuard::new(metrics, endpoint_type.as_label(), tool_name.to_string());
 
-    let tool_set = match endpoint_type {
-        McpEndpointType::Unified => McpEndpointType::Agent,
-        other => other,
-    };
-    let result = match (tool_set, params) {
+    let result = match (endpoint_type, params) {
         (McpEndpointType::Agent, ToolsCallParams::GetDataProducts(_)) => {
             get_data_products(client, max_response_size).await
         }
         (McpEndpointType::Agent, ToolsCallParams::GetDataProductDetails(p)) => {
             get_data_product_details(client, &p.name, max_response_size).await
+        }
+        (McpEndpointType::Unified, ToolsCallParams::GetDataProducts(_)) => {
+            list_data_products(client, max_response_size).await
+        }
+        (McpEndpointType::Unified, ToolsCallParams::GetDataProductDetails(p)) => {
+            get_data_product_read_details(client, &p.name, max_response_size).await
         }
         (McpEndpointType::Agent, ToolsCallParams::ReadDataProduct(_))
             if !read_data_product_tool_enabled =>
@@ -1723,8 +1893,6 @@ async fn handle_tools_call(
             ))
         }
         (McpEndpointType::Agent, ToolsCallParams::Query(p)) => {
-            // Replica pinning is deliberately not part of the agent surface:
-            // drop `cluster_replica` even if a client supplies it.
             execute_query(
                 client,
                 Placement::cluster_or_default(p.cluster.as_deref()),
@@ -1749,10 +1917,15 @@ async fn handle_tools_call(
             }
             Err(e) => Err(e),
         },
+        (McpEndpointType::Unified, ToolsCallParams::Query(p)) => match p.unified_placement() {
+            Ok(placement) => {
+                execute_query(client, placement, &p.sql_query, max_response_size).await
+            }
+            Err(e) => Err(e),
+        },
         // Tool called on wrong endpoint
-        (_, tool) => Err(McpRequestError::ToolNotFound(format!(
-            "{} is not available on {} endpoint",
-            tool, endpoint_type
+        (_, _) => Err(McpRequestError::ToolNotFound(format!(
+            "{tool_name} is not available on {endpoint_type} endpoint"
         ))),
     };
 
@@ -1824,9 +1997,8 @@ fn select_single_rows(
 /// Serialize rows to JSON and enforce the response size cap.
 ///
 /// If the serialized response exceeds `max_size` bytes, returns an error
-/// telling the agent to narrow its query. This mirrors how the HTTP SQL
-/// endpoint handles `max_result_size` in sql.rs — fail cleanly rather
-/// than silently truncating.
+/// telling the agent to narrow its query, rather than truncating. The HTTP
+/// SQL endpoint handles `max_result_size` the same way in sql.rs.
 fn format_rows_response(
     rows: Vec<Box<serde_json::value::RawValue>>,
     max_size: usize,
@@ -1835,7 +2007,11 @@ fn format_rows_response(
     // verbatim, so the outer array is pretty-printed while rows stay compact.
     let text =
         serde_json::to_string_pretty(&rows).map_err(|e| McpRequestError::Internal(anyhow!(e)))?;
+    text_response(text, max_size)
+}
 
+/// Wraps `text` as tool content, failing when it exceeds `max_size` bytes.
+fn text_response(text: String, max_size: usize) -> Result<McpResult, McpRequestError> {
     if text.len() > max_size {
         return Err(McpRequestError::QueryExecutionFailed(format!(
             "Response size ({} bytes) exceeds the {} byte limit. \
@@ -1883,6 +2059,106 @@ async fn get_data_product_details(
     format_rows_response(rows, max_response_size)
 }
 
+async fn list_data_products(
+    client: &mut AuthedClient,
+    max_response_size: usize,
+) -> Result<McpResult, McpRequestError> {
+    let rows = execute_sql(client, UNIFIED_DISCOVERY_QUERY).await?;
+    format_rows_response(rows, max_response_size)
+}
+
+/// A row of [`UNIFIED_DETAILS_QUERY_PREFIX`].
+#[derive(Deserialize)]
+struct DataProductReadRow(
+    String,
+    String,
+    Option<String>,
+    serde_json::Value,
+    Option<String>,
+    bool,
+    Vec<Vec<String>>,
+    serde_json::Value,
+    bool,
+);
+
+/// The `/api/mcp` shape of `get_data_product_details`.
+#[derive(Serialize)]
+struct DataProductReadDetails {
+    name: String,
+    #[serde(rename = "type")]
+    object_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    columns: serde_json::Value,
+    read: DataProductRead,
+}
+
+#[derive(Serialize)]
+struct DataProductRead {
+    cluster: Option<String>,
+    uses_index: bool,
+    index_keys: Vec<Vec<String>>,
+    hydration: serde_json::Value,
+    faster_read_available: bool,
+}
+
+impl From<DataProductReadRow> for DataProductReadDetails {
+    fn from(row: DataProductReadRow) -> Self {
+        let DataProductReadRow(
+            name,
+            object_type,
+            description,
+            columns,
+            cluster,
+            uses_index,
+            index_keys,
+            hydration,
+            faster_read_available,
+        ) = row;
+        DataProductReadDetails {
+            name,
+            object_type,
+            description,
+            columns,
+            read: DataProductRead {
+                cluster,
+                uses_index,
+                index_keys,
+                hydration,
+                faster_read_available,
+            },
+        }
+    }
+}
+
+async fn get_data_product_read_details(
+    client: &mut AuthedClient,
+    name: &str,
+    max_response_size: usize,
+) -> Result<McpResult, McpRequestError> {
+    let query = format!(
+        "{}{}",
+        UNIFIED_DETAILS_QUERY_PREFIX,
+        escaped_string_literal(name)
+    );
+    let rows = execute_sql(client, &query).await?;
+    let row = match rows.as_slice() {
+        [] => return Err(McpRequestError::DataProductNotFound(name.to_string())),
+        [row] => row,
+        _ => {
+            return Err(McpRequestError::Internal(anyhow!(
+                "mz_mcp_data_product_reads returned {} rows for {name}",
+                rows.len()
+            )));
+        }
+    };
+    let row: DataProductReadRow =
+        serde_json::from_str(row.get()).map_err(|e| McpRequestError::Internal(anyhow!(e)))?;
+    let text = serde_json::to_string_pretty(&DataProductReadDetails::from(row))
+        .map_err(|e| McpRequestError::Internal(anyhow!(e)))?;
+    text_response(text, max_response_size)
+}
+
 /// Parses a data product name and returns it safely quoted for SQL interpolation.
 ///
 /// Uses the SQL parser to validate the name as an `UnresolvedItemName`, then
@@ -1926,8 +2202,8 @@ fn safe_data_product_name(name: &str) -> Result<String, McpRequestError> {
 /// fallback is therefore safe (materialized views serve from persist without
 /// recompute).
 ///
-/// `cluster_override` forces the read onto a named cluster instead — useful for
-/// a differently-sized or differently-replicated cluster.
+/// `cluster_override` forces the read onto a named cluster instead, for example
+/// one with more or larger replicas.
 ///
 /// The name is expected to come from `get_data_products()` /
 /// `get_data_product_details()`. The query runs inside a READ ONLY
@@ -1968,17 +2244,14 @@ async fn read_data_product(
         .and_then(|row| row.into_iter().next())
         .and_then(|v| v.as_str().map(|s| s.to_string()));
 
-    // An override wins. Otherwise route to the catalog cluster when the role
-    // can use it (non-null); when it is null the role lacks USAGE on the
-    // object's cluster, so leave the cluster unset and read on the session's
-    // default (serving) cluster. That still works: materialized views serve
-    // from persist and views recompute, just without index benefit.
+    // An override wins. Otherwise use the catalog cluster when the role can use
+    // it (non-null), else the session's default cluster. The doc comment says
+    // why that fallback is safe.
     let target_cluster: Option<&str> = cluster_override.or(catalog_cluster.as_deref());
 
-    // No row cap is applied here: the response is bounded by the size cap
-    // enforced in format_rows_response (MCP_MAX_RESPONSE_SIZE), and by
-    // max_result_size at the adapter layer. Mirrors the SQL HTTP endpoint,
-    // which also leans on a size cap rather than a row cap.
+    // The caller's `limit` is not clamped. The response is bounded by the size
+    // cap in format_rows_response (MCP_MAX_RESPONSE_SIZE), and by
+    // max_result_size at the adapter layer.
     let read_query = build_read_query(
         &safe_name,
         limit,
@@ -2030,7 +2303,6 @@ fn validate_readonly_query(sql: &str) -> Result<(), McpRequestError> {
             McpRequestError::QueryValidationFailed(format!("Failed to parse SQL: {}", e))
         })?;
 
-    // Only allow a single statement
     if stmts.len() != 1 {
         return Err(McpRequestError::QueryValidationFailed(format!(
             "Only one query allowed at a time. Found {} statements.",
@@ -2041,8 +2313,8 @@ fn validate_readonly_query(sql: &str) -> Result<(), McpRequestError> {
     // Allowlist: SELECT, SHOW, and every read-only EXPLAIN variant. EXPLAIN
     // expands to six distinct Statement variants in the parser (ExplainPlan
     // covers only the most common one). Listing them out exhaustively beats
-    // matching by string prefix so a new write-capable EXPLAIN variant — were
-    // one ever added — would have to be considered here.
+    // matching by string prefix, so a new write-capable EXPLAIN variant would
+    // have to be considered here.
     let stmt = &stmts[0];
     use mz_sql_parser::ast::Statement;
 
@@ -2054,10 +2326,52 @@ fn validate_readonly_query(sql: &str) -> Result<(), McpRequestError> {
         | Statement::ExplainTimestamp(_)
         | Statement::ExplainSinkSchema(_)
         | Statement::ExplainAnalyzeObject(_)
-        | Statement::ExplainAnalyzeCluster(_) => Ok(()),
-        _ => Err(McpRequestError::QueryValidationFailed(
-            "Only SELECT, SHOW, and EXPLAIN statements are allowed".to_string(),
-        )),
+        | Statement::ExplainAnalyzeCluster(_) => {}
+        _ => {
+            return Err(McpRequestError::QueryValidationFailed(
+                "Only SELECT, SHOW, and EXPLAIN statements are allowed".to_string(),
+            ));
+        }
+    }
+
+    // A SELECT of a side-effecting function such as `pg_cancel_backend` plans
+    // to `Plan::SideEffectingFunc`, which `BEGIN READ ONLY` does not block.
+    let mut finder = SideEffectingCallFinder::default();
+    finder.visit_statement(&stmt.ast);
+    if !finder.rejected.is_empty() {
+        return Err(McpRequestError::QueryValidationFailed(format!(
+            "Query calls functions with side effects or by ID: {}. Only read-only queries are allowed.",
+            finder.rejected.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Collects calls to side-effecting functions, and calls that name a function
+/// by ID.
+///
+/// NOTE: Materialize has no user-defined functions, so a function name always
+/// refers to a builtin and its last part identifies it. Revisit this check if
+/// `CREATE FUNCTION` is ever added.
+#[derive(Default)]
+struct SideEffectingCallFinder {
+    rejected: Vec<String>,
+}
+
+impl<'ast> Visit<'ast, Raw> for SideEffectingCallFinder {
+    fn visit_function(&mut self, function: &'ast Function<Raw>) {
+        let rejected = match &function.name {
+            // The name in `[<id> AS <name>]` need not be the function's name.
+            RawItemName::Id(..) => true,
+            RawItemName::Name(name) => name
+                .0
+                .last()
+                .is_some_and(|ident| is_side_effecting_func_name(ident.as_str())),
+        };
+        if rejected {
+            self.rejected.push(function.name.to_ast_string_simple());
+        }
+        visit::visit_function(self, function);
     }
 }
 
@@ -2081,6 +2395,16 @@ async fn execute_query(
     format_rows_response(rows, max_response_size)
 }
 
+/// The `search_path` of `query_system_catalog`, and the schemas an unqualified
+/// name binds to, in order. No database-local schema can take these names,
+/// since user schema names cannot start with `mz_` or `pg_`
+/// (`is_reserved_name`).
+const SYSTEM_CATALOG_SEARCH_PATH: [&str; 3] = [
+    namespaces::MZ_CATALOG_SCHEMA,
+    namespaces::MZ_INTERNAL_SCHEMA,
+    namespaces::PG_CATALOG_SCHEMA,
+];
+
 async fn query_system_catalog(
     client: &mut AuthedClient,
     sql_query: &str,
@@ -2088,186 +2412,246 @@ async fn query_system_catalog(
 ) -> Result<McpResult, McpRequestError> {
     debug!("Executing query_system_catalog");
 
-    // First validate it's a read-only query
     validate_readonly_query(sql_query)?;
 
-    // Then validate that query only references mz_* tables by parsing the SQL
-    validate_system_catalog_query(sql_query)?;
+    let catalog = client
+        .client
+        .catalog_snapshot("mcp_query_system_catalog")
+        .await;
+    let conn_id = client.client.session().conn_id().clone();
+    let bound_query = bind_system_catalog_query(sql_query, |schema, item| {
+        catalog
+            .resolve_schema_in_database(&ResolvedDatabaseSpecifier::Ambient, schema, &conn_id)
+            .ok()?
+            .items
+            .get(item)
+            .filter(|id| id.is_system())
+            .map(|id| id.to_string())
+    })?;
 
-    // Wrap the query in a READ ONLY transaction with a tight search_path
-    // restricted to system schemas. This prevents unqualified `mz_*` references
-    // from resolving to user-created objects (e.g. a view `public.mz_leak`) via
-    // the session's search_path (mirrors the `BEGIN READ ONLY; SET ...` pattern
-    // used by the agent `query` tool).
-    let combined_query = read_only_txn(
-        Some("SET search_path = mz_catalog, mz_internal, pg_catalog, information_schema"),
-        sql_query,
+    // An unqualified name matching a CTE stays unbound and resolves at
+    // execution: first in the session's temporary schema, which is empty
+    // because each request opens a new session, then through this search_path.
+    let set_search_path = format!(
+        "SET search_path = {}",
+        SYSTEM_CATALOG_SEARCH_PATH.join(", ")
     );
+    let combined_query = read_only_txn(Some(&set_search_path), &bound_query);
 
     let rows = execute_sql(client, &combined_query).await?;
 
     format_rows_response(rows, max_response_size)
 }
 
-/// Collects table references from SQL AST with their schema qualification.
-struct TableReferenceCollector {
-    /// Stores (schema, table_name) tuples. Schema is None if unqualified.
-    tables: Vec<(Option<String>, String)>,
-    /// CTE names to exclude from validation (they're not real tables)
-    cte_names: std::collections::BTreeSet<String>,
-    /// Item names written as `[<id> AS <name>]`. The planner resolves these by
-    /// ID and ignores the name, so the name cannot be checked.
-    id_references: Vec<String>,
-}
-
-impl TableReferenceCollector {
-    fn new() -> Self {
-        Self {
-            tables: Vec::new(),
-            cte_names: std::collections::BTreeSet::new(),
-            id_references: Vec::new(),
-        }
-    }
-
-    fn record_table(&mut self, name: &RawItemName) {
-        let parts = &name.name().0;
-        let Some(last) = parts.last() else {
-            return;
-        };
-        let table_name = last.as_str().to_lowercase();
-
-        // Only an unqualified name can refer to a CTE. `public.t` names a
-        // catalog item even when a CTE `t` is in scope.
-        if parts.len() == 1 && self.cte_names.contains(&table_name) {
-            return;
-        }
-
-        // Extract schema if qualified (e.g., mz_catalog.mz_tables)
-        let schema = (parts.len() >= 2).then(|| parts[parts.len() - 2].as_str().to_lowercase());
-        self.tables.push((schema, table_name));
-    }
-}
-
-impl<'ast> Visit<'ast, Raw> for TableReferenceCollector {
-    fn visit_cte_block(&mut self, block: &'ast mz_sql_parser::ast::CteBlock<Raw>) {
-        // Bindings are registered before any body is visited, because a
-        // WITH MUTUALLY RECURSIVE body can reference any binding in its block.
-        self.cte_names.extend(
-            block
-                .bound_identifiers()
-                .map(|ident| ident.as_str().to_lowercase()),
-        );
-        visit::visit_cte_block(self, block);
-    }
-
-    fn visit_table_factor(&mut self, table_factor: &'ast mz_sql_parser::ast::TableFactor<Raw>) {
-        // Only visit actual table references in FROM/JOIN clauses, not function names
-        if let mz_sql_parser::ast::TableFactor::Table { name, .. } = table_factor {
-            self.record_table(name);
-        }
-        visit::visit_table_factor(self, table_factor);
-    }
-
-    fn visit_set_expr(&mut self, set_expr: &'ast mz_sql_parser::ast::SetExpr<Raw>) {
-        // `TABLE t` parses to a set expression, not a table factor.
-        if let mz_sql_parser::ast::SetExpr::Table(name) = set_expr {
-            self.record_table(name);
-        }
-        visit::visit_set_expr(self, set_expr);
-    }
-
-    fn visit_item_name(&mut self, name: &'ast RawItemName) {
-        if let RawItemName::Id(..) = name {
-            self.id_references.push(name.to_ast_string_simple());
-        }
-    }
-}
-
-/// Validates that a query only references system catalog tables.
+/// Rewrites each object name in the query to its system catalog ID, as
+/// `[<id> AS <name>]`, and rejects the query if one is not a system object,
+/// if a schema name is not a system schema, or if a SELECT reads no relation.
+/// This covers the names SHOW and EXPLAIN take, not only the relations a
+/// query reads. Function, type and cluster names stay as written.
 ///
-/// For SELECT statements, all table references must be in system schemas
-/// (from `SYSTEM_SCHEMAS`, excluding `mz_unsafe`), and at least one system
-/// table must be referenced (constant queries like `SELECT 1` are rejected
-/// to prevent misuse of the developer endpoint for arbitrary computation).
-/// SHOW and EXPLAIN statements are allowed without table references.
-fn validate_system_catalog_query(sql: &str) -> Result<(), McpRequestError> {
-    // Parse the SQL to validate it. `parse_with_limit` enforces the 1 MB
-    // guard shared with the SQL HTTP path (DEX-64).
-    let stmts = parse_with_limit(sql)
+/// Names match by exact spelling, in the system schemas (`SYSTEM_SCHEMAS`
+/// without `mz_unsafe`). An unqualified name binds through
+/// [`SYSTEM_CATALOG_SEARCH_PATH`], except one matching a CTE, which stays
+/// unbound.
+///
+/// `sql` must hold exactly one statement, which `validate_readonly_query`
+/// checks. `resolve(schema, item)` returns the ID of the system object `item`
+/// in `schema`.
+fn bind_system_catalog_query(
+    sql: &str,
+    resolve: impl Fn(&str, &str) -> Option<String>,
+) -> Result<String, McpRequestError> {
+    // `parse_with_limit` enforces the 1 MB guard shared with the SQL HTTP path
+    // (DEX-64).
+    let mut stmts = parse_with_limit(sql)
         .map_err(McpRequestError::QueryValidationFailed)?
         .map_err(|e| {
             McpRequestError::QueryValidationFailed(format!("Failed to parse SQL: {}", e))
         })?;
+    let stmt = &mut stmts[0].ast;
 
-    if stmts.is_empty() {
+    // The binder does not visit type names, so a user type would pass. The
+    // planner refuses this statement for system types.
+    if matches!(stmt, Statement::Show(ShowStatement::ShowCreateType(_))) {
         return Err(McpRequestError::QueryValidationFailed(
-            "Empty query".to_string(),
+            "SHOW CREATE TYPE is not supported: system types have no definition to show."
+                .to_string(),
         ));
     }
 
-    // Walk the AST to collect all table references
-    let mut collector = TableReferenceCollector::new();
-    for stmt in &stmts {
-        collector.visit_statement(&stmt.ast);
-    }
-
-    if !collector.id_references.is_empty() {
-        return Err(McpRequestError::QueryValidationFailed(format!(
-            "Query references objects by ID: {}. Reference system catalog tables by name.",
-            collector.id_references.join(", ")
-        )));
-    }
-
-    // Use the canonical system schema list, excluding mz_unsafe which contains
-    // internal-only objects that should not be exposed to MCP clients.
-    let is_allowed_schema =
-        |s: &str| SYSTEM_SCHEMAS.contains(&s) && s != namespaces::MZ_UNSAFE_SCHEMA;
-
-    // Helper to check if a table reference is allowed. Unqualified references
-    // are accepted when they carry an unambiguous system prefix (`mz_`/`pg_`);
-    // execution pins `search_path` to system schemas (see `query_system_catalog`),
-    // so a user view like `public.mz_leak` cannot be reached by an unqualified name.
-    let is_system_table = |(schema, table_name): &(Option<String>, String)| match schema {
-        Some(s) => is_allowed_schema(s.as_str()),
-        None => table_name.starts_with("mz_") || table_name.starts_with("pg_"),
+    let mut binder = SystemRelationBinder {
+        resolve: &resolve,
+        cte_names: BTreeSet::new(),
+        id_references: Vec::new(),
+        rejected: Vec::new(),
+        unknown: Vec::new(),
+        bound: 0,
     };
+    binder.visit_statement_mut(stmt);
 
-    // Check that all table references are system tables
-    let non_system_tables: Vec<String> = collector
-        .tables
-        .iter()
-        .filter(|t| !is_system_table(t))
-        .map(|(schema, table)| match schema {
-            Some(s) => format!("{}.{}", s, table),
-            None => table.clone(),
-        })
-        .collect();
-
-    if !non_system_tables.is_empty() {
+    if !binder.id_references.is_empty() {
         return Err(McpRequestError::QueryValidationFailed(format!(
-            "Query references non-system tables: {}. Only system catalog tables (mz_*, pg_catalog, information_schema) are allowed.",
-            non_system_tables.join(", ")
+            "Query references objects by ID: {}. Reference system catalog objects by name.",
+            binder.id_references.join(", ")
         )));
     }
-
-    // SHOW and EXPLAIN statements don't reference tables in the AST, but are safe
-    // read-only operations. Only require system table references for SELECT.
-    use mz_sql_parser::ast::Statement;
-    let is_select = stmts.iter().any(|s| matches!(&s.ast, Statement::Select(_)));
-
-    if is_select && (collector.tables.is_empty() || !collector.tables.iter().any(is_system_table)) {
+    if !binder.rejected.is_empty() {
+        return Err(McpRequestError::QueryValidationFailed(format!(
+            "Query references non-system objects: {}. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed.",
+            binder.rejected.join(", ")
+        )));
+    }
+    if !binder.unknown.is_empty() {
+        return Err(McpRequestError::QueryValidationFailed(format!(
+            "Query references unknown system catalog objects: {}. Check the name and its schema.",
+            binder.unknown.join(", ")
+        )));
+    }
+    if matches!(stmt, Statement::Select(_)) && binder.bound == 0 {
         return Err(McpRequestError::QueryValidationFailed(
             "Query must reference at least one system catalog table".to_string(),
         ));
     }
 
-    Ok(())
+    Ok(stmt.to_ast_string_stable())
+}
+
+struct SystemRelationBinder<'a, F> {
+    resolve: &'a F,
+    cte_names: BTreeSet<String>,
+    /// Names the caller wrote as `[<id> AS <name>]`, which resolve by ID.
+    id_references: Vec<String>,
+    /// Names outside the system schemas.
+    rejected: Vec<String>,
+    /// Names in a system schema, or with its `mz_`/`pg_` prefix, that match no
+    /// system relation.
+    unknown: Vec<String>,
+    bound: usize,
+}
+
+impl<F: Fn(&str, &str) -> Option<String>> SystemRelationBinder<'_, F> {
+    fn bind(&mut self, name: &mut RawItemName) {
+        let RawItemName::Name(unresolved) = name else {
+            return;
+        };
+        let parts: Vec<&str> = unresolved.0.iter().map(|ident| ident.as_str()).collect();
+        let (item, schemas): (&str, &[&str]) = match parts.as_slice() {
+            [item] if self.cte_names.contains(*item) => return,
+            [item] => (item, &SYSTEM_CATALOG_SEARCH_PATH),
+            // System schemas are in no database, so a database part does not
+            // change what the name refers to.
+            [schema, item] | [_, schema, item] if is_system_schema(schema) => {
+                (item, std::slice::from_ref(schema))
+            }
+            _ => {
+                self.rejected.push(unresolved.to_ast_string_simple());
+                return;
+            }
+        };
+        let Some((schema, id)) = schemas
+            .iter()
+            .find_map(|schema| Some((*schema, (self.resolve)(schema, item)?)))
+        else {
+            if parts.len() > 1 || item.starts_with("mz_") || item.starts_with("pg_") {
+                self.unknown.push(unresolved.to_ast_string_simple());
+            } else {
+                self.rejected.push(unresolved.to_ast_string_simple());
+            }
+            return;
+        };
+        // The parser requires the name in `[<id> AS <name>]` to be qualified.
+        let qualified = UnresolvedItemName::qualified(&[
+            Ident::new_unchecked(schema),
+            Ident::new_unchecked(item),
+        ]);
+        *name = RawItemName::Id(id, qualified, None);
+        self.bound += 1;
+    }
+}
+
+impl<'ast, F: Fn(&str, &str) -> Option<String>> VisitMut<'ast, Raw>
+    for SystemRelationBinder<'_, F>
+{
+    fn visit_cte_block_mut(&mut self, block: &'ast mut CteBlock<Raw>) {
+        // Bindings are registered before any body is visited, because a
+        // WITH MUTUALLY RECURSIVE body can reference any binding in its block.
+        self.cte_names.extend(
+            block
+                .bound_identifiers()
+                .map(|ident| ident.as_str().to_owned()),
+        );
+        visit_mut::visit_cte_block_mut(self, block);
+    }
+
+    fn visit_item_name_mut(&mut self, name: &'ast mut RawItemName) {
+        match name {
+            RawItemName::Id(..) => self.id_references.push(name.to_ast_string_simple()),
+            RawItemName::Name(_) => self.bind(name),
+        }
+    }
+
+    // Function names resolve among functions, not relations, so they stay
+    // unbound. The exhaustive pattern makes a new `Function` field a compile error.
+    fn visit_function_mut(&mut self, function: &'ast mut Function<Raw>) {
+        let Function {
+            name,
+            args,
+            filter,
+            over,
+            distinct: _,
+        } = function;
+        if let RawItemName::Id(..) = name {
+            self.id_references.push(name.to_ast_string_simple());
+        }
+        self.visit_function_args_mut(args);
+        if let Some(filter) = filter {
+            self.visit_expr_mut(filter);
+        }
+        if let Some(over) = over {
+            self.visit_window_spec_mut(over);
+        }
+    }
+
+    // A user can create a schema named `information_schema`, which has no
+    // reserved prefix, and it wins over the system one in name resolution
+    // (`CatalogState::resolve_schema`). Item names in it bind by ID, but a
+    // schema name has no ID form, so it is rejected here.
+    fn visit_schema_name_mut(&mut self, name: &'ast mut UnresolvedSchemaName) {
+        let parts: Vec<&str> = name.0.iter().map(|ident| ident.as_str()).collect();
+        let allowed = matches!(
+            parts.as_slice(),
+            [schema] | [_, schema]
+                if is_system_schema(schema) && *schema != namespaces::INFORMATION_SCHEMA
+        );
+        if !allowed {
+            self.rejected.push(name.to_ast_string_simple());
+        }
+    }
+}
+
+fn is_system_schema(schema: &str) -> bool {
+    SYSTEM_SCHEMAS.contains(&schema) && schema != namespaces::MZ_UNSAFE_SCHEMA
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::http::sql::{Description, SqlError};
+
+    /// Binds against a stand-in catalog where every system relation has ID
+    /// `s1`: `mz_`-prefixed names other than `mz_missing` in the `mz_` schemas,
+    /// `pg_`-prefixed names in `pg_catalog`, and `tables` and `columns` in
+    /// `information_schema`.
+    fn bind_with_stub_catalog(sql: &str) -> Result<String, McpRequestError> {
+        bind_system_catalog_query(sql, |schema, item| {
+            let exists = match schema {
+                namespaces::PG_CATALOG_SCHEMA => item.starts_with("pg_"),
+                namespaces::INFORMATION_SCHEMA => matches!(item, "tables" | "columns"),
+                _ => schema.starts_with("mz_") && item.starts_with("mz_") && item != "mz_missing",
+            };
+            exists.then(|| "s1".to_string())
+        })
+    }
 
     /// Serializes each row to a compact JSON array, matching how the HTTP SQL
     /// layer stores rows.
@@ -2469,6 +2853,13 @@ mod tests {
         assert!(validate_readonly_query("EXPLAIN ANALYZE MEMORY FOR INDEX foo").is_ok());
         assert!(validate_readonly_query("EXPLAIN ANALYZE MEMORY FOR MATERIALIZED VIEW mv").is_ok());
         assert!(validate_readonly_query("EXPLAIN ANALYZE CLUSTER MEMORY").is_ok());
+        assert!(
+            validate_readonly_query(
+                "EXPLAIN VALUE SCHEMA FOR CREATE SINK FROM t INTO KAFKA CONNECTION k \
+                 (TOPIC 't') FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION c"
+            )
+            .is_ok()
+        );
     }
 
     #[mz_ore::test]
@@ -2478,6 +2869,24 @@ mod tests {
         assert!(validate_readonly_query("DELETE FROM t").is_err());
         assert!(validate_readonly_query("CREATE TABLE t (a INT)").is_err());
         assert!(validate_readonly_query("DROP TABLE t").is_err());
+    }
+
+    #[mz_ore::test]
+    fn test_validate_readonly_query_rejects_side_effecting_functions() {
+        for sql in [
+            "SELECT pg_cancel_backend(1)",
+            "SELECT pg_catalog.pg_cancel_backend(1)",
+            "SELECT materialize.pg_catalog.pg_cancel_backend(1)",
+            r#"SELECT "pg_cancel_backend"(1)"#,
+            "SELECT [s1 AS pg_catalog.abs](1)",
+            "SELECT * FROM mz_tables WHERE pg_cancel_backend(1)",
+            "SELECT (SELECT pg_cancel_backend(1))",
+            "EXPLAIN SELECT pg_cancel_backend(1)",
+        ] {
+            let err = validate_readonly_query(sql).expect_err(sql).to_string();
+            assert!(err.contains("side effects"), "{sql}: {err}");
+        }
+        assert!(validate_readonly_query("SELECT abs(-1), pg_backend_pid()").is_ok());
     }
 
     #[mz_ore::test]
@@ -2492,11 +2901,10 @@ mod tests {
     }
 
     /// Regression test for DEX-64: without the 1 MB parser guard, the MCP
-    /// validators would happily lex and parse multi-megabyte input. Both
-    /// `validate_readonly_query` and `validate_system_catalog_query` now go
-    /// through `parse_with_limit`, so an oversized batch is rejected with the
-    /// same "statement batch size cannot exceed" message the SQL HTTP path
-    /// emits.
+    /// validators would lex and parse multi-megabyte input. Both
+    /// `validate_readonly_query` and `bind_system_catalog_query` go through
+    /// `parse_with_limit`, so an oversized batch is rejected with the same
+    /// "statement batch size cannot exceed" message the SQL HTTP path emits.
     #[mz_ore::test]
     fn test_validate_readonly_query_enforces_size_limit() {
         use mz_sql_parser::parser::MAX_STATEMENT_BATCH_SIZE;
@@ -2516,7 +2924,7 @@ mod tests {
         use mz_sql_parser::parser::MAX_STATEMENT_BATCH_SIZE;
         let stmt = "SELECT * FROM mz_tables;";
         let oversized: String = stmt.repeat((MAX_STATEMENT_BATCH_SIZE / stmt.len()) + 1);
-        let err = validate_system_catalog_query(&oversized).expect_err("should be rejected");
+        let err = bind_with_stub_catalog(&oversized).expect_err("should be rejected");
         let msg = err.to_string();
         assert!(
             msg.contains("statement batch size cannot exceed"),
@@ -2526,13 +2934,11 @@ mod tests {
 
     #[mz_ore::test]
     fn test_validate_system_catalog_query_accepts_mz_tables() {
-        assert!(validate_system_catalog_query("SELECT * FROM mz_tables").is_ok());
-        assert!(validate_system_catalog_query("SELECT * FROM mz_internal.mz_comments").is_ok());
+        assert!(bind_with_stub_catalog("SELECT * FROM mz_tables").is_ok());
+        assert!(bind_with_stub_catalog("SELECT * FROM mz_internal.mz_comments").is_ok());
         assert!(
-            validate_system_catalog_query(
-                "SELECT * FROM mz_tables t JOIN mz_columns c ON t.id = c.id"
-            )
-            .is_ok()
+            bind_with_stub_catalog("SELECT * FROM mz_tables t JOIN mz_columns c ON t.id = c.id")
+                .is_ok()
         );
     }
 
@@ -2540,21 +2946,21 @@ mod tests {
     fn test_validate_system_catalog_query_subqueries() {
         // Subquery with mz_* tables
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT * FROM mz_tables WHERE id IN (SELECT id FROM mz_columns)"
             )
             .is_ok()
         );
 
         // Nested subqueries with mz_* tables
-        assert!(validate_system_catalog_query(
+        assert!(bind_with_stub_catalog(
             "SELECT * FROM mz_tables WHERE id IN (SELECT table_id FROM mz_columns WHERE type IN (SELECT id FROM mz_types))"
         )
         .is_ok());
 
         // Subquery in FROM clause
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT * FROM (SELECT * FROM mz_tables WHERE name LIKE 'test%') AS t"
             )
             .is_ok()
@@ -2562,14 +2968,14 @@ mod tests {
 
         // Reject subqueries that reference non-mz_* tables
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT * FROM mz_tables WHERE id IN (SELECT table_id FROM user_data)"
             )
             .is_err()
         );
 
         // Reject mixed references in nested subqueries
-        assert!(validate_system_catalog_query(
+        assert!(bind_with_stub_catalog(
             "SELECT * FROM mz_tables WHERE id IN (SELECT id FROM (SELECT id FROM user_table) AS t)"
         )
         .is_err());
@@ -2577,30 +2983,25 @@ mod tests {
 
     #[mz_ore::test]
     fn test_validate_system_catalog_query_rejects_user_tables() {
-        assert!(validate_system_catalog_query("SELECT * FROM user_data").is_err());
-        assert!(validate_system_catalog_query("SELECT * FROM my_table").is_err());
+        assert!(bind_with_stub_catalog("SELECT * FROM user_data").is_err());
+        assert!(bind_with_stub_catalog("SELECT * FROM my_table").is_err());
         // Security: reject queries that mention mz_ in a non-table context
-        assert!(
-            validate_system_catalog_query("SELECT * FROM user_data WHERE 'mz_' IS NOT NULL")
-                .is_err()
-        );
+        assert!(bind_with_stub_catalog("SELECT * FROM user_data WHERE 'mz_' IS NOT NULL").is_err());
     }
 
     #[mz_ore::test]
     fn test_validate_system_catalog_query_allows_functions() {
         // Function names should not be treated as table references
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT date_part('year', now())::int4 AS y FROM mz_tables LIMIT 1"
             )
             .is_ok()
         );
-        assert!(validate_system_catalog_query("SELECT length(name) FROM mz_tables").is_ok());
+        assert!(bind_with_stub_catalog("SELECT length(name) FROM mz_tables").is_ok());
         assert!(
-            validate_system_catalog_query(
-                "SELECT count(*) FROM mz_sources WHERE now() > created_at"
-            )
-            .is_ok()
+            bind_with_stub_catalog("SELECT count(*) FROM mz_sources WHERE now() > created_at")
+                .is_ok()
         );
     }
 
@@ -2608,31 +3009,31 @@ mod tests {
     fn test_validate_system_catalog_query_unqualified_pg_catalog() {
         // Unqualified `pg_`-prefixed names are as unambiguously system as `mz_`
         // ones, and resolve safely under the pinned search_path.
-        assert!(validate_system_catalog_query("SELECT * FROM pg_class").is_ok());
-        assert!(validate_system_catalog_query("SELECT nspname FROM pg_namespace").is_ok());
+        assert!(bind_with_stub_catalog("SELECT * FROM pg_class").is_ok());
+        assert!(bind_with_stub_catalog("SELECT nspname FROM pg_namespace").is_ok());
     }
 
     #[mz_ore::test]
     fn test_validate_system_catalog_query_schema_qualified() {
         // Qualified with allowed schemas should work
-        assert!(validate_system_catalog_query("SELECT * FROM mz_catalog.mz_tables").is_ok());
-        assert!(validate_system_catalog_query("SELECT * FROM mz_internal.mz_sessions").is_ok());
-        assert!(validate_system_catalog_query("SELECT * FROM pg_catalog.pg_type").is_ok());
-        assert!(validate_system_catalog_query("SELECT * FROM information_schema.tables").is_ok());
+        assert!(bind_with_stub_catalog("SELECT * FROM mz_catalog.mz_tables").is_ok());
+        assert!(bind_with_stub_catalog("SELECT * FROM mz_internal.mz_sessions").is_ok());
+        assert!(bind_with_stub_catalog("SELECT * FROM pg_catalog.pg_type").is_ok());
+        assert!(bind_with_stub_catalog("SELECT * FROM information_schema.tables").is_ok());
 
         // Qualified with disallowed schema should fail
-        assert!(validate_system_catalog_query("SELECT * FROM public.user_table").is_err());
-        assert!(validate_system_catalog_query("SELECT * FROM myschema.mytable").is_err());
+        assert!(bind_with_stub_catalog("SELECT * FROM public.user_table").is_err());
+        assert!(bind_with_stub_catalog("SELECT * FROM myschema.mytable").is_err());
 
         // mz_unsafe is a system schema but explicitly blocked for MCP
         assert!(
-            validate_system_catalog_query("SELECT * FROM mz_unsafe.mz_some_table").is_err(),
+            bind_with_stub_catalog("SELECT * FROM mz_unsafe.mz_some_table").is_err(),
             "mz_unsafe schema should be blocked even though it is a system schema"
         );
 
         // Mixed: system and user schemas should fail
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT * FROM mz_catalog.mz_tables JOIN public.user_data ON true"
             )
             .is_err()
@@ -2647,10 +3048,7 @@ mod tests {
              SELECT * FROM public.user_data, mz_catalog.mz_tables",
             "SELECT * FROM [u1 AS mz_catalog.mz_tables]",
         ] {
-            assert!(
-                validate_system_catalog_query(sql).is_err(),
-                "should reject {sql}"
-            );
+            assert!(bind_with_stub_catalog(sql).is_err(), "should reject {sql}");
         }
     }
 
@@ -2663,10 +3061,7 @@ mod tests {
                u (id text) AS (SELECT id FROM mz_catalog.mz_tables) \
              SELECT * FROM t",
         ] {
-            assert!(
-                validate_system_catalog_query(sql).is_ok(),
-                "should accept {sql}"
-            );
+            assert!(bind_with_stub_catalog(sql).is_ok(), "should accept {sql}");
         }
     }
 
@@ -2674,7 +3069,7 @@ mod tests {
     fn test_validate_system_catalog_query_adversarial_cases() {
         // Try to sneak in user table via CTE
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "WITH user_cte AS (SELECT * FROM user_data) \
                  SELECT * FROM mz_tables, user_cte"
             )
@@ -2684,7 +3079,7 @@ mod tests {
 
         // Complex multi-level CTE with user table buried deep
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "WITH \
                    cte1 AS (SELECT * FROM mz_tables), \
                    cte2 AS (SELECT * FROM cte1), \
@@ -2697,7 +3092,7 @@ mod tests {
 
         // Multiple joins - user table in the middle
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT * FROM mz_tables t1 \
                  JOIN user_data u ON t1.id = u.id \
                  JOIN mz_sources s ON t1.id = s.id"
@@ -2708,7 +3103,7 @@ mod tests {
 
         // LEFT JOIN trying to hide user table
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT * FROM mz_tables t \
                  LEFT JOIN user_data u ON t.id = u.table_id \
                  WHERE u.id IS NULL"
@@ -2719,7 +3114,7 @@ mod tests {
 
         // Nested subquery with user table in FROM
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT * FROM mz_tables WHERE id IN \
                  (SELECT table_id FROM (SELECT * FROM user_data) AS u)"
             )
@@ -2729,7 +3124,7 @@ mod tests {
 
         // UNION trying to mix system and user data
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT name FROM mz_tables \
                  UNION \
                  SELECT name FROM user_data"
@@ -2740,7 +3135,7 @@ mod tests {
 
         // UNION ALL variation
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT id FROM mz_sources \
                  UNION ALL \
                  SELECT id FROM products"
@@ -2751,13 +3146,13 @@ mod tests {
 
         // Cross join with user table
         assert!(
-            validate_system_catalog_query("SELECT * FROM mz_tables CROSS JOIN user_data").is_err(),
+            bind_with_stub_catalog("SELECT * FROM mz_tables CROSS JOIN user_data").is_err(),
             "Should reject CROSS JOIN with user table"
         );
 
         // Subquery in SELECT clause referencing user table
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT t.*, (SELECT COUNT(*) FROM user_data) AS cnt FROM mz_tables t"
             )
             .is_err(),
@@ -2766,17 +3161,17 @@ mod tests {
 
         // Try to use a schema name that looks similar to allowed ones
         assert!(
-            validate_system_catalog_query("SELECT * FROM mz_catalogg.fake_table").is_err(),
+            bind_with_stub_catalog("SELECT * FROM mz_catalogg.fake_table").is_err(),
             "Should reject typo-squatting schema name"
         );
         assert!(
-            validate_system_catalog_query("SELECT * FROM mz_catalog_hack.fake_table").is_err(),
+            bind_with_stub_catalog("SELECT * FROM mz_catalog_hack.fake_table").is_err(),
             "Should reject fake schema with mz_catalog prefix"
         );
 
         // Lateral join with user table
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT * FROM mz_tables t, LATERAL (SELECT * FROM user_data WHERE id = t.id) u"
             )
             .is_err(),
@@ -2785,7 +3180,7 @@ mod tests {
 
         // Valid complex query - all system tables
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "WITH \
                    tables AS (SELECT * FROM mz_tables), \
                    sources AS (SELECT * FROM mz_sources) \
@@ -2800,7 +3195,7 @@ mod tests {
 
         // Valid UNION of system tables
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT name FROM mz_tables \
                  UNION \
                  SELECT name FROM mz_sources"
@@ -2812,18 +3207,18 @@ mod tests {
 
     #[mz_ore::test]
     fn test_validate_system_catalog_query_rejects_constant_queries() {
-        // SELECT without any table reference should be rejected — the developer
+        // SELECT without any table reference is rejected. The developer
         // endpoint is for system catalog queries, not arbitrary computation.
         assert!(
-            validate_system_catalog_query("SELECT 1").is_err(),
+            bind_with_stub_catalog("SELECT 1").is_err(),
             "Should reject constant SELECT with no table references"
         );
         assert!(
-            validate_system_catalog_query("SELECT 1 + 2, 'hello'").is_err(),
+            bind_with_stub_catalog("SELECT 1 + 2, 'hello'").is_err(),
             "Should reject constant expression SELECT"
         );
         assert!(
-            validate_system_catalog_query("SELECT now()").is_err(),
+            bind_with_stub_catalog("SELECT now()").is_err(),
             "Should reject function-only SELECT with no table references"
         );
     }
@@ -2831,7 +3226,7 @@ mod tests {
     #[mz_ore::test]
     fn test_validate_system_catalog_query_rejects_mixed_tables() {
         assert!(
-            validate_system_catalog_query(
+            bind_with_stub_catalog(
                 "SELECT * FROM mz_tables t JOIN user_data u ON t.id = u.table_id"
             )
             .is_err()
@@ -2840,25 +3235,24 @@ mod tests {
 
     #[mz_ore::test]
     fn test_validate_system_catalog_query_allows_show() {
-        // SHOW queries don't reference tables in the AST but are safe read-only ops
         assert!(
-            validate_system_catalog_query("SHOW TABLES FROM mz_internal").is_ok(),
+            bind_with_stub_catalog("SHOW TABLES FROM mz_internal").is_ok(),
             "SHOW TABLES FROM mz_internal should be allowed"
         );
         assert!(
-            validate_system_catalog_query("SHOW TABLES FROM mz_catalog").is_ok(),
+            bind_with_stub_catalog("SHOW TABLES FROM mz_catalog").is_ok(),
             "SHOW TABLES FROM mz_catalog should be allowed"
         );
         assert!(
-            validate_system_catalog_query("SHOW CLUSTERS").is_ok(),
+            bind_with_stub_catalog("SHOW CLUSTERS").is_ok(),
             "SHOW CLUSTERS should be allowed"
         );
         assert!(
-            validate_system_catalog_query("SHOW SOURCES").is_ok(),
+            bind_with_stub_catalog("SHOW SOURCES").is_ok(),
             "SHOW SOURCES should be allowed"
         );
         assert!(
-            validate_system_catalog_query("SHOW TABLES").is_ok(),
+            bind_with_stub_catalog("SHOW TABLES").is_ok(),
             "SHOW TABLES should be allowed"
         );
     }
@@ -2866,16 +3260,173 @@ mod tests {
     #[mz_ore::test]
     fn test_validate_system_catalog_query_allows_explain() {
         assert!(
-            validate_system_catalog_query("EXPLAIN SELECT * FROM mz_tables").is_ok(),
+            bind_with_stub_catalog("EXPLAIN SELECT * FROM mz_tables").is_ok(),
             "EXPLAIN of system table query should be allowed"
         );
         assert!(
-            validate_system_catalog_query("EXPLAIN SELECT 1").is_ok(),
+            bind_with_stub_catalog("EXPLAIN SELECT 1").is_ok(),
             "EXPLAIN SELECT 1 should be allowed"
         );
     }
 
-    // ── Query tool feature flag tests ──────────────────────────────────────
+    #[mz_ore::test]
+    fn test_bind_system_catalog_query_binds_show_and_explain_names() {
+        for (sql, bound) in [
+            (
+                "SHOW CREATE VIEW mz_catalog.mz_tables",
+                r#"SHOW CREATE VIEW [s1 AS "mz_catalog"."mz_tables"]"#,
+            ),
+            (
+                "SHOW COLUMNS FROM mz_tables",
+                r#"SHOW COLUMNS FROM [s1 AS "mz_catalog"."mz_tables"]"#,
+            ),
+            (
+                "SHOW INDEXES ON mz_internal.mz_comments",
+                r#"SHOW INDEXES ON [s1 AS "mz_internal"."mz_comments"]"#,
+            ),
+            (
+                "EXPLAIN OPTIMIZED PLAN FOR INDEX mz_internal.mz_show_databases_ind",
+                r#"EXPLAIN OPTIMIZED PLAN FOR INDEX [s1 AS "mz_internal"."mz_show_databases_ind"]"#,
+            ),
+            (
+                "SELECT count(*), now() FROM mz_tables",
+                r#"SELECT "count"(*), "now"() FROM [s1 AS "mz_catalog"."mz_tables"]"#,
+            ),
+        ] {
+            assert_eq!(bind_with_stub_catalog(sql).unwrap(), bound, "{sql}");
+        }
+
+        for sql in [
+            "SHOW CREATE TABLE materialize.public.t",
+            r#"SHOW CREATE VIEW "MZ_CATALOG".leak"#,
+            "SHOW CREATE MATERIALIZED VIEW mv",
+            "SHOW COLUMNS FROM public.t",
+            "SHOW INDEXES ON t",
+            "SHOW TABLES FROM public",
+            r#"SHOW TABLES FROM "MZ_CATALOG""#,
+            "SHOW TABLES FROM mz_unsafe",
+            "EXPLAIN OPTIMIZED PLAN FOR VIEW public.v",
+            "EXPLAIN OPTIMIZED PLAN FOR MATERIALIZED VIEW mv",
+            "EXPLAIN OPTIMIZED PLAN FOR INDEX public.i",
+            "EXPLAIN FILTER PUSHDOWN FOR MATERIALIZED VIEW mv",
+            "EXPLAIN OPTIMIZED PLAN FOR CREATE INDEX ON public.t (a)",
+            "EXPLAIN OPTIMIZED PLAN FOR SUBSCRIBE TO public.t",
+            "EXPLAIN SELECT * FROM public.t",
+            "EXPLAIN TIMESTAMP FOR SELECT * FROM public.t",
+        ] {
+            assert!(
+                bind_with_stub_catalog(sql).is_err(),
+                "{sql} must be rejected"
+            );
+        }
+    }
+
+    #[mz_ore::test]
+    fn test_bind_system_catalog_query_binds_relations_by_id() {
+        for (sql, bound) in [
+            (
+                "SELECT name FROM mz_catalog.mz_tables",
+                r#"SELECT "name" FROM [s1 AS "mz_catalog"."mz_tables"]"#,
+            ),
+            (
+                "SELECT * FROM mz_tables",
+                r#"SELECT * FROM [s1 AS "mz_catalog"."mz_tables"]"#,
+            ),
+            (
+                "SELECT * FROM information_schema.tables t",
+                r#"SELECT * FROM [s1 AS "information_schema"."tables"] AS "t""#,
+            ),
+            (
+                "WITH mz_x AS (SELECT 1) SELECT * FROM mz_x, mz_tables",
+                r#"WITH "mz_x" AS (SELECT 1) SELECT * FROM "mz_x", [s1 AS "mz_catalog"."mz_tables"]"#,
+            ),
+            (
+                "EXPLAIN SELECT * FROM mz_tables",
+                r#"EXPLAIN SELECT * FROM [s1 AS "mz_catalog"."mz_tables"]"#,
+            ),
+            (
+                "SELECT * FROM materialize.mz_catalog.mz_tables",
+                r#"SELECT * FROM [s1 AS "mz_catalog"."mz_tables"]"#,
+            ),
+            (
+                "TABLE mz_tables",
+                r#"TABLE [s1 AS "mz_catalog"."mz_tables"]"#,
+            ),
+            (
+                "SELECT * FROM mz_introspection.mz_dataflows",
+                r#"SELECT * FROM [s1 AS "mz_introspection"."mz_dataflows"]"#,
+            ),
+        ] {
+            let bound_sql = bind_with_stub_catalog(sql).expect(sql);
+            assert_eq!(bound_sql, bound, "binding {sql}");
+            assert!(
+                matches!(parse_with_limit(&bound_sql), Ok(Ok(_))),
+                "{bound_sql} should parse"
+            );
+        }
+    }
+
+    #[mz_ore::test]
+    fn test_bind_system_catalog_query_matches_exact_spelling() {
+        // Quoted names keep their case, and user schemas such as "MZ_CATALOG"
+        // or "INFORMATION_SCHEMA" may exist.
+        for sql in [
+            r#"SELECT * FROM "MZ_CATALOG".mz_tables"#,
+            r#"SELECT * FROM "INFORMATION_SCHEMA".tables"#,
+            r#"SELECT * FROM "MZ_TABLES""#,
+            "SHOW TABLES WHERE name IN (SELECT name FROM public.t)",
+            "SELECT * FROM [u1 AS mz_catalog.mz_tables]",
+            // A user schema can take this name.
+            "SHOW VIEWS FROM information_schema",
+            "SHOW OBJECTS FROM materialize.information_schema",
+        ] {
+            assert!(
+                bind_with_stub_catalog(sql).is_err(),
+                "{sql} should be rejected"
+            );
+        }
+    }
+
+    #[mz_ore::test]
+    fn test_bind_system_catalog_query_reports_unknown_names() {
+        for (sql, message) in [
+            (
+                "SELECT * FROM mz_catalog.mz_missing",
+                "unknown system catalog objects",
+            ),
+            ("SELECT * FROM mz_missing", "unknown system catalog objects"),
+            ("SELECT * FROM user_table", "non-system objects"),
+        ] {
+            let err = bind_with_stub_catalog(sql).expect_err(sql).to_string();
+            assert!(err.contains(message), "{sql}: {err}");
+        }
+    }
+
+    #[mz_ore::test]
+    fn test_bind_system_catalog_query_checks_function_fields() {
+        for sql in [
+            "SELECT max((SELECT a FROM materialize.public.t)) FROM mz_tables",
+            "SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM materialize.public.t)) \
+             FROM mz_tables",
+            "SELECT count(*) OVER (ORDER BY (SELECT a FROM materialize.public.t)) FROM mz_tables",
+        ] {
+            let err = bind_with_stub_catalog(sql).expect_err(sql).to_string();
+            assert!(err.contains("materialize.public.t"), "{sql}: {err}");
+        }
+    }
+
+    #[mz_ore::test]
+    fn test_bind_system_catalog_query_rejects_show_create_type() {
+        for sql in [
+            "SHOW CREATE TYPE public.mytype",
+            "SHOW CREATE TYPE [u6 AS materialize.public.mytype]",
+        ] {
+            assert!(
+                bind_with_stub_catalog(sql).is_err(),
+                "{sql} should be rejected"
+            );
+        }
+    }
 
     #[mz_ore::test(tokio::test)]
     async fn test_tools_list_agent_query_tool_disabled() {
@@ -3243,15 +3794,13 @@ mod tests {
             );
         }
 
-        // A tool that needs arguments still fails, now on the missing field itself.
+        // A tool that needs arguments still fails, on the missing field itself.
         let err = serde_json::from_str::<McpRequest>(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query_system_catalog"}}"#,
         )
         .expect_err("query_system_catalog requires sql_query");
         assert!(err.to_string().contains("sql_query"), "{err}");
     }
-
-    // ── Response size cap tests ────────────────────────────────────────
 
     #[mz_ore::test]
     fn test_format_rows_response_within_limit() {
@@ -3292,8 +3841,6 @@ mod tests {
         assert_eq!(content.content.len(), 1);
         assert_eq!(content.content[0].text, "[]");
     }
-
-    // ── Data product name validation tests ─────────────────────────────
 
     #[mz_ore::test]
     fn test_safe_data_product_name_valid() {
@@ -3354,8 +3901,6 @@ mod tests {
         );
     }
 
-    // ── Placement tests (QAR-136) ──────────────────────────────────────
-
     #[mz_ore::test]
     fn test_placement_set_clause() {
         assert_eq!(Placement::SessionDefault.set_clause(), None);
@@ -3411,6 +3956,56 @@ mod tests {
     }
 
     #[mz_ore::test]
+    fn test_unified_placement() {
+        let params = |cluster: Option<&str>, replica: Option<&str>| QueryParams {
+            cluster: cluster.map(str::to_string),
+            cluster_replica: replica.map(str::to_string),
+            sql_query: "SELECT 1".to_string(),
+        };
+        assert_eq!(
+            params(None, None).unified_placement().unwrap(),
+            Placement::SessionDefault
+        );
+        assert!(matches!(
+            params(None, Some("r1")).unified_placement(),
+            Err(McpRequestError::QueryValidationFailed(_))
+        ));
+        assert_eq!(
+            params(Some("c"), Some("r1")).unified_placement().unwrap(),
+            Placement::Replica {
+                cluster: "c",
+                replica: "r1"
+            }
+        );
+    }
+
+    #[mz_ore::test]
+    fn test_list_data_products_is_get_data_products() {
+        for name in ["list_data_products", "get_data_products"] {
+            let req: McpRequest = serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name},
+            }))
+            .unwrap();
+            let McpMethod::ToolsCall(params) = req.method else {
+                panic!("expected tools/call for {name}");
+            };
+            assert_eq!(
+                params.route_name(McpEndpointType::Agent),
+                "get_data_products",
+                "agent metric label for {name}"
+            );
+            assert_eq!(
+                params.route_name(McpEndpointType::Unified),
+                "list_data_products",
+                "unified metric label for {name}"
+            );
+        }
+    }
+
+    #[mz_ore::test]
     fn test_developer_placement() {
         let params = |cluster: Option<&str>, replica: Option<&str>| QueryParams {
             cluster: cluster.map(str::to_string),
@@ -3433,8 +4028,6 @@ mod tests {
             }
         );
     }
-
-    // ── build_read_query tests (DEX-27) ────────────────────────────────
 
     /// The read is wrapped in a `BEGIN READ ONLY` transaction so the
     /// `SET CLUSTER` scope is bounded to this read and does not leak
@@ -3485,8 +4078,8 @@ mod tests {
             sql.contains("SET CLUSTER = 'evil''; DROP TABLE secrets; --'"),
             "single quote should be doubled inside the literal: {sql}",
         );
-        // The injected `DROP TABLE` must remain inside the literal — i.e.
-        // there is no second statement that escapes the SET CLUSTER call.
+        // The injected `DROP TABLE` must remain inside the literal, so there is
+        // no second statement that escapes the SET CLUSTER call.
         assert_eq!(
             sql.matches("SET CLUSTER").count(),
             1,

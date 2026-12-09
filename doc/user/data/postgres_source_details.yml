@@ -199,6 +199,12 @@
     To avoid this situation, before creating the source in Materialize, ensure statistics are up to
     date by running PostgreSQL `ANALYZE` command.
 
+- name: postgres-row-level-security
+  content: |
+    If a table uses [row-level security](https://www.postgresql.org/docs/current/ddl-rowsecurity.html),
+    the Materialize user must have access to the full table, which requires the
+    `BYPASSRLS` attribute.
+
 - name: postgres-considerations
   content: |
     {{% include-headless "/headless/postgres-supported-data-types" %}}

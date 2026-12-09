@@ -11,11 +11,21 @@
 
 set -eu
 
-if [ -z "${MZ_EAT_MY_DATA:-}" ]; then
-    unset LD_PRELOAD
-else
-    export LD_PRELOAD=libeatmydata.so
+# In Kubernetes, /tmp is an emptyDir private to this container that outlives
+# its restarts. Remove SSH private keys left behind by a process killed
+# mid-connect, and the CA bundle that every start with
+# `--additional-trust-bundle` writes and keeps. The patterns match the
+# `tempfile` names in ssh-util and tls-util.
+if [ "${KUBERNETES_SERVICE_HOST:-}" ]; then
+    rm -rf /tmp/ssh-tunnel-key??????
+    rm -f /tmp/mz-trust-bundle-??????.pem
 fi
+
+# Falsy values match is_truthy in src/materialized/ci/entrypoint.sh.
+case "${MZ_EAT_MY_DATA:-0}" in
+    0|no|false) unset LD_PRELOAD ;;
+    *) export LD_PRELOAD=libeatmydata.so ;;
+esac
 
 # Exit code of mz_ore::restart_in_place!, which environmentd uses only for
 # halts that are safe to repeat inside this container. Restarting here avoids

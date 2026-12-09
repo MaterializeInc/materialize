@@ -41,7 +41,7 @@ use crate::critical::{CriticalReaderId, Opaque};
 use crate::error::{CodecMismatch, InvalidUsage};
 use crate::internal::apply::Applier;
 use crate::internal::compact::CompactReq;
-use crate::internal::gc::{GarbageCollector, GcReq};
+use crate::internal::gc::{GarbageCollector, GcCaller, GcReq};
 use crate::internal::maintenance::{RoutineMaintenance, WriterMaintenance};
 use crate::internal::metrics::{CmdMetrics, Metrics, MetricsRetryStream, RetryMetrics};
 use crate::internal::paths::PartialRollupKey;
@@ -792,7 +792,7 @@ where
                         shard_id,
                         new_seqno_since,
                     };
-                    if let Some(done) = gc.gc_and_truncate_background(req) {
+                    if let Some(done) = gc.gc_and_truncate_background(req, GcCaller::Finalize) {
                         let _ = done.await;
                     }
                 }
@@ -2577,7 +2577,7 @@ pub mod tests {
     use crate::batch::{BatchBuilderConfig, INLINE_WRITES_SINGLE_MAX_BYTES};
     use crate::cache::StateCache;
     use crate::cfg::GC_REMOVE_FINALIZED_ROLLUPS;
-    use crate::internal::gc::{GarbageCollector, GcReq, GcResults};
+    use crate::internal::gc::{GarbageCollector, GcCaller, GcReq, GcResults};
     use crate::internal::machine::Machine;
     use crate::internal::metrics::Metrics;
     use crate::internal::paths::{BlobKey, BlobKeyPrefix, PartialBlobKey};
@@ -2835,12 +2835,14 @@ pub mod tests {
         let (mut write, mut read) = client.expect_open::<String, (), u64, i64>(shard_id).await;
         read.downgrade_since(&Antichain::new()).await;
         write.advance_upper(&Antichain::new()).await;
-        write.expire().await;
-        read.expire().await;
+        // Expiring the last handle here would start a background rollup that
+        // could commit after finalize_shard finishes GC.
         client
             .finalize_shard::<String, (), u64, i64>(shard_id, Diagnostics::for_tests())
             .await
             .expect("finalization must succeed");
+        write.expire().await;
+        read.expire().await;
 
         // Upgrading at the version that wrote the tombstone must not panic or
         // commit a new state.
@@ -3057,12 +3059,41 @@ pub mod tests {
             };
             assert!(parts().await > 0);
 
+            read.expire().await;
+            let deleted = |caller| client.metrics.gc.tombstone_deleted_blobs(caller);
+            // Rollup maintenance from the writes above can still link a rollup
+            // during the loop below, so compare keys rather than counts.
+            let (_, rollups_before) = rollup_keys(&client, shard_id).await;
+            // Every rollup seen in state, for the final check.
+            let mut linked = rollups_before.clone();
+            // The second GC deletes the rollup blobs that the first GC removed
+            // from state.
+            for _ in 0..2 {
+                let _ = write.machine.add_rollup_for_current_seqno().await;
+                let req = GcReq {
+                    shard_id,
+                    new_seqno_since: write.machine.applier.seqno_since(),
+                };
+                let done = write
+                    .gc
+                    .gc_and_truncate_background(req, GcCaller::Maintenance);
+                let _ = done.expect("gc running").await;
+                linked.extend(rollup_keys(&client, shard_id).await.1);
+            }
+            let (rollups_after, _) = rollup_keys(&client, shard_id).await;
+            assert!(
+                rollups_before.is_disjoint(&rollups_after),
+                "live GC left rollups in blob"
+            );
+            assert_eq!(deleted("maintenance"), 0, "counted a live shard");
+
             // Crash after the tombstone commit, before its GC.
             let _ = write
                 .machine
                 .become_tombstone()
                 .await
                 .expect("since and upper are empty");
+            linked.extend(rollup_keys(&client, shard_id).await.1);
             let is_finalized = || async {
                 let shard =
                     client.is_finalized::<String, (), u64, i64>(shard_id, Diagnostics::for_tests());
@@ -3075,8 +3106,14 @@ pub mod tests {
             assert!(finalize.await.expect("valid usage"));
             assert!(is_finalized().await);
             assert_eq!(parts().await, 0, "retry left parts in blob");
+            assert!(deleted("finalize") > 0, "retry's deletes not counted");
             let (blob, state) = rollup_keys(&client, shard_id).await;
-            assert_eq!(blob, state, "retry left rollups in blob");
+            assert!(state.is_subset(&blob), "state references deleted rollups");
+            // `Machine::add_rollup` reports a rollup as applied if any attempt
+            // matched, so a background rollup write that loses a race to link
+            // it leaks its blob. Check only the rollups seen in state.
+            let removed: BTreeSet<_> = linked.difference(&state).cloned().collect();
+            assert!(removed.is_disjoint(&blob), "retry left rollups in blob");
         }
     }
 
@@ -3085,6 +3122,15 @@ pub mod tests {
         client: &PersistClient,
         shard_id: ShardId,
     ) -> (BTreeSet<String>, BTreeSet<String>) {
+        // Read state first: a rollup that background maintenance links between
+        // the two reads would otherwise be in state but not in the listing.
+        let machine = client
+            .make_machine::<String, (), u64, i64>(shard_id, Diagnostics::for_tests())
+            .await
+            .expect("valid usage");
+        machine.applier.fetch_and_update_state(None).await;
+        let state = machine.applier.rollups_lte_seqno(SeqNo::maximum());
+        let state = state.iter().map(|(_, x)| x.complete(&shard_id).to_string());
         let mut blob = BTreeSet::new();
         let prefix = BlobKeyPrefix::Shard(&shard_id).to_string();
         let mut collect = |x: BlobMetadata<'_>| {
@@ -3094,13 +3140,6 @@ pub mod tests {
         };
         let list = client.blob.list_keys_and_metadata(&prefix, &mut collect);
         list.await.expect("list");
-        let machine = client
-            .make_machine::<String, (), u64, i64>(shard_id, Diagnostics::for_tests())
-            .await
-            .expect("valid usage");
-        machine.applier.fetch_and_update_state(None).await;
-        let state = machine.applier.rollups_lte_seqno(SeqNo::maximum());
-        let state = state.iter().map(|(_, x)| x.complete(&shard_id).to_string());
         (blob, state.collect())
     }
 

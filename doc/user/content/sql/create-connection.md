@@ -621,8 +621,6 @@ CREATE CONNECTION csr_ssh TO CONFLUENT SCHEMA REGISTRY (
 
 ### AWS Glue Schema Registry
 
-{{< public-preview />}}
-
 An AWS Glue Schema Registry connection establishes a link to an [AWS Glue Schema
 Registry]. You can use AWS Glue Schema Registry connections in the `FORMAT`
 clause of [`CREATE SOURCE`] statements to decode Avro-encoded messages, and of
@@ -803,14 +801,28 @@ CREATE CONNECTION aws_rds_mysql TO AWS (
     REGION = 'us-west-1'
 );
 
+CREATE SECRET aws_rds_cas AS '<PEM_CONTENTS>';
+
 CREATE CONNECTION mysql_connection TO MYSQL (
     HOST 'instance.foo000.us-west-1.rds.amazonaws.com',
     PORT 3306,
     USER 'root',
     AWS CONNECTION aws_rds_mysql,
-    SSL MODE 'verify_identity'
+    SSL MODE 'verify_identity',
+    SSL CERTIFICATE AUTHORITY SECRET aws_rds_cas
 );
 ```
+
+AWS IAM authentication requires SSL. Amazon RDS certificates are signed by
+Amazon's own certificate authorities, which are not in the system's default
+CA certificates. To verify the server's certificate with `SSL MODE` set to
+`verify_ca` or `verify_identity`, [download the certificate bundle for your
+AWS Region](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL.html),
+store its contents in a secret, and pass that secret as
+`SSL CERTIFICATE AUTHORITY`. With `SSL MODE 'required'`, the connection is
+encrypted but the server's certificate is not verified, and no certificate
+bundle is needed.
+
 {{< /tab >}}
 {{< /tabs >}}
 
@@ -894,11 +906,72 @@ For step-by-step instructions on creating SSH tunnel connections and configuring
 an SSH bastion server to accept connections from Materialize, check [this guide](/ops/network-security/ssh-tunnel/).
 
 {{< /tab >}}
+
+{{< tab "AWS IAM">}}
+
+##### Example {#postgres-aws-connection-example}
+
+To authenticate to Amazon RDS or Amazon Aurora PostgreSQL with AWS IAM, in
+place of a password:
+
+```mzsql
+CREATE CONNECTION aws_rds_postgres TO AWS (
+    ASSUME ROLE ARN = 'arn:aws:iam::000000000000:role/MaterializeRDS',
+    REGION = 'us-west-1'
+);
+
+CREATE SECRET aws_rds_cas AS '<PEM_CONTENTS>';
+
+CREATE CONNECTION pg_connection TO POSTGRES (
+    HOST 'instance.foo000.us-west-1.rds.amazonaws.com',
+    PORT 5432,
+    USER 'materialize',
+    AWS CONNECTION aws_rds_postgres,
+    SSL MODE 'verify_full',
+    SSL CERTIFICATE AUTHORITY SECRET aws_rds_cas,
+    DATABASE 'postgres'
+);
+```
+
+AWS IAM authentication requires SSL. Amazon RDS and Aurora certificates are
+signed by Amazon's own certificate authorities, which are not in the system's
+default CA certificates. To verify the server's certificate with `SSL MODE`
+set to `verify_ca` or `verify_full`, [download the certificate bundle for your
+AWS Region](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.SSL.html),
+store its contents in a secret, and pass that secret as
+`SSL CERTIFICATE AUTHORITY`. With `SSL MODE 'require'` and no certificate
+authority, the connection is encrypted but the server's certificate is not
+verified.
+
+Before you create the connection, configure the database for IAM
+authentication:
+
+* Enable IAM database authentication on the DB instance or cluster.
+* Set the `rds.iam_auth_for_replication` parameter to `1` in the DB parameter
+  group. For Amazon Aurora and for Multi-AZ DB clusters, set it in the DB
+  cluster parameter group. Materialize ingests data over a replication
+  connection, and Amazon RDS does not accept IAM authentication on replication
+  connections unless this parameter is set. `rds.logical_replication` must
+  also be set to `1`.
+* Grant the database user the `rds_iam` and `rds_replication` roles.
+* Allow the IAM role assumed by the [AWS connection](#aws) to perform the
+  `rds-db:connect` action for that database user.
+
+Set `REGION` on the AWS connection to the AWS Region of the database.
+Materialize signs the authentication token for that Region.
+
+See the Amazon RDS User Guide for instructions on [IAM database authentication](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.IAMDBAuth.html)
+and on [IAM authentication for logical replication connections](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.FeatureSupport.IAMLogicalReplication.html).
+
+If the connection validates but a source that uses it fails with `password
+authentication failed`, check that `rds.iam_auth_for_replication` is set to
+`1`. Validation uses an ordinary connection, which authenticates with IAM
+whether or not the parameter is set.
+
+{{< /tab >}}
 {{< /tabs >}}
 
 ### SQL Server
-
-{{< private-preview />}}
 
 A SQL Server connection establishes a link to a single database of a
 [SQL Server] instance. You can use SQL Server connections to create [sources](/sql/create-source/sql-server).
@@ -922,8 +995,6 @@ CREATE CONNECTION sqlserver_connection TO SQL SERVER (
 ```
 
 ### Iceberg Catalog
-
-{{< public-preview />}}
 
 An Iceberg catalog connection establishes a link to an [Apache Iceberg](https://iceberg.apache.org/)
 catalog. You can use Iceberg catalog connections to create [Iceberg sinks](/sql/create-sink/iceberg).
@@ -953,8 +1024,6 @@ Materialize supports the following catalog type and destination combinations:
 {{< /tab >}}
 {{< tab "Iceberg REST catalog" >}}
 
-{{< public-preview />}}
-
 {{% include-syntax file="examples/create_connection" example="syntax-iceberg-catalog-rest" %}}
 
 {{< /tab >}}
@@ -978,8 +1047,6 @@ example="example-iceberg-catalog-gcp-connection" %}}
 
 {{< /tab >}}
 {{< tab "Iceberg REST catalog" >}}
-
-{{< public-preview />}}
 
 {{% include-example file="examples/create_connection"
 example="example-iceberg-catalog-databricks-connection" %}}

@@ -21,7 +21,7 @@ import uuid
 from textwrap import dedent
 
 from materialize import buildkite
-from materialize.docker import image_registry, is_image_tag_of_release_version
+from materialize.docker import is_image_tag_of_release_version, mz_image
 from materialize.feature_benchmark.benchmark_result_evaluator import (
     BenchmarkResultEvaluator,
 )
@@ -173,6 +173,8 @@ def run_one_scenario(
     scenario_class: type[Scenario],
     args: argparse.Namespace,
     first_run: bool,
+    *,
+    other_first: bool = False,
 ) -> BenchmarkScenarioResult:
     scenario_name = scenario_class.__name__
     print(f"--- Now benchmarking {scenario_name} ...")
@@ -186,10 +188,9 @@ def run_one_scenario(
 
     common_seed = round(time.time())
 
-    early_abort = False
-
     instances = ["this"] if args.skip_other else ["this", "other"]
-    for mz_id, instance in enumerate(instances):
+    measurements = {}
+    for mz_id, instance in enumerate(reversed(instances) if other_first else instances):
         balancerd, tag, size, params = (
             (
                 args.this_balancerd,
@@ -226,16 +227,16 @@ def run_one_scenario(
                 param_name, param_value = param.split("=")
                 additional_system_parameter_defaults[param_name] = param_value
 
-        mz_image = f"{image_registry()}/materialized:{tag}" if tag else None
+        materialized_image = mz_image("materialized", tag) if tag else None
         mz = create_mz_service(
-            mz_image,
+            materialized_image,
             size,
             additional_system_parameter_defaults,
             args.azurite,
         )
         # Keep clusterd on the same registry as materialized; both services of
         # one instance must be pulled from the same place.
-        clusterd_image = f"{image_registry()}/clusterd:{tag}" if tag else None
+        clusterd_image = mz_image("clusterd", tag) if tag else None
         clusterd = create_clusterd_service(
             clusterd_image,
             size,
@@ -246,9 +247,9 @@ def run_one_scenario(
             print(
                 f"Unable to find materialize image with tag {tag}, proceeding with latest instead!"
             )
-            mz_image = f"{image_registry()}/materialized:latest"
+            materialized_image = mz_image("materialized", "latest")
             mz = create_mz_service(
-                mz_image,
+                materialized_image,
                 size,
                 additional_system_parameter_defaults,
                 args.azurite,
@@ -256,7 +257,7 @@ def run_one_scenario(
             # Fall back to latest for clusterd too, so the two services of the
             # instance stay on a matching tag instead of pairing latest
             # materialized with a missing-tag clusterd.
-            clusterd_image = f"{image_registry()}/clusterd:latest"
+            clusterd_image = mz_image("clusterd", "latest")
             clusterd = create_clusterd_service(
                 clusterd_image,
                 size,
@@ -322,30 +323,33 @@ def run_one_scenario(
                 print(
                     f"Skipping scenario {scenario_class} not supported in version {mz_version}"
                 )
-                early_abort = True
             else:
                 aggregations = benchmark.run()
-                scenario_version = benchmark.create_scenario_instance().version()
-                result.set_scenario_version(scenario_version)
-                for aggregation, metric in zip(aggregations, result.metrics):
-                    assert (
-                        aggregation.measurement_type == metric.measurement_type
-                        or aggregation.measurement_type is None
-                    ), f"Aggregation contains {aggregation.measurement_type} but metric contains {metric.measurement_type} as measurement type"
-                    metric.append_point(
-                        aggregation.aggregate(),
-                        aggregation.unit(),
-                        aggregation.name(),
-                    )
+                measurements[instance] = (
+                    benchmark.create_scenario_instance().version(),
+                    aggregations,
+                )
 
         c.kill("cockroach", "materialized", "clusterd", "testdrive")
         c.rm("cockroach", "materialized", "clusterd", "testdrive")
         c.rm_volumes("mzdata")
 
-        if early_abort:
+        if instance not in measurements:
             result.empty()
-            break
+            return result
 
+    # Report points are positional: current first, even when measured second.
+    for instance in instances:
+        scenario_version, aggregations = measurements[instance]
+        result.set_scenario_version(scenario_version)
+        for aggregation, metric in zip(aggregations, result.metrics):
+            assert (
+                aggregation.measurement_type == metric.measurement_type
+                or aggregation.measurement_type is None
+            ), f"Aggregation contains {aggregation.measurement_type} but metric contains {metric.measurement_type} as measurement type"
+            metric.append_point(
+                aggregation.aggregate(), aggregation.unit(), aggregation.name()
+            )
     return result
 
 
@@ -368,13 +372,13 @@ def resolve_tag(
 
 
 def create_mz_service(
-    mz_image: str | None,
+    materialized_image: str | None,
     default_size: int,
     additional_system_parameter_defaults: dict[str, str] | None,
     azurite: bool,
 ) -> Materialized:
     return Materialized(
-        image=mz_image,
+        image=materialized_image,
         default_size=default_size,
         # Avoid clashes with the Kafka sink progress topic across restarts
         environment_id=f"local-az1-{uuid.uuid4()}-0",
@@ -649,7 +653,9 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
 
         for scenario_class in scenario_classes_remaining:
             try:
-                scenario_result = run_one_scenario(c, scenario_class, args, first_run)
+                scenario_result = run_one_scenario(
+                    c, scenario_class, args, first_run, other_first=run_index > 0
+                )
             except RuntimeError as e:
                 if (
                     "No image found for commit hash" in str(e)

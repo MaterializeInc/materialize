@@ -29,7 +29,14 @@ have changed relative to `main`. You can adjust what runs by adding labels to
 the PR. Labels are read by `mkpipeline.py` when the pipeline is generated, so a
 label change takes effect on the next push.
 
-* `ci-nightly`: also run the "nightly" pipeline on each push. Nightly is trimmed
+If the PR changes the test code of Nightly steps, the test build also runs those
+steps in Nightly and fails if they fail. These runs use a Buildkite branch with
+the suffix `-auto`, so you can trigger a manual Nightly on the PR branch at any
+time. A newer automatic run still supersedes an older one on the same PR. Steps
+that run only on `main` and release branches are left out.
+
+* `ci-nightly`: also run the "nightly" pipeline on each push, without waiting
+  for it, instead of the blocking Nightly steps above. Nightly is trimmed
   to the steps whose inputs changed, the same way the test pipeline is. Running
   all of Nightly on every push would be too much. Only Nightly builds triggered
   this way are trimmed. Scheduled builds, release builds, and runs triggered
@@ -37,6 +44,12 @@ label change takes effect on the next push.
   `inputs` (or build mzbuild images) take part in a PR-triggered nightly. A
   command-only step without inputs is trimmed out and will not run, so labeling a
   PR to exercise such a step has no effect.
+* `ci-no-nightly`: don't trigger Nightly, neither the automatic run for changed
+  Nightly test code nor the `ci-nightly` run. Every push reruns the automatic
+  Nightly steps, so this saves the rerun once they passed on an earlier push.
+  The PR stays mergeable, so only set it when Nightly coverage is not needed.
+* `ci-antithesis`: also build the x86_64 images that the `test/antithesis`
+  harness runs, instrumented for Antithesis, and push them to its registry.
 * `ci-no-trim`: disable input-based trimming, so the full test pipeline runs.
 * `ci-no-test`: skip the test steps. The build still runs, but `mkpipeline.py`
   exits non-zero so the build is red and the PR cannot be merged without tests.
@@ -49,10 +62,10 @@ not for landing changes. The reduced pipeline is still uploaded before the
 failure, so any steps that do run give feedback.
 
 When labels conflict, `ci-no-build` wins and skips everything, including any
-Nightly trigger. `ci-no-test` leaves the asynchronous Nightly trigger in place,
-so combining it with `ci-nightly` still fires Nightly even though the test steps
-are skipped. `ci-no-trim` applies only to the test pipeline. A `ci-nightly` run
-is always trimmed regardless.
+Nightly trigger. `ci-no-nightly` wins over `ci-nightly`. `ci-no-test` leaves the
+asynchronous Nightly trigger in place, so combining it with `ci-nightly` still
+fires Nightly even though the test steps are skipped. `ci-no-trim` applies only
+to the test pipeline. A `ci-nightly` run is always trimmed regardless.
 
 ## Build agents
 

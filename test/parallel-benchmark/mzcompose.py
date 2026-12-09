@@ -23,7 +23,7 @@ import numpy
 from matplotlib.markers import MarkerStyle
 
 from materialize import MZ_ROOT, buildkite
-from materialize.docker import image_registry
+from materialize.docker import mz_image
 from materialize.mz_env_util import (
     connect_and_print_environment_id,
     get_cloud_hostname,
@@ -386,7 +386,7 @@ def run_once(
     params: str | None,
     args,
     suffix: str,
-    sqlite_store: bool,
+    guarantees: bool,
 ) -> tuple[dict[Scenario, dict[str, Statistics]], list[TestFailureDetails]]:
     stats: dict[Scenario, dict[str, Statistics]] = {}
     failures: list[TestFailureDetails] = []
@@ -453,7 +453,7 @@ def run_once(
 
         overrides = [
             Materialized(
-                image=f"{image_registry()}/materialized:{tag}" if tag else None,
+                image=mz_image("materialized", tag) if tag else None,
                 default_size=args.size,
                 soft_assertions=False,
                 external_metadata_store=True,
@@ -523,7 +523,7 @@ def run_once(
             print(f"--- Running scenario {scenario_name}")
             state = State(
                 measurements=(
-                    SQLiteStore(scenario_name) if sqlite_store else MemoryStore()
+                    SQLiteStore(scenario_name) if args.sqlite_store else MemoryStore()
                 ),
                 load_phase_duration=args.load_phase_duration,
                 periodic_dists={pd[0]: int(pd[1]) for pd in args.periodic_dist or []},
@@ -562,7 +562,7 @@ def run_once(
                     scenario,
                     state.measurements,
                     start_time,
-                    args.guarantees,
+                    guarantees,
                     suffix,
                 )
                 failures.extend(new_failures)
@@ -869,6 +869,15 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     guarantee_failures: list[TestFailureDetails] = []
     regression_failures: list[TestFailureDetails] = []
 
+    instances: list[tuple[str, str | None, str | None, bool]] = [
+        ("this", None, args.this_params, args.guarantees)
+    ]
+    other_tag = None
+    if args.other_tag:
+        assert not args.mz_url, "Can't set both --mz-url and --other-tag"
+        other_tag = resolve_tag(args.other_tag)
+        instances.append(("other", other_tag, args.other_params, False))
+
     for run_index in range(args.runs_per_scenario):
         run_number = run_index + 1
         print(
@@ -877,16 +886,26 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
 
         retried_scenario_names = {s.name() for s in scenarios_to_run}
 
-        this_stats, this_failures = run_once(
-            c,
-            scenarios_to_run,
-            service_names,
-            tag=None,
-            params=args.this_params,
-            args=args,
-            suffix=f"this_run{run_number}",
-            sqlite_store=args.sqlite_store,
-        )
+        stats_by_instance = {}
+        guarantee_failures = [
+            f
+            for f in guarantee_failures
+            if f.test_class_name_override not in retried_scenario_names
+        ]
+        run_order = reversed(instances) if run_index > 0 else instances
+        for instance, tag, params, guarantees in run_order:
+            print(f"--- Running {instance} instance ({tag or 'current'})")
+            stats_by_instance[instance], failures = run_once(
+                c,
+                scenarios_to_run,
+                service_names,
+                tag=tag,
+                params=params,
+                args=args,
+                suffix=f"{instance}_run{run_number}",
+                guarantees=guarantees,
+            )
+            guarantee_failures.extend(failures)
         # Drop any prior-run entry for the scenarios we just ran before adding
         # this run's. all_this_stats is keyed by scenario instance and each
         # rerun creates a fresh instance, so without this a retried scenario
@@ -896,34 +915,11 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
             for scenario, scenario_stats in all_this_stats.items()
             if type(scenario).name() not in retried_scenario_names
         }
-        all_this_stats.update(this_stats)
-        # Replace guarantee failures for retried scenarios, keep others
-        guarantee_failures = [
-            f
-            for f in guarantee_failures
-            if f.test_class_name_override not in retried_scenario_names
-        ] + this_failures
+        all_this_stats.update(stats_by_instance["this"])
 
         if args.other_tag:
-            assert not args.mz_url, "Can't set both --mz-url and --other-tag"
-            tag = resolve_tag(args.other_tag)
-            print(f"--- Running against other tag for comparison: {tag}")
-            guarantees_orig = args.guarantees
-            args.guarantees = False
-            other_stats, other_failures = run_once(
-                c,
-                scenarios_to_run,
-                service_names,
-                tag=tag,
-                params=args.other_params,
-                args=args,
-                suffix=f"other_run{run_number}",
-                sqlite_store=args.sqlite_store,
-            )
-            args.guarantees = guarantees_orig
-            guarantee_failures.extend(other_failures)
             regression_failures, regressed_names = check_regressions(
-                this_stats, other_stats, tag
+                stats_by_instance["this"], stats_by_instance["other"], other_tag
             )
 
             if regressed_names and run_number < args.runs_per_scenario:

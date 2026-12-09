@@ -17,7 +17,9 @@ import requests
 from materialize.mzcompose.composition import Composition
 from materialize.mzcompose.services.clusterd import Clusterd
 from materialize.mzcompose.services.materialized import Materialized
+from materialize.mzcompose.services.metadata_store import CockroachOrPostgresMetadata
 from materialize.mzcompose.services.mz import Mz
+from materialize.mzcompose.services.sql_logic_test import SqlLogicTest
 
 SENTRY_DSN = os.getenv("BUILDKITE_SENTRY_DSN")
 
@@ -32,6 +34,8 @@ SERVICES = [
         support_external_clusterd=True,
     ),
     Clusterd(name="clusterd"),
+    CockroachOrPostgresMetadata(),
+    SqlLogicTest(),
 ]
 
 
@@ -151,6 +155,25 @@ def workflow_basic(c: Composition) -> None:
         )
         info = requests.get(f"http://localhost:{port}/api/tracing").json()
         assert info["current_level_filter"] == "info"
+
+
+def workflow_non_ascii_header(c: Composition) -> None:
+    # http >= 1.6 rejects non-ASCII header values.
+    result = c.run(
+        "sqllogictest",
+        "sqllogictest",
+        # Required arguments, unused because parsing fails first.
+        "--postgres-url=postgres://unused",
+        "unused.slt",
+        env_extra={
+            "OPENTELEMETRY_ENDPOINT": "http://localhost:4317",
+            "OPENTELEMETRY_HEADER": "x-trace-label=café",
+        },
+        capture_stderr=True,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "failed to parse header value" in result.stderr, result.stderr
 
 
 def workflow_clusterd(c: Composition) -> None:

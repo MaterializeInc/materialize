@@ -60,7 +60,7 @@ jobs:
     steps:
       - name: Create CLA repository token
         id: cla-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.CLA_APP_CLIENT_ID }}
           private-key: ${{ secrets.CLA_APP_PRIVATE_KEY }}
@@ -73,7 +73,7 @@ jobs:
       # of any workflow a PR adds.
       - name: Create check run token
         id: checks-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.CLA_APP_CLIENT_ID }}
           private-key: ${{ secrets.CLA_APP_PRIVATE_KEY }}
@@ -104,6 +104,7 @@ jobs:
               'materialize-bot',
               'materialize-bot-monitoring',
               'renovate[bot]',
+              'materialize-renovate[bot]',
             ]);
             // A required status check in the main branch ruleset.
             const CHECK_NAME = 'cla-assistant';

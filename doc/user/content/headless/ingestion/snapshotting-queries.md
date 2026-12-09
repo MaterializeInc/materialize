@@ -27,6 +27,9 @@ completes.
     snapshots complete.
 
   - When you create new tables from a source that already has tables, only the
-    new tables snapshot. The source's existing tables remain queryable.
-    **However**, ingestion for the existing tables is temporarily blocked, so
-    they stop advancing until the snapshots for the new tables complete.
+    new tables snapshot. The source's existing tables remain queryable. For
+    PostgreSQL and MySQL sources in Materialize Cloud, ingestion for the
+    existing tables continues during the snapshot. In Materialize Self-Managed,
+    and for other source types, ingestion for the existing tables is
+    temporarily blocked, so they stop advancing until the snapshots for the new
+    tables complete.

@@ -1753,6 +1753,23 @@ INSERT INTO dangerous_table (b) VALUES (mz_unsafe.mz_panic('hello'))
 statement ok
 DROP TABLE dangerous_table
 
+# Describing a statement evaluates EXECUTE parameters and constant LIMITs.
+
+statement ok
+PREPARE dangerous_p AS SELECT $1::text
+
+statement error executing potentially dangerous functions is not supported
+EXECUTE dangerous_p(mz_unsafe.mz_panic('hello'))
+
+statement ok
+DEALLOCATE dangerous_p
+
+statement error executing potentially dangerous functions is not supported
+SELECT 1 LIMIT length(mz_unsafe.mz_panic('hello'))
+
+statement error executing potentially dangerous functions is not supported
+PREPARE dangerous_p AS SELECT 1 LIMIT length(mz_unsafe.mz_panic('hello'))
+
 statement ok
 SELECT * FROM mz_internal.mz_resolve_object_name('regclass', 't');
 
@@ -1788,6 +1805,12 @@ SELECT mz_internal.parse_catalog_item_references('CREATE VIEW "materialize"."pub
 
 query error invalid catalog JSON: failed to parse create_sql
 SELECT mz_internal.parse_catalog_item_references('NOT SQL')
+
+query error invalid catalog JSON: duplicate key "id" in IdFullNameV1
+SELECT mz_internal.parse_catalog_audit_log_details('{"IdFullNameV1":{"id":"u1","name":{"id":"x"}}}'::jsonb)::text
+
+query error invalid catalog JSON: duplicate key "type" in CreateSourceSinkV2
+SELECT mz_internal.parse_catalog_audit_log_details('{"CreateSourceSinkV2":{"external_type":"a","type":"b"}}'::jsonb)::text
 
 # mz_uptime() folds to the same literal at every occurrence in a transaction. The
 # INTERSECT lowering duplicates its left input and relies on both copies being

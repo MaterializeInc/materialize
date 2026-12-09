@@ -12,10 +12,42 @@ import React from "react";
 import { useNavigate, useOutletContext, useParams } from "react-router-dom";
 
 import { SideDrawer } from "~/components/SideDrawer";
+import {
+  EmptyListHeader,
+  EmptyListHeaderContents,
+  EmptyListWrapper,
+} from "~/layouts/listPageComponents";
+import { useAllObjects } from "~/store/allObjects";
 
 import { MaintainedObjectsOutletContext } from "./MaintainedObjectsLayout";
 import { ObjectDetailPanel } from "./ObjectDetailPanel";
 import { ObjectJourneyBreadcrumb } from "./ObjectJourneyBreadcrumb";
+
+const UNLISTED_MESSAGES = {
+  untracked: {
+    title: "This page doesn't track this object",
+    helpText:
+      "It tracks objects Materialize keeps up to date: the sources, materialized views, indexes, sinks, and source-fed tables you create.",
+  },
+  missing: {
+    title: "Object not found",
+    helpText: "It may have been dropped, or the link may be wrong.",
+  },
+};
+
+/** Why an object this page does not list has no drawer, for a link that names one. */
+const UnlistedState = ({ objectId }: { objectId: string | undefined }) => {
+  const { data: allObjects } = useAllObjects();
+  const object = allObjects.find((o) => o.id === objectId);
+  const reason = object ? "untracked" : "missing";
+  return (
+    <EmptyListWrapper>
+      <EmptyListHeader>
+        <EmptyListHeaderContents {...UNLISTED_MESSAGES[reason]} />
+      </EmptyListHeader>
+    </EmptyListWrapper>
+  );
+};
 
 export const ObjectDetailDrawer = () => {
   const { objectId } = useParams<{ objectId: string }>();
@@ -60,7 +92,9 @@ export const ObjectDetailDrawer = () => {
               names its source. */}
           {isLoading || (!hydrationReady && !isError) ? (
             <Spinner data-testid="loading-spinner" />
-          ) : null}
+          ) : isError ? null : (
+            <UnlistedState objectId={objectId} />
+          )}
         </Center>
       )}
     </SideDrawer>

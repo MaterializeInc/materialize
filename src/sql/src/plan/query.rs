@@ -904,17 +904,15 @@ fn handle_mutation_using_clause(
         let mut expr = plan_expr(ecx, &expr)?.type_as(ecx, &SqlScalarType::Bool)?;
 
         // Rewrite all column referring to the `FROM` section of `joined` (i.e.
-        // those to the right of `using_rel_expr`) to instead be correlated to
-        // the outer relation, i.e. `get`.
+        // those to the right of `using_rel_expr`), including those inside
+        // subqueries, to instead be correlated to the outer relation, i.e.
+        // `get`.
         let using_rel_arity = qcx.relation_type(&using_rel_expr).arity();
-        // local import to not get confused with `mz_sql_parser::ast::visit::Visit`
-        use mz_expr::visit::Visit;
-        expr.visit_mut_post(&mut |e| {
-            if let HirScalarExpr::Column(c, _name) = e {
-                if c.column >= using_rel_arity {
-                    c.level += 1;
-                    c.column -= using_rel_arity;
-                };
+        #[allow(deprecated)]
+        expr.visit_columns_mut(0, &mut |depth, c| {
+            if c.level == depth && c.column >= using_rel_arity {
+                c.level += 1;
+                c.column -= using_rel_arity;
             }
         });
 
@@ -1185,6 +1183,24 @@ pub fn plan_webhook_validate_using(
             scalar_type,
             nullable: false,
         });
+        // A stored source naming one of these panics at boot, which re-plans
+        // user sources before them (`sort_item_updates`). Other non-secrets
+        // stay accepted, since stored sources using them boot today and
+        // rejecting them would make those panic instead.
+        if let ResolvedItemName::Item { id, .. } = &secret
+            && id.is_user()
+            && matches!(
+                scx.catalog.get_item(id).item_type(),
+                CatalogItemType::Table
+                    | CatalogItemType::View
+                    | CatalogItemType::MaterializedView
+                    | CatalogItemType::Index
+                    | CatalogItemType::Sink
+                    | CatalogItemType::MetricSink
+            )
+        {
+            return Err(PlanError::InvalidSecret(Box::new(secret)));
+        }
         let ResolvedItemName::Item {
             id,
             full_name: FullItemName { item, .. },
@@ -2046,7 +2062,7 @@ fn plan_set_expr(
                 Ok((expr, scope))
             }
 
-            match stmt.clone() {
+            match stmt.as_ref().clone() {
                 ShowStatement::ShowColumns(stmt) => {
                     show::show_columns(qcx.scx, stmt)?.plan_hir(qcx)
                 }
@@ -3893,6 +3909,14 @@ fn plan_join(
         }
     }
     let (right, right_scope) = plan_table_factor(&right_qcx, &join.relation)?;
+    // Catches whole-row references such as `t1` in
+    // `t1 RIGHT JOIN LATERAL (SELECT t1)`, which `error_if_referenced` misses.
+    // Rejecting those during name resolution would also reject `pg_typeof(t1)`,
+    // which planning folds to a literal, so existing views using it would fail
+    // to replan at startup.
+    if !kind.can_be_correlated() && right.is_correlated() {
+        sql_bail!("the combining JOIN type must be INNER or LEFT for a LATERAL reference");
+    }
 
     let (expr, scope) = match constraint {
         JoinConstraint::On(expr) => {
@@ -5719,7 +5743,7 @@ fn plan_function<'a>(
                 }
             } else {
                 let (ignore_nulls, order_by_exprs, col_orders, window_frame, partition_by) =
-                    plan_window_function_common(ecx, &f.name, &f.over)?;
+                    plan_window_function_common(ecx, &f.name, f.over.as_deref())?;
 
                 // https://github.com/MaterializeInc/database-issues/issues/6720
                 match (&window_frame.start_bound, &window_frame.end_bound) {
@@ -6013,7 +6037,7 @@ fn plan_window_function_non_aggr<'a>(
     PlanError,
 > {
     let (ignore_nulls, order_by_exprs, col_orders, window_frame, partition) =
-        plan_window_function_common(ecx, name, over)?;
+        plan_window_function_common(ecx, name, over.as_deref())?;
 
     if *distinct {
         sql_bail!(
@@ -6055,7 +6079,7 @@ fn plan_window_function_non_aggr<'a>(
 fn plan_window_function_common(
     ecx: &ExprContext,
     name: &<Aug as AstInfo>::ItemName,
-    over: &Option<WindowSpec<Aug>>,
+    over: Option<&WindowSpec<Aug>>,
 ) -> Result<
     (
         bool,
@@ -6074,7 +6098,7 @@ fn plan_window_function_common(
         );
     }
 
-    let window_spec = match over.as_ref() {
+    let window_spec = match over {
         Some(over) => over,
         None => sql_bail!("window function {} requires an OVER clause", name),
     };

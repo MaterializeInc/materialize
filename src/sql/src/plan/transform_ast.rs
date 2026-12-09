@@ -119,7 +119,7 @@ impl<'a> FuncRewriter<'a> {
         order_by: Vec<OrderByExpr<Aug>>,
         filter: Option<Box<Expr<Aug>>>,
         distinct: bool,
-        over: Option<WindowSpec<Aug>>,
+        over: Option<Box<WindowSpec<Aug>>>,
     ) -> Expr<Aug> {
         if self.rewriting_table_factor && self.status.is_ok() {
             self.status = Err(PlanError::Unstructured(
@@ -143,7 +143,7 @@ impl<'a> FuncRewriter<'a> {
         expr: Expr<Aug>,
         filter: Option<Box<Expr<Aug>>>,
         distinct: bool,
-        over: Option<WindowSpec<Aug>>,
+        over: Option<Box<WindowSpec<Aug>>>,
     ) -> Expr<Aug> {
         let sum = self
             .plan_agg(
@@ -177,7 +177,7 @@ impl<'a> FuncRewriter<'a> {
         expr: Expr<Aug>,
         filter: Option<Box<Expr<Aug>>>,
         distinct: bool,
-        over: Option<WindowSpec<Aug>>,
+        over: Option<Box<WindowSpec<Aug>>>,
     ) -> Expr<Aug> {
         let sum = self
             .plan_agg(
@@ -211,7 +211,7 @@ impl<'a> FuncRewriter<'a> {
         filter: Option<Box<Expr<Aug>>>,
         distinct: bool,
         sample: bool,
-        over: Option<WindowSpec<Aug>>,
+        over: Option<Box<WindowSpec<Aug>>>,
     ) -> Expr<Aug> {
         // N.B. this variance calculation uses the "textbook" algorithm, which
         // is known to accumulate problematic amounts of error. The numerically
@@ -352,7 +352,7 @@ impl<'a> FuncRewriter<'a> {
         filter: Option<Box<Expr<Aug>>>,
         distinct: bool,
         sample: bool,
-        over: Option<WindowSpec<Aug>>,
+        over: Option<Box<WindowSpec<Aug>>>,
     ) -> Expr<Aug> {
         self.plan_variance(expr, filter, distinct, sample, over)
             .call_unary(
@@ -366,7 +366,7 @@ impl<'a> FuncRewriter<'a> {
         expr: Expr<Aug>,
         filter: Option<Box<Expr<Aug>>>,
         distinct: bool,
-        over: Option<WindowSpec<Aug>>,
+        over: Option<Box<WindowSpec<Aug>>>,
     ) -> Expr<Aug> {
         // The code below converts `bool_and(x)` into:
         //
@@ -396,7 +396,7 @@ impl<'a> FuncRewriter<'a> {
         expr: Expr<Aug>,
         filter: Option<Box<Expr<Aug>>>,
         distinct: bool,
-        over: Option<WindowSpec<Aug>>,
+        over: Option<Box<WindowSpec<Aug>>>,
     ) -> Expr<Aug> {
         // The code below converts `bool_or(x)`z into:
         //
@@ -540,50 +540,77 @@ impl<'ast> VisitMut<'ast, Aug> for FuncRewriter<'_> {
         }
     }
 
-    fn visit_table_with_joins_mut(&mut self, item: &'ast mut TableWithJoins<Aug>) {
-        visit_mut::visit_table_with_joins_mut(self, item);
-        match &mut item.relation {
+    fn visit_table_factor_mut(&mut self, factor: &'ast mut TableFactor<Aug>) {
+        visit_mut::visit_table_factor_mut(self, factor);
+        let (function, alias, with_ordinality) = match factor {
             TableFactor::Function {
                 function,
                 alias,
                 with_ordinality,
-            } => {
-                self.rewriting_table_factor = true;
-                // Functions that get rewritten must be rewritten as exprs
-                // because their catalog functions cannot be planned.
-                if let Some((ident, expr)) = self.rewrite_function(function) {
-                    let mut select = Select::default().project(SelectItem::Expr {
-                        expr,
-                        alias: Some(match &alias {
-                            Some(TableAlias { name, columns, .. }) => {
-                                columns.get(0).unwrap_or(name).clone()
-                            }
-                            None => ident,
-                        }),
-                    });
-
-                    if *with_ordinality {
-                        select = select.project(SelectItem::Expr {
-                            expr: Expr::Value(Value::Number("1".into())),
-                            alias: Some(ident!(ORDINALITY_COL_NAME)),
-                        });
+            } => (&*function, &*alias, *with_ordinality),
+            TableFactor::RowsFrom {
+                functions,
+                alias,
+                with_ordinality,
+            } => match &functions[..] {
+                // `ROWS FROM` with one function is planned like the bare
+                // function.
+                [function] => (function, &*alias, *with_ordinality),
+                functions => {
+                    // A subquery cannot stand in for one of several functions.
+                    self.rewriting_table_factor = true;
+                    for function in functions {
+                        if let Some((ident, _)) = self.rewrite_function(function)
+                            && self.status.is_ok()
+                        {
+                            self.status = Err(PlanError::Unsupported {
+                                feature: format!("{ident} in ROWS FROM with multiple functions"),
+                                discussion_no: None,
+                            });
+                        }
                     }
-
-                    item.relation = TableFactor::Derived {
-                        lateral: false,
-                        subquery: Box::new(Query {
-                            ctes: mz_sql_parser::ast::CteBlock::Simple(vec![]),
-                            body: mz_sql_parser::ast::SetExpr::Select(Box::new(select)),
-                            order_by: vec![],
-                            limit: None,
-                            offset: None,
-                        }),
-                        alias: alias.clone(),
-                    }
+                    self.rewriting_table_factor = false;
+                    return;
                 }
-                self.rewriting_table_factor = false;
+            },
+            _ => return,
+        };
+        self.rewriting_table_factor = true;
+        let rewritten = self.rewrite_function(function);
+        self.rewriting_table_factor = false;
+        // Functions that get rewritten must be rewritten as exprs
+        // because their catalog functions cannot be planned.
+        if let Some((ident, expr)) = rewritten {
+            let mut select = Select::default().project(SelectItem::Expr {
+                expr,
+                alias: Some(match alias {
+                    Some(TableAlias { name, columns, .. }) => {
+                        columns.get(0).unwrap_or(name).clone()
+                    }
+                    None => ident,
+                }),
+            });
+
+            if with_ordinality {
+                select = select.project(SelectItem::Expr {
+                    expr: Expr::Value(Value::Number("1".into())),
+                    alias: Some(ident!(ORDINALITY_COL_NAME)),
+                });
             }
-            _ => {}
+
+            let alias = alias.clone();
+            *factor = TableFactor::Derived {
+                // Functions in FROM are implicitly lateral.
+                lateral: true,
+                subquery: Box::new(Query {
+                    ctes: mz_sql_parser::ast::CteBlock::Simple(vec![]),
+                    body: mz_sql_parser::ast::SetExpr::Select(Box::new(select)),
+                    order_by: vec![],
+                    limit: None,
+                    offset: None,
+                }),
+                alias,
+            }
         }
     }
 

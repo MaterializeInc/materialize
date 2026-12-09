@@ -39,7 +39,7 @@ SERVICES = [
         "polaris-proxy",
         {
             # renovate: datasource=docker depName=python versioning=docker
-            "image": "python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535",
+            "image": "python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e",
             "command": ["python", "-u", "polaris_proxy.py"],
             "working_dir": "/workdir",
             "volumes": [".:/workdir"],
@@ -296,6 +296,31 @@ def workflow_restart_nested_column(c: Composition) -> None:
     )
 
 
+def workflow_restart_after_alter_sink(c: Composition) -> None:
+    """A sink restart that is still looking up its as-of when an ALTER SINK
+    arrives must not bring back the definition the ALTER replaced. Here the
+    replaced definition does not match the table's schema, so bringing it back
+    suspends the sink for good."""
+    with c.override(
+        Materialized(
+            depends_on=["minio"],
+            sanity_restart=False,
+            # The second rendering of the sink fails, and the restart that
+            # follows spends 6s looking up its as-of.
+            environment_extra=[
+                "FAILPOINTS=iceberg_sink_creation_error=1*off->1*return->off;sink_frontier_lookup_delay=return(6000)"
+            ],
+        )
+    ):
+        key = _setup(c)
+
+        c.run_testdrive_files(
+            f"--var=s3-access-key={key}",
+            "--var=aws-endpoint=minio:9000",
+            "restart-after-alter-sink.td",
+        )
+
+
 def workflow_alter_table_add_column(c: Composition) -> None:
     """A sink pointed at an Iceberg table whose schema is narrower than the
     sink's input relation must not panic the storage worker. The writer builds
@@ -319,6 +344,24 @@ def workflow_alter_table_add_column(c: Composition) -> None:
         r"suspending \S+ because of: .*schema does not match expected schema",
         logs.stdout,
     ), "sink dataflow was not suspended after the schema mismatch"
+
+
+def workflow_recreate_sink_overcompacted(c: Composition) -> None:
+    """A sink whose input is compacted past the frontier already committed to
+    its table can never resume, so it must stall without restarting."""
+    key = _setup(c)
+
+    c.run_testdrive_files(
+        f"--var=s3-access-key={key}",
+        "--var=aws-endpoint=minio:9000",
+        "recreate-sink-overcompacted.td",
+    )
+
+    logs = c.invoke("logs", "materialized", capture=True)
+    assert re.search(
+        r"suspending \S+ because of: .*cannot resume: input compacted to",
+        logs.stdout,
+    ), "sink dataflow was not suspended after the overcompaction"
 
 
 def _polaris_get(table_url: str, access_token: str) -> dict:
@@ -582,6 +625,31 @@ def workflow_fenced_writer(c: Composition) -> None:
     restart no longer notices the newer writer.
 
     So we can't use iceberg-rust's built-in commit path."""
+    _assert_forged_snapshot_suspends(
+        c,
+        lambda current: {
+            "operation": "append",
+            "mz-sink-id": "u0",
+            "mz-frontier": current["summary"]["mz-frontier"],
+            "mz-sink-version": "999",
+        },
+        error_pattern=r"another writer with version",
+    )
+
+
+def workflow_foreign_writer(c: Composition) -> None:
+    """A snapshot from a writer other than Materialize carries no mz-*
+    properties, so the sink must stall without restarting."""
+    _assert_forged_snapshot_suspends(
+        c, lambda _: {"operation": "append"}, error_pattern=r"missing 'mz-frontier'"
+    )
+
+
+def _assert_forged_snapshot_suspends(
+    c: Composition, summary: Callable[[dict], dict], error_pattern: str
+) -> None:
+    """Forge a snapshot with `summary(current)` onto the sink's table, then
+    assert the sink stops committing and suspends with `error_pattern`."""
     key = _setup(c)
 
     c.run_testdrive_files(
@@ -613,11 +681,10 @@ def workflow_fenced_writer(c: Composition) -> None:
 
     await_condition("first sink commit", timeout=60, check=first_commit_done)
 
-    def forge_newer_writer_snapshot() -> int:
-        """Commit a snapshot that claims mz-sink-version 999, as a sink with a
-        newer version would. Reuses the current snapshot's manifest list so the
-        table stays readable without writing new files. Returns the forged
-        snapshot's sequence number."""
+    def forge_snapshot() -> int:
+        """Commit a snapshot with `summary`, reusing the current snapshot's
+        manifest list so the table stays readable without writing new files.
+        Returns the forged snapshot's sequence number."""
         meta = load_metadata()
         assert meta is not None
         current_id = meta["refs"]["main"]["snapshot-id"]
@@ -642,12 +709,7 @@ def workflow_fenced_writer(c: Composition) -> None:
                             "timestamp-ms": int(time.time() * 1000),
                             "manifest-list": current["manifest-list"],
                             "schema-id": meta["current-schema-id"],
-                            "summary": {
-                                "operation": "append",
-                                "mz-sink-id": "u0",
-                                "mz-frontier": current["summary"]["mz-frontier"],
-                                "mz-sink-version": "999",
-                            },
+                            "summary": summary(current),
                         },
                     },
                     {
@@ -670,7 +732,7 @@ def workflow_fenced_writer(c: Composition) -> None:
     # snapshot, failing our requirement. Retry on conflict with fresh metadata.
     for attempt in range(5):
         try:
-            forged_seq = forge_newer_writer_snapshot()
+            forged_seq = forge_snapshot()
             break
         except urllib.error.HTTPError as e:
             if e.code != 409 or attempt == 4:
@@ -678,7 +740,7 @@ def workflow_fenced_writer(c: Composition) -> None:
     else:
         raise AssertionError("unreachable")
 
-    # Give the fenced sink something to commit.
+    # Give the sink something to commit.
     for i in range(5):
         c.sql(f"INSERT INTO fence_src VALUES ({i + 4}, 'row_{i + 4}')")
         time.sleep(1)
@@ -688,12 +750,9 @@ def workflow_fenced_writer(c: Composition) -> None:
         meta = load_metadata()
         assert meta is not None
         for snapshot in meta["snapshots"]:
-            if (
-                snapshot["sequence-number"] > forged_seq
-                and snapshot["summary"].get("mz-sink-version") != "999"
-            ):
+            if snapshot["sequence-number"] > forged_seq:
                 raise AssertionError(
-                    "fenced sink committed past the newer writer: "
+                    "sink committed past the forged snapshot: "
                     f"snapshot {snapshot['snapshot-id']} "
                     f"summary {snapshot['summary']}"
                 )
@@ -706,11 +765,18 @@ def workflow_fenced_writer(c: Composition) -> None:
         )
         assert status_rows, "fence_sink not found in mz_sink_statuses"
         status, error = status_rows[0]
-        if status != "running" and ("another writer" in error or "Fenced off" in error):
-            return
+        if status != "running" and re.search(error_pattern, error):
+            break
         if time.time() > deadline:
-            raise AssertionError(f"sink not fenced: status={status!r} error={error!r}")
+            raise AssertionError(f"sink not stalled: status={status!r} error={error!r}")
         time.sleep(1)
+
+    # A restarted sink suspends from its startup check, without the commit context.
+    logs = c.invoke("logs", "materialized", capture=True)
+    assert re.search(
+        rf"suspending \S+ because of: .*failed to commit batch.*({error_pattern})",
+        logs.stdout,
+    ), "commit operator did not suspend the sink dataflow"
 
 
 def workflow_prefix_writer(c: Composition) -> None:
@@ -900,6 +966,16 @@ def workflow_large_upsert_batch(c: Composition) -> None:
         f"--var=s3-access-key={key}",
         "--var=aws-endpoint=minio:9000",
         "large-upsert-batch.td",
+    )
+
+
+def workflow_row_batches(c: Composition) -> None:
+    key = _setup(c)
+
+    c.run_testdrive_files(
+        f"--var=s3-access-key={key}",
+        "--var=aws-endpoint=minio:9000",
+        "row-batches.td",
     )
 
 

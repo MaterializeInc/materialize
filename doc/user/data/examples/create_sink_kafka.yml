@@ -87,8 +87,6 @@
         Encode messages using Avro format with schemas published to the Confluent Schema Registry.
     - name: "**FORMAT AVRO USING AWS GLUE SCHEMA REGISTRY CONNECTION** `<glue_connection_name>`"
       description: |
-        ***Private preview.** This feature is under active development.*
-
         Encode messages using Avro format with schemas registered in the AWS
         Glue Schema Registry named by the [AWS Glue Schema Registry
         connection](/sql/create-connection/#aws-glue-schema-registry). The

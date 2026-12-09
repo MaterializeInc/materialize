@@ -14,14 +14,16 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context;
 use k8s_openapi::{
     api::{
         apps::v1::{StatefulSet, StatefulSetSpec},
         core::v1::{
-            Capabilities, ConfigMap, ConfigMapVolumeSource, Container, ContainerPort, EnvVar,
-            EnvVarSource, KeyToPath, PodSecurityContext, PodSpec, PodTemplateSpec, Probe,
-            SeccompProfile, Secret, SecretKeySelector, SecretVolumeSource, SecurityContext,
-            Service, ServicePort, ServiceSpec, TCPSocketAction, Toleration, Volume, VolumeMount,
+            Capabilities, ConfigMap, ConfigMapVolumeSource, Container, ContainerPort,
+            EmptyDirVolumeSource, EnvVar, EnvVarSource, KeyToPath, PodSecurityContext, PodSpec,
+            PodTemplateSpec, Probe, SeccompProfile, Secret, SecretKeySelector, SecretVolumeSource,
+            SecurityContext, Service, ServicePort, ServiceSpec, TCPSocketAction, Toleration,
+            Volume, VolumeMount,
         },
     },
     apimachinery::pkg::{apis::meta::v1::LabelSelector, util::intstr::IntOrString},
@@ -45,6 +47,9 @@ use crate::tls::issuer_ref_defined;
 use mz_cloud_provider::CloudProvider;
 use mz_cloud_resources::crd::materialize::v1alpha1::Materialize;
 use mz_cloud_resources::crd::{ManagedResource, recommended_k8s_labels};
+use mz_orchestrator_kubernetes::{
+    ADDITIONAL_TRUST_BUNDLE_DIR, ADDITIONAL_TRUST_BUNDLE_FILE, additional_trust_bundle_volume,
+};
 use mz_ore::instrument;
 
 static V140_DEV0: LazyLock<Version> = LazyLock::new(|| Version {
@@ -91,6 +96,18 @@ static V26_42_0: LazyLock<Version> = LazyLock::new(|| Version {
 static V26_50_0: LazyLock<Version> = LazyLock::new(|| Version {
     major: 26,
     minor: 50,
+    patch: 0,
+    pre: Prerelease::new("dev.0").expect("dev.0 is valid prerelease"),
+    build: BuildMetadata::new("").expect("empty string is valid buildmetadata"),
+});
+
+/// Version at which `environmentd` and `clusterd` learned
+/// `--additional-trust-bundle`, and `environmentd` learned
+/// `--orchestrator-kubernetes-additional-trust-bundle`. Older images reject the
+/// unknown arguments and fail to start.
+static V26_54_0: LazyLock<Version> = LazyLock::new(|| Version {
+    major: 26,
+    minor: 54,
     patch: 0,
     pre: Prerelease::new("dev.0").expect("dev.0 is valid prerelease"),
     build: BuildMetadata::new("").expect("empty string is valid buildmetadata"),
@@ -182,24 +199,24 @@ pub struct Resources {
 }
 
 impl Resources {
-    pub fn new(config: &super::Config, mz: &Materialize, generation: u64) -> Self {
+    pub fn new(config: &super::Config, mz: &Materialize, generation: u64) -> Result<Self, Error> {
         let public_service = Box::new(create_public_service_object(config, mz, generation));
         let generation_service = Box::new(create_generation_service_object(config, mz, generation));
         let persist_pubsub_service =
             Box::new(create_persist_pubsub_service(config, mz, generation));
         let environmentd_statefulset = Box::new(create_environmentd_statefulset_object(
             config, mz, generation,
-        ));
+        )?);
         let connection_info = Box::new(create_connection_info(config, mz, generation));
 
-        Self {
+        Ok(Self {
             generation,
             public_service,
             generation_service,
             persist_pubsub_service,
             environmentd_statefulset,
             connection_info,
-        }
+        })
     }
 
     #[instrument]
@@ -261,19 +278,7 @@ impl Resources {
                     }
                 };
                 if force_promote {
-                    trace!("skipping cluster catchup");
-                    let skip_catchup_url = reqwest::Url::parse(&format!(
-                        "{}/api/leader/skip-catchup",
-                        self.connection_info.environmentd_url,
-                    ))
-                    .unwrap();
-                    let response = http_client.post(skip_catchup_url).send().await?;
-                    if response.status() == StatusCode::BAD_REQUEST {
-                        let err: SkipCatchupError = response.json().await?;
-                        return Err(
-                            anyhow::anyhow!("failed to skip catchup: {}", err.message).into()
-                        );
-                    }
+                    self.skip_catchup(&http_client).await?;
                 } else {
                     match response.status {
                         DeploymentStatus::Initializing => {
@@ -293,6 +298,21 @@ impl Resources {
         }
 
         Ok(None)
+    }
+
+    async fn skip_catchup(&self, http_client: &HttpClient) -> Result<(), Error> {
+        trace!("skipping cluster catchup");
+        let skip_catchup_url = reqwest::Url::parse(&format!(
+            "{}/api/leader/skip-catchup",
+            self.connection_info.environmentd_url,
+        ))
+        .unwrap();
+        let response = http_client.post(skip_catchup_url).send().await?;
+        if response.status() == StatusCode::BAD_REQUEST {
+            let err: SkipCatchupError = response.json().await?;
+            return Err(anyhow::anyhow!("failed to skip catchup: {}", err.message).into());
+        }
+        Ok(())
     }
 
     #[instrument]
@@ -365,6 +385,7 @@ impl Resources {
     pub async fn promote_services(
         &self,
         client: &Client,
+        force_promote: bool,
         namespace: &str,
     ) -> Result<Option<Action>, Error> {
         let service_api: Api<Service> = Api::namespaced(client.clone(), namespace);
@@ -379,6 +400,13 @@ impl Resources {
         let Some(http_client) = self.get_http_client(client.clone(), namespace).await else {
             return Ok(Some(retry_action));
         };
+
+        // The skip lives in the environmentd process. If that process restarted
+        // since `apply` skipped catchup, the new one waits to catch up again and
+        // rejects promotion until `with_0dt_deployment_max_wait` elapses.
+        if force_promote {
+            self.skip_catchup(&http_client).await?;
+        }
 
         trace!("promoting new environmentd to leader");
         let response = http_client.post(promote_url).send().await?;
@@ -590,7 +618,7 @@ fn create_environmentd_statefulset_object(
     config: &super::Config,
     mz: &Materialize,
     generation: u64,
-) -> StatefulSet {
+) -> Result<StatefulSet, anyhow::Error> {
     // IMPORTANT: Only pass secrets via environment variables. All other
     // parameters should be passed as command line arguments, possibly gated
     // with a `meets_minimum_version` call. This ensures typos cause
@@ -964,6 +992,12 @@ fn create_environmentd_statefulset_object(
         }
     }
 
+    if let Some((volume, volume_mount, bundle_args)) = additional_trust_bundle_args(mz)? {
+        volumes.push(volume);
+        volume_mounts.push(volume_mount);
+        args.extend(bundle_args);
+    }
+
     // Add Sentry arguments.
     if let Some(sentry_dsn) = &config.tracing.sentry_dsn {
         args.push(format!("--sentry-dsn={}", sentry_dsn));
@@ -1096,7 +1130,7 @@ fn create_environmentd_statefulset_object(
         )
     });
 
-    let security_context = if config.enable_security_context {
+    let mut security_context = if config.enable_security_context {
         // Since we want to adhere to the most restrictive security context, all
         // of these fields have to be set how they are.
         // See https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted
@@ -1116,6 +1150,30 @@ fn create_environmentd_statefulset_object(
     } else {
         None
     };
+    if let Some(ctx) = &mut security_context {
+        ctx.read_only_root_filesystem = Some(true);
+        // `/tmp` holds SSH tunnel keys, heap profile dumps and, through
+        // `XDG_STATE_HOME`, the SSH control sockets openssh would otherwise put
+        // under `$HOME`. Server-side apply rejects duplicate names, so an
+        // `environmentdExtraEnv` value wins.
+        if !env.iter().any(|e| e.name == "XDG_STATE_HOME") {
+            env.push(EnvVar {
+                name: "XDG_STATE_HOME".to_string(),
+                value: Some("/tmp".to_string()),
+                ..Default::default()
+            });
+        }
+        volume_mounts.push(VolumeMount {
+            name: "tmp".to_string(),
+            mount_path: "/tmp".to_string(),
+            ..Default::default()
+        });
+        volumes.push(Volume {
+            name: "tmp".to_string(),
+            empty_dir: Some(EmptyDirVolumeSource::default()),
+            ..Default::default()
+        });
+    }
 
     let ports = vec![
         ContainerPort {
@@ -1219,7 +1277,7 @@ fn create_environmentd_statefulset_object(
             .environmentd_resource_requirements
             .clone()
             .or_else(|| config.environmentd_default_resources.clone()),
-        security_context: security_context.clone(),
+        security_context,
         ..Default::default()
     };
 
@@ -1384,7 +1442,7 @@ fn create_environmentd_statefulset_object(
         ..Default::default()
     };
 
-    StatefulSet {
+    Ok(StatefulSet {
         metadata: ObjectMeta {
             annotations: Some(btreemap! {
                 "materialize.cloud/generation".to_owned() => generation.to_string(),
@@ -1394,7 +1452,37 @@ fn create_environmentd_statefulset_object(
         },
         spec: Some(statefulset_spec),
         status: None,
+    })
+}
+
+/// The volume, mount and `environmentd` arguments that make `environmentd` and
+/// its `clusterd` pods trust `additionalTrustBundle`, if it is set.
+fn additional_trust_bundle_args(
+    mz: &Materialize,
+) -> Result<Option<(Volume, VolumeMount, Vec<String>)>, anyhow::Error> {
+    let Some(bundle) = &mz.spec.additional_trust_bundle else {
+        return Ok(None);
+    };
+    if !mz.meets_minimum_version(&V26_54_0) {
+        anyhow::bail!(
+            "additionalTrustBundle requires environmentd v{}.{}.{} or later",
+            V26_54_0.major,
+            V26_54_0.minor,
+            V26_54_0.patch,
+        );
     }
+    let (volume, volume_mount) =
+        additional_trust_bundle_volume(bundle).context("invalid additionalTrustBundle")?;
+    let args = vec![
+        format!(
+            "--additional-trust-bundle={ADDITIONAL_TRUST_BUNDLE_DIR}/{ADDITIONAL_TRUST_BUNDLE_FILE}"
+        ),
+        format!(
+            "--orchestrator-kubernetes-additional-trust-bundle={}",
+            serde_json::to_string(bundle)?
+        ),
+    ];
+    Ok(Some((volume, volume_mount, args)))
 }
 
 /// Rejects a probe that sets more than one handler (`exec`, `grpc`, `httpGet`,
@@ -1713,7 +1801,11 @@ mod tests {
     use k8s_openapi::api::core::v1::{HTTPGetAction, Probe, TCPSocketAction};
     use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
-    use super::{environmentd_probe, validate_probe_handlers};
+    use kube::api::ObjectMeta;
+    use mz_cloud_resources::crd::materialize::v1alpha1::{Materialize, MaterializeSpec};
+    use mz_cloud_resources::crd::materialize::{AdditionalTrustBundle, TrustBundleKeyRef};
+
+    use super::{additional_trust_bundle_args, environmentd_probe, validate_probe_handlers};
 
     fn base() -> Probe {
         Probe {
@@ -1772,6 +1864,50 @@ mod tests {
                 ..base()
             }
         );
+    }
+
+    #[mz_ore::test]
+    fn additional_trust_bundle_args_require_supported_version() {
+        let mut mz = Materialize {
+            spec: MaterializeSpec {
+                environmentd_image_ref: "materialize/environmentd:v26.53.0".to_owned(),
+                additional_trust_bundle: Some(AdditionalTrustBundle {
+                    config_map_key_ref: Some(TrustBundleKeyRef {
+                        name: "private-ca".to_owned(),
+                        key: "ca.crt".to_owned(),
+                    }),
+                    secret_key_ref: None,
+                }),
+                ..Default::default()
+            },
+            metadata: ObjectMeta::default(),
+            status: None,
+        };
+        let err = additional_trust_bundle_args(&mz).unwrap_err();
+        assert!(
+            err.to_string().contains("v26.54.0"),
+            "unexpected error: {err}"
+        );
+
+        mz.spec.environmentd_image_ref = "materialize/environmentd:v26.54.0-dev.0".to_owned();
+        let (volume, volume_mount, args) = additional_trust_bundle_args(&mz)
+            .unwrap()
+            .expect("bundle is set");
+        assert_eq!(volume_mount.name, volume.name);
+        assert_eq!(
+            volume.config_map.map(|config_map| config_map.name),
+            Some("private-ca".to_owned())
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--additional-trust-bundle=/etc/materialize/additional-trust-bundle/ca.crt".to_owned(),
+                r#"--orchestrator-kubernetes-additional-trust-bundle={"configMapKeyRef":{"name":"private-ca","key":"ca.crt"}}"#.to_owned(),
+            ]
+        );
+
+        mz.spec.additional_trust_bundle = None;
+        assert!(additional_trust_bundle_args(&mz).unwrap().is_none());
     }
 
     #[mz_ore::test]

@@ -40,7 +40,7 @@ _shtab_scratch_claude_options=(
   "--size-gb[Override the root volume size in GiB.]:size_gb:"
   "--max-age-days[Maximum age for scratch instance in days. Defaults to 1.5]:max_age_days:"
   "--team[Value for the \`team\` tag required by the scratch account. Defaults to \`engineering\`.]:team:"
-  ":Machine config name from misc\/scratch (e.g. dev-box).:"
+  ":Machine config name from misc\/scratch (e.g. dev-box).:_scratch_machines"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -62,12 +62,12 @@ _shtab_scratch_create_options=(
   "--team[Value for the \`team\` tag required by the scratch account. Defaults to \`engineering\`.]:team:"
   "--instance-profile[EC2 instance profile \/ IAM role. Defaults to \`admin-instance\`.]:instance_profile:"
   "--output-format[output_format]:output_format:(table csv)"
-  "--git-rev[Git revision of \`materialize\` codebase to push to scratch instance. Defaults to \`HEAD\`]:git_rev:"
+  "--git-rev[Git revision of \`materialize\` codebase to push to scratch instance. Defaults to \`HEAD\`]:git_rev:_scratch_git_revs"
   "--ssh[ssh into the machine after the launch script is run. Only works if a single instance was started]"
   "--instance-type[Override the EC2 instance type. The AMI is derived from its architecture. May be used without a machine config.]:instance_type:"
   "--size-gb[Override the root volume size in GiB.]:size_gb:"
   "--max-age-days[Maximum age for scratch instance in days. Defaults to 1.5]:max_age_days:"
-  ":Use a config from \{machine\}.json in \`misc\/scratch\`. Hint\: \`dev-box\` is a good starter\!:"
+  ":Use a config from \{machine\}.json in \`misc\/scratch\`. Hint\: \`dev-box\` is a good starter\!:_scratch_machines"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -86,7 +86,7 @@ _shtab_scratch_destroy_defaults_added=0
 
 _shtab_scratch_forward_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
-  ":The ID of the instance to connect to, or \'mine\' to specify your only live instance:"
+  ":The ID of the instance to connect to, or \'mine\' to specify your only live instance:_scratch_instances"
   "(*)::The remote ports to forward locally:"
 )
 
@@ -99,7 +99,7 @@ _shtab_scratch_go_options=(
   "--size-gb[Override the root volume size in GiB.]:size_gb:"
   "--max-age-days[Maximum age for scratch instance in days. Defaults to 1.5]:max_age_days:"
   "--team[Value for the \`team\` tag required by the scratch account. Defaults to \`engineering\`.]:team:"
-  ":Machine config name from misc\/scratch (e.g. dev-box). Used only when creating a new instance.:"
+  ":Machine config name from misc\/scratch (e.g. dev-box). Used only when creating a new instance.:_scratch_machines"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -134,8 +134,8 @@ _shtab_scratch_ls_defaults_added=0
 
 _shtab_scratch_push_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
-  "--rev[The git rev to checkout]:rev:"
-  ":The ID of the instance to connect to, or \'mine\' to specify your only live instance:"
+  "--rev[The git rev to checkout]:rev:_scratch_git_revs"
+  ":The ID of the instance to connect to, or \'mine\' to specify your only live instance:_scratch_instances"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -154,7 +154,7 @@ _shtab_scratch_rm_defaults_added=0
 
 _shtab_scratch_sftp_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
-  ":The ID of the instance to connect to, or \'mine\' to specify your only live instance:"
+  ":The ID of the instance to connect to, or \'mine\' to specify your only live instance:_scratch_instances"
 )
 
 # guard to ensure default positional specs are added only once per session
@@ -162,7 +162,7 @@ _shtab_scratch_sftp_defaults_added=0
 
 _shtab_scratch_ssh_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
-  ":The ID of the instance to connect to, or \'mine\' to specify your only live instance:"
+  ":The ID of the instance to connect to, or \'mine\' to specify your only live instance:_scratch_instances"
   "(*)::The command to run via SSH, if any:"
 )
 
@@ -205,13 +205,49 @@ _shtab_scratch() {
   esac
 }
 
+# Custom Preamble
+
+_scratch_git_revs() {
+  local -a expl candidates w=(${(z)LBUFFER})
+  set -- ${(Q)w[${w[(I)[;&|]|[;&|][;&|]]}+1,-1]}
+  candidates=(${(f)"$({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); git for-each-ref --format='%(refname:short)' refs/heads refs/remotes; } 2>/dev/null)"})
+  _wanted rev expl rev compadd -a candidates
+}
+
+
+_scratch_machines() {
+  local -a expl candidates w=(${(z)LBUFFER})
+  set -- ${(Q)w[${w[(I)[;&|]|[;&|][;&|]]}+1,-1]}
+  candidates=(${(f)"$({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); ls "$top/misc/scratch" | sed -n 's/\.json$//p'; } 2>/dev/null)"})
+  _wanted machine expl machine compadd -a candidates
+}
+
+
+_scratch_instances() {
+  local -a expl candidates w=(${(z)LBUFFER})
+  set -- ${(Q)w[${w[(I)[;&|]|[;&|][;&|]]}+1,-1]}
+  candidates=(${(f)"$({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); echo mine; } 2>/dev/null)"})
+  _wanted instance expl instance compadd -a candidates
+}
+
+# End Custom Preamble
 
 
 typeset -A opt_args
 
 if [[ $zsh_eval_context[-1] == eval ]]; then
   # eval/source/. command, register function for later
-  compdef _shtab_scratch -N scratch
+  _shtab_scratch_register() {
+    # `compdef` is defined by `compinit`
+    if (( $+functions[compdef] )); then
+      compdef _shtab_scratch -N scratch
+      # drop registration hook (avoid multiple `compdef` calls)
+      add-zsh-hook -d precmd _shtab_scratch_register
+    fi
+  }
+  # register completer before next prompt
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd _shtab_scratch_register
 else
   # autoload from fpath, call function directly
   _shtab_scratch "$@"

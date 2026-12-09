@@ -51,7 +51,7 @@ Apache License, Version 2.0. */}}
       {{ partial "sidebar.html" . }}
 
       <main
-        class="content {{ if .Params.make_table_row_headers_searchable }} docsearch_index_table_headers {{ end }}"
+        class="content {{ if .IsHome }}content--home{{ end }} {{ if .Params.make_table_row_headers_searchable }} docsearch_index_table_headers {{ end }}"
       >
         <button class="show-topics" aria-label="Open the topics sidebar">
           <svg
@@ -358,8 +358,13 @@ Apache License, Version 2.0. */}}
     </script>
     {{ if .Params.mermaid }}
     <script type="module">
-      import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";
-      mermaid.initialize({ startOnLoad: true });
+      import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@12/dist/mermaid.esm.min.mjs";
+      mermaid.initialize({
+        startOnLoad: true,
+        layout: "dagre",
+        theme: "default",
+        look: "classic",
+      });
     </script>
     {{ end }}
   </body>

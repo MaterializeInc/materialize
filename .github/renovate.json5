@@ -94,15 +94,16 @@
   ],
   "pip-compile": {
     // Matches the compiled output. Renovate reads the source files and the
-    // compile command from its header.
-    "managerFilePatterns": ["/^misc/dbt-materialize/requirements\\.txt$/"]
+    // compile command from its header. check-requirements.sh keeps every
+    // requirements.txt compiled.
+    "managerFilePatterns": ["/(^|/)requirements\\.txt$/"]
   },
   "labels": ["A-dependencies"],
   "timezone": "Etc/UTC",
   // The Mend app runs this repo at irregular times. A 4-hour window once
   // passed without a run, deferring every weekly group by a week.
-  "schedule": ["* * * * 0", "* 0-5 * * 1"],
-  "lockFileMaintenance": {"schedule": ["* * * * 0", "* 0-5 * * 1"]},
+  "schedule": ["* * * * 6", "* 0-3 * * 0"],
+  "lockFileMaintenance": {"schedule": ["* * * * 6", "* 0-3 * * 0"]},
   "internalChecksFilter": "strict",
   "prConcurrentLimit": 200,
   "prHourlyLimit": 10,
@@ -154,10 +155,47 @@
       "enabled": false
     },
     {
+      // async-compression 0.4.45 requires compression-codecs 0.4.40, which
+      // uses zstd 0.14. Parquet still requires zstd 0.13.
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["async-compression"],
+      "allowedVersions": "<0.4.45"
+    },
+    {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["kube"],
+      "allowedVersions": "<5.1"
+    },
+    {
       // Held back in Cargo.toml
       "matchManagers": ["cargo"],
       "matchPackageNames": ["lgalloc"],
       "allowedVersions": "<0.7"
+    },
+    {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["bytes"],
+      "allowedVersions": "<1.12.2"
+    },
+    {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["nix"],
+      "allowedVersions": "<0.32"
+    },
+    {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["reqsign-core"],
+      "allowedVersions": "<3.3.4"
+    },
+    {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["gcp_auth"],
+      "allowedVersions": "<0.13"
     },
     {
       "matchManagers": ["cargo"],
@@ -205,9 +243,7 @@
     },
     {
       "matchManagers": ["terraform"],
-      "additionalBranchPrefix": "terraform-",
-      "groupName": "terraform terraform",
-      "separateMajorMinor": false
+      "additionalBranchPrefix": "terraform-"
     },
     {
       "matchManagers": ["pip_requirements", "pip_setup", "pep621", "pip-compile"],
@@ -215,12 +251,12 @@
       "additionalBranchPrefix": "dbt-"
     },
     {
-      // pip_requirements also matches the compiled requirements.txt. It would
-      // bump each pin on its own, past the caps that dbt's packages declare,
-      // and pip then fails to install the result. pip-compile updates that file
-      // through the resolver instead.
+      // pip_requirements also matches the compiled requirements.txt files. It
+      // would bump each pin on its own, past the caps that their packages
+      // declare, and pip then fails to install the result. pip-compile updates
+      // those files through the resolver instead.
       "matchManagers": ["pip_requirements"],
-      "matchFileNames": ["misc/dbt-materialize/requirements.txt"],
+      "matchFileNames": ["**/requirements.txt"],
       "enabled": false
     },
     {
@@ -238,9 +274,14 @@
       "additionalBranchPrefix": "github-actions-"
     },
     {
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": [".github/workflows/**"],
+      "additionalBranchPrefix": "github-actions-"
+    },
+    {
       // Keep every architecture's version and checksum in the same PR.
       "matchManagers": ["custom.regex"],
-      "matchFileNames": ["ci/builder/**", "misc/images/**", "misc/scratch/**", "bin/bump-version", "ci/test/lint-main/checks/check-zizmor.sh"],
+      "matchFileNames": ["ci/builder/**", "misc/images/**", "misc/lean/**", "misc/scratch/**", "bin/bump-version", "ci/test/lint-main/checks/check-zizmor.sh"],
       "additionalBranchPrefix": "tools-",
       "groupName": "{{depName}}"
     },
@@ -359,37 +400,23 @@
       "enabled": false
     },
     {
-      "matchManagers": ["pip_requirements", "pip_setup", "pep621"],
-      "matchFileNames": ["ci/builder/*", "test/adbc/*", "test/terraform/azure-temporary/*"],
+      "matchManagers": ["pip_requirements", "pip_setup", "pep621", "pip-compile"],
+      "matchFileNames": ["ci/builder/*", "test/adbc/*", "test/antithesis/driver/*", "test/terraform/azure-temporary/*"],
       "additionalBranchPrefix": "python-tools-"
     },
     {
       // kubernetes 37.0.2 requires python-dateutil>=3.0.0, while botocore (up
-      // to at least 1.43.127) requires python-dateutil<3.0.0, so the
-      // ci-builder image's `uv pip install` fails to resolve. Lift once either
-      // side relaxes its bound.
-      "matchManagers": ["pip_requirements"],
-      "matchFileNames": ["ci/builder/requirements.txt"],
+      // to at least 1.43.127) requires python-dateutil<3.0.0, so compiling
+      // ci/builder/requirements.txt fails to resolve. Lift once either side
+      // relaxes its bound.
+      "matchManagers": ["pip-compile"],
+      "matchFileNames": ["ci/builder/requirements.in"],
       "matchPackageNames": ["kubernetes"],
       "allowedVersions": "<37.0.2"
     },
     {
-      // Test tooling in the driver projects. The driver rules below take the
-      // drivers themselves.
       "matchFileNames": ["test/lang/**"],
       "additionalBranchPrefix": "lang-tests-"
-    },
-    {
-      "matchManagers": ["maven"],
-      "matchFileNames": ["test/lang/java/**/pom.xml"],
-      "additionalBranchPrefix": "java-driver-",
-      "matchPackageNames": ["org.postgresql:postgresql"]
-    },
-    {
-      "matchManagers": ["nuget"],
-      "matchFileNames": ["test/lang/csharp/csharp-npgsql.csproj"],
-      "additionalBranchPrefix": "csharp-driver-",
-      "matchPackageNames": ["npgsql"]
     },
     {
       // These projects test older npgsql majors.
@@ -401,25 +428,9 @@
     },
     {
       "matchManagers": ["npm"],
-      "matchFileNames": ["test/lang/js/package.json"],
-      "additionalBranchPrefix": "js-driver-",
-      "matchPackageNames": ["pg", "@types/pg"]
-    },
-    {
-      "matchManagers": ["pip_requirements", "pip_setup", "pep621"],
-      "matchFileNames": ["test/lang/python/*"],
-      "additionalBranchPrefix": "python-drivers-"
-    },
-    {
-      "matchManagers": ["bundler"],
-      "matchFileNames": ["test/lang/ruby/Gemfile"],
-      "additionalBranchPrefix": "ruby-driver-",
-      "matchPackageNames": ["pg"]
-    },
-    {
-      "matchManagers": ["npm"],
       "matchFileNames": ["ci/test/docs-widgets/package.json"],
-      "additionalBranchPrefix": "docs-widgets-"
+      "additionalBranchPrefix": "docs-widgets-",
+      "groupName": "{{depName}}"
     },
     {
       "matchManagers": ["npm"],
@@ -444,37 +455,50 @@
     {
       "matchUpdateTypes": ["lockFileMaintenance"],
       "matchFileNames": ["!console/**"],
-      "additionalBranchPrefix": ""
+      "additionalBranchPrefix": "",
+      "branchTopic": "lock-file-maintenance",
+      "commitMessageSuffix": ""
     },
     // These rules use the branch prefixes assigned by the scope rules above.
+    // Majors keep the scope rules' branches, one per dependency.
     {
-      "matchJsonata": ["additionalBranchPrefix in ['dbt-', 'java-driver-', 'csharp-driver-', 'js-driver-', 'python-drivers-', 'ruby-driver-', 'docs-widgets-']"],
-      "extends": ["schedule:daily"]
+      "matchJsonata": ["additionalBranchPrefix in ['tools-', 'test-tools-', 'lang-tests-', 'python-tools-', 'github-actions-', 'terraform-', 'dataflow-visualizer-', 'console-e2e-'] and datasource != 'github-digest' and updateType != 'major'"],
+      "additionalBranchPrefix": "",
+      "groupName": "ci-and-tests",
+      "groupSlug": "ci-and-tests",
+      "automerge": true
+    },
+    {
+      "matchJsonata": ["additionalBranchPrefix in ['docs-cdn-', 'docs-widgets-'] and updateType != 'major'"],
+      "additionalBranchPrefix": "",
+      "groupName": "docs",
+      "groupSlug": "docs",
+      "automerge": true
+    },
+    {
+      "matchJsonata": ["additionalBranchPrefix = 'vscode-' and updateType != 'major'"],
+      "additionalBranchPrefix": "",
+      "groupName": "vscode",
+      "groupSlug": "vscode",
+      "automerge": true
     },
     {
       "matchManagers": ["npm"],
       "rangeStrategy": "update-lockfile"
     },
     {
-      "matchJsonata": [
-        "additionalBranchPrefix in ['cargo-wasm-', 'cargo-sdk-', 'dbt-', 'docker-', 'github-actions-', 'python-tools-', 'python-drivers-', 'lang-tests-', 'vscode-', 'console-e2e-', 'dataflow-visualizer-']"
-      ],
+      "matchJsonata": ["additionalBranchPrefix in ['cargo-wasm-', 'cargo-sdk-', 'dbt-', 'docker-']"],
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": "{{replace '-$' '' additionalBranchPrefix}} simple",
       "groupSlug": "{{additionalBranchPrefix}}simple"
     },
     {
-      "matchJsonata": ["additionalBranchPrefix in ['dbt-', 'lang-tests-', 'vscode-']"],
+      "matchJsonata": ["additionalBranchPrefix = 'dbt-'"],
       "matchUpdateTypes": ["major"],
       "groupName": "{{replace '-$' '' additionalBranchPrefix}} dependencies"
     },
     {
-      "matchJsonata": ["additionalBranchPrefix = 'docs-widgets-'"],
-      "groupName": "docs-widgets dependencies",
-      "separateMajorMinor": false
-    },
-    {
-      "matchJsonata": ["additionalBranchPrefix in ['docker-', 'github-actions-']"],
+      "matchJsonata": ["additionalBranchPrefix = 'docker-'"],
       "matchUpdateTypes": ["digest", "pinDigest"],
       "groupName": "{{replace '-$' '' additionalBranchPrefix}} simple",
       "groupSlug": "{{additionalBranchPrefix}}simple"
@@ -482,18 +506,9 @@
     {
       "matchManagers": ["cargo"],
       "matchFileNames": ["Cargo.toml"],
-      "matchPackageNames": ["/^[n-z]/"],
       "matchUpdateTypes": ["minor", "patch"],
-      "groupName": "{{replace '-$' '' additionalBranchPrefix}} simple2",
-      "groupSlug": "{{additionalBranchPrefix}}simple2"
-    },
-    {
-      "matchManagers": ["cargo"],
-      "matchFileNames": ["Cargo.toml"],
-      "matchPackageNames": ["/^[a-m]/"],
-      "matchUpdateTypes": ["minor", "patch"],
-      "groupName": "{{replace '-$' '' additionalBranchPrefix}} simple1",
-      "groupSlug": "{{additionalBranchPrefix}}simple1"
+      "groupName": "{{replace '-$' '' additionalBranchPrefix}} simple",
+      "groupSlug": "{{additionalBranchPrefix}}simple"
     },
     {
       "matchManagers": ["cargo"],
@@ -533,7 +548,7 @@
       "matchManagers": ["npm"],
       "matchFileNames": ["console/package.json"],
       "matchPackageNames": ["msw", "downshift", "@frontegg/*", "@intercom/*"],
-      "groupName": null
+      "groupName": "console fragile"
     },
     {
       "matchManagers": ["npm"],
@@ -590,9 +605,21 @@
       "matchManagers": ["npm"],
       "matchFileNames": ["console/package.json"],
       "extends": ["packages:eslint"],
-      "matchPackageNames": ["typescript", "@tanstack/eslint-plugin-query", "globals"],
+      "matchPackageNames": ["@tanstack/eslint-plugin-query", "globals"],
       "groupName": "console typescript-and-eslint",
       "separateMajorMinor": false
+    },
+    {
+      // typescript-eslint accepts TypeScript only below its next minor, so a
+      // TypeScript minor or major fails console lint until typescript-eslint
+      // catches up. Separate PRs per update type keep it from blocking the
+      // ESLint group or "console simple", and let patches land meanwhile.
+      "matchManagers": ["npm"],
+      "matchFileNames": ["console/package.json"],
+      "matchPackageNames": ["typescript"],
+      "groupName": "console typescript",
+      "separateMajorMinor": true,
+      "separateMinorPatch": true
     },
     {
       // Chakra v3 is a rewrite, migrated separately.

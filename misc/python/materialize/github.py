@@ -16,6 +16,7 @@ from typing import Any
 
 import requests
 
+from materialize.cloudtest.util.common import retry
 from materialize.observed_error import ObservedBaseError, WithIssue
 
 CI_RE = re.compile("ci-regexp: (.*)")
@@ -83,14 +84,19 @@ def _search_issues_graphql(token: str, repo: str) -> list[dict[str, Any]]:
         if cursor:
             variables["cursor"] = cursor
 
-        response = requests.post(
-            "https://api.github.com/graphql",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
-            json={"query": query, "variables": variables},
-            timeout=60,
+        response = retry(
+            lambda: requests.post(
+                "https://api.github.com/graphql",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                json={"query": query, "variables": variables},
+                timeout=60,
+            ),
+            max_attempts=5,
+            exception_types=[requests.RequestException],
+            sleep_secs=5,
         )
 
         if response.status_code != 200:

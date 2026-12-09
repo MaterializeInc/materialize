@@ -35,7 +35,7 @@ say = ui.speaker("C> ")
 
 
 # renovate: datasource=docker depName=confluentinc/cp-kafka versioning=docker
-DEFAULT_CONFLUENT_PLATFORM_VERSION = "8.4.0"
+DEFAULT_CONFLUENT_PLATFORM_VERSION = "8.4.1"
 
 DEFAULT_MZ_VOLUMES = [
     "mzdata:/mzdata",
@@ -182,11 +182,11 @@ def get_minimal_system_parameters(
         config["hydration_history_collection_interval"] = "60s"
 
     if version >= MzVersion.parse_mz("v26.45.0-dev"):
-        # Exercise the source persist sink's grouping of a snapshotting export's
-        # updates ahead of release to production. At least one default_timestamp_interval
-        # (1s by default). A Postgres or MySQL source's snapshot and first CDC
-        # rows become visible about this much later. The PgCdc and MySqlCdc
-        # feature benchmarks measure that delay.
+        # For sources that support concurrent snapshot and CDC, the snapshot
+        # and first CDC rows become visible about this much later. CI stays
+        # below the compiled-in default to keep that wait short in tests. At
+        # least one default_timestamp_interval (1s by default). The CDC feature
+        # benchmarks measure that delay.
         config["storage_persist_sink_description_lookahead"] = "2s"
 
     if sanitizer_enabled():
@@ -983,6 +983,8 @@ UNINTERESTING_SYSTEM_PARAMETERS = [
     "kafka_sink_message_max_bytes",
     "kafka_sink_batch_size",
     "kafka_sink_batch_num_messages",
+    "kafka_source_fetch_message_max_bytes",
+    "kafka_source_receive_message_max_bytes",
     "oidc_issuer",
     "oidc_audience",
     "oidc_authentication_claim",

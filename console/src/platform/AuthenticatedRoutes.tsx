@@ -20,6 +20,7 @@ import {
 import { AppPasswordRoutes } from "~/access/AppPasswordRoutes";
 import { LicenseRoutes } from "~/access/license/LicenseRoutes";
 import {
+  hasDatabaseAccessPermission,
   hasInvoiceReadPermission,
   useMaybeCurrentOrganizationId,
 } from "~/api/auth";
@@ -34,7 +35,6 @@ import BlockedState from "~/platform/environment-not-ready/BlockedState";
 import { EnvironmentNotReadyRoutes } from "~/platform/environment-not-ready/EnvironmentNotReadyRoutes";
 import { EnvironmentOverviewRoutes } from "~/platform/environment-overview/EnvironmentOverviewRoutes";
 import FreshnessRoutes from "~/platform/freshness/FreshnessRoutes";
-import IntegrationsRoutes from "~/platform/integrations/IntegrationsRoutes";
 import { MaintainedObjectsRoutes } from "~/platform/maintained-objects/MaintainedObjectsRoutes";
 import { ObjectExplorerDetailRoutes } from "~/platform/object-explorer/ObjectExplorerDetailRoutes";
 import { ObjectExplorerRoutes } from "~/platform/object-explorer/ObjectExplorerRoutes";
@@ -121,9 +121,18 @@ const EnvironmentNotReadyRoutesWrapper = () => {
         if (runtimeConfig.isImpersonating) {
           return <RedirectToHome />;
         }
+        // Users without database access, such as Billing Admins, have no
+        // usable region. Send them to usage instead. Requiring invoice read
+        // avoids a loop, since the usage routes redirect home without it.
+        const { user } = runtimeConfig;
         return (
           <RestrictIfBlocked>
-            <EnvironmentNotReadyRoutes user={runtimeConfig.user} />
+            {!hasDatabaseAccessPermission(user) &&
+            hasInvoiceReadPermission(user) ? (
+              <Navigate to="/usage" replace />
+            ) : (
+              <EnvironmentNotReadyRoutes user={user} />
+            )}
           </RestrictIfBlocked>
         );
       }}
@@ -378,17 +387,6 @@ const EnvironmentRoutes = () => {
             element={
               <BaseLayout>
                 <QueryHistoryRoutes />
-              </BaseLayout>
-            }
-          />
-        </Route>
-        <Route path="integrations">
-          <Route
-            index
-            path="*"
-            element={
-              <BaseLayout>
-                <IntegrationsRoutes />
               </BaseLayout>
             }
           />

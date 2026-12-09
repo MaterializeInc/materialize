@@ -45,6 +45,7 @@ export const UtilizationFilterPanel = <TData,>({
   const [percent, setPercent] = React.useState(
     filterValue ? String(filterValue) : "",
   );
+  const percentInputRef = React.useRef<HTMLInputElement>(null);
 
   // The panel is remounted on each open, so the seed above is what an opening
   // panel shows. This covers the filter changing while the panel is already
@@ -67,6 +68,10 @@ export const UtilizationFilterPanel = <TData,>({
     // on screen.
     setPercent("");
     column.setFilterValue(undefined);
+    // NOTE: Clear disables itself once there is nothing left to clear. Chrome
+    // and Firefox then move focus from it to the body, which the popover treats
+    // as a blur and closes on. Moving focus into the panel first keeps it open.
+    percentInputRef.current?.focus();
   };
 
   return (
@@ -84,6 +89,7 @@ export const UtilizationFilterPanel = <TData,>({
           onChange={(next) => setPercent(next)}
         >
           <NumberInputField
+            ref={percentInputRef}
             placeholder="0"
             aria-label={`${label} threshold percentage`}
             onKeyDown={(e) => {

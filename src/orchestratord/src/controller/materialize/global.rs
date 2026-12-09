@@ -433,7 +433,7 @@ fn create_environmentd_certificate(
             mz.environmentd_service_name(),
             mz.environmentd_service_internal_fqdn(),
         ]),
-        CertificatePrivateKeyAlgorithm::Ed25519,
-        None,
+        CertificatePrivateKeyAlgorithm::Ecdsa,
+        Some(384),
     )
 }

@@ -55,7 +55,6 @@ use mz_repr::adt::mz_acl_item::PrivilegeMap;
 use mz_repr::namespaces::is_unstable_schema;
 use mz_repr::{CatalogItemId, Diff, GlobalId, RelationVersion, Timestamp};
 use mz_sql::catalog::{CatalogError as SqlCatalogError, CatalogItemType, RoleMembership, RoleVars};
-use mz_sql::func::OP_IMPLS;
 use mz_sql::names::CommentObjectId;
 use mz_sql::rbac;
 use mz_sql::session::user::{MZ_SYSTEM_ROLE_ID, SYSTEM_USER};
@@ -75,14 +74,15 @@ use crate::catalog::{BuiltinTableUpdate, Catalog, CatalogState, Config, is_reser
 pub struct InitializeStateResult {
     /// An initialized [`CatalogState`].
     pub state: CatalogState,
-    /// Items whose builtin schema migration allocated a fresh, self-owned persist shard. Only used
-    /// by 0dt migration.
+    /// Items whose builtin schema migration allocated a fresh, self-owned persist shard from the
+    /// migration shard: `Replacement`-migrated items and builtin storage collections that had no
+    /// shard yet, in practice new ones. Only used by 0dt migration.
     ///
-    /// `Replacement`-migrated items only: derived by filtering to items with a global id in
-    /// `MigrationRunResult::new_shards`, which only `migrate_replace` populates. `Evolution`
-    /// migrates in place and reuses the leader's shard, so it never lands here. Read-only write
-    /// paths depend on that: force-writing a shard while read-only is safe only because we
-    /// exclusively own it (see `ComputeController::allow_writes_in_read_only`).
+    /// Derived by filtering to items with a global id in `MigrationRunResult::new_shards`, which
+    /// only `get_or_insert_shards` populates. `Evolution` migrates in place and reuses the leader's
+    /// shard, so it never lands here. Read-only write paths depend on that: force-writing a shard
+    /// while read-only is safe only because we exclusively own it (see
+    /// `ComputeController::allow_writes_in_read_only`).
     pub migrated_storage_collections_0dt: BTreeSet<CatalogItemId>,
     /// A set of new builtin items.
     pub new_builtin_collections: BTreeSet<GlobalId>,
@@ -108,8 +108,7 @@ pub struct OpenCatalogResult {
     pub catalog: Catalog,
     /// See [`InitializeStateResult::last_seen_version`].
     pub last_seen_version: Option<Version>,
-    /// See [`InitializeStateResult::migrated_storage_collections_0dt`]; `Replacement`-migrated
-    /// items only.
+    /// See [`InitializeStateResult::migrated_storage_collections_0dt`].
     pub migrated_storage_collections_0dt: BTreeSet<CatalogItemId>,
     /// A set of new builtin items.
     pub new_builtin_collections: BTreeSet<GlobalId>,
@@ -623,21 +622,6 @@ impl Catalog {
                 storage: Arc::new(tokio::sync::Mutex::new(storage)),
             };
 
-            // Operators aren't stored in the catalog, but we would like them in
-            // introspection views.
-            for (op, func) in OP_IMPLS.iter() {
-                match func {
-                    mz_sql::func::Func::Scalar(impls) => {
-                        for imp in impls {
-                            builtin_table_updates.push(catalog.state.resolve_builtin_table_update(
-                                catalog.state.pack_op_update(op, imp.details(), Diff::ONE),
-                            ));
-                        }
-                    }
-                    _ => unreachable!("all operators must be scalar functions"),
-                }
-            }
-
             for ip in &catalog.state.egress_addresses {
                 builtin_table_updates.push(
                     catalog
@@ -996,9 +980,6 @@ fn add_new_remove_old_builtin_items_migration(
     //
     // Objects can be removed from this set after one release.
     let delete_exceptions: HashSet<SystemObjectDescription> = [].into();
-    // TODO(jkosh44) Technically we could support changing the type of a builtin object outside
-    // of unstable schemas (i.e. from a table to a view). However, builtin migrations don't currently
-    // handle that scenario correctly.
     assert!(
         deleted_system_objects
             .iter()

@@ -21,6 +21,7 @@ import traceback
 import uuid
 from io import StringIO
 from textwrap import dedent
+from typing import Any
 from urllib.parse import quote
 
 from materialize import MZ_ROOT, buildkite
@@ -242,7 +243,7 @@ class Indexes(Generator):
 
 
 class IndexedViews(Generator):
-    MAX_COUNT = 1000  # TODO: Bump when DB-196 is fixed
+    MAX_COUNT = 2000  # TODO: Too slow with count=4000
 
     @classmethod
     def body(cls) -> None:
@@ -1759,7 +1760,7 @@ class PostgresSources(Generator):
 
 
 class PostgresTables(Generator):
-    MAX_COUNT = 2000  # TODO: Bump when SS-533 is fixed, too slow at count=4000
+    MAX_COUNT = 2000  # Expected to be slow, see SS-533
 
     @classmethod
     def body(cls) -> None:
@@ -1973,7 +1974,7 @@ TENANT_ID = str(uuid.uuid4())
 ADMIN_USER = "u1@example.com"
 ADMIN_ROLE = "MaterializePlatformAdmin"
 OTHER_ROLE = "MaterializePlatform"
-USERS = {
+USERS: dict[str, dict[str, Any]] = {
     ADMIN_USER: {
         "email": ADMIN_USER,
         "password": str(uuid.uuid4()),

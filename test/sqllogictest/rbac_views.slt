@@ -531,6 +531,32 @@ materialize  NULL         NULL  table       r1      INSERT
 materialize  NULL         NULL  table       r1      SELECT
 PUBLIC       NULL         NULL  type        PUBLIC  USAGE
 
+# SHOW ROLE MEMBERSHIP, SHOW PRIVILEGES and SHOW DEFAULT PRIVILEGES generate a
+# query that holds the role name in a string literal. If the name were not
+# escaped, each role name below would end the literal and append a second
+# statement.
+
+statement ok
+CREATE ROLE "x', member, 'USAGE')) q WHERE true ORDER BY q.*; SELECT 1; --"
+
+statement ok
+SHOW ROLE MEMBERSHIP FOR "x', member, 'USAGE')) q WHERE true ORDER BY q.*; SELECT 1; --"
+
+statement ok
+DROP ROLE "x', member, 'USAGE')) q WHERE true ORDER BY q.*; SELECT 1; --"
+
+statement ok
+CREATE ROLE "x', grantee, 'USAGE') END) q WHERE true ORDER BY q.*; SELECT 1; --"
+
+statement ok
+SHOW PRIVILEGES FOR "x', grantee, 'USAGE') END) q WHERE true ORDER BY q.*; SELECT 1; --"
+
+statement ok
+SHOW DEFAULT PRIVILEGES FOR "x', grantee, 'USAGE') END) q WHERE true ORDER BY q.*; SELECT 1; --"
+
+statement ok
+DROP ROLE "x', grantee, 'USAGE') END) q WHERE true ORDER BY q.*; SELECT 1; --"
+
 # Prepration to be able to drop roles
 statement ok
 REVOKE r2 FROM r1

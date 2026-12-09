@@ -135,6 +135,11 @@ class MaterializeAdapter(PostgresAdapter, SQLAdapter):
     def is_cancelable(cls) -> bool:
         return True
 
+    @classmethod
+    def quote(cls, identifier: str) -> str:
+        # Workaround for dbt-adapters < 1.24.6, which doesn't double embedded quotes.
+        return '"{}"'.format(str(identifier).replace('"', '""'))
+
     def _link_cached_relations(self, manifest):
         # NOTE(benesch): this *should* reimplement the parent class's method
         # for Materialize, but presently none of our tests care if we just

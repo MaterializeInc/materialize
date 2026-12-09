@@ -22,10 +22,12 @@ pipeline.template.yml and the docstring on `trim_tests_pipeline` below.
 """
 
 import argparse
+import contextlib
 import copy
 import hashlib
 import os
 import re
+import subprocess
 import sys
 import threading
 import traceback
@@ -87,8 +89,18 @@ def steps(pipeline: Any) -> Iterator[dict[str, Any]]:
             yield from step.get("steps", [])
 
 
-def get_imported_files(composition: str) -> list[str]:
-    return spawn.capture(["bin/ci-python-imports", composition]).splitlines()
+_imported_files: dict[str, list[str]] = {}
+
+
+def get_imported_files(compositions: set[str]) -> dict[str, list[str]]:
+    """The files each composition transitively imports."""
+    if new := compositions - _imported_files.keys():
+        _imported_files.update({c: [] for c in new})
+        output = spawn.capture(["bin/ci-python-imports", *sorted(new)])
+        for line in output.splitlines():
+            composition, file = line.split("\t")
+            _imported_files[composition].append(file)
+    return {c: _imported_files[c] for c in compositions}
 
 
 def post_ci_trigger_status() -> None:
@@ -156,10 +168,11 @@ def enable_nightly_for_labeled_pr(
     pipeline: Any, pipeline_name: str, labels: set[str]
 ) -> bool:
     """Activate the test pipeline's Nightly trigger step on a PR carrying the
-    `ci-nightly` label. Returns whether it was activated."""
+    `ci-nightly` label but not `ci-no-nightly`. Returns whether it was
+    activated."""
     if pipeline_name != "test" or not ui.env_is_truthy("BUILDKITE_PULL_REQUEST"):
         return False
-    if "ci-nightly" not in labels:
+    if "ci-nightly" not in labels or "ci-no-nightly" in labels:
         return False
     for step in steps(pipeline):
         if step.get("id") == "nightly":
@@ -178,6 +191,115 @@ def enable_nightly_for_labeled_pr(
             env["CI_TRIM_PIPELINE"] = "1"
             return True
     return False
+
+
+def nightly_steps_with_changed_tests() -> list[str]:
+    """The Nightly steps whose own test code this PR changes: their composition
+    directory, their `inputs` under `test/` or `misc/`, or specific Python
+    modules their composition imports."""
+    template = "ci/nightly/pipeline.template.yml"
+    repo = mzbuild.Repository(Path("."))
+    with open(template) as f:
+        # Left out: disabled steps and steps limited to main and release
+        # branches, such as the paid Antithesis run. A step that a branch name
+        # opts into, such as with `*terraform*`, is opted into by a change to
+        # its test code too.
+        candidates = {
+            step["id"]: step
+            for step in steps(yaml.safe_load(f))
+            if "id" in step
+            and "skip" not in step
+            and not (
+                "branches" in step and set(step["branches"].split()) <= {"main", "v*.*"}
+            )
+        }
+    compositions = {
+        step_id: {
+            str(repo.compositions[config["composition"]])
+            for plugin in step.get("plugins", [])
+            for name, config in plugin.items()
+            if name == "./ci/plugins/mzcompose"
+        }
+        for step_id, step in candidates.items()
+    }
+    test_inputs = {
+        step_id: compositions[step_id]
+        | {i for i in step.get("inputs", []) if i.startswith(("test/", "misc/"))}
+        for step_id, step in candidates.items()
+    }
+    paths = set().union(*compositions.values())
+    if paths and have_paths_changed(["misc/python"]):
+        imported = get_imported_files(paths)
+        # Every composition imports the mzcompose framework, so a change there
+        # would select all of Nightly. The test pipeline exercises it too.
+        shared = set.intersection(*(set(files) for files in imported.values()))
+        for step_id, step_paths in compositions.items():
+            for path in step_paths:
+                test_inputs[step_id].update(set(imported[path]) - shared)
+    selected = {
+        step_id
+        for step_id, inputs in test_inputs.items()
+        if inputs and have_paths_changed(inputs)
+    }
+    if have_paths_changed([template]):
+        remote = git.get_remote()
+        base = git.get_common_ancestor_commit(remote, "main")
+        # The GitHub API answers even when a shallow checkout lacks the commit.
+        if spawn.run_and_get_return_code(
+            ["git", "cat-file", "-e", f"{base}^{{commit}}"]
+        ):
+            spawn.runv(["git", "fetch", "--depth=1", remote, base])
+        old = yaml.safe_load(spawn.capture(["git", "show", f"{base}:{template}"]))
+        old_steps = {step["id"]: step for step in steps(old) if "id" in step}
+        selected.update(
+            step_id
+            for step_id, step in candidates.items()
+            if old_steps.get(step_id) != step
+        )
+    return sorted(selected)
+
+
+def enable_nightly_for_changed_tests(
+    pipeline: Any, selection: list[str], priority: int, lto: bool
+) -> None:
+    """Make the test pipeline's Nightly trigger step run only `selection` and
+    wait for it."""
+    for step in steps(pipeline):
+        if step.get("id") == "nightly":
+            step.pop("if", None)
+            # This build's `buildkite/test` status is the required check for
+            # merging, and an async trigger's result never reaches it.
+            step["async"] = False
+            # Buildkite cancels older Nightly builds on the same branch.
+            step["build"]["branch"] = "${BUILDKITE_BRANCH}-auto"
+            env = step["build"].setdefault("env", {})
+            # See `enable_nightly_for_labeled_pr`.
+            env["BUILDKITE_PULL_REQUEST"] = "$BUILDKITE_PULL_REQUEST"
+            if lto:
+                env["CI_RELEASE_LTO_BUILD"] = "1"
+            # Benchmarks compare against the merge base with this branch.
+            env["BUILDKITE_PULL_REQUEST_BASE_BRANCH"] = (
+                "$BUILDKITE_PULL_REQUEST_BASE_BRANCH"
+            )
+            # Not CI_TRIM_PIPELINE, which also keeps every step whose images
+            # changed: nearly all of Nightly once a PR touches `src/`.
+            env["CI_TEST_SELECTION"] = ",".join(selection)
+            # This build waits for those jobs, so they get its priority.
+            env["CI_PRIORITY"] = str(priority)
+
+
+def use_internal_pipelines(pipeline: Any) -> None:
+    """Point the trigger steps at the `-internal` pipelines, since the others
+    check out the public repository, which lacks the internal commits."""
+    for step in steps(pipeline):
+        if "trigger" not in step:
+            continue
+        # Deploy pipelines publish publicly, for example the Console to Vercel,
+        # the website, and packages to PyPI and npm.
+        if step["trigger"].startswith("deploy"):
+            step["skip"] = "Not deployed from the internal repository"
+        else:
+            step["trigger"] += "-internal"
 
 
 def annotate(style: str, context: str, markdown: str) -> None:
@@ -242,6 +364,25 @@ so it is executed.""",
     args = parser.parse_args()
 
     if not args.dry_run:
+        # Before any step that installs or builds the dependencies it checks.
+        scan, log = "ci/lint-malicious-deps.sh", "lint-malicious-deps.log"
+        result = subprocess.run([scan], stderr=subprocess.PIPE, text=True)
+        sys.stderr.write(result.stderr)
+        status = result.returncode
+        flagged = re.findall(r"^malicious package: .*", result.stderr, re.M)
+        # Records findings for the CI ledger. Exit status 1 is a completed scan
+        # with findings. ci-annotate-errors imports ci-builder's PyPI packages,
+        # so it runs only when the scan cleared them. add_build_job asserts
+        # STEP_START_TIMESTAMP_WITH_TZ.
+        if status == 1 and flagged and not any(" PyPI " in f for f in flagged):
+            Path(log).write_text(result.stderr)
+            env = dict(os.environ, STEP_START_TIMESTAMP_WITH_TZ=str(datetime.now(UTC)))
+            flags = [f"--test-cmd={scan}", f"--test-result={status}", log]
+            # It makes network requests without timeouts.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                subprocess.run(["bin/ci-annotate-errors", *flags], env=env, timeout=300)
+        if status:
+            return status
         ci_trigger_thread = threading.Thread(target=post_ci_trigger_status, daemon=True)
         ci_trigger_thread.start()
 
@@ -252,6 +393,16 @@ so it is executed.""",
     raw = raw.replace("$RUST_VERSION", rust_version())
 
     pipeline = yaml.safe_load(raw)
+
+    if args.pipeline == "deploy" and not os.environ["BUILDKITE_TAG"]:
+        # Only releases are scanned. A skipped step needs no agent and still
+        # satisfies deploy-docker's depends_on.
+        for step in steps(pipeline):
+            if step.get("id") == "deploy-malware-scan":
+                step["skip"] = True
+
+    if git.get_github_repo().lower() != git.DEFAULT_GITHUB_REPO.lower():
+        use_internal_pipelines(pipeline)
 
     lto = (
         pipeline.get("env", {}).get("CI_LTO", 0) == 1
@@ -307,11 +458,27 @@ so it is executed.""",
 
     pr_labels = get_pull_request_labels() if args.pipeline == "test" else set()
 
-    keep_steps = (
-        {"nightly"}
-        if enable_nightly_for_labeled_pr(pipeline, args.pipeline, pr_labels)
-        else set()
-    )
+    labeled_nightly = enable_nightly_for_labeled_pr(pipeline, args.pipeline, pr_labels)
+    nightly_selection: list[str] = []
+    if (
+        args.pipeline == "test"
+        and ui.env_is_truthy("BUILDKITE_PULL_REQUEST")
+        and not labeled_nightly
+        and not os.getenv("CI_TEST_IDS")
+        and not os.getenv("CI_TEST_SELECTION")
+        and not args.coverage
+        and args.sanitizer == Sanitizer.none
+        and not {"ci-no-build", "ci-no-test", "ci-no-nightly"} & pr_labels
+    ):
+        nightly_selection = nightly_steps_with_changed_tests()
+    if nightly_selection:
+        enable_nightly_for_changed_tests(
+            pipeline,
+            nightly_selection,
+            args.priority + pipeline.get("priority", 0),
+            lto,
+        )
+    keep_steps = {"nightly"} if labeled_nightly or nightly_selection else set()
 
     fail_build_reason = None
     if "ci-no-build" in pr_labels:
@@ -334,7 +501,7 @@ so it is executed.""",
         and fail_build_reason is None
     ):
         trim_test_selection_id(pipeline, set())
-        # lint-docs is required for website deploy, the others are free because an agent is always around anyway
+        # These are free because an agent is always around anyway
         for step in steps(pipeline):
             if step.get("id") in (
                 "lint-docs",
@@ -367,11 +534,24 @@ so it is executed.""",
                 "ci-labels",
                 "**`ci-no-trim`** GitHub label: not trimming unchanged steps",
             )
-        if keep_steps and fail_build_reason is None:
+        if labeled_nightly and fail_build_reason is None:
             annotate(
                 "info",
                 "ci-nightly",
                 "**`ci-nightly`** GitHub label: also triggering Nightly",
+            )
+        elif nightly_selection:
+            annotate(
+                "info",
+                "ci-nightly",
+                "Test code changed, also triggering and waiting for Nightly: "
+                + ", ".join(nightly_selection),
+            )
+        elif "ci-no-nightly" in pr_labels and fail_build_reason is None:
+            annotate(
+                "warning",
+                "ci-nightly",
+                "**`ci-no-nightly`** GitHub label: not triggering Nightly",
             )
 
     trim_for_pr_nightly = args.pipeline == "nightly" and ui.env_is_truthy(
@@ -719,13 +899,14 @@ def switch_jobs_to_aws(pipeline: Any, priority: int) -> None:
                     runnable = job.get("runnable_at")
                     if not runnable or job.get("started_at"):
                         continue
+                    job_priority = (job.get("priority") or {}).get("number") or 0
                     if datetime.now(UTC) - datetime.fromisoformat(runnable) < timedelta(
-                        minutes=20
+                        minutes=140 if job_priority < 0 else 20
                     ):
                         continue
 
                     print(
-                        f"Job {job.get('id')} ({job.get('web_url')}) with priority {priority} is runnable since {runnable} on {queue}, considering {queue} stuck"
+                        f"Job {job.get('id')} ({job.get('web_url')}) with priority {job_priority} is runnable since {runnable} on {queue}, considering {queue} stuck"
                     )
                     stuck.add(queue)
         except Exception:
@@ -829,6 +1010,13 @@ SHARED_AUTOMATIC_RETRIES = [
     {
         "exit_status": -1,
         "signal_reason": "none",
+        "limit": 2,
+    },
+    {
+        # The agent reports a job exiting 125 this way, which is what
+        # `docker run` returns when it cannot pull the ci-builder image.
+        "exit_status": -1,
+        "signal_reason": "process_run_error",
         "limit": 2,
     },
     {
@@ -1072,6 +1260,10 @@ def trim_test_selection_name(pipeline: Any, steps_to_run: set[str]) -> None:
             and not step.get("async")
         ):
             step["skip"] = True
+        elif ident in steps_to_run:
+            # A selected step runs on any branch, including the `-auto` branch
+            # of a PR's Nightly build.
+            step.pop("branches", None)
 
 
 def skip_all_steps(pipeline: Any) -> None:
@@ -1137,17 +1329,7 @@ def trim_tests_pipeline(
                         name = plugin_config["composition"]
                         composition_paths.add(str(repo.compositions[name]))
 
-    imported_files: dict[str, list[str]] = {}
-
-    with ThreadPoolExecutor(max_workers=len(composition_paths)) as executor:
-        futures = {
-            executor.submit(get_imported_files, path): path
-            for path in composition_paths
-        }
-        for future in futures:
-            path = futures[future]
-            files = future.result()
-            imported_files[path] = files
+    imported_files = get_imported_files(composition_paths)
 
     # Cache compositions loaded with munge_services=False to extract image
     # names from their service configs. This avoids expensive fingerprinting
@@ -1305,11 +1487,12 @@ def add_cargo_test_dependency(
     """Cargo Test normally doesn't have to wait for the build to complete, but it requires a few images (debian-base, postgres), which are rarely changed. So only add a dependency when those images are not on Dockerhub yet."""
     if pipeline_name not in ("test", "nightly"):
         return
-    if ui.env_is_truthy("BUILDKITE_PULL_REQUEST") and pipeline_name == "test":
-        for step in steps(pipeline):
-            if step.get("id") == "cargo-test":
-                step["depends_on"] = "build-x86_64"
-        return
+
+    # cargo-test builds clusterd itself when its image isn't there yet, so on
+    # PRs don't wait for the build just for clusterd.
+    skip_clusterd = (
+        ui.env_is_truthy("BUILDKITE_PULL_REQUEST") and pipeline_name == "test"
+    )
 
     repo = mzbuild.Repository(
         Path("."),
@@ -1318,8 +1501,13 @@ def add_cargo_test_dependency(
         coverage=coverage,
         sanitizer=sanitizer,
     )
-    composition = Composition(repo, name="cargo-test")
-    deps = composition.dependencies
+    composition = Composition(repo, name="cargo-test", munge_services=False)
+    deps = repo.resolve_dependencies(
+        repo.images[config["mzbuild"]]
+        for config in composition.compose["services"].values()
+        if "mzbuild" in config
+        and not (skip_clusterd and config["mzbuild"] == "clusterd")
+    )
     if deps.check():
         # We already have the dependencies available, no need to add a build dependency
         return
