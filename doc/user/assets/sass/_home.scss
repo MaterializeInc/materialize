@@ -121,8 +121,10 @@
     }
 }
 
+// Keep the base .content flex factor. The sidebar and TOC share the row with
+// the content by flex ratio, so a larger factor here shrinks the sidebar to
+// its min-width and the search box overflows it.
 .content.content--home {
-    flex: 4;
     max-width: 1120px;
 }
 
