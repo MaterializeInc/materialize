@@ -662,6 +662,8 @@ pub fn plan_create_webhook_source(
     ];
     let mut column_names = vec!["body".to_string()];
 
+    // The webhook handler keys request headers by their lowercase name, see
+    // `http::HeaderName::as_str`, so lowercase the names we match against.
     let mut headers = WebhookHeaders::default();
 
     // Include a `headers` column, possibly filtered.
@@ -677,10 +679,11 @@ pub fn plan_create_webhook_source(
 
         let (allow, block): (BTreeSet<_>, BTreeSet<_>) =
             filters.into_iter().partition_map(|filter| {
+                let name = filter.header_name.to_ascii_lowercase();
                 if filter.block {
-                    itertools::Either::Right(filter.header_name)
+                    itertools::Either::Right(name)
                 } else {
-                    itertools::Either::Left(filter.header_name)
+                    itertools::Either::Left(name)
                 }
             });
         headers.header_column = Some(WebhookHeaderFilters { allow, block });
@@ -705,9 +708,10 @@ pub fn plan_create_webhook_source(
             column_names.len() - 1,
             "header column names and types don't match"
         );
-        headers
-            .mapped_headers
-            .insert(column_idx, (header.header_name, header.use_bytes));
+        headers.mapped_headers.insert(
+            column_idx,
+            (header.header_name.to_ascii_lowercase(), header.use_bytes),
+        );
     }
 
     // Validate our columns.
