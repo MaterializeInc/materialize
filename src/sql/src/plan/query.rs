@@ -2376,6 +2376,11 @@ fn plan_select_from_where(
     let pre_table_funcs_arity = from_scope.len();
     let mut pre_table_funcs_relation = None;
     let mut table_funcs_deferred = false;
+    // The inputs of the table function join while only the SELECT list and
+    // ORDER BY maps go on top of it, so that Step 10 can plan a `DISTINCT ON`
+    // below the join.
+    let mut table_funcs_join = None;
+    let distinct_on = matches!(s.distinct, Some(Distinct::On(_)));
     if !table_funcs.is_empty() {
         let (expr, scope) = plan_scalar_table_funcs(
             qcx,
@@ -2386,6 +2391,8 @@ fn plan_select_from_where(
         )?;
         if !aggregates.is_empty() || !s.group_by.is_empty() || s.having.is_some() {
             pre_table_funcs_relation = Some(relation_expr.clone());
+        } else if distinct_on && s.qualify.is_none() {
+            table_funcs_join = Some((relation_expr.clone(), expr.clone()));
         }
         relation_expr = relation_expr.join(expr, HirScalarExpr::literal_true(), JoinKind::Inner);
         from_scope = from_scope.product(scope)?;
@@ -2626,6 +2633,11 @@ fn plan_select_from_where(
         }
         visitor.into_result()
     };
+    if !window_funcs.is_empty() {
+        // Window functions run over the expanded rows, which a top-k below the
+        // table function join would change.
+        table_funcs_join = None;
+    }
     for window_func in window_funcs {
         let ecx = &ExprContext {
             qcx,
@@ -2672,6 +2684,9 @@ fn plan_select_from_where(
             &relation_expr,
             &group_scope,
         )?;
+        if distinct_on {
+            table_funcs_join = Some((relation_expr.clone(), expr.clone()));
+        }
         relation_expr = relation_expr.join(expr, HirScalarExpr::literal_true(), JoinKind::Inner);
         // `product` resets `ungrouped_columns`, but the ungrouped column
         // errors from the reduce must survive for the SELECT list.
@@ -2681,6 +2696,7 @@ fn plan_select_from_where(
     }
 
     // Step 9. Handle SELECT clause.
+    let mut select_maps = vec![];
     let output_columns = {
         let mut new_exprs = vec![];
         let mut new_type = qcx.relation_type(&relation_expr);
@@ -2724,6 +2740,9 @@ fn plan_select_from_where(
                     .items
                     .push(ScopeItem::from_expr(select_item.as_expr().cloned()));
             }
+        }
+        if table_funcs_join.is_some() {
+            select_maps.clone_from(&new_exprs);
         }
         relation_expr = relation_expr.map(new_exprs);
         output_columns
@@ -2770,19 +2789,6 @@ fn plan_select_from_where(
                 relation_expr = relation_expr.distinct();
             }
             Some(Distinct::On(exprs)) => {
-                // The table functions deferred in Step 5 join below this TopK,
-                // so the distinct would collapse their expansion rather than
-                // expand the rows the distinct picks. PostgreSQL instead
-                // evaluates a SELECT list table function after the distinct
-                // whenever the query has an ORDER BY and the function's output
-                // is not itself a distinct or sort key. Reject these queries
-                // rather than answer them differently.
-                if table_funcs_deferred && !order_by_exprs.is_empty() {
-                    bail_unsupported!(
-                        "SELECT list table function with DISTINCT ON and ORDER BY over an aggregation"
-                    );
-                }
-
                 let ecx = &ExprContext {
                     qcx,
                     name: "DISTINCT ON clause",
@@ -2849,10 +2855,56 @@ fn plan_select_from_where(
                 // if there are any, determine the ordering within each group,
                 // per PostgreSQL semantics.
                 let distinct_len = distinct_key.len();
-                relation_expr = HirRelationExpr::top_k(
-                    relation_expr.map(map_exprs),
+                let order_key: Vec<_> = order_by.iter().skip(distinct_len).cloned().collect();
+
+                // PostgreSQL evaluates SELECT list table functions after
+                // sorting unless a sort or distinct key needs their output, so
+                // with an ORDER BY they expand the rows `DISTINCT ON` keeps.
+                // Without one they expand first, and the distinct collapses
+                // their expansion.
+                let mut expand = None;
+                if let Some((input, funcs)) = table_funcs_join
+                    && !order_by_exprs.is_empty()
+                {
+                    let input_arity = input.arity();
+                    let join_arity = input_arity + funcs.arity();
+                    let maps: Vec<_> = select_maps.into_iter().chain(map_exprs.clone()).collect();
+                    // Find the columns the keys read, directly or through
+                    // maps. A map only reads columns to its left, so one
+                    // backward pass finds them all.
+                    let mut needed = vec![false; join_arity + maps.len()];
+                    for column in distinct_key
+                        .iter()
+                        .chain(order_key.iter().map(|o| &o.column))
+                    {
+                        needed[*column] = true;
+                    }
+                    for (i, map) in maps.iter().enumerate().rev() {
+                        if needed[join_arity + i] {
+                            map.visit_columns_referring_to_root_level(&mut |c| needed[c] = true);
+                        }
+                    }
+                    if !needed[input_arity..join_arity].contains(&true) {
+                        // Plan the TopK on `input`. Placeholders for the
+                        // functions' columns and for the maps the keys do not
+                        // read leave the keys' column numbers valid.
+                        let below_arity = needed.iter().rposition(|n| *n).map_or(0, |c| c + 1);
+                        let below = (input_arity..below_arity)
+                            .map(|c| match c.checked_sub(join_arity) {
+                                Some(i) if needed[c] => maps[i].clone(),
+                                _ => HirScalarExpr::literal_null(SqlScalarType::Bool),
+                            })
+                            .collect();
+                        relation_expr = input.map(below);
+                        expand = Some((input_arity, funcs, maps));
+                    }
+                }
+                if expand.is_none() {
+                    relation_expr = relation_expr.map(map_exprs);
+                }
+                relation_expr = relation_expr.top_k(
                     distinct_key,
-                    order_by.iter().skip(distinct_len).cloned().collect(),
+                    order_key,
                     Some(HirScalarExpr::literal(
                         Datum::Int64(1),
                         SqlScalarType::Int64,
@@ -2860,6 +2912,12 @@ fn plan_select_from_where(
                     HirScalarExpr::literal(Datum::Int64(0), SqlScalarType::Int64),
                     group_size_hints.distinct_on_input_group_size,
                 );
+                if let Some((input_arity, funcs, maps)) = expand {
+                    relation_expr = relation_expr
+                        .project((0..input_arity).collect())
+                        .join(funcs, HirScalarExpr::literal_true(), JoinKind::Inner)
+                        .map(maps);
+                }
             }
         }
 
