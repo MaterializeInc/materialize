@@ -48,11 +48,12 @@ const location = (pathname: string, search = "", hash = "") => ({
 });
 
 describe("isFronteggAuthRoutePrefix", () => {
-  it("matches prefixes of auth routes", () => {
-    for (const pathname of ["/a", "/acc", "/account", "/account/s", "/o"]) {
+  it.each(["/a", "/acc", "/account", "/account/s", "/o"])(
+    "matches %s, a prefix of an auth route",
+    (pathname) => {
       expect(isFronteggAuthRoutePrefix(pathname, FRONTEGG_ROUTES)).toBe(true);
-    }
-  });
+    },
+  );
 
   it("matches auth routes themselves", () => {
     expect(isFronteggAuthRoutePrefix("/account/login", FRONTEGG_ROUTES)).toBe(
@@ -63,17 +64,15 @@ describe("isFronteggAuthRoutePrefix", () => {
     );
   });
 
-  it("doesn't match Console paths or other unknown paths", () => {
-    for (const pathname of [
-      "/b",
-      "/access",
-      "/access/app-passwords",
-      "/regions/aws-us-east-1/shell",
-      "/support",
-      "/account/login/extra",
-    ]) {
-      expect(isFronteggAuthRoutePrefix(pathname, FRONTEGG_ROUTES)).toBe(false);
-    }
+  it.each([
+    "/b",
+    "/access",
+    "/access/app-passwords",
+    "/regions/aws-us-east-1/shell",
+    "/support",
+    "/account/login/extra",
+  ])("doesn't match %s, a Console or other unknown path", (pathname) => {
+    expect(isFronteggAuthRoutePrefix(pathname, FRONTEGG_ROUTES)).toBe(false);
   });
 
   it("doesn't match the root", () => {
