@@ -21,6 +21,9 @@ mz-prof-http = { path = "../prof-http", default-features = false }
 # See: https://github.com/jemalloc/jemalloc/issues/956#issuecomment-316224733
 tikv-jemallocator = { workspace = true, optional = true }
 
+[dev-dependencies]
+mz-ore = { path = "../ore", features = ["test"] }
+
 [features]
 default = []
 # Whether to use jemalloc instead of the system allocator.
