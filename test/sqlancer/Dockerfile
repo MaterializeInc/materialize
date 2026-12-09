@@ -26,7 +26,7 @@ RUN apt-get update && TZ=UTC DEBIAN_FRONTEND=noninteractive apt-get install -y -
 # ggevay: But in the meantime there have been more changes to our fork, see the `main` branch there.
 RUN git clone https://github.com/MaterializeInc/sqlancer \
     && cd sqlancer \
-    && git checkout a22a122a7804c7ac347dc8f0247cc4c65d0b4047 \
+    && git checkout 390892977d767d55826b2ffb51951df70c9a4cfe \
     && rm -rf .git \
     && mvn package -DskipTests
 # RUN git clone --single-branch https://github.com/sqlancer/sqlancer \
