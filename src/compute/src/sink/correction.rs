@@ -127,6 +127,14 @@ impl<D: Data> Correction<D> {
         }
     }
 
+    /// Drop all updates at times before the given `upper`, without consolidating them.
+    pub fn discard_before(&mut self, upper: &Antichain<Timestamp>) {
+        match self {
+            Self::V1(c) => c.discard_before(upper),
+            Self::V2(c) => c.discard_before(upper),
+        }
+    }
+
     /// Advance the since frontier.
     ///
     /// # Panics
@@ -334,6 +342,19 @@ impl<D: Data> CorrectionV1<D> {
 
         self.update_metrics(new_size);
         count
+    }
+
+    /// Drop all updates at times before the given `upper`.
+    pub fn discard_before(&mut self, upper: &Antichain<Timestamp>) {
+        let kept = match upper.as_option() {
+            Some(upper_ts) => self.updates.split_off(upper_ts),
+            None => BTreeMap::new(),
+        };
+        let mut new_size = self.total_size;
+        for data in std::mem::replace(&mut self.updates, kept).into_values() {
+            new_size -= (data.len(), data.capacity());
+        }
+        self.update_metrics(new_size);
     }
 
     /// Advance the since frontier.

@@ -3268,6 +3268,27 @@ class FlipFlagsAction(Action):
             "0.01",
             "0.02",
         ]
+        self.flags_with_values["column_paged_batcher_adaptive_budget"] = (
+            BOOLEAN_FLAG_VALUES
+        )
+        # A target below the heap pins the floors, a ceiling below the floor
+        # keeps it, and the defaults let the pool grow.
+        self.flags_with_values["column_paged_batcher_adaptive_target_fraction"] = [
+            "0.0",
+            "0.8",
+        ]
+        self.flags_with_values["column_paged_batcher_adaptive_ceiling_fraction"] = [
+            "0.0",
+            "0.6",
+        ]
+        self.flags_with_values["column_paged_batcher_adaptive_shed_window"] = [
+            "'0s'",
+            "'30s'",
+        ]
+        self.flags_with_values["column_paged_batcher_adaptive_growth_lookahead"] = [
+            "'0s'",
+            "'30s'",
+        ]
         self.flags_with_values["enable_upsert_paged_spill"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["enable_compute_correction_v2_spill"] = (
             BOOLEAN_FLAG_VALUES

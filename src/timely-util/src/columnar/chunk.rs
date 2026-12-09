@@ -3160,6 +3160,7 @@ mod tests {
                 spill_threads: 1,
                 eager_backing: false,
                 rss_target_bytes: 16 << 20,
+                adaptive: None,
                 file_release_interval: std::time::Duration::ZERO,
                 file_release_bytes: 0,
             },
