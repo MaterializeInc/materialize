@@ -401,6 +401,9 @@ WHERE s.site = 'site-03'
 GROUP BY s.site, s.devices_at_risk, s.alerts;
 ```
 
+The output should resemble the following (your results will differ). The two
+alert columns always match:
+
 ```nofmt
   site   | devices_at_risk | site_status_alerts | device_health_alerts
 ---------+-----------------+--------------------+----------------------
@@ -416,7 +419,7 @@ UPDATE devices SET threshold = 100 WHERE device_name = 'dev-0083';
 
 Then run the previous query again. `dev-0083` now counts more of its readings
 as alerts. The change flows through `device_health` into `site_status`, so both
-columns rise together, and `site-03` shows one more device at risk:
+columns rise together, and `devices_at_risk` goes up by one:
 
 ```nofmt
   site   | devices_at_risk | site_status_alerts | device_health_alerts

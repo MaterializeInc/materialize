@@ -69,13 +69,16 @@
   <!-- Views that generate a sliding one-hour clock -->
   <g data-part="sources">
     <rect x="335" y="166" width="170" height="72" rx="6" fill="#14121f" stroke="#8b86a3"/>
-    <use href="#i-view" x="345" y="176"/>
-    <use href="#i-index" x="345" y="204"/>
+    <use href="#i-view" x="343" y="174"/>
+    <use href="#i-index" x="369" y="174"/>
     <g font-size="12" fill="#f2f0fa">
-      <text x="379" y="186">years … seconds,</text>
-      <text x="379" y="202">moments</text>
+      <text x="399" y="185">years…seconds</text>
+      <text x="343" y="227">moments</text>
     </g>
-    <text x="379" y="224" fill="#a8a4b8" font-size="11" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">views + indexes</text>
+    <g fill="#a8a4b8" font-size="11" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">
+      <text x="399" y="199">views + indexes</text>
+      <text x="401" y="227">view, no index</text>
+    </g>
     <path d="M420 238 V256" stroke="#c9c4dc" stroke-width="1.2" stroke-dasharray="4 4" fill="none" marker-end="url(#a)"/>
   </g>
 

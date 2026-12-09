@@ -57,14 +57,19 @@ Work through these steps in order, and stop to ask me if one fails.
    language: the entities, their columns, and the question the view answers.
    If I picked a suggestion, use the names above. Otherwise, name the schema
    after my domain. Wait for my OK, then build the sources. Each source should
-   update every second and start with an hour of history.
+   update every second and start with an hour of history. The skill defaults
+   to a `materialize_demo` schema and a day of history, so override both.
+   Build one dimension source, such as the machine, player or account
+   registry, as a table, so step 8 can update it.
 
 5. Create the materialized view that joins all the sources into the metric I
    care about most.
 
 6. Prove it's live: run `SUBSCRIBE` on a small slice of the view
    `WITH (PROGRESS)` for about 10 seconds (in psql, wrap it in
-   `COPY (...) TO STDOUT`) and show me rows changing.
+   `COPY (...) TO STDOUT`) and show me rows changing. To bound it, use
+   `timeout -s INT 10 psql ...`: the default signal kills psql before it
+   prints anything.
 
 7. Create an index on the view's lookup key, then run the `SELECT` an app
    would send: a point lookup served from the in-memory index. Report how long
@@ -74,7 +79,7 @@ Work through these steps in order, and stop to ask me if one fails.
    materialized view on top of the first, as another team would, instead of
    joining the sources again. For example, roll it up by region, store, or
    customer segment. Run one query that reads both views and shows that they
-   agree. Then change a row in a source and run it again, to show the change
+   agree. Then update a row in the dimension table from step 4 and run it again, to show the change
    flowing through both views.
 
 9. Report what you created, the output that proves steps 6, 7 and 8, and
