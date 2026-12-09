@@ -8250,6 +8250,7 @@ dependencies = [
  "futures",
  "itertools 0.15.0",
  "jsonwebtoken",
+ "memchr",
  "mz-adapter",
  "mz-adapter-types",
  "mz-auth",
