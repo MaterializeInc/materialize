@@ -22,6 +22,7 @@ use mz_controller_types::{ClusterId, ReplicaId};
 use mz_ore::cast::{u64_to_usize, usize_to_u64};
 use mz_ore::collections::{CollectionExt, HashSet};
 use mz_ore::now::SYSTEM_TIME;
+use mz_ore::secure::SecureString;
 use mz_ore::vec::VecExt;
 use mz_ore::{soft_assert_no_log, soft_assert_or_log, soft_panic_or_log};
 use mz_persist_types::ShardId;
@@ -1941,18 +1942,18 @@ impl<'a> Transaction<'a> {
     pub fn replace_role_password_hash(
         &mut self,
         id: RoleId,
-        expected_hash: &str,
-        new_hash: String,
+        expected_hash: &SecureString,
+        new_hash: &SecureString,
     ) -> Result<bool, CatalogError> {
         let key = RoleAuthKey { role_id: id };
         let Some(current) = self.role_auth.get(&key) else {
             return Ok(false);
         };
-        if current.password_hash.as_deref() != Some(expected_hash) {
+        if current.password_hash.as_deref() != Some(expected_hash.unsecure()) {
             return Ok(false);
         }
         let value = RoleAuthValue {
-            password_hash: Some(new_hash),
+            password_hash: Some(new_hash.unsecure().to_string()),
             updated_at: current.updated_at,
         };
         self.role_auth.update_by_key(key, value, self.op_id)?;

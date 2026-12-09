@@ -45,6 +45,7 @@ use mz_cluster_controller::ctx::RefreshWindowDecision;
 use mz_controller::clusters::{ManagedReplicaLocation, ReplicaConfig, ReplicaLocation};
 use mz_controller_types::{ClusterId, ReplicaId};
 use mz_ore::collections::HashSet;
+use mz_ore::secure::SecureString;
 use mz_ore::{instrument, soft_assert_or_log};
 use mz_persist_types::ShardId;
 use mz_repr::adt::interval::Interval;
@@ -129,8 +130,8 @@ pub enum Op {
     /// the stored hash is no longer `expected_hash`.
     RehashRolePassword {
         id: RoleId,
-        expected_hash: String,
-        new_hash: String,
+        expected_hash: SecureString,
+        new_hash: SecureString,
     },
     AlterNetworkPolicy {
         id: NetworkPolicyId,
@@ -1522,7 +1523,7 @@ impl Catalog {
             } => {
                 // Returning `Err` here aborts `transact_inner` before `tx.commit`, so the
                 // comparison against `expected_hash` holds atomically with the write.
-                if !tx.replace_role_password_hash(id, &expected_hash, new_hash)? {
+                if !tx.replace_role_password_hash(id, &expected_hash, &new_hash)? {
                     return Err(AdapterError::RolePasswordHashChanged { role_id: id });
                 }
                 // No audit event. The role's password and attributes are unchanged, and no
@@ -3994,6 +3995,7 @@ mod tests {
     use mz_auth::password::Password;
     use mz_catalog::SYSTEM_CONN_ID;
     use mz_catalog::memory::objects::{CatalogItem, Table, TableDataSource};
+    use mz_ore::secure::SecureString;
     use mz_repr::adt::mz_acl_item::{AclMode, MzAclItem, PrivilegeMap};
     use mz_repr::role_id::RoleId;
     use mz_repr::{RelationDesc, RelationVersion, VersionedRelationDesc};
@@ -5096,8 +5098,10 @@ mod tests {
                 .expect("role exists")
                 .id;
             let before = catalog.state().get_role_auth(&role_id).clone();
-            let old_hash = before.password_hash.clone().expect("role has a password");
-            let new_hash = scram256_hash(&password, &iterations(20)).expect("hash password");
+            let old_hash =
+                SecureString::from(before.password_hash.clone().expect("role has a password"));
+            let new_hash =
+                SecureString::from(scram256_hash(&password, &iterations(20)).expect("hash password"));
 
             let ts = catalog.current_upper().await;
             let result = catalog
@@ -5116,9 +5120,10 @@ mod tests {
                 matches!(result, Err(AdapterError::RolePasswordHashChanged { role_id: id }) if id == role_id),
                 "a stale expected hash must abort the transaction"
             );
-            assert_eq!(
-                catalog.state().get_role_auth(&role_id),
-                &before,
+            // NOTE: `assert!` over `assert_eq!` here and below, so that a failure does not print
+            // the hashes.
+            assert!(
+                catalog.state().get_role_auth(&role_id) == &before,
                 "an aborted rehash must leave the stored hash unchanged"
             );
 
@@ -5137,7 +5142,10 @@ mod tests {
                 .await;
             assert!(result.is_ok(), "a matching expected hash must commit");
             let after = catalog.state().get_role_auth(&role_id);
-            assert_eq!(after.password_hash.as_deref(), Some(new_hash.as_str()));
+            assert!(
+                after.password_hash.as_deref() == Some(new_hash.unsecure()),
+                "a committed rehash must store the new hash"
+            );
             assert_eq!(
                 after.updated_at, before.updated_at,
                 "a rehash must not change when the password was last updated"
