@@ -1694,9 +1694,8 @@ impl<D: Data> Cursor<D> {
 /// All updates in a chunk are sorted by (time, data) and consolidated.
 ///
 /// Chunks are immutable once created. They are produced by [`ChunkBuilder`], which mints a
-/// new chunk whenever its in-progress columnar container reaches a fixed serialized byte
-/// boundary (~2 MiB, matching the ship granularity used elsewhere in the codebase), so each
-/// chunk corresponds to a single, predictably sized allocation.
+/// new chunk once its in-progress columnar container nears [`CHUNK_BYTES`], so each chunk
+/// corresponds to a single, predictably sized allocation.
 struct Chunk<D: Data> {
     /// The body in the buffer pool, which may spill it.
     ///
@@ -1918,26 +1917,54 @@ impl<D: Data> Chunk<D> {
 
 /// Builder that mints fixed-size [`Chunk`]s from a stream of updates.
 ///
-/// Updates accumulate in one body, which is minted into a chunk as soon as it reports itself at
-/// capacity, so every chunk is a single, predictably sized body. Minting a spilled body leaves
-/// the typed allocation in place, so a builder that mints many chunks grows one allocation once.
+/// Updates accumulate in one body, which is minted into a chunk once the next update might not
+/// fit in [`CHUNK_BYTES`], so every chunk is a single, predictably sized body. Minting a spilled
+/// body leaves the typed allocation in place, so a builder that mints many chunks grows one
+/// allocation once.
 struct ChunkBuilder<D: Data> {
     /// The updates pushed since the last mint.
     current: ColumnBody<(D, Timestamp, Diff)>,
+    /// The serialized length of `current`, as of the last push or mint.
+    len: usize,
+    /// The most a single push has grown a body's serialized length, up to [`MAX_MARGIN`].
+    max_step: usize,
     /// The generational depth minted chunks carry.
     depth: u8,
 }
 
+/// The serialized size chunks are filled to.
+///
+/// A chunk takes a slot in the buffer pool's 2 MiB size class, whose slots are backed by one huge
+/// page each, so a chunk costs 2 MiB of RAM whatever its payload. Without spill the body is a
+/// heap allocation in the allocator's 2 MiB size class. Shipping at 90% of this, the threshold
+/// the columnar batcher uses, left about 10% of a spilled correction buffer's resident memory
+/// unused on staging.
+const CHUNK_BYTES: usize = 2 << 20;
+
+/// The most room a chunk leaves for its next update.
+///
+/// Without a bound, one update as wide as a chunk would make every later chunk from the builder
+/// hold a single update. With it, chunks fill to at least 90% of [`CHUNK_BYTES`].
+const MAX_MARGIN: usize = CHUNK_BYTES / 10;
+
 impl<D: Data> ChunkBuilder<D> {
     /// A builder whose chunks are minted at the given generational depth.
     fn at_depth(depth: u8) -> Self {
+        let current = ColumnBody::default();
         Self {
-            current: Default::default(),
+            len: current.length_in_bytes(),
+            current,
+            max_step: 0,
             depth,
         }
     }
 
     /// Push an update, returning a chunk if the push completed one.
+    ///
+    /// A push's step is how much it grows the body's serialized length. A chunk passes
+    /// [`CHUNK_BYTES`] only when the push that completes it steps further than every earlier
+    /// push to this builder, or further than [`MAX_MARGIN`], and it passes by no more than that
+    /// excess.
     ///
     /// Accepts whatever [`ColumnBody`]'s [`PushInto`] impl accepts, both the
     /// `Ref<'_, (D, T, R)>` refs produced by cursors and `&(D, T, R)` references to owned
@@ -1950,10 +1977,33 @@ impl<D: Data> ChunkBuilder<D> {
         ColumnBody<(D, Timestamp, Diff)>: PushInto<T>,
     {
         PushInto::push_into(&mut self.current, item);
-        // The ship test walks the body's slice lengths, so it costs per push, not per byte.
-        self.current
-            .at_capacity()
-            .then(|| Chunk::mint(&mut self.current, self.depth))
+        // Measuring the length walks the body's slice lengths, so it costs per push, not per
+        // byte.
+        let len = self.current.length_in_bytes();
+        self.max_step = self.max_step.max(len - self.len).min(MAX_MARGIN);
+        self.len = len;
+        // The margin is the widest step so far, not a multiple of it. Only a push that beats it
+        // can overflow, and when widths do not track chunk boundaries it does so with odds of
+        // about its excess over the margin divided by `CHUNK_BYTES`. The excesses of successive
+        // record steps sum to the widest step, so in a long merge a builder expects at most about
+        // `max_step / CHUNK_BYTES` overflows from them in its life, plus those from steps past
+        // `MAX_MARGIN`.
+        //
+        // NOTE: A stage flush breaks that assumption. Updates at one time sort by width, because
+        // `RowRef` orders by length first, and a flush of about one chunk puts its boundary among
+        // its widest rows. In a model of such flushes with lognormal widths, up to 3.3% of chunks
+        // overflowed, and slot RSS per payload byte stayed at or below that of shipping at 90% of
+        // `CHUNK_BYTES`. A 1.5x margin cut RSS per payload byte by up to 4 points there, but cost
+        // 1.5 to 6 points in long merges, since a k-fold margin leaves about (k - 1) × `max_step`
+        // unused in every chunk.
+        if len + self.max_step > CHUNK_BYTES {
+            let chunk = Chunk::mint(&mut self.current, self.depth);
+            // An empty body still serializes its header, which is no part of any push's step.
+            self.len = self.current.length_in_bytes();
+            Some(chunk)
+        } else {
+            None
+        }
     }
 
     /// Mint the updates pushed since the last mint, if any.
@@ -2154,6 +2204,7 @@ mod tests {
     use mz_persist_client::cfg::PersistConfig;
     use mz_persist_client::metrics::Metrics;
     use mz_repr::{Diff, Timestamp};
+    use proptest::prelude::*;
 
     use super::*;
     use crate::sink::correction::CorrectionV1;
@@ -2176,7 +2227,7 @@ mod tests {
     #[mz_ore::test]
     #[cfg_attr(miri, ignore)] // too slow: crossing the ~2 MiB mint boundary needs ~200k updates
     fn chain_builder_roundtrips_across_mint_boundary() {
-        // A single `mint()` fires near the ~2 MiB (`SHIP_WORDS`) serialized boundary. With
+        // A single `mint()` fires near the 2 MiB (`CHUNK_BYTES`) serialized boundary. With
         // three 8-byte columns per update that's tens of thousands of updates; pushing 200k
         // comfortably forces multiple mints.
         let count = 200_000_u64;
@@ -2209,6 +2260,122 @@ mod tests {
             expected += 1;
         }
         assert_eq!(expected, count);
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // too slow: filling a chunk needs tens of thousands of updates
+    fn chunks_fill_to_the_size_class() {
+        let mut builder = ChunkBuilder::<String>::at_depth(0);
+        let mut chunks = Vec::new();
+        for t in 0..300_000_u64 {
+            // Widths vary between pushes, as row widths do.
+            let d = "x".repeat(usize::try_from(t % 64).expect("fits"));
+            chunks.extend(builder.push(&(d, Timestamp::new(t), Diff::ONE)));
+        }
+        assert!(
+            chunks.len() > 2,
+            "expected several chunks, got {}",
+            chunks.len()
+        );
+        for chunk in &chunks {
+            let bytes = chunk.body_words * std::mem::size_of::<u64>();
+            assert!(
+                bytes <= CHUNK_BYTES,
+                "chunk of {bytes} bytes overflows the size class"
+            );
+            assert!(
+                bytes > CHUNK_BYTES - CHUNK_BYTES / 100,
+                "chunk of {bytes} bytes leaves more than 1% of the size class unused",
+            );
+        }
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // too slow: filling a chunk needs tens of thousands of updates
+    fn a_wide_update_does_not_shrink_later_chunks() {
+        let mut builder = ChunkBuilder::<String>::at_depth(0);
+        let mut chunks = Vec::new();
+        let wide = "x".repeat(CHUNK_BYTES);
+        chunks.extend(builder.push(&(wide, Timestamp::new(0), Diff::ONE)));
+        for t in 1..300_000_u64 {
+            let d = "x".repeat(usize::try_from(t % 64).expect("fits"));
+            chunks.extend(builder.push(&(d, Timestamp::new(t), Diff::ONE)));
+        }
+        let (wide, later) = chunks.split_first().expect("the wide update mints a chunk");
+        assert_eq!(wide.len, 1, "the wide update ships alone");
+        assert!(
+            later.len() > 2,
+            "expected several later chunks, got {}",
+            later.len()
+        );
+        for chunk in later {
+            let bytes = chunk.body_words * std::mem::size_of::<u64>();
+            assert!(
+                bytes > CHUNK_BYTES - MAX_MARGIN && bytes <= CHUNK_BYTES,
+                "a later chunk of {bytes} bytes falls outside the bounded margin"
+            );
+        }
+    }
+
+    /// Widths arrive as generated, ascending as a snapshot's rows do (one timestamp, and
+    /// `RowRef` orders by length first), or descending. A few exceed [`MAX_MARGIN`] or a whole
+    /// chunk, so some chunks overflow.
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // too slow: filling a chunk needs thousands of updates
+    fn chunks_overflow_only_past_the_margin() {
+        let width = proptest::strategy::Union::new_weighted(vec![
+            (90, (0..1_000_usize).boxed()),
+            (9, (1_000..MAX_MARGIN).boxed()),
+            (1, (MAX_MARGIN..CHUNK_BYTES + CHUNK_BYTES / 2).boxed()),
+        ]);
+        proptest!(
+            ProptestConfig::with_cases(32),
+            |(mut widths in prop::collection::vec(width, 1..2_000), order in 0..3_u8)| {
+                match order {
+                    0 => {}
+                    1 => widths.sort(),
+                    _ => widths.sort_by(|a, b| b.cmp(a)),
+                }
+                check_overflow_contract(&widths);
+            }
+        );
+    }
+
+    /// Pushes updates of `widths` through a builder and a shadow body, and checks every chunk
+    /// against [`ChunkBuilder::push`]'s overflow contract.
+    fn check_overflow_contract(widths: &[usize]) {
+        let mut builder = ChunkBuilder::<String>::at_depth(0);
+        let mut shadow = ColumnBody::<(String, Timestamp, Diff)>::default();
+        let mut widest = 0;
+        for &width in widths {
+            let update = ("x".repeat(width), Timestamp::new(0), Diff::ONE);
+            let before = shadow.length_in_bytes();
+            PushInto::push_into(&mut shadow, &update);
+            let step = shadow.length_in_bytes() - before;
+            let margin = widest.min(MAX_MARGIN);
+            widest = widest.max(step);
+            if let Some(chunk) = builder.push(&update) {
+                let bytes = chunk.body_words * std::mem::size_of::<u64>();
+                assert_eq!(
+                    bytes,
+                    shadow.length_in_bytes(),
+                    "the shadow tracks the chunk"
+                );
+                if bytes > CHUNK_BYTES {
+                    assert!(
+                        step > margin,
+                        "a {bytes}-byte chunk overflowed on a {step}-byte step within the \
+                         {margin}-byte margin"
+                    );
+                    assert!(
+                        bytes - CHUNK_BYTES <= step - margin,
+                        "a {bytes}-byte chunk overshot by more than its step's {}-byte excess",
+                        step - margin
+                    );
+                }
+                shadow.clear();
+            }
+        }
     }
 
     impl DataBytes for String {
