@@ -9,7 +9,7 @@ menu:
 Use `ALTER SINK` to:
 - Change the relation you want to sink from. This is useful in the context of
 [blue/green deployments](/developer-tools/dbt/blue-green-deployments/).
-- Change the commit interval of an [Iceberg sink](/sql/create-sink/iceberg/).
+- Change the commit interval of a sink.
 - Rename a sink.
 - Change owner of a sink.
 
@@ -31,7 +31,8 @@ To change the relation you want to sink from:
 
 *Available starting in v26.34**
 
-To change the commit interval of an [Iceberg sink](/sql/create-sink/iceberg/):
+To change the commit interval of a [Kafka sink](/sql/create-sink/kafka/) or an
+[Iceberg sink](/sql/create-sink/iceberg/):
 
 {{% include-syntax file="examples/alter_sink" example="syntax-set-commit-interval" %}}
 
@@ -161,7 +162,7 @@ Setting the commit interval to its current value is a no-op and does not restart
 However, values are compared textually rather than by duration.
 For example, setting `'1m'` when the current value is `'60s'` counts as a change and restarts the sink.
 
-See [Commit interval tradeoffs](/sql/create-sink/iceberg/#commit-interval-tradeoffs)
+For Iceberg sinks, see [Commit interval tradeoffs](/sql/create-sink/iceberg/#commit-interval-tradeoffs)
 for guidance on choosing a value.
 
 ### Catalog objects
