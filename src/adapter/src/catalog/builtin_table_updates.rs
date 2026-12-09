@@ -93,7 +93,7 @@ impl CatalogState {
                 Datum::String(&role_auth.role_id.to_string()),
                 Datum::UInt32(role.oid),
                 match &role_auth.password_hash {
-                    Some(hash) => Datum::String(hash),
+                    Some(hash) => Datum::String(hash.unsecure()),
                     None => Datum::Null,
                 },
                 Datum::TimestampTz(

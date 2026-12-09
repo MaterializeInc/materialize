@@ -5098,8 +5098,7 @@ mod tests {
                 .expect("role exists")
                 .id;
             let before = catalog.state().get_role_auth(&role_id).clone();
-            let old_hash =
-                SecureString::from(before.password_hash.clone().expect("role has a password"));
+            let old_hash = before.password_hash.clone().expect("role has a password");
             let new_hash =
                 SecureString::from(scram256_hash(&password, &iterations(20)).expect("hash password"));
 
@@ -5143,12 +5142,58 @@ mod tests {
             assert!(result.is_ok(), "a matching expected hash must commit");
             let after = catalog.state().get_role_auth(&role_id);
             assert!(
-                after.password_hash.as_deref() == Some(new_hash.unsecure()),
+                after.password_hash.as_ref() == Some(&new_hash),
                 "a committed rehash must store the new hash"
             );
             assert_eq!(
                 after.updated_at, before.updated_at,
                 "a rehash must not change when the password was last updated"
+            );
+
+            catalog.expire().await;
+        })
+        .await
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method`
+    async fn test_role_password_hash_redacted() {
+        Catalog::with_debug(|mut catalog| async move {
+            let mut attributes = RoleAttributesRaw::new();
+            attributes.password = Some("hunter2".into());
+            attributes.scram_iterations = Some(NonZeroU32::new(10).expect("non-zero"));
+            let ts = catalog.current_upper().await;
+            catalog
+                .transact(
+                    None,
+                    ts,
+                    None,
+                    vec![Op::CreateRole {
+                        name: "redacted_role".to_string(),
+                        attributes,
+                    }],
+                )
+                .await
+                .expect("create role");
+            let role_id = catalog
+                .try_get_role_by_name("redacted_role")
+                .expect("role exists")
+                .id;
+            let role_auth = catalog.state().get_role_auth(&role_id);
+            let hash = role_auth
+                .password_hash
+                .as_ref()
+                .expect("role has a password")
+                .unsecure();
+
+            assert!(
+                !format!("{role_auth:?}").contains(hash),
+                "the debug output of a role's auth state must not contain its password hash"
+            );
+            let dump = catalog.dump().expect("dump catalog").into_string();
+            assert!(
+                !dump.contains(hash),
+                "a catalog dump must not contain a password hash"
             );
 
             catalog.expire().await;

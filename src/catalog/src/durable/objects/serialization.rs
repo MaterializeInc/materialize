@@ -10,6 +10,7 @@
 //! This module is responsible for serializing catalog objects into Protobuf.
 
 use mz_ore::cast::CastFrom;
+use mz_ore::secure::SecureString;
 use mz_proto::TryFromProtoError;
 use mz_repr::ColumnName;
 
@@ -792,7 +793,10 @@ impl RustType<proto::RoleAuthKey> for RoleAuthKey {
 impl RustType<proto::RoleAuthValue> for RoleAuthValue {
     fn into_proto(&self) -> proto::RoleAuthValue {
         proto::RoleAuthValue {
-            password_hash: self.password_hash.clone(),
+            password_hash: self
+                .password_hash
+                .as_ref()
+                .map(|hash| hash.unsecure().to_string()),
             updated_at: proto::EpochMillis {
                 millis: self.updated_at,
             },
@@ -801,7 +805,7 @@ impl RustType<proto::RoleAuthValue> for RoleAuthValue {
 
     fn from_proto(proto: proto::RoleAuthValue) -> Result<Self, TryFromProtoError> {
         Ok(RoleAuthValue {
-            password_hash: proto.password_hash,
+            password_hash: proto.password_hash.map(SecureString::from),
             updated_at: proto.updated_at.into_rust()?,
         })
     }

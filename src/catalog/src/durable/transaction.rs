@@ -485,7 +485,7 @@ impl<'a> Transaction<'a> {
             match self.role_auth.insert(
                 RoleAuthKey { role_id: id },
                 RoleAuthValue {
-                    password_hash: Some(hash),
+                    password_hash: Some(hash.into()),
                     updated_at: SYSTEM_TIME(),
                 },
                 self.op_id,
@@ -1901,7 +1901,7 @@ impl<'a> Transaction<'a> {
                     )
                     .expect("password hash should be valid");
                     let value = RoleAuthValue {
-                        password_hash: Some(hash),
+                        password_hash: Some(hash.into()),
                         updated_at: SYSTEM_TIME(),
                     };
 
@@ -1949,11 +1949,11 @@ impl<'a> Transaction<'a> {
         let Some(current) = self.role_auth.get(&key) else {
             return Ok(false);
         };
-        if current.password_hash.as_deref() != Some(expected_hash.unsecure()) {
+        if current.password_hash.as_ref() != Some(expected_hash) {
             return Ok(false);
         }
         let value = RoleAuthValue {
-            password_hash: Some(new_hash.unsecure().to_string()),
+            password_hash: Some(new_hash.clone()),
             updated_at: current.updated_at,
         };
         self.role_auth.update_by_key(key, value, self.op_id)?;

@@ -365,8 +365,11 @@ impl Catalog {
                     password_hash: Some(
                         scram256_hash(&password, &NonZeroU32::new(600_000).expect("known valid"))
                             .map_err(|_| {
-                            AdapterError::Internal("Failed to hash mz_system password.".to_owned())
-                        })?,
+                                AdapterError::Internal(
+                                    "Failed to hash mz_system password.".to_owned(),
+                                )
+                            })?
+                            .into(),
                     ),
                     updated_at: SYSTEM_TIME(),
                 };

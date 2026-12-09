@@ -40,6 +40,7 @@ use mz_controller::clusters::{ReplicaAllocation, ReplicaLogging};
 use mz_controller_types::{ClusterId, ReplicaId};
 use mz_orchestrator::{CpuLimit, DiskLimit, MemoryLimit};
 use mz_ore::cast::CastFrom;
+use mz_ore::secure::SecureString;
 use mz_persist_types::ShardId;
 use mz_repr::adt::mz_acl_item::{AclMode, MzAclItem};
 use mz_repr::cluster_replica_size_id::ClusterReplicaSizeId;
@@ -230,7 +231,7 @@ impl DurableType for Role {
 #[derive(Debug, Clone, Ord, PartialOrd, PartialEq, Eq)]
 pub struct RoleAuth {
     pub role_id: RoleId,
-    pub password_hash: Option<String>,
+    pub password_hash: Option<SecureString>,
     pub updated_at: u64,
 }
 
@@ -2088,7 +2089,7 @@ pub struct RoleAuthKey {
 
 #[derive(Debug, Clone, PartialOrd, PartialEq, Eq, Ord, Hash)]
 pub struct RoleAuthValue {
-    pub(crate) password_hash: Option<String>,
+    pub(crate) password_hash: Option<SecureString>,
     pub(crate) updated_at: u64,
 }
 

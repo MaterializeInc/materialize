@@ -58,7 +58,7 @@ pub use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 ///
 /// Use [`unsecure`](SecureString::unsecure)
 /// to access the inner value when needed, and pass by reference where possible.
-#[derive(Clone, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SecureString(String);
 
 impl SecureString {

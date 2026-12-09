@@ -139,7 +139,8 @@ pub struct CatalogState {
     pub(super) query_policies_by_name: imbl::OrdMap<String, QueryPolicyId>,
     #[serde(serialize_with = "mz_ore::serde::map_key_to_string")]
     pub(super) query_policies_by_id: imbl::OrdMap<QueryPolicyId, QueryPolicy>,
-    #[serde(serialize_with = "mz_ore::serde::map_key_to_string")]
+    // Password hashes must not appear in a catalog dump.
+    #[serde(skip)]
     pub(super) role_auth_by_id: imbl::OrdMap<RoleId, RoleAuth>,
 
     #[serde(skip)]
@@ -2805,9 +2806,6 @@ impl CatalogState {
                 gids.remove(&gid.to_string());
             }
         }
-        // We exclude role_auth_by_id because it contains password information
-        // which should not be included in the dump.
-        dump_obj.remove("role_auth_by_id");
         // The mock authentication nonce is a server-wide secret used to derive
         // deterministic mock SASL challenges for absent or password-less roles.
         // Leaking it would re-enable the username enumeration the mock challenge
