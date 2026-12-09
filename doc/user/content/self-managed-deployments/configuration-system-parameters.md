@@ -65,6 +65,13 @@ environment. To set a parameter for a subset of your clusters or replicas
 instead, use the versioned format described in [Scoping Parameters to Clusters
 or Replicas](#scoping-parameters-to-clusters-or-replicas).
 
+{{< note >}}
+The flat format is deprecated and will be removed in a future major release.
+Write new ConfigMaps in the versioned format, and move existing ones to it as
+described in [Scoping Parameters to Clusters or
+Replicas](#scoping-parameters-to-clusters-or-replicas).
+{{< /note >}}
+
 Apply the ConfigMap to your cluster:
 
 ```shell
