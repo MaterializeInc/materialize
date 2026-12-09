@@ -45,3 +45,27 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
+
+  - it: should not allow patching nodes by default
+    set:
+      rbac.create: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["nodes"]
+            verbs: ["get", "list", "watch"]
+
+  - it: should allow patching nodes when the GCP host maintenance rollout trigger is enabled
+    set:
+      rbac.create: true
+      operator.cloudProvider.type: "gcp"
+      operator.cloudProvider.providers.gcp.hostMaintenanceRolloutTrigger.enabled: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["nodes"]
+            verbs: ["get", "list", "watch", "patch"]

@@ -37,6 +37,10 @@ rules:
   - get
   - list
   - watch
+  {{- if and (eq .Values.operator.cloudProvider.type "gcp") .Values.operator.cloudProvider.providers.gcp.hostMaintenanceRolloutTrigger.enabled }}
+  # Cordoning nodes ahead of host maintenance.
+  - patch
+  {{- end }}
 - apiGroups: ["events.k8s.io"]
   resources:
   - events

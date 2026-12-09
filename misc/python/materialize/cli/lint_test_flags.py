@@ -44,6 +44,7 @@ def main() -> int:
             Path("src/dyncfg-file/src/lib.rs"),
             # Has a local `Config` type unrelated to dyncfg.
             Path("src/orchestratord/src/gcp_node_upgrade.rs"),
+            Path("src/orchestratord/src/gcp_host_maintenance.rs"),
         ]:
             continue  # contains tests
         with path.open(encoding="utf-8") as file:
