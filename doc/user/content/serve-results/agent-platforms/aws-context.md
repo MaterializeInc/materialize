@@ -58,9 +58,9 @@ indexes in memory.
 | AWS region | A region where AWS Context is available. |
 | Materialize | Materialize Cloud, and the views you want AWS Context to answer from. |
 | Materialize service account | An app password for a dedicated gateway role. Only an Organization admin can create one. |
-| Aurora PostgreSQL | An Aurora PostgreSQL 16 Serverless v2 cluster with a database named `gateway`. Set the maximum capacity at least 4 ACUs above the minimum, for example 0.5 to 8 ACUs. AWS Context collects metadata only when the database has that much spare capacity. |
+| Aurora PostgreSQL | An Aurora PostgreSQL 16 Serverless v2 cluster with a database named `gateway`. Set the maximum capacity at least 4 ACUs above the minimum, for example 0.5 to 8 ACUs. |
 | Network | A private subnet for the Glue connection, with a security group that allows all TCP traffic from itself. The Aurora security group must allow port 5432 from that group, and Aurora needs outbound access to Materialize on port 6875, for example through a NAT gateway. If you use [network policies](/security/cloud/manage-network-policies/), allow the NAT gateway's address. |
-| AWS CLI | Version 2.43.1 or later. Earlier versions lack the `context` commands. |
+| AWS CLI | Version 2.43.1 or later. |
 
 The AWS identity that runs the setup needs these permissions:
 
@@ -86,7 +86,7 @@ the right object and filters or aggregates it. The business logic lives in the
 view, in one place, and changes with your deploys.
 
 1. Index each view on the cluster that serves the gateway, or make it a
-   materialized view. Every read of an unindexed view recomputes it.
+   materialized view.
 
    ```mzsql
    CREATE INDEX delivery_risk_idx IN CLUSTER serving
@@ -103,21 +103,16 @@ view, in one place, and changes with your deploys.
    GRANT SELECT ON core.public.delivery_risk TO gateway_reader;
    ```
 
-   Grant `SELECT` on each view, not on the whole schema. A schema-wide grant
-   also exposes the schema's base tables to the gateway.
+   Grant `SELECT` on each view, not on the whole schema.
 
 1. Create the [service
    account](/security/cloud/users-service-accounts/create-service-accounts/).
    In the [Materialize Console](https://console.materialize.com/), choose
    **+ Create New**, then **App Password**, with **Type** set to Service,
    **Name** set to `AWS Context gateway`, **User** set to `aws_gateway`, and
-   **Roles** set to Organization Member. Save the password. It is not shown
-   again.
+   **Roles** set to Organization Member. Save the password.
 
-   Then grant the role and set the default cluster on the service account.
-   Role configurations are not inherited, so set it on the service account
-   itself. Without it, gateway queries run on another cluster and do not use
-   the indexes.
+   Then grant the role and set the default cluster on the service account:
 
    ```mzsql
    -- Skip if the role already exists.
@@ -133,8 +128,7 @@ view, in one place, and changes with your deploys.
 
 The gateway keeps the foreign tables in a private schema, `mz_fdw`, and puts
 plain views over them in the schema `context`. AWS Context reads only the
-views, as a read-only login. Postgres inlines the views, so filters and
-aggregates still reach Materialize.
+views, as a read-only login.
 
 1. Connect to the `gateway` database as the cluster's master user, and create
    the foreign server, the user mapping and the read-only login:
@@ -157,10 +151,7 @@ aggregates still reach Materialize.
    CREATE ROLE context_reader LOGIN PASSWORD '<reader password>';
    ```
 
-   Set `dbname` to the Materialize database that holds your views. The user
-   mapping belongs to the master user, who owns the gateway's views, so
-   `context_reader` reads through the views without ever holding the
-   Materialize password.
+   Set `dbname` to the Materialize database that holds your views.
 
 1. Import the Materialize views as foreign tables, and wrap each one in a
    commented view that `context_reader` can read. List every view in
@@ -187,8 +178,7 @@ aggregates still reach Materialize.
    ```
 
    `public` is the Materialize schema, in the database named by the server's
-   `dbname`. `context_reader` has no access to `mz_fdw`, so it can read the
-   views but not the foreign tables behind them.
+   `dbname`.
 
    Glue discovery carries the comments into AWS Context, where they are what
    AWS Context searches on and plans its SQL from. Your comments, not example
@@ -235,9 +225,7 @@ tables through Glue discovery.
    )
    ```
 
-1. Create the role that the Glue connection uses. It needs Glue's standard
-   service permissions, to reach the private subnet, and read access to the
-   secret:
+1. Create the role that the Glue connection uses:
 
    ```bash
    cat > glue-trust.json <<EOF
@@ -279,8 +267,7 @@ tables through Glue discovery.
      --policy-document file://glue-secret.json
    ```
 
-1. Create the ingestion role. AWS Context requires one on every Glue Data
-   Catalog connection.
+1. Create the ingestion role for AWS Context:
 
    ```bash
    CATALOG_ARN="arn:aws:glue:${AWS_REGION}:${ACCOUNT_ID}:catalog*"
@@ -373,9 +360,6 @@ tables through Glue discovery.
    aws glue create-connection --connection-input file://glue-connection.json
    ```
 
-   `ValidateCredentials` makes Glue connect to the gateway as
-   `context_reader`, so a network or password problem fails here.
-
 1. Create the AWS Context connection, scoped to the gateway database and
    mapped to the Glue connection:
 
@@ -452,8 +436,7 @@ tables through Glue discovery.
 
 Glue discovery copies the gateway's views and their comments into the agent
 context as tables. It can take up to 24 hours, and runs only while Aurora has
-spare capacity. The foreign tables in `mz_fdw` stay hidden, because
-`context_reader` cannot read them.
+spare capacity.
 
 This search returns the gateway's views once discovery has run:
 
@@ -510,7 +493,7 @@ After every deploy that adds or renames views, or changes their columns:
 1. Grant `gateway_reader` `SELECT` on any new view.
 1. In the gateway, import and wrap each new view, as in Step 2. For a view
    whose columns changed, drop and recreate its gateway view and foreign
-   table, because a foreign table keeps the columns it was imported with:
+   table:
 
    ```sql
    DROP VIEW context.delivery_risk;
@@ -523,14 +506,9 @@ After every deploy that adds or renames views, or changes their columns:
    GRANT SELECT ON context.delivery_risk TO context_reader;
    ```
 
-   Dropping the view drops its comments, so add them again.
-
 1. Wait for Glue discovery to pick up the changes.
 
 To change a description, run `COMMENT ON` against the gateway view again.
-
-Changes to the data in Materialize need none of this. The gateway reads it
-live.
 
 ### Considerations
 
@@ -555,8 +533,7 @@ live.
   wait for discovery. A [verified
   query](https://docs.aws.amazon.com/context/latest/userguide/upload-query-examples.html)
   can cover the gap until you do.
-- Size the gateway for the query rate. Aurora runs the `postgres_fdw` work
-  and any sorting, and Serverless v2 scales only up to its maximum capacity.
+- Size the gateway's maximum capacity for the query rate.
 
 ## Related pages
 
