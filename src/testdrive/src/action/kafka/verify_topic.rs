@@ -16,6 +16,7 @@ use mz_ore::collections::CollectionExt;
 use mz_ore::retry::Retry;
 use mz_postgres_util::{Sql, query_one, sql};
 use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
+use rdkafka::types::RDKafkaErrorCode;
 
 use crate::action::{ControlFlow, State};
 use crate::parser::BuiltinCommand;
@@ -97,6 +98,18 @@ pub async fn run_verify_topic(
                 .iter()
                 .find(|t| t.name() == topic)
                 .ok_or_else(|| anyhow::anyhow!("topic not found"))?;
+
+            // A new topic shows up in metadata before its partitions have a leader, and until
+            // then `CREATE SOURCE` on it fails with `LeaderNotAvailable`.
+            for partition in topic.partitions() {
+                if let Some(err) = partition.error() {
+                    bail!(
+                        "partition {} not ready: {}",
+                        partition.id(),
+                        RDKafkaErrorCode::from(err)
+                    );
+                }
+            }
 
             if let Some(partitions) = partition_count {
                 if topic.partitions().len() != partitions {
