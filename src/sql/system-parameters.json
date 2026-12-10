@@ -3235,6 +3235,15 @@
       "dyncfg": true
     },
     {
+      "name": "persist_gcs_multipart_upload_enabled",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Whether persist writes blobs over 8 MiB to a gcs:// blob location as multipart uploads, with the parts uploaded in parallel.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "persist_inline_writes_single_max_bytes",
       "typeName": "unsigned integer",
       "default": "4096",

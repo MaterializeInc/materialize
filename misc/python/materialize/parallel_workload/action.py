@@ -2982,6 +2982,9 @@ class FlipFlagsAction(Action):
         ]
         self.flags_with_values["persist_blob_hedged_get_enabled"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["persist_blob_http_pool"] = ["off", "gcs", "on"]
+        self.flags_with_values["persist_gcs_multipart_upload_enabled"] = (
+            BOOLEAN_FLAG_VALUES
+        )
         self.flags_with_values["persist_blob_http_pool_max_in_flight_per_client"] = [
             "1",
             "100",

@@ -299,6 +299,11 @@ def get_variable_system_parameters(
         # 'on' because CI's S3 endpoint is not GCS, so 'gcs' would never use
         # the pool.
         VariableSystemParameter("persist_blob_http_pool", "on", ["off", "gcs", "on"]),
+        # Only gcs:// blob locations read this, so it changes nothing where
+        # CI's blob store is S3.
+        VariableSystemParameter(
+            "persist_gcs_multipart_upload_enabled", "true", ["true", "false"]
+        ),
         # 10ms (vs the 2s production default) makes hedges actually fire in
         # every CI run; 0s makes every blob get hedge under randomized seeds.
         VariableSystemParameter(

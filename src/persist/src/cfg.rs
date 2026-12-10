@@ -43,6 +43,7 @@ pub fn all_dyn_configs(configs: ConfigSet) -> ConfigSet {
         .add(&crate::hedge::BLOB_HEDGED_GET_WARM_INTERVAL)
         .add(&crate::s3::BLOB_HTTP_POOL)
         .add(&crate::s3::BLOB_HTTP_POOL_MAX_IN_FLIGHT_PER_CLIENT)
+        .add(&crate::gcs::GCS_MULTIPART_UPLOAD_ENABLED)
 }
 
 /// Opens the sibling handle that [crate::hedge::HedgedBlob] runs hedge
@@ -144,6 +145,10 @@ pub trait BlobKnobs: std::fmt::Debug + Send + Sync {
     /// See [`crate::s3::BLOB_HTTP_POOL_MAX_IN_FLIGHT_PER_CLIENT`].
     fn http_pool_max_in_flight_per_client(&self) -> usize {
         *crate::s3::BLOB_HTTP_POOL_MAX_IN_FLIGHT_PER_CLIENT.default()
+    }
+    /// See [`crate::gcs::GCS_MULTIPART_UPLOAD_ENABLED`].
+    fn gcs_multipart_upload_enabled(&self) -> bool {
+        *crate::gcs::GCS_MULTIPART_UPLOAD_ENABLED.default()
     }
 }
 
