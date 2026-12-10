@@ -23,8 +23,7 @@ AWS Context answers from live Materialize data.
 The gateway holds no data. Each of its views wraps a foreign table that reads a
 Materialize view, so a query against the gateway runs in Materialize, on the
 cluster that holds the view's index. Glue discovery copies the gateway's views
-into AWS Context, and a data dictionary adds the Materialize comments that
-discovery leaves out.
+and their comments into AWS Context.
 
 ```mermaid
 flowchart LR
@@ -58,7 +57,7 @@ indexes in memory.
 | Materialize service account | An app password for a dedicated gateway role. Only an Organization admin can create one. |
 | Aurora PostgreSQL | An Aurora PostgreSQL 16 Serverless v2 cluster with a database named `gateway`. Set the maximum capacity at least 4 ACUs above the minimum, for example 0.5 to 8 ACUs. AWS Context collects metadata only when the database has that much spare capacity. |
 | Network | A private subnet for the Glue connection, with a security group that allows all TCP traffic from itself. The Aurora security group must allow port 5432 from that group, and Aurora needs outbound access to Materialize on port 6875, for example through a NAT gateway. If you use [network policies](/security/cloud/manage-network-policies/), allow the NAT gateway's address. |
-| Python | Python 3.11 or later with `boto3` 1.44.19 or later and `psycopg` 3. |
+| Python | Python 3.11 or later with `boto3` 1.44.19 or later. |
 | AWS CLI | Version 2, for the IAM and Secrets Manager commands. |
 
 The AWS identity that runs the setup needs these permissions:
@@ -81,24 +80,12 @@ examples use the `core.public` schema and the `serving` cluster. Substitute
 your own.
 
 1. Index each view on the cluster that serves the gateway, or make it a
-   materialized view. Every read of an unindexed view recomputes it. Add
-   comments. The data dictionary in Step 5 carries them into AWS Context.
+   materialized view. Every read of an unindexed view recomputes it.
 
    ```mzsql
    CREATE INDEX delivery_risk_idx IN CLUSTER serving
      ON core.public.delivery_risk (order_id);
-
-   COMMENT ON VIEW core.public.delivery_risk IS
-     'One row per paid order stalled at a warehouse '
-     '(picked, no scan for 3 hours, not rerouted).';
-
-   COMMENT ON COLUMN core.public.delivery_risk.risk_level IS
-     'recoverable: a reroute can still meet the promise. '
-     'unrecoverable: the reroute deadline passed.';
    ```
-
-   A comment on an index replaces the view comment, so put comments on the
-   view.
 
 1. Create the gateway role and grant it access. Run as an admin:
 
@@ -170,8 +157,8 @@ aggregates still reach Materialize.
    Materialize password.
 
 1. Import the Materialize views as foreign tables, and wrap each one in a
-   view that `context_reader` can read. List every view in `LIMIT TO`, and
-   create one view in `context` for each:
+   commented view that `context_reader` can read. List every view in
+   `LIMIT TO`, and create one view in `context` for each:
 
    ```sql
    CREATE SCHEMA mz_fdw;
@@ -182,6 +169,13 @@ aggregates still reach Materialize.
    CREATE VIEW context.delivery_risk AS
      SELECT * FROM mz_fdw.delivery_risk;
 
+   COMMENT ON VIEW context.delivery_risk IS
+     'One row per paid order stalled at a warehouse '
+     '(picked, no scan for 3 hours, not rerouted).';
+   COMMENT ON COLUMN context.delivery_risk.risk_level IS
+     'recoverable: a reroute can still meet the promise. '
+     'unrecoverable: the reroute deadline passed.';
+
    GRANT USAGE ON SCHEMA context TO context_reader;
    GRANT SELECT ON ALL TABLES IN SCHEMA context TO context_reader;
    ```
@@ -189,6 +183,10 @@ aggregates still reach Materialize.
    `public` is the Materialize schema, in the database named by the server's
    `dbname`. `context_reader` has no access to `mz_fdw`, so it can read the
    views but not the foreign tables behind them.
+
+   Glue discovery carries the comments into AWS Context, where they are what
+   AWS Context searches on and plans its SQL from. Write them for an agent:
+   what one row is, when to use the view, and what coded values mean.
 
 1. Check the gateway. As `context_reader`, query a view:
 
@@ -422,12 +420,12 @@ tables through Glue discovery.
    export AGENT_CONTEXT_ID=<printed AGENT_CONTEXT_ID>
    ```
 
-## Step 5: Import the data dictionary and verified queries
+## Step 5: Import verified queries
 
-Glue discovery copies the gateway's views into the agent context as tables.
-It can take up to 24 hours, and runs only while Aurora has spare capacity.
-The views appear without their comments, and the foreign tables in `mz_fdw`
-stay hidden, because `context_reader` cannot read them.
+Glue discovery copies the gateway's views and their comments into the agent
+context as tables. It can take up to 24 hours, and runs only while Aurora has
+spare capacity. The foreign tables in `mz_fdw` stay hidden, because
+`context_reader` cannot read them.
 
 1. Wait until discovery has run. This search returns the gateway's views once
    it has:
@@ -461,89 +459,31 @@ stay hidden, because `context_reader` cannot read them.
    GROUP BY warehouse_id, risk_level;
    ```
 
-1. Import a data dictionary and the verified queries. Save the following as
-   `import_docs.py`. It builds the dictionary from the Materialize catalog,
-   with each view's columns, types and comments, and imports it and
-   `queries.sql` into the agent context. List the views you put in the
-   gateway in `VIEWS`.
+1. Import the verified queries into the agent context. Save the following
+   as `import_queries.py` and run it with `python import_queries.py`:
 
    ```python
-   import os, time, boto3, psycopg
-
-   VIEWS = {"delivery_risk"}
-   COLUMNS = """
-   SELECT o.name, oc.comment, c.name, c.type, cc.comment
-   FROM mz_objects o
-   JOIN mz_schemas s ON s.id = o.schema_id
-   JOIN mz_databases d ON d.id = s.database_id
-   JOIN mz_columns c ON c.id = o.id
-   LEFT JOIN mz_internal.mz_comments oc
-     ON oc.id = o.id AND oc.object_sub_id IS NULL
-   LEFT JOIN mz_internal.mz_comments cc
-     ON cc.id = o.id AND cc.object_sub_id = c.position
-   WHERE d.name = 'core' AND s.name = 'public'
-   ORDER BY o.name, c.position
-   """
-
-   with psycopg.connect(os.environ["MZ_URL"]) as mz:
-       rows = mz.execute(COLUMNS).fetchall()
-
-   lines, current = ["# Data dictionary: gateway.context"], None
-   for view, view_comment, column, type_, comment in rows:
-       if view not in VIEWS:
-           continue
-       if view != current:
-           current = view
-           lines += ["", f"## context.{view}", "", view_comment or ""]
-           lines += ["", "| Column | Type | Description |", "|---|---|---|"]
-       desc = (comment or "").replace("|", "\\|")
-       lines.append(f"| {column} | {type_} | {desc} |")
+   import os, time, boto3
 
    ctx = boto3.client("context", region_name=os.environ["AWS_REGION"])
    ac_id = os.environ["AGENT_CONTEXT_ID"]
-   imports = {
-       "importDataDictionary": (
-           "dictionary.md",
-           "MARKDOWN",
-           "\n".join(lines).encode(),
-       ),
-       "importVerifiedQueries": (
-           "queries.sql",
-           "SQL",
-           open("queries.sql", "rb").read(),
-       ),
+   doc = {
+       "name": "queries.sql",
+       "contentType": "SQL",
+       "content": open("queries.sql", "rb").read(),
    }
-   for kind, (name, content_type, content) in imports.items():
-       doc = {"name": name, "contentType": content_type, "content": content}
-       task = ctx.start_task(
-           agentContextId=ac_id,
-           inputConfiguration={kind: {"documents": [doc]}},
-       )
-       while task["status"] not in ("COMPLETED", "FAILED", "CANCELLED"):
-           time.sleep(10)
-           task = ctx.get_task(agentContextId=ac_id, taskId=task["id"])
-       print(kind, task["status"], task.get("statusMessage", ""))
+   task = ctx.start_task(
+       agentContextId=ac_id,
+       inputConfiguration={"importVerifiedQueries": {"documents": [doc]}},
+   )
+   while task["status"] not in ("COMPLETED", "FAILED", "CANCELLED"):
+       time.sleep(10)
+       task = ctx.get_task(agentContextId=ac_id, taskId=task["id"])
+   print(task["status"], task.get("statusMessage", ""))
    ```
 
-   Run it with the gateway's Materialize login:
-
-   ```bash
-   pip install 'boto3>=1.44.19' 'psycopg[binary]>=3'
-   export PGSSLMODE=require
-   MZ_HOST=<Materialize SQL host>
-   export MZ_URL="postgres://aws_gateway:<app password>@${MZ_HOST}:6875/core"
-   python import_docs.py
-   ```
-
-   It prints the result of each import task:
-
-   ```nofmt
-   importDataDictionary COMPLETED
-   importVerifiedQueries COMPLETED
-   ```
-
-   AWS Context refuses a data dictionary for tables it has not discovered
-   yet, so run it only after the search above returns the views.
+   It prints `COMPLETED` when the queries are in the agent context. Run it
+   only after the search above returns the views.
 
 ## Step 6: Ask questions
 
@@ -587,7 +527,7 @@ instructions.
 
 ### Keep the gateway current
 
-After every deploy that adds, renames or re-comments views:
+After every deploy that adds or renames views, or changes their columns:
 
 1. Grant `gateway_reader` `SELECT` on any new view.
 1. In the gateway, import and wrap each new view, as in Step 2. For a view
@@ -601,11 +541,17 @@ After every deploy that adds, renames or re-comments views:
      FROM SERVER materialize INTO mz_fdw;
    CREATE VIEW context.delivery_risk AS
      SELECT * FROM mz_fdw.delivery_risk;
+   COMMENT ON VIEW context.delivery_risk IS '...';
    GRANT SELECT ON context.delivery_risk TO context_reader;
    ```
 
+   Dropping the view drops its comments, so add them again.
+
 1. Wait for Glue discovery to pick up the changes.
-1. Add new views to `VIEWS` and rerun `import_docs.py`.
+1. Update the verified queries if the questions changed, and rerun
+   `import_queries.py`.
+
+To change a description, run `COMMENT ON` against the gateway view again.
 
 Changes to the data in Materialize need none of this. The gateway reads it
 live.
@@ -633,7 +579,7 @@ live.
 ## Related pages
 
 - [`postgres_fdw`](https://www.postgresql.org/docs/current/postgres-fdw.html)
-- [COMMENT ON](/sql/comment-on)
+- [Postgres `COMMENT`](https://www.postgresql.org/docs/current/sql-comment.html)
 - [CREATE INDEX](/sql/create-index)
 - [CREATE ROLE](/sql/create-role)
 - [GRANT PRIVILEGE](/sql/grant-privilege)
