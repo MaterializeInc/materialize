@@ -1257,20 +1257,15 @@ fn construct_source_message(
             KafkaMetadataKind::Timestamp => {
                 // NOTE: A record can lack a timestamp, for example one written by a client that
                 // predates message format v1, or carry one that `timestamp` cannot represent.
+                // `render::sources::check_metadata` rejects the NULL only if the record becomes a
+                // row. An error here would also reject deletes, and would bypass the upsert
+                // envelope, so no later record could retract it.
                 let ts: Option<CheckedTimestamp<NaiveDateTime>> = msg
                     .timestamp()
                     .to_millis()
                     .and_then(DateTime::from_timestamp_millis)
                     .and_then(|dt| dt.naive_utc().try_into().ok());
-                match ts {
-                    Some(ts) => packer.push(Datum::from(ts)),
-                    None => {
-                        let err = KafkaHeaderParseError::InvalidTimestamp {
-                            timestamp: msg.timestamp(),
-                        };
-                        return (Err(err), (pid, offset.into()));
-                    }
-                }
+                packer.push(Datum::from(ts))
             }
             KafkaMetadataKind::Header { key, use_bytes } => {
                 match msg.headers() {
@@ -1762,6 +1757,7 @@ mod tests {
     use std::time::Duration;
 
     use mz_kafka_util::client::create_new_client_config_simple;
+    use mz_repr::{Datum, Row};
     use mz_storage_types::sources::kafka::KafkaMetadataKind;
     use rdkafka::consumer::{BaseConsumer, Consumer};
     use rdkafka::message::OwnedMessage;
@@ -1907,23 +1903,23 @@ mod tests {
     }
 
     #[mz_ore::test]
-    fn timestamp_metadata_errors_without_a_representable_timestamp() {
-        let message =
-            |timestamp| OwnedMessage::new(None, None, "topic".into(), timestamp, 0, 0, None);
-        let columns = [KafkaMetadataKind::Timestamp];
+    fn timestamp_metadata_is_null_without_a_representable_timestamp() {
+        let metadata = |timestamp| {
+            let msg = OwnedMessage::new(Some(vec![]), None, "topic".into(), timestamp, 0, 0, None);
+            let (result, _) = construct_source_message(&msg, &[KafkaMetadataKind::Timestamp]);
+            result.expect("only header columns fail").metadata
+        };
 
-        let (result, _) =
-            construct_source_message(&message(Timestamp::CreateTime(1_000)), &columns);
-        let ts = result
-            .expect("timestamp is representable")
-            .metadata
-            .unpack_first()
-            .unwrap_timestamp();
+        let ts = metadata(Timestamp::CreateTime(1_000));
+        let ts = ts.unpack_first().unwrap_timestamp();
         assert_eq!(ts.and_utc().timestamp_millis(), 1_000);
 
         for timestamp in [Timestamp::NotAvailable, Timestamp::CreateTime(i64::MAX)] {
-            let (result, _) = construct_source_message(&message(timestamp), &columns);
-            assert!(result.is_err(), "{timestamp:?} produced {result:?}");
+            assert_eq!(
+                metadata(timestamp),
+                Row::pack([Datum::Null]),
+                "{timestamp:?}"
+            );
         }
     }
 }
@@ -2010,8 +2006,6 @@ pub enum KafkaHeaderParseError {
         "Found ill-formed byte sequence in header '{key}' that cannot be decoded as valid utf-8 (original bytes: {raw:x?})"
     )]
     Utf8Error { key: String, raw: Vec<u8> },
-    #[error("The message timestamp is missing or out of range: {timestamp:?}")]
-    InvalidTimestamp { timestamp: rdkafka::Timestamp },
 }
 
 /// Render the metadata fetcher of a Kafka source.
