@@ -12,6 +12,7 @@
 #![allow(missing_docs)]
 
 use columnar::{Container, Ref};
+use differential_dataflow::columnar::layout::Coltainer;
 use differential_dataflow::operators::arrange::Arranged;
 use differential_dataflow::operators::arrange::TraceAgent;
 use differential_dataflow::trace::implementations::merge_batcher::MergeBatcher;
@@ -60,12 +61,12 @@ pub(crate) mod spines {
         U::Key: Columnation + 'static,
         U::Val: Columnation + 'static,
         U::Time: Columnar<Container: OrdContainer>,
-        U::Diff: Columnation,
+        U::Diff: Columnar<Container: OrdContainer>,
     {
         type KeyContainer = ColumnationStack<U::Key>;
         type ValContainer = ColumnationStack<U::Val>;
         type TimeContainer = Coltainer<U::Time>;
-        type DiffContainer = ColumnationStack<U::Diff>;
+        type DiffContainer = Coltainer<U::Diff>;
         type OffsetContainer = OffsetOptimized;
     }
 }
@@ -84,7 +85,7 @@ pub type RowRowAgent<T, R> = TraceAgent<RowRowSpine<T, R>>;
 pub type RowRowArrangement<'scope, T> = Arranged<'scope, RowRowAgent<T, Diff>>;
 pub type RowRowEnter<T, R, TEnter> = TraceEnter<TraceFrontier<RowRowAgent<T, R>>, TEnter>;
 // Row specialized spines and agents.
-pub type RowAgent<T, R, DC = ColumnationStack<R>> = TraceAgent<RowSpine<T, R, DC>>;
+pub type RowAgent<T, R, DC = Coltainer<R>> = TraceAgent<RowSpine<T, R, DC>>;
 
 // Error specialized spines and agents.
 pub type ErrSpine<T, R> = ColKeySpine<DataflowErrorSer, T, R>;

@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
+use columnar::Columnar;
 use differential_dataflow::batcher::Batcher;
+use differential_dataflow::columnar::layout::OrdContainer;
 use differential_dataflow::difference::Semigroup;
 use differential_dataflow::lattice::Lattice;
 use differential_dataflow::operators::arrange::arrangement::arrange_core;
@@ -387,7 +389,7 @@ impl<'scope, T, V, R> ArrangementSize for Arranged<'scope, RowValAgent<V, T, R>>
 where
     T: MzTimestamp,
     V: Data + MzArrangeData,
-    R: Semigroup + Ord + MzArrangeData + 'static,
+    R: Semigroup + Ord + MzArrangeData + Columnar<Container: OrdContainer> + 'static,
 {
     fn log_arrangement_size(self) -> Self {
         log_arrangement_size_inner(self, |batch| {
@@ -411,7 +413,7 @@ where
 impl<'scope, T, R> ArrangementSize for Arranged<'scope, RowRowAgent<T, R>>
 where
     T: MzTimestamp,
-    R: Semigroup + Ord + MzArrangeData + 'static,
+    R: Semigroup + Ord + MzArrangeData + Columnar<Container: OrdContainer> + 'static,
 {
     fn log_arrangement_size(self) -> Self {
         log_arrangement_size_inner(self, |batch| {

@@ -193,7 +193,7 @@ where
             KeyContainer: BatchContainer<Owned = Row>,
             Val<'a>: ExtendDatums,
             TimeGat<'a>: PartialOrder<mz_repr::Timestamp>,
-            DiffGat<'a> = &'a Diff,
+            Diff = Diff,
         >,
 {
     pub(super) fn new(
@@ -277,7 +277,7 @@ where
             KeyContainer: BatchContainer<Owned = Row>,
             Val<'a>: ExtendDatums,
             TimeGat<'a>: PartialOrder<mz_repr::Timestamp>,
-            DiffGat<'a> = &'a Diff,
+            Diff = Diff,
         >,
 {
 }
@@ -290,7 +290,7 @@ where
             KeyContainer: BatchContainer<Owned = Row>,
             Val<'a>: ExtendDatums,
             TimeGat<'a>: PartialOrder<mz_repr::Timestamp>,
-            DiffGat<'a> = &'a Diff,
+            Diff = Diff,
         >,
 {
     type Item = Result<(Row, NonZeroI64), PeekError>;
@@ -344,7 +344,7 @@ where
             KeyContainer: BatchContainer<Owned = Row>,
             Val<'a>: ExtendDatums,
             TimeGat<'a>: PartialOrder<mz_repr::Timestamp>,
-            DiffGat<'a> = &'a Diff,
+            Diff = Diff,
         >,
 {
     /// Advances the cursor until it produces a row, the cursor is exhausted,
@@ -481,7 +481,7 @@ where
             let mut copies = Diff::ZERO;
             self.cursor.map_times(&self.storage, |time, diff| {
                 if time.less_equal(&self.peek_timestamp) {
-                    copies += diff;
+                    copies += <BatchCursor<Tr> as Cursor>::owned_diff(diff);
                 }
             });
             let copies: i64 = if copies.is_negative() {
