@@ -731,14 +731,17 @@ def handle_sanitizer_skip(pipeline: Any, sanitizer: Sanitizer) -> None:
 # The next size up for each agent queue, used when a run needs more machine
 # than the pipeline asks for.
 NEXT_LARGER_AGENT = {
-    "linux-aarch64-small": "linux-aarch64",
-    "linux-aarch64": "linux-aarch64-medium",
+    "linux-aarch64-small": "linux-aarch64-ondemand",
+    "linux-aarch64": "linux-aarch64-medium-ondemand",
     "linux-aarch64-medium": "linux-aarch64-large",
     "linux-aarch64-large": "builder-linux-aarch64-mem",
-    "linux-x86_64-small": "linux-x86_64",
+    "linux-x86_64-small": "linux-x86_64-ondemand",
     "linux-x86_64": "linux-x86_64-medium",
     "linux-x86_64-medium": "linux-x86_64-large",
     "linux-x86_64-large": "builder-linux-x86_64",
+    "linux-aarch64-ondemand": "linux-aarch64-medium-ondemand",
+    "linux-aarch64-medium-ondemand": "linux-aarch64-large",
+    "linux-x86_64-ondemand": "linux-x86_64-medium",
     "hetzner-aarch64-2cpu-4gb": "hetzner-aarch64-4cpu-8gb",
     "hetzner-aarch64-4cpu-8gb": "hetzner-aarch64-8cpu-16gb",
     "hetzner-aarch64-8cpu-16gb": "hetzner-aarch64-16cpu-32gb",
@@ -864,7 +867,7 @@ def switch_jobs_to_aws(pipeline: Any, priority: int) -> None:
         # if branch == "main" or priority < 0:
         #     return
 
-        # Consider Hetzner to be overloaded/broken when an important job is stuck waiting for an agent for > 20 minutes
+        # Consider Hetzner to be overloaded/broken when an important job is stuck waiting for an agent for > 1 hour
         try:
             builds = generic_api.get_multiple(
                 "builds",
@@ -901,7 +904,7 @@ def switch_jobs_to_aws(pipeline: Any, priority: int) -> None:
                         continue
                     job_priority = (job.get("priority") or {}).get("number") or 0
                     if datetime.now(UTC) - datetime.fromisoformat(runnable) < timedelta(
-                        minutes=140 if job_priority < 0 else 20
+                        minutes=140 if job_priority < 0 else 60
                     ):
                         continue
 
@@ -924,6 +927,8 @@ def switch_jobs_to_aws(pipeline: Any, priority: int) -> None:
 
     print(f"Queues stuck in Hetzner, switching to AWS or another arch: {stuck}")
 
+    # Only on-demand AWS fleets: a spot reclaim cancels a long job, and its
+    # agent_stop retries land on spot again.
     for step in steps(pipeline):
         # Trigger and Wait steps don't have agents
         if "trigger" in step or "wait" in step or "group" in step:
@@ -947,29 +952,29 @@ def switch_jobs_to_aws(pipeline: Any, priority: int) -> None:
                 step["agents"]["queue"] = "hetzner-x86-64-2cpu-4gb"
                 rewrite_step_dependency(step, "build-aarch64", "build-x86_64")
             else:
-                step["agents"]["queue"] = "linux-aarch64"
+                step["agents"]["queue"] = "linux-aarch64-ondemand"
         elif agent == "hetzner-aarch64-4cpu-8gb":
             if "hetzner-x86-64-4cpu-8gb" not in stuck:
                 step["agents"]["queue"] = "hetzner-x86-64-4cpu-8gb"
                 rewrite_step_dependency(step, "build-aarch64", "build-x86_64")
             else:
-                step["agents"]["queue"] = "linux-aarch64"
+                step["agents"]["queue"] = "linux-aarch64-ondemand"
         elif agent == "hetzner-aarch64-8cpu-16gb":
             if "hetzner-x86-64-8cpu-16gb" not in stuck:
                 step["agents"]["queue"] = "hetzner-x86-64-8cpu-16gb"
                 rewrite_step_dependency(step, "build-aarch64", "build-x86_64")
             else:
-                step["agents"]["queue"] = "linux-aarch64-medium"
+                step["agents"]["queue"] = "linux-aarch64-medium-ondemand"
 
         elif agent == "hetzner-aarch64-16cpu-32gb":
             if "hetzner-x86-64-12cpu-24gb" not in stuck:
                 step["agents"]["queue"] = "hetzner-x86-64-12cpu-24gb"
                 rewrite_step_dependency(step, "build-aarch64", "build-x86_64")
             else:
-                step["agents"]["queue"] = "linux-aarch64-medium"
+                step["agents"]["queue"] = "linux-aarch64-medium-ondemand"
 
         elif agent in ("hetzner-x86-64-4cpu-8gb", "hetzner-x86-64-2cpu-4gb"):
-            step["agents"]["queue"] = "linux-x86_64"
+            step["agents"]["queue"] = "linux-x86_64-ondemand"
         elif agent in (
             "hetzner-x86-64-8cpu-16gb",
             "hetzner-x86-64-12cpu-24gb",
@@ -977,7 +982,7 @@ def switch_jobs_to_aws(pipeline: Any, priority: int) -> None:
         ):
             step["agents"]["queue"] = "linux-x86_64-medium"
         elif agent == "hetzner-x86-64-dedi-2cpu-8gb":
-            step["agents"]["queue"] = "linux-x86_64"
+            step["agents"]["queue"] = "linux-x86_64-ondemand"
         elif agent == "hetzner-x86-64-dedi-4cpu-16gb":
             step["agents"]["queue"] = "linux-x86_64-medium"
         elif agent in (
