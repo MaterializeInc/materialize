@@ -58,6 +58,10 @@ pub enum TunnelConfig {
 }
 
 pub const DEFAULT_SNAPSHOT_STATEMENT_TIMEOUT: Duration = Duration::ZERO;
+/// The `idle_in_transaction_session_timeout` to set on connections used during snapshotting,
+/// chosen to comfortably outlast even very long-running snapshots.
+pub const DEFAULT_SNAPSHOT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT: Duration =
+    Duration::from_secs(48 * 60 * 60);
 
 /// A wrapper for [`tokio_postgres::Client`] that can report the server version.
 pub struct Client {

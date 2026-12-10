@@ -56,6 +56,7 @@ pub struct StorageParameters {
     /// By default, the timeouts are only applied on the client.
     pub pg_source_tcp_configure_server: bool,
     pub pg_source_snapshot_statement_timeout: Duration,
+    pub pg_source_snapshot_idle_in_transaction_session_timeout: Duration,
     pub pg_source_wal_sender_timeout: Option<Duration>,
     pub mysql_source_timeouts: mz_mysql_util::TimeoutConfig,
     pub keep_n_source_status_history_entries: usize,
@@ -121,6 +122,8 @@ impl Default for StorageParameters {
             pg_source_tcp_user_timeout: Some(DEFAULT_PG_SOURCE_TCP_USER_TIMEOUT),
             pg_source_snapshot_statement_timeout:
                 mz_postgres_util::DEFAULT_SNAPSHOT_STATEMENT_TIMEOUT,
+            pg_source_snapshot_idle_in_transaction_session_timeout:
+                mz_postgres_util::DEFAULT_SNAPSHOT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
             pg_source_wal_sender_timeout: DEFAULT_PG_SOURCE_WAL_SENDER_TIMEOUT,
             pg_source_tcp_configure_server: DEFAULT_PG_SOURCE_TCP_CONFIGURE_SERVER,
             mysql_source_timeouts: Default::default(),
@@ -184,6 +187,7 @@ impl StorageParameters {
             pg_source_tcp_user_timeout,
             pg_source_tcp_configure_server,
             pg_source_snapshot_statement_timeout,
+            pg_source_snapshot_idle_in_transaction_session_timeout,
             pg_source_wal_sender_timeout,
             mysql_source_timeouts,
             keep_n_source_status_history_entries,
@@ -213,6 +217,8 @@ impl StorageParameters {
         self.pg_source_tcp_user_timeout = pg_source_tcp_user_timeout;
         self.pg_source_tcp_configure_server = pg_source_tcp_configure_server;
         self.pg_source_snapshot_statement_timeout = pg_source_snapshot_statement_timeout;
+        self.pg_source_snapshot_idle_in_transaction_session_timeout =
+            pg_source_snapshot_idle_in_transaction_session_timeout;
         self.pg_source_wal_sender_timeout = pg_source_wal_sender_timeout;
         self.mysql_source_timeouts = mysql_source_timeouts;
         self.keep_n_source_status_history_entries = keep_n_source_status_history_entries;
