@@ -55,6 +55,18 @@ contains:column "noexist" does not exist
   FORMAT JSON ENVELOPE DEBEZIUM
 contains:PARTITION BY expression cannot refer to non-key column "b"
 
+# Test that `PARTITION BY` supports `mod`.
+
+> CREATE SINK mod_output
+  IN CLUSTER ${arg.single-replica-cluster}
+  FROM input
+  INTO KAFKA CONNECTION k (
+    TOPIC 'testdrive-mod-${testdrive.seed}',
+    PARTITION BY mod(a, 4)
+  )
+  KEY (a) NOT ENFORCED
+  FORMAT JSON ENVELOPE UPSERT
+
 # Test that `PARTITION BY` works for direct partition assignment.
 
 > DROP TABLE input CASCADE

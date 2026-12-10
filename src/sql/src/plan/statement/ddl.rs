@@ -4187,8 +4187,8 @@ fn kafka_sink_builder(
         format => bail_unsupported!(format!("sink format {:?}", format)),
     };
 
-    let partition_by = match &partition_by {
-        Some(partition_by) => {
+    let partition_by = match partition_by {
+        Some(mut partition_by) => {
             let mut scope = Scope::from_source(None, value_desc.iter_names());
 
             match envelope {
@@ -4222,7 +4222,8 @@ fn kafka_sink_builder(
                 allow_parameters: false,
                 allow_windows: false,
             };
-            let expr = plan_expr(ecx, partition_by)?.cast_to(
+            transform_ast::transform(scx, &mut partition_by)?;
+            let expr = plan_expr(ecx, &partition_by)?.cast_to(
                 ecx,
                 CastContext::Assignment,
                 &SqlScalarType::UInt64,
