@@ -21,7 +21,12 @@ function getJsxValue(attr: JSXAttribute) {
 }
 
 export const svgrTemplate: Template = (variables, context) => {
-  const svgAttributes = variables.jsx.openingElement.attributes
+  // NOTE: `Template` types its arguments with `@babel/core`, which bundles no
+  // types, and no dependency installs `@types/babel__core`. Without this
+  // annotation the element is `any` and the callbacks below fail
+  // `noImplicitAny`.
+  const jsx: t.JSXElement = variables.jsx;
+  const svgAttributes = jsx.openingElement.attributes
     .map((attr) => {
       if ("name" in attr) {
         const value = getJsxValue(attr);
@@ -60,7 +65,7 @@ export const svgrTemplate: Template = (variables, context) => {
   const svgElement = t.jsxElement(
     svgOpeningTag,
     svgClosingTag,
-    variables.jsx.children,
+    jsx.children,
   );
   return context.tpl`
     import { Icon, forwardRef, IconProps } from "@chakra-ui/react";
