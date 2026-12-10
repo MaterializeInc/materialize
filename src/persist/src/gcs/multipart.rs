@@ -213,6 +213,8 @@ impl GcsXmlClient {
     ///
     /// Aborting an upload that was already aborted succeeds.
     /// Against a real bucket, a repeated abort returned 204.
+    ///
+    /// Aborting a completed upload succeeds and leaves its object in place.
     pub(crate) async fn abort(&self, key: &str, upload_id: &UploadId) -> Result<(), ExternalError> {
         const OP: &str = "AbortMultipartUpload";
         let req = self
@@ -390,7 +392,7 @@ mod tests {
     use futures_util::future::try_join_all;
     use tracing::info;
 
-    use crate::gcs::{GcsBlob, GcsBlobConfig};
+    use crate::gcs::{GcsBlob, GcsBlobConfig, MULTIPART_THRESHOLD};
     use crate::location::Blob;
 
     use super::*;
@@ -401,7 +403,7 @@ mod tests {
     /// Returns a blob for reading back and cleaning up what the XML client
     /// writes, or `None` if the test bucket isn't configured.
     async fn setup() -> Result<Option<(GcsBlob, GcsXmlClient)>, ExternalError> {
-        let Some(config) = GcsBlobConfig::new_for_test().await? else {
+        let Some(config) = GcsBlobConfig::new_for_test(MULTIPART_THRESHOLD).await? else {
             info!(
                 "{} env not set: skipping test that uses external service",
                 GcsBlobConfig::EXTERNAL_TESTS_GCS_BUCKET
@@ -555,6 +557,33 @@ mod tests {
             .expect_err("completed an aborted upload");
         assert!(err.to_string().contains("NoSuchUpload"), "{err}");
         assert_eq!(blob.get("k").await?, None);
+        Ok(())
+    }
+
+    /// An abort after a failed `complete` hits this when GCS completed the
+    /// upload and only the response was lost.
+    #[cfg_attr(miri, ignore)] // Miri can't run OpenSSL, which this test needs to reach GCS.
+    #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+    async fn gcs_multipart_abort_after_complete_keeps_object() -> Result<(), ExternalError> {
+        let Some((blob, client)) = setup().await? else {
+            return Ok(());
+        };
+        let path = blob.get_path("k");
+        let object = data(100, 0);
+
+        let upload_id = client.initiate(&path).await?;
+        let parts = vec![upload(&client, &path, &upload_id, 1, object.clone()).await?];
+        client
+            .complete(&path, &upload_id, &parts, crc32c::crc32c(&object))
+            .await?;
+        client.abort(&path, &upload_id).await?;
+
+        let got = blob.get("k").await?.map(|b| b.into_contiguous());
+        assert!(
+            got == Some(object.to_vec()),
+            "object is gone or changed after the abort"
+        );
+        blob.delete("k").await?;
         Ok(())
     }
 }
