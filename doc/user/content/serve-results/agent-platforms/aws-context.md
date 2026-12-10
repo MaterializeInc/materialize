@@ -60,8 +60,7 @@ indexes in memory.
 | Materialize service account | An app password for a dedicated gateway role. Only an Organization admin can create one. |
 | Aurora PostgreSQL | An Aurora PostgreSQL 16 Serverless v2 cluster with a database named `gateway`. Set the maximum capacity at least 4 ACUs above the minimum, for example 0.5 to 8 ACUs. AWS Context collects metadata only when the database has that much spare capacity. |
 | Network | A private subnet for the Glue connection, with a security group that allows all TCP traffic from itself. The Aurora security group must allow port 5432 from that group, and Aurora needs outbound access to Materialize on port 6875, for example through a NAT gateway. If you use [network policies](/security/cloud/manage-network-policies/), allow the NAT gateway's address. |
-| Python | Python 3.11 or later with `boto3` 1.44.19 or later. |
-| AWS CLI | Version 2, for the IAM and Secrets Manager commands. |
+| AWS CLI | Version 2.43.1 or later. Earlier versions lack the `context` commands. |
 
 The AWS identity that runs the setup needs these permissions:
 
@@ -341,93 +340,113 @@ tables through Glue discovery.
    endpoint.
 
 1. Wait about ten seconds after creating the roles so that IAM can propagate
-   them. Then save the following as `create_context.py` and run it with
-   `python create_context.py`. It turns on Glue discovery, creates the Glue
-   connection to the gateway, and creates an AWS Context connection and agent
-   context over it.
+   them. Then turn on Glue discovery and create the Glue connection to the
+   gateway:
 
-   ```python
-   import os, time, boto3
+   ```bash
+   ROLES="arn:aws:iam::${ACCOUNT_ID}:role"
 
-   env = os.environ
-   region, account = env["AWS_REGION"], env["ACCOUNT_ID"]
-   role = f"arn:aws:iam::{account}:role"
-   glue = boto3.client("glue", region_name=region)
-   ctx = boto3.client("context", region_name=region)
+   cat > glue-connection.json <<EOF
+   {
+     "Name": "materialize-gateway",
+     "ConnectionType": "POSTGRESQL",
+     "ConnectionProperties": {
+       "HOST": "${AURORA_ENDPOINT}",
+       "PORT": "5432",
+       "DATABASE": "gateway",
+       "ROLE_ARN": "${ROLES}/materialize-gateway-connection"
+     },
+     "AuthenticationConfiguration": {
+       "AuthenticationType": "BASIC",
+       "SecretArn": "${SECRET_ARN}"
+     },
+     "PhysicalConnectionRequirements": {
+       "SubnetId": "${SUBNET_ID}",
+       "AvailabilityZone": "${SUBNET_AZ}",
+       "SecurityGroupIdList": ["${GLUE_SG}"]
+     },
+     "ValidateCredentials": true
+   }
+   EOF
 
-   glue.put_catalog_discovery(Mode="OPTED_IN")
-   glue.create_connection(
-       ConnectionInput={
-           "Name": "materialize-gateway",
-           "ConnectionType": "POSTGRESQL",
-           "ConnectionProperties": {
-               "HOST": env["AURORA_ENDPOINT"],
-               "PORT": "5432",
-               "DATABASE": "gateway",
-               "ROLE_ARN": f"{role}/materialize-gateway-connection",
-           },
-           "AuthenticationConfiguration": {
-               "AuthenticationType": "BASIC",
-               "SecretArn": env["SECRET_ARN"],
-           },
-           "PhysicalConnectionRequirements": {
-               "SubnetId": env["SUBNET_ID"],
-               "AvailabilityZone": env["SUBNET_AZ"],
-               "SecurityGroupIdList": [env["GLUE_SG"]],
-           },
-           "ValidateCredentials": True,
-       }
-   )
-
-   path = [
-       {"level": "rdsInstance", "id": env["AURORA_CLUSTER_ARN"]},
-       {"level": "rdsDatabase", "id": "gateway"},
-   ]
-   glue_conn = f"arn:aws:glue:{region}:{account}:connection"
-   conn = ctx.create_connection(
-       name="materialize-gateway",
-       dataSource={
-           "type": "GLUE_DATA_CATALOG",
-           "location": {"arn": f"arn:aws:glue:{region}:{account}:catalog"},
-       },
-       scope={"selectors": [{"path": path}]},
-       glueConnectionMappings=[
-           {
-               "path": path,
-               "glueConnectionArn": f"{glue_conn}/materialize-gateway",
-           }
-       ],
-       ingestionConfig={
-           "roleArn": f"{role}/materialize-context-ingestion"
-       },
-   )
-
-   ac = ctx.create_agent_context(
-       name="materialize-live-data",
-       description="Live Materialize views, through an Aurora gateway",
-       connectionMappings=[
-           {
-               "connectionId": conn["arn"],
-               "type": "GLUE_DATA_CATALOG",
-               "ontologyMappings": [
-                   {"ontologyId": f"arn:aws:context:{region}::ontology/data"}
-               ],
-           }
-       ],
-   )
-   while ctx.get_agent_context(agentContextId=ac["id"])["status"] != "ACTIVE":
-       time.sleep(10)
-   print("AGENT_CONTEXT_ID=" + ac["id"])
+   aws glue put-catalog-discovery --mode OPTED_IN
+   aws glue create-connection --connection-input file://glue-connection.json
    ```
 
    `ValidateCredentials` makes Glue connect to the gateway as
-   `context_reader`, so a network or password problem fails here. The calls
-   that create resources accept a `tags` map if your account requires tags.
-   Export the printed ID for the next steps:
+   `context_reader`, so a network or password problem fails here.
+
+1. Create the AWS Context connection, scoped to the gateway database and
+   mapped to the Glue connection:
 
    ```bash
-   export AGENT_CONTEXT_ID=<printed AGENT_CONTEXT_ID>
+   GLUE_ARN="arn:aws:glue:${AWS_REGION}:${ACCOUNT_ID}"
+
+   cat > context-connection.json <<EOF
+   {
+     "name": "materialize-gateway",
+     "dataSource": {
+       "type": "GLUE_DATA_CATALOG",
+       "location": {"arn": "${GLUE_ARN}:catalog"}
+     },
+     "scope": {"selectors": [{"path": [
+       {"level": "rdsInstance", "id": "${AURORA_CLUSTER_ARN}"},
+       {"level": "rdsDatabase", "id": "gateway"}
+     ]}]},
+     "glueConnectionMappings": [{
+       "path": [
+         {"level": "rdsInstance", "id": "${AURORA_CLUSTER_ARN}"},
+         {"level": "rdsDatabase", "id": "gateway"}
+       ],
+       "glueConnectionArn": "${GLUE_ARN}:connection/materialize-gateway"
+     }],
+     "ingestionConfig": {
+       "roleArn": "${ROLES}/materialize-context-ingestion"
+     }
+   }
+   EOF
+
+   CONNECTION_ARN=$(
+     aws context create-connection \
+       --cli-input-json file://context-connection.json \
+       --query arn --output text
+   )
    ```
+
+1. Create the agent context over the connection, with AWS Context's built-in
+   Data ontology, and wait for it to become `ACTIVE`. That takes about a
+   minute.
+
+   ```bash
+   cat > agent-context.json <<EOF
+   {
+     "name": "materialize-live-data",
+     "description": "Live Materialize views, through an Aurora gateway",
+     "connectionMappings": [{
+       "connectionId": "${CONNECTION_ARN}",
+       "type": "GLUE_DATA_CATALOG",
+       "ontologyMappings": [{
+         "ontologyId": "arn:aws:context:${AWS_REGION}::ontology/data"
+       }]
+     }]
+   }
+   EOF
+
+   export AGENT_CONTEXT_ID=$(
+     aws context create-agent-context \
+       --cli-input-json file://agent-context.json \
+       --query id --output text
+   )
+
+   until [ "$(aws context get-agent-context \
+       --agent-context-id "$AGENT_CONTEXT_ID" \
+       --query status --output text)" = ACTIVE ]; do
+     sleep 10
+   done
+   ```
+
+   The commands that create resources accept `--tags` if your account
+   requires tags.
 
 ## Step 5: Wait for discovery
 
@@ -438,21 +457,13 @@ spare capacity. The foreign tables in `mz_fdw` stay hidden, because
 
 This search returns the gateway's views once discovery has run:
 
-```python
-import os, boto3
-
-ctx = boto3.client("context", region_name=os.environ["AWS_REGION"])
-items = ctx.search_agent_context(
-    agentContextId=os.environ["AGENT_CONTEXT_ID"],
-    query="delivery_risk",
-    searchType="AUTO",
-    maxResults=5,
-)["items"]
-for i in items:
-    print(
-        i["properties"]["nodeType"]["stringValue"],
-        i["properties"]["name"]["stringValue"],
-    )
+```bash
+aws context search-agent-context \
+  --agent-context-id "$AGENT_CONTEXT_ID" \
+  --search-query delivery_risk \
+  --search-type AUTO \
+  --max-items 5 \
+  --query 'items[].properties.name.stringValue'
 ```
 
 ## Step 6: Ask questions
@@ -461,21 +472,14 @@ AWS Context answers with `AgenticRetrieve`. It searches the agent context,
 plans SQL against the gateway, runs it, and returns the answer with the rows
 it used:
 
-```python
-import os, boto3
-
-ctx = boto3.client("context", region_name=os.environ["AWS_REGION"])
-resp = ctx.agentic_retrieve(
-    agentContextId=os.environ["AGENT_CONTEXT_ID"],
-    messages=[
-        {
-            "role": "USER",
-            "content": "Which orders are at risk of missing delivery "
-            "right now, and which warehouse are they stuck at?",
-        }
-    ],
-)
-print(resp.get("answer"))
+```bash
+aws context agentic-retrieve \
+  --agent-context-id "$AGENT_CONTEXT_ID" \
+  --messages '[{
+    "role": "USER",
+    "content": "Which orders are stuck at a warehouse and at risk of late delivery?"
+  }]' \
+  --query answer --output text
 ```
 
 Agents can also reach the same agent context through the AWS Context MCP
