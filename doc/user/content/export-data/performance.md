@@ -1,5 +1,5 @@
 ---
-title: "Sink performance"
+title: "Iceberg sink performance"
 description: "Measured throughput, scaling, and latency of Materialize sinks, with cluster sizing guidance."
 menu:
   main:
