@@ -871,6 +871,7 @@ impl Listeners {
         let persist_clients =
             PersistClientCache::new(persist_cfg, &metrics_registry, |_, _| persist_pubsub_client);
         let persist_clients = Arc::new(persist_clients);
+        let persist_shutdown = PersistShutdownGuard(Arc::clone(&persist_clients));
         let system_dyncfgs = Arc::clone(&persist_clients.cfg().configs);
 
         let secrets_controller = Arc::clone(&orchestrator);
@@ -1011,6 +1012,7 @@ impl Listeners {
         Ok(TestServer {
             inner,
             metrics_registry,
+            _persist_shutdown: persist_shutdown,
             _temp_dir: temp_dir,
             _scratch_dir: scratch_dir,
         })
@@ -1021,9 +1023,31 @@ impl Listeners {
 pub struct TestServer {
     pub inner: crate::Server,
     pub metrics_registry: MetricsRegistry,
+    // Must drop after `inner`, whose drop joins the coordinator thread. Persist awaits tasks on
+    // its isolated runtime, for example to encode batches, and a task cancelled by the shutdown
+    // never resolves, so the join would hang.
+    _persist_shutdown: PersistShutdownGuard,
     /// The `TempDir`s are saved to prevent them from being dropped, and thus cleaned up too early.
     _temp_dir: Option<TempDir>,
     _scratch_dir: TempDir,
+}
+
+/// Shuts down persist's isolated runtime when dropped.
+struct PersistShutdownGuard(Arc<PersistClientCache>);
+
+impl Drop for PersistShutdownGuard {
+    fn drop(&mut self) {
+        // Dropping persist's isolated runtime doesn't wait for its threads, which can then still
+        // be opening TLS connections to the metadata store when libc's `exit` runs AWS-LC's
+        // destructors. That currently aborts the test process, but might change in the future,
+        // see https://github.com/aws/aws-lc/issues/3818
+        //
+        // The shutdown panics in an asynchronous context, where tests usually drop their
+        // `TestServer`, so it runs on its own thread.
+        std::thread::scope(|s| {
+            s.spawn(|| self.0.shutdown_isolated_runtime(Duration::from_secs(10)));
+        });
+    }
 }
 
 impl TestServer {
