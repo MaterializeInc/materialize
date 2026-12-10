@@ -1,6 +1,6 @@
 ---
 title: "Iceberg sink performance"
-description: "Measured throughput, scaling, and latency of Materialize sinks, with cluster sizing guidance."
+description: "Measured throughput, scaling, and latency of Materialize Iceberg sinks, with cluster sizing guidance."
 menu:
   main:
     parent: sink
@@ -9,7 +9,7 @@ menu:
     weight: 75
 ---
 
-This page lists measured performance for Materialize sinks. Use it to choose a
+This page lists measured performance for Materialize Iceberg sinks. Use it to choose a
 cluster size for a sink. Real workloads have wider rows, bursts, updates, and
 deletes, so treat these figures as a starting point, not a guarantee.
 
