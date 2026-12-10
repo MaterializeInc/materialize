@@ -288,6 +288,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
     emit_boot_diagnostics!(&BUILD_INFO);
 
     mz_alloc::register_metrics_into(&metrics_registry).await;
+    mz_timely_util::pool_config::set_heap_source(mz_alloc::heap_resident_bytes);
     mz_metrics::register_metrics_into(
         &metrics_registry,
         mz_dyncfgs::all_dyncfgs(),

@@ -33,3 +33,54 @@ pub async fn register_metrics_into(_: &MetricsRegistry) {
 pub async fn register_metrics_into(registry: &MetricsRegistry) {
     mz_prof::jemalloc::JemallocMetrics::register_into(registry).await;
 }
+
+/// The bytes of physically resident pages the global allocator holds, or
+/// `None` when the allocator does not report them.
+#[cfg(any(not(feature = "jemalloc"), miri))]
+pub fn heap_resident_bytes() -> Option<usize> {
+    None
+}
+
+/// The bytes of physically resident pages the global allocator holds, or
+/// `None` when the allocator does not report them.
+///
+/// Counts jemalloc's active pages and its metadata. Dirty pages, freed but
+/// not yet purged, are resident too but left out: a caller that frees memory
+/// and reads this would otherwise see the freed bytes for jemalloc's decay
+/// time, about 10 s.
+#[cfg(all(feature = "jemalloc", not(miri)))]
+pub fn heap_resident_bytes() -> Option<usize> {
+    mz_prof::jemalloc::JemallocStats::get()
+        .ok()
+        .map(|stats| stats.active.saturating_add(stats.metadata))
+}
+
+#[cfg(all(test, feature = "jemalloc", not(miri)))]
+mod tests {
+    use super::heap_resident_bytes;
+
+    #[mz_ore::test]
+    fn freed_memory_leaves_the_reading_at_once() {
+        const BODY: usize = 2 << 20;
+        const BODIES: usize = 128;
+        // Live allocations between the bodies keep jemalloc from purging the
+        // freed run as one extent, so its pages stay dirty.
+        let mut live = Vec::with_capacity(BODIES);
+        let mut bodies = Vec::with_capacity(BODIES);
+        for i in 0..BODIES {
+            bodies.push(vec![u8::try_from(i % 255).unwrap() + 1; BODY]);
+            live.push(vec![1u8; 64 << 10]);
+        }
+        let holding = heap_resident_bytes().expect("jemalloc reports its stats");
+        drop(std::hint::black_box(bodies));
+        let freed = heap_resident_bytes().expect("jemalloc reports its stats");
+        drop(std::hint::black_box(live));
+        let fell = holding.saturating_sub(freed);
+        assert!(
+            fell >= BODY * (BODIES - 1),
+            "freeing {} MiB lowered the reading by only {} MiB",
+            (BODY * BODIES) >> 20,
+            fell >> 20
+        );
+    }
+}
