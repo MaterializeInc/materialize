@@ -81,10 +81,8 @@ examples use the `core.public` schema and the `serving` cluster. Substitute
 your own.
 
 1. Index each view on the cluster that serves the gateway, or make it a
-   materialized view. The sync script skips unindexed views, because every
-   read of one recomputes it. Add comments. The sync script
-   copies them to the gateway, and the data dictionary carries them into AWS
-   Context.
+   materialized view. Every read of an unindexed view recomputes it. Add
+   comments. The data dictionary in Step 5 carries them into AWS Context.
 
    ```mzsql
    CREATE INDEX delivery_risk_idx IN CLUSTER serving
@@ -112,9 +110,8 @@ your own.
    GRANT SELECT ON core.public.delivery_risk TO gateway_reader;
    ```
 
-   Grant `SELECT` on each view, not on the whole schema. The sync script
-   exposes every indexed or materialized view the role can read, and a
-   schema-wide grant does not cover views created later.
+   Grant `SELECT` on each view, not on the whole schema. A schema-wide grant
+   also exposes the schema's base tables to the gateway.
 
 1. Create the [service
    account](/security/cloud/users-service-accounts/create-service-accounts/).
@@ -172,34 +169,26 @@ aggregates still reach Materialize.
    `context_reader` reads through the views without ever holding the
    Materialize password.
 
-1. Run the [`sync_gateway.py`](/scripts/aws-context/sync_gateway.py) script.
-   It lists the indexed and materialized views in the Materialize schema that
-   `aws_gateway` can read, imports them as foreign tables, creates one view
-   per Materialize view in `context`, copies the Materialize comments onto the views, and grants
-   `context_reader` `SELECT` on them.
+1. Import the Materialize views as foreign tables, and wrap each one in a
+   view that `context_reader` can read. List every view in `LIMIT TO`, and
+   create one view in `context` for each:
 
-   ```bash
-   curl -fsSLO https://materialize.com/docs/scripts/aws-context/sync_gateway.py
-   pip install 'psycopg[binary]>=3'
+   ```sql
+   CREATE SCHEMA mz_fdw;
+   IMPORT FOREIGN SCHEMA public LIMIT TO (delivery_risk)
+     FROM SERVER materialize INTO mz_fdw;
 
-   MZ_HOST=<Materialize SQL host>
-   AURORA_ENDPOINT=<Aurora cluster endpoint>
-   export MZ_URL="postgres://aws_gateway:<app password>@${MZ_HOST}:6875/core"
-   export PGSSLMODE=require
-   GATEWAY_LOGIN='<master user>:<password>'
-   export GATEWAY_URL="postgres://${GATEWAY_LOGIN}@${AURORA_ENDPOINT}/gateway"
+   CREATE SCHEMA context;
+   CREATE VIEW context.delivery_risk AS
+     SELECT * FROM mz_fdw.delivery_risk;
 
-   python sync_gateway.py --schema core.public --reader context_reader
+   GRANT USAGE ON SCHEMA context TO context_reader;
+   GRANT SELECT ON ALL TABLES IN SCHEMA context TO context_reader;
    ```
 
-   The script prints one line per view:
-
-   ```nofmt
-     context.delivery_risk: 9 columns
-     context.orders: 28 columns
-     ...
-   13 views synced
-   ```
+   `public` is the Materialize schema, in the database named by the server's
+   `dbname`. `context_reader` has no access to `mz_fdw`, so it can read the
+   views but not the foreign tables behind them.
 
 1. Check the gateway. As `context_reader`, query a view:
 
@@ -472,31 +461,89 @@ stay hidden, because `context_reader` cannot read them.
    GROUP BY warehouse_id, risk_level;
    ```
 
-1. Run the
-   [`import_context_docs.py`](/scripts/aws-context/import_context_docs.py)
-   script. It builds a data dictionary from the gateway's views, their column
-   types and the copied Materialize comments, and imports it and the verified
-   queries into the agent context. It reads `GATEWAY_URL` from Step 2, and
-   any login that can read the gateway's catalog works:
+1. Import a data dictionary and the verified queries. Save the following as
+   `import_docs.py`. It builds the dictionary from the Materialize catalog,
+   with each view's columns, types and comments, and imports it and
+   `queries.sql` into the agent context. List the views you put in the
+   gateway in `VIEWS`.
 
-   ```bash
-   SCRIPTS=https://materialize.com/docs/scripts/aws-context
-   curl -fsSLO "$SCRIPTS/import_context_docs.py"
-   pip install 'boto3>=1.44.19'
+   ```python
+   import os, time, boto3, psycopg
 
-   python import_context_docs.py --agent-context-id "$AGENT_CONTEXT_ID" \
-     --verified-queries queries.sql
+   VIEWS = {"delivery_risk"}
+   COLUMNS = """
+   SELECT o.name, oc.comment, c.name, c.type, cc.comment
+   FROM mz_objects o
+   JOIN mz_schemas s ON s.id = o.schema_id
+   JOIN mz_databases d ON d.id = s.database_id
+   JOIN mz_columns c ON c.id = o.id
+   LEFT JOIN mz_internal.mz_comments oc
+     ON oc.id = o.id AND oc.object_sub_id IS NULL
+   LEFT JOIN mz_internal.mz_comments cc
+     ON cc.id = o.id AND cc.object_sub_id = c.position
+   WHERE d.name = 'core' AND s.name = 'public'
+   ORDER BY o.name, c.position
+   """
+
+   with psycopg.connect(os.environ["MZ_URL"]) as mz:
+       rows = mz.execute(COLUMNS).fetchall()
+
+   lines, current = ["# Data dictionary: gateway.context"], None
+   for view, view_comment, column, type_, comment in rows:
+       if view not in VIEWS:
+           continue
+       if view != current:
+           current = view
+           lines += ["", f"## context.{view}", "", view_comment or ""]
+           lines += ["", "| Column | Type | Description |", "|---|---|---|"]
+       desc = (comment or "").replace("|", "\\|")
+       lines.append(f"| {column} | {type_} | {desc} |")
+
+   ctx = boto3.client("context", region_name=os.environ["AWS_REGION"])
+   ac_id = os.environ["AGENT_CONTEXT_ID"]
+   imports = {
+       "importDataDictionary": (
+           "dictionary.md",
+           "MARKDOWN",
+           "\n".join(lines).encode(),
+       ),
+       "importVerifiedQueries": (
+           "queries.sql",
+           "SQL",
+           open("queries.sql", "rb").read(),
+       ),
+   }
+   for kind, (name, content_type, content) in imports.items():
+       doc = {"name": name, "contentType": content_type, "content": content}
+       task = ctx.start_task(
+           agentContextId=ac_id,
+           inputConfiguration={kind: {"documents": [doc]}},
+       )
+       while task["status"] not in ("COMPLETED", "FAILED", "CANCELLED"):
+           time.sleep(10)
+           task = ctx.get_task(agentContextId=ac_id, taskId=task["id"])
+       print(kind, task["status"], task.get("statusMessage", ""))
    ```
 
-   The script prints the result of each import task:
+   Run it with the gateway's Materialize login:
+
+   ```bash
+   pip install 'boto3>=1.44.19' 'psycopg[binary]>=3'
+   export PGSSLMODE=require
+   MZ_HOST=<Materialize SQL host>
+   export MZ_URL="postgres://aws_gateway:<app password>@${MZ_HOST}:6875/core"
+   python import_docs.py
+   ```
+
+   It prints the result of each import task:
 
    ```nofmt
-   importDataDictionary: COMPLETED
-   importVerifiedQueries: COMPLETED
+   importDataDictionary COMPLETED
+   importVerifiedQueries COMPLETED
    ```
 
    AWS Context refuses a data dictionary for tables it has not discovered
-   yet, so run the script only after the search above returns the views.
+   yet, so run it only after the search above returns the views.
 
 ## Step 6: Ask questions
 
@@ -543,10 +590,22 @@ instructions.
 After every deploy that adds, renames or re-comments views:
 
 1. Grant `gateway_reader` `SELECT` on any new view.
-1. Rerun `sync_gateway.py`. It rebuilds the gateway's schemas in one
-   transaction, so queries never see a partial set of views.
+1. In the gateway, import and wrap each new view, as in Step 2. For a view
+   whose columns changed, drop and recreate its gateway view and foreign
+   table, because a foreign table keeps the columns it was imported with:
+
+   ```sql
+   DROP VIEW context.delivery_risk;
+   DROP FOREIGN TABLE mz_fdw.delivery_risk;
+   IMPORT FOREIGN SCHEMA public LIMIT TO (delivery_risk)
+     FROM SERVER materialize INTO mz_fdw;
+   CREATE VIEW context.delivery_risk AS
+     SELECT * FROM mz_fdw.delivery_risk;
+   GRANT SELECT ON context.delivery_risk TO context_reader;
+   ```
+
 1. Wait for Glue discovery to pick up the changes.
-1. Rerun `import_context_docs.py`.
+1. Add new views to `VIEWS` and rerun `import_docs.py`.
 
 Changes to the data in Materialize need none of this. The gateway reads it
 live.
