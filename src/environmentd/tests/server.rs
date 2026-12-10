@@ -4197,13 +4197,13 @@ fn webhook_concurrency_limit_at_startup() {
             .start_blocking();
         let mut client = server.connect(postgres::NoTls).unwrap();
         if default == "0" {
-            client
-                .batch_execute(
-                    "CREATE CLUSTER startup_webhook_cluster REPLICAS (r1 (SIZE 'scale=1,workers=1'));
-                     CREATE SOURCE startup_webhook IN CLUSTER startup_webhook_cluster
-                     FROM WEBHOOK BODY FORMAT TEXT",
-                )
-                .unwrap();
+            for sql in [
+                "CREATE CLUSTER startup_webhook_cluster REPLICAS (r1 (SIZE 'scale=1,workers=1'))",
+                "CREATE SOURCE startup_webhook IN CLUSTER startup_webhook_cluster
+                 FROM WEBHOOK BODY FORMAT TEXT",
+            ] {
+                client.batch_execute(sql).unwrap();
+            }
         }
         let http = Client::new();
         let url = format!(
