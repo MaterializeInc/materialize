@@ -1,9 +1,7 @@
 ---
 title: "AWS Context"
-description: "Let an agent on Amazon Bedrock find Materialize views through AWS Context and query them live through the materialize-agent MCP server."
+description: "Let AWS Context answer questions from live Materialize data through an Aurora PostgreSQL gateway that reads Materialize with postgres_fdw."
 mermaid: true
-aliases:
-  - /developer-tools/mcp-server/mcp-agent-aws-context/
 menu:
   main:
     parent: "agent-platforms"
@@ -12,165 +10,197 @@ menu:
 ---
 
 [AWS Context](https://docs.aws.amazon.com/context/latest/userguide/what-is-service.html)
-gives agents a searchable graph of a company's data assets and business terms.
-This guide registers your Materialize views in an AWS Context agent context, so
-that an agent on [Amazon
-Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/what-is-bedrock.html)
-can find the right view through AWS Context and answer from live data through
-the [`materialize-agent` MCP server](/developer-tools/mcp-server/mcp-agent/).
+gives agents a searchable graph of a company's data assets and business terms,
+and answers questions from them with agentic retrieval. AWS Context does not
+connect to Materialize directly, but it can query Aurora PostgreSQL. This guide
+puts a small Aurora PostgreSQL database in front of Materialize as a gateway.
+The gateway's views read Materialize through
+[`postgres_fdw`](https://www.postgresql.org/docs/current/postgres-fdw.html), so
+AWS Context answers from live Materialize data.
 
 ## How it works
 
-AWS Context holds the description of each Materialize view, and Materialize
-holds the data. The agent searches AWS Context to find the right view, reads
-there that it is a live Materialize view, and queries it through the
-`materialize-agent` MCP server.
+AWS Context knows what your business objects mean and where they live.
+Materialize keeps them fresh, up to the second.
+
+The gateway holds no data. Each of its views wraps a foreign table that reads a
+Materialize view, so a query against the gateway runs in Materialize, on the
+cluster that holds the view's index. Glue discovery copies the gateway's views
+and their comments into AWS Context.
 
 ```mermaid
 flowchart LR
-    Agent["Agent on Amazon Bedrock"]
-    subgraph aws["AWS Context"]
-        AC["Agent context<br/>(view names, comments, columns)"]
+    Agent["Agent"]
+    subgraph aws["AWS"]
+        AC["AWS Context<br/>agent context"]
+        Glue["Glue connection<br/>and discovery"]
+        Aurora[("Aurora PostgreSQL<br/>gateway views")]
     end
     subgraph mz["Materialize"]
-        MCP["materialize-agent<br/>MCP server"]
         Views[("Indexed views and<br/>materialized views")]
     end
-    Script["register_views.py"]
 
-    Agent -- "1. search and traverse" --> AC
-    Agent -- "2. query" --> MCP
-    MCP --> Views
-    Script -- "reads metadata" --> MCP
-    Script -- "writes change set" --> AC
+    Agent -- "question" --> AC
+    AC -- "SQL" --> Glue
+    Glue --> Aurora
+    Aurora -- "postgres_fdw" --> Views
 ```
+
+When AWS Context answers a question, it plans SQL against the gateway's views
+and runs it through the Glue connection. Aurora sends filters, `GROUP BY` and
+aggregates to Materialize as remote SQL, and Materialize answers from the
+indexes in memory.
 
 ## Before you begin
 
 | Item | Detail |
 |---|---|
-| AWS region | A region where AWS Context and your Bedrock model are both available. Tested in `us-east-1`. |
-| Bedrock model access | A Claude model with tool use, for example the inference profile `us.anthropic.claude-sonnet-5-5`. |
-| Materialize | Materialize Cloud with the `materialize-agent` MCP server enabled (it is by default), and the views you want agents to use. |
-| Materialize service account | An app password for a dedicated agent role. Only an Organization admin can create one. |
-| Python | Python 3.11 or later with `boto3` 1.44.19 or later. |
-| AWS CLI | Version 2, for the IAM and Glue commands. |
+| AWS region | A region where AWS Context is available. |
+| Materialize | Materialize Cloud, and the views you want AWS Context to answer from. |
+| Materialize service account | An app password for a dedicated gateway role. Only an Organization admin can create one. |
+| Aurora PostgreSQL | An Aurora PostgreSQL 16 Serverless v2 cluster with a database named `gateway`. Set the maximum capacity at least 4 ACUs above the minimum, for example 0.5 to 8 ACUs. |
+| Network | A private subnet for the Glue connection, with a security group that allows all TCP traffic from itself. The Aurora security group must allow port 5432 from that group, and Aurora needs outbound access to Materialize on port 6875, for example through a NAT gateway. If you use [network policies](/security/cloud/manage-network-policies/), allow the NAT gateway's address. |
+| AWS CLI | Version 2.43.1 or later. |
 
 The AWS identity that runs the setup needs these permissions:
 
-- `iam:CreateRole`, `iam:PutRolePolicy` and `iam:PassRole` for the ingestion
-  role.
-- `glue:CreateDatabase`.
+- `iam:CreateRole`, `iam:PutRolePolicy`, `iam:AttachRolePolicy` and
+  `iam:PassRole` for the Glue connection role and the ingestion role.
+- `secretsmanager:CreateSecret`.
+- `glue:PutCatalogDiscovery` and `glue:CreateConnection`.
 - `context:CreateConnection`, `context:CreateAgentContext`,
-  `context:GetAgentContext`, `context:CreateChangeSet`,
-  `context:GetChangeSet`, `context:ListCurationProposals`,
-  `context:AcceptCurationProposal` and `context:SearchAgentContext`.
+  `context:GetAgentContext` and `context:SearchAgentContext`.
 
-The identity that runs the agent needs `context:SearchAgentContext`,
-`context:TraverseAgentContext`, and `bedrock:InvokeModel` on the model.
+The identity that asks questions needs `context:AgenticRetrieve`.
 
 ## Step 1: Prepare Materialize
 
-Put the views agents should use in one schema, make each one a data product,
-and create a service account for the agent to connect as. The examples use the
-`core.public` schema and the `serving` cluster. Substitute your own. For more
-detail on each step, see [Set up the agent query environment and data
-products](/developer-tools/mcp-server/mcp-agent/#set-up-the-agent-query-environment-and-data-products).
+Put the views AWS Context should answer from in one schema, index them, and
+create a service account for the gateway to connect as. The examples use the
+`core.public` schema and the `serving` cluster. Substitute your own.
 
-1. Make each view a data product. The MCP server lists only materialized views
-   and indexed views. Index each view on the cluster that serves agents, and
-   add comments. The setup script copies the comments into AWS Context, so they
-   are what agents search on.
+Model each view as a business object, such as a customer, an order or a
+shipment, with the joins and business rules already applied in SQL. AWS
+Context then never has to learn how your source tables fit together. It finds
+the right object and filters or aggregates it. The business logic lives in the
+view, in one place, and changes with your deploys.
+
+1. Index each view on the cluster that serves the gateway, or make it a
+   materialized view.
 
    ```mzsql
    CREATE INDEX delivery_risk_idx IN CLUSTER serving
      ON core.public.delivery_risk (order_id);
-
-   COMMENT ON VIEW core.public.delivery_risk IS
-     'One row per paid order stalled at a warehouse '
-     '(picked, no scan for 3 hours, not rerouted).';
-
-   COMMENT ON COLUMN core.public.delivery_risk.risk_level IS
-     'recoverable: a reroute can still meet the promise. '
-     'unrecoverable: the reroute deadline passed.';
    ```
 
-   Write the comments for an agent: what one row is, and when to use the view.
-   A comment on an index replaces the view comment, so put comments on the
-   view.
-
-1. Create the agent role and grant it access. Run as an admin:
+1. Create the gateway role and grant it access. Run as an admin:
 
    ```mzsql
-   CREATE ROLE mcp_agent;
-   GRANT USAGE ON CLUSTER serving TO mcp_agent;
-   GRANT USAGE ON DATABASE core TO mcp_agent;
-   GRANT USAGE ON SCHEMA core.public TO mcp_agent;
-   GRANT SELECT ON core.public.delivery_risk TO mcp_agent;
+   CREATE ROLE gateway_reader;
+   GRANT USAGE ON CLUSTER serving TO gateway_reader;
+   GRANT USAGE ON DATABASE core TO gateway_reader;
+   GRANT USAGE ON SCHEMA core.public TO gateway_reader;
+   GRANT SELECT ON core.public.delivery_risk TO gateway_reader;
    ```
 
-   Grant `SELECT` on each data product, not on the whole schema. A
-   schema-wide grant also exposes the schema's base tables to the [`query`
-   tool](/developer-tools/mcp-server/mcp-agent-tools/#query), and it does not
-   cover views created later.
+   Grant `SELECT` on each view, not on the whole schema.
 
 1. Create the [service
    account](/security/cloud/users-service-accounts/create-service-accounts/).
    In the [Materialize Console](https://console.materialize.com/), choose
    **+ Create New**, then **App Password**, with **Type** set to Service,
-   **Name** set to `MCP`, **User** set to `bedrock_agent`, and **Roles** set to
-   Organization Member. Save the **MCP Token** it shows. It is the Base64
-   encoding of `user:password` and is not shown again.
+   **Name** set to `AWS Context gateway`, **User** set to `aws_gateway`, and
+   **Roles** set to Organization Member. Save the password.
 
-   Then grant the role and set the defaults on the service account. Role
-   configurations are not inherited, so set them on the service account
-   itself:
+   Then grant the role and set the default cluster on the service account:
 
    ```mzsql
    -- Skip if the role already exists.
-   CREATE ROLE bedrock_agent;
-   GRANT mcp_agent TO bedrock_agent;
-   ALTER ROLE bedrock_agent SET cluster TO serving;
-
-   -- Run as a superuser (an Organization Admin on Cloud).
-   ALTER ROLE bedrock_agent SET restrict_to_user_objects = true;
+   CREATE ROLE aws_gateway;
+   GRANT gateway_reader TO aws_gateway;
+   ALTER ROLE aws_gateway SET cluster TO serving;
    ```
 
-   `restrict_to_user_objects` stops the `query` tool from reading the system
-   catalog. See [Restrict `query` tool access to user
-   objects](/developer-tools/mcp-server/mcp-agent-tools/#restrict-to-user-objects).
+1. Copy the SQL host. In the Console, click **Connect** and copy the **Host**
+   of the external tool connection details.
 
-1. Check the MCP server. On Cloud, the URL has the form
-   `https://<region-id>.materialize.cloud/api/mcp/agent`. To copy it from the
-   Console, click **Connect**, then the **MCP Server** tab, then **Agent**.
+## Step 2: Set up the Aurora gateway
 
-   ```bash
-   export MZ_MCP_URL=https://<region-id>.materialize.cloud/api/mcp/agent
-   export MZ_MCP_TOKEN=<MCP token from the previous step>
+The gateway keeps the foreign tables in a private schema, `mz_fdw`, and puts
+plain views over them in the schema `context`. AWS Context reads only the
+views, as a read-only login.
 
-   curl -s -X POST "$MZ_MCP_URL" \
-     -H "Authorization: Basic $MZ_MCP_TOKEN" \
-     -H 'Content-Type: application/json' \
-     -H 'Accept: application/json, text/event-stream' \
-     -d '{
-       "jsonrpc": "2.0",
-       "id": 1,
-       "method": "tools/call",
-       "params": {"name": "get_data_products", "arguments": {}}
-     }'
+1. Connect to the `gateway` database as the cluster's master user, and create
+   the foreign server, the user mapping and the read-only login:
+
+   ```sql
+   CREATE EXTENSION postgres_fdw;
+
+   CREATE SERVER materialize FOREIGN DATA WRAPPER postgres_fdw
+     OPTIONS (
+       host '<Materialize SQL host>',
+       port '6875',
+       dbname 'core',
+       sslmode 'require',
+       fetch_size '10000'
+     );
+
+   CREATE USER MAPPING FOR CURRENT_USER SERVER materialize
+     OPTIONS (user 'aws_gateway', password '<app password>');
+
+   CREATE ROLE context_reader LOGIN PASSWORD '<reader password>';
    ```
 
-   The response lists your views by fully qualified name, with their clusters.
-   If a view is missing, it has no index, the role lacks `SELECT` on it, or
-   the role lacks `USAGE` on the cluster that hosts its index.
+   Set `dbname` to the Materialize database that holds your views.
 
-## Step 2: Create the AWS Context connection and agent context
+1. Import the Materialize views as foreign tables, and wrap each one in a
+   commented view that `context_reader` can read. List every view in
+   `LIMIT TO`, and create one view in `context` for each:
 
-An agent context needs at least one connection. The connection brings in AWS
-Context's built-in Data ontology, which defines the table, column and skill
-types used in [Step 3](#step-3-register-the-materialize-views-in-aws-context).
-Create an empty Glue database for the connection to point at. Nothing is ever
-written to it.
+   ```sql
+   CREATE SCHEMA mz_fdw;
+   IMPORT FOREIGN SCHEMA public LIMIT TO (delivery_risk)
+     FROM SERVER materialize INTO mz_fdw;
+
+   CREATE SCHEMA context;
+   CREATE VIEW context.delivery_risk AS
+     SELECT * FROM mz_fdw.delivery_risk;
+
+   COMMENT ON VIEW context.delivery_risk IS
+     'One row per paid order stalled at a warehouse '
+     '(picked, no scan for 3 hours, not rerouted).';
+   COMMENT ON COLUMN context.delivery_risk.risk_level IS
+     'recoverable: a reroute can still meet the promise. '
+     'unrecoverable: the reroute deadline passed.';
+
+   GRANT USAGE ON SCHEMA context TO context_reader;
+   GRANT SELECT ON ALL TABLES IN SCHEMA context TO context_reader;
+   ```
+
+   `public` is the Materialize schema, in the database named by the server's
+   `dbname`.
+
+   Glue discovery carries the comments into AWS Context, where they are what
+   AWS Context searches on and plans its SQL from. Your comments, not example
+   queries, are how AWS Context learns what each object means. Write them for
+   an agent: what one row is, when to use the view, and what coded values
+   mean.
+
+1. Check the gateway. As `context_reader`, query a view:
+
+   ```sql
+   SELECT risk_level, count(*)
+   FROM context.delivery_risk
+   GROUP BY risk_level;
+   ```
+
+   The result is Materialize's current answer. If the query fails with a
+   connection error, check that Aurora can reach Materialize on port 6875.
+
+## Step 3: Connect Glue to the gateway
+
+AWS Context reaches Aurora through a Glue connection, and learns the gateway's
+tables through Glue discovery.
 
 1. Set variables:
 
@@ -179,20 +209,65 @@ written to it.
    export ACCOUNT_ID=$(
      aws sts get-caller-identity --query Account --output text
    )
-   export GLUE_DB=materialize
    ```
 
-1. Create the Glue database:
+1. Store the `context_reader` login in Secrets Manager:
 
    ```bash
-   aws glue create-database --region "$AWS_REGION" --database-input "{
-     \"Name\": \"${GLUE_DB}\",
-     \"Description\": \"Materialize views registered in AWS Context\"
-   }"
+   export SECRET_ARN=$(
+     aws secretsmanager create-secret \
+       --name materialize-gateway-reader \
+       --secret-string '{
+         "username": "context_reader",
+         "password": "<reader password>"
+       }' \
+       --query ARN --output text
+   )
    ```
 
-1. Create the ingestion role. AWS Context requires one on every Glue Data
-   Catalog connection.
+1. Create the role that the Glue connection uses:
+
+   ```bash
+   cat > glue-trust.json <<EOF
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Principal": {"Service": "glue.amazonaws.com"},
+       "Action": "sts:AssumeRole",
+       "Condition": {
+         "StringEquals": {"aws:SourceAccount": "${ACCOUNT_ID}"}
+       }
+     }]
+   }
+   EOF
+
+   cat > glue-secret.json <<EOF
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Action": "secretsmanager:GetSecretValue",
+       "Resource": "${SECRET_ARN}"
+     }]
+   }
+   EOF
+
+   aws iam create-role \
+     --role-name materialize-gateway-connection \
+     --assume-role-policy-document file://glue-trust.json
+
+   aws iam attach-role-policy \
+     --role-name materialize-gateway-connection \
+     --policy-arn arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+
+   aws iam put-role-policy \
+     --role-name materialize-gateway-connection \
+     --policy-name ReadGatewaySecret \
+     --policy-document file://glue-secret.json
+   ```
+
+1. Create the ingestion role for AWS Context:
 
    ```bash
    CATALOG_ARN="arn:aws:glue:${AWS_REGION}:${ACCOUNT_ID}:catalog*"
@@ -236,197 +311,162 @@ written to it.
      --policy-document file://ingest.json
    ```
 
-1. Create the connection and the agent context. Wait about ten seconds after
-   creating the role so that IAM can propagate it. Then save the following as
-   `create_context.py` and run it with `python create_context.py`:
+## Step 4: Create the AWS Context connection and agent context
 
-   ```python
-   import os, time, boto3
-
-   region, account, glue_db = (
-       os.environ["AWS_REGION"],
-       os.environ["ACCOUNT_ID"],
-       os.environ["GLUE_DB"],
-   )
-   ctx = boto3.client("context", region_name=region)
-   role = "materialize-context-ingestion"
-
-   conn = ctx.create_connection(
-       name="materialize-views",
-       dataSource={
-           "type": "GLUE_DATA_CATALOG",
-           "location": {"arn": f"arn:aws:glue:{region}:{account}:catalog"},
-       },
-       scope={
-           "selectors": [{"path": [{"level": "glueDatabase", "id": glue_db}]}]
-       },
-       ingestionConfig={"roleArn": f"arn:aws:iam::{account}:role/{role}"},
-   )
-
-   ac = ctx.create_agent_context(
-       name="materialize-live-data",
-       description="Materialize views, queried live through its MCP server",
-       connectionMappings=[
-           {
-               "connectionId": conn["arn"],
-               "type": "GLUE_DATA_CATALOG",
-               "ontologyMappings": [
-                   {"ontologyId": f"arn:aws:context:{region}::ontology/data"}
-               ],
-           }
-       ],
-   )
-   while ctx.get_agent_context(agentContextId=ac["id"])["status"] != "ACTIVE":
-       time.sleep(10)
-   print("AGENT_CONTEXT_ID=" + ac["id"])
-   ```
-
-   The agent context takes about a minute to become `ACTIVE`. Both calls
-   accept a `tags` map if your account requires tags. Export the printed ID
-   for the next steps:
+1. Set the gateway's network details:
 
    ```bash
-   export AGENT_CONTEXT_ID=<printed AGENT_CONTEXT_ID>
+   export AURORA_CLUSTER_ARN=<Aurora cluster ARN>
+   export AURORA_ENDPOINT=<Aurora cluster endpoint>
+   export SUBNET_ID=<private subnet ID>
+   export SUBNET_AZ=<availability zone of the subnet>
+   export GLUE_SG=<Glue connection security group ID>
    ```
 
-## Step 3: Register the Materialize views in AWS Context
+   The Glue connection must use the cluster endpoint, not a reader or custom
+   endpoint.
 
-The [`register_views.py`](/scripts/aws-context/register_views.py) script reads
-every data product in a schema from the `materialize-agent` MCP server and
-writes it into the agent context with `CreateChangeSet`. AWS Context does not
-crawl Materialize, so this script is how the views get in. It reads
-`MZ_MCP_URL` and `MZ_MCP_TOKEN` from the environment and uses AWS credentials
-from the default chain.
+1. Wait about ten seconds after creating the roles so that IAM can propagate
+   them. Then turn on Glue discovery and create the Glue connection to the
+   gateway:
 
-Download the script and run it:
+   ```bash
+   ROLES="arn:aws:iam::${ACCOUNT_ID}:role"
+
+   cat > glue-connection.json <<EOF
+   {
+     "Name": "materialize-gateway",
+     "ConnectionType": "POSTGRESQL",
+     "ConnectionProperties": {
+       "HOST": "${AURORA_ENDPOINT}",
+       "PORT": "5432",
+       "DATABASE": "gateway",
+       "ROLE_ARN": "${ROLES}/materialize-gateway-connection"
+     },
+     "AuthenticationConfiguration": {
+       "AuthenticationType": "BASIC",
+       "SecretArn": "${SECRET_ARN}"
+     },
+     "PhysicalConnectionRequirements": {
+       "SubnetId": "${SUBNET_ID}",
+       "AvailabilityZone": "${SUBNET_AZ}",
+       "SecurityGroupIdList": ["${GLUE_SG}"]
+     },
+     "ValidateCredentials": true
+   }
+   EOF
+
+   aws glue put-catalog-discovery --mode OPTED_IN
+   aws glue create-connection --connection-input file://glue-connection.json
+   ```
+
+1. Create the AWS Context connection, scoped to the gateway database and
+   mapped to the Glue connection:
+
+   ```bash
+   GLUE_ARN="arn:aws:glue:${AWS_REGION}:${ACCOUNT_ID}"
+
+   cat > context-connection.json <<EOF
+   {
+     "name": "materialize-gateway",
+     "dataSource": {
+       "type": "GLUE_DATA_CATALOG",
+       "location": {"arn": "${GLUE_ARN}:catalog"}
+     },
+     "scope": {"selectors": [{"path": [
+       {"level": "rdsInstance", "id": "${AURORA_CLUSTER_ARN}"},
+       {"level": "rdsDatabase", "id": "gateway"}
+     ]}]},
+     "glueConnectionMappings": [{
+       "path": [
+         {"level": "rdsInstance", "id": "${AURORA_CLUSTER_ARN}"},
+         {"level": "rdsDatabase", "id": "gateway"}
+       ],
+       "glueConnectionArn": "${GLUE_ARN}:connection/materialize-gateway"
+     }],
+     "ingestionConfig": {
+       "roleArn": "${ROLES}/materialize-context-ingestion"
+     }
+   }
+   EOF
+
+   CONNECTION_ARN=$(
+     aws context create-connection \
+       --cli-input-json file://context-connection.json \
+       --query arn --output text
+   )
+   ```
+
+1. Create the agent context over the connection, with AWS Context's built-in
+   Data ontology, and wait for it to become `ACTIVE`. That takes about a
+   minute.
+
+   ```bash
+   cat > agent-context.json <<EOF
+   {
+     "name": "materialize-live-data",
+     "description": "Live Materialize views, through an Aurora gateway",
+     "connectionMappings": [{
+       "connectionId": "${CONNECTION_ARN}",
+       "type": "GLUE_DATA_CATALOG",
+       "ontologyMappings": [{
+         "ontologyId": "arn:aws:context:${AWS_REGION}::ontology/data"
+       }]
+     }]
+   }
+   EOF
+
+   export AGENT_CONTEXT_ID=$(
+     aws context create-agent-context \
+       --cli-input-json file://agent-context.json \
+       --query id --output text
+   )
+
+   until [ "$(aws context get-agent-context \
+       --agent-context-id "$AGENT_CONTEXT_ID" \
+       --query status --output text)" = ACTIVE ]; do
+     sleep 10
+   done
+   ```
+
+   The commands that create resources accept `--tags` if your account
+   requires tags.
+
+## Step 5: Wait for discovery
+
+Glue discovery copies the gateway's views and their comments into the agent
+context as tables. It can take up to 24 hours, and runs only while Aurora has
+spare capacity.
+
+This search returns the gateway's views once discovery has run:
 
 ```bash
-curl -fsSLO https://materialize.com/docs/scripts/aws-context/register_views.py
-pip install 'boto3>=1.44.19'
-python register_views.py --agent-context-id "$AGENT_CONTEXT_ID" \
-  --glue-database "$GLUE_DB" --schema core.public --approve
+aws context search-agent-context \
+  --agent-context-id "$AGENT_CONTEXT_ID" \
+  --search-query delivery_risk \
+  --search-type AUTO \
+  --max-items 5 \
+  --query 'items[].properties.name.stringValue'
 ```
 
-The script prints one line per view, then the change set:
+## Step 6: Ask questions
 
-```nofmt
-  core.public.delivery_risk: 9 columns
-  core.public.orders: 28 columns
-  ...
-13 views, 261 operations
-change set cs-3099a40710b675adce35eb69e0ae0dbc: PUBLISHED
-```
-
-It writes the following entities:
-
-| Entity | Type | Carries |
-|---|---|---|
-| One per view | `AWS::CONTEXT::TABLE` | The view comment, plus an instruction to query `core.public.<view>` through the Materialize MCP server on the view's cluster. |
-| One per column | `AWS::CONTEXT::COLUMN` | The column comment and JSON Schema type (for example `number` or `string`), linked to its table by `HAS_COLUMN`. |
-| One skill | `AWS::CONTEXT::SKILL` | When to use these tables and how to query them, linked to every table by `APPLIES_TO`. Its `uri` is the MCP server URL. |
-
-AWS Context enforces the Data ontology's rules on every write, and the entities
-follow them:
-
-- Tables and columns use `vendor` = `GLUE`, so they need `tableArn`,
-  `databaseName` and `catalogId`. The ARN points into the Glue database from
-  Step 2, with the view's fully qualified name as the table name, so views of
-  the same name in different schemas stay distinct. No Glue table has to
-  exist.
-- Table IDs must be `glueTable:<URL-encoded table ARN>`, column IDs
-  `glueColumn:<URL-encoded table ARN>:<column>`, and skill IDs
-  `contextSkill:<skillId>`. AWS Context rejects or rewrites other IDs, and the
-  links between entities then break.
-
-The change set is `PUBLISHED` when it applies at once. It is `PENDING` when a
-curation policy on the agent context holds it for review, and `--approve` then
-accepts the matching curation proposal. Leave `--approve` off if someone else
-should review changes, and approve them in the AWS Context console. The script
-writes at most 1000 operations per change set. Without `--approve`, it stops
-after the first change set that is held for review, because later change sets
-link to entities in it, and prints the offset to resume from. Approve the change
-set, then rerun the script with `--start-at <offset>` to write the rest. The
-offset holds only if the views have not changed between the two runs.
-
-New entities show up in search within a minute or so. To check that the views
-are searchable:
-
-```python
-import os, boto3
-
-ctx = boto3.client("context", region_name=os.environ["AWS_REGION"])
-items = ctx.search_agent_context(
-    agentContextId=os.environ["AGENT_CONTEXT_ID"],
-    query="orders at risk of late delivery",
-    searchType="AUTO",
-    maxResults=5,
-)["items"]
-for i in items:
-    print(
-        i["properties"]["nodeType"]["stringValue"],
-        i["properties"]["name"]["stringValue"],
-    )
-```
-
-Use `searchType="AUTO"`. `KEYWORD` search can return no results for these
-entities, even when they exist.
-
-## Step 4: Run the Bedrock agent
-
-The [`agent.py`](/scripts/aws-context/agent.py) script runs a Claude model
-through the [Bedrock
-Converse
-API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html)
-with two sets of tools:
-
-- `context_search` and `context_traverse`, which call AWS Context's
-  `SearchAgentContext` and `TraverseAgentContext`.
-- Every tool of the `materialize-agent` MCP server (`get_data_products`,
-  `get_data_product_details`, `read_data_product` and `query`), loaded from
-  the server's `tools/list` and passed through as `materialize_*`.
-
-Its system prompt never mentions Materialize. It tells the model to find data
-in AWS Context and follow the guidance it finds there, so the routing comes
-from what Step 3 registered.
-
-Download the script and run it:
+AWS Context answers with `AgenticRetrieve`. It searches the agent context,
+plans SQL against the gateway, runs it, and returns the answer with the rows
+it used:
 
 ```bash
-curl -fsSLO https://materialize.com/docs/scripts/aws-context/agent.py
-python agent.py --agent-context-id "$AGENT_CONTEXT_ID" \
-  "Which orders are at risk of missing delivery right now, \
-and which warehouse are they stuck at?"
+aws context agentic-retrieve \
+  --agent-context-id "$AGENT_CONTEXT_ID" \
+  --messages '[{
+    "role": "USER",
+    "content": "Which orders are stuck at a warehouse and at risk of late delivery?"
+  }]' \
+  --query answer --output text
 ```
 
-Add `--model <inference profile ID>` to use another model. For this question,
-the agent:
-
-1. Searches AWS Context and finds the `delivery_risk` table and its columns.
-1. Lists the Materialize data products and reads the details of
-   `core.public.delivery_risk`.
-1. Queries `core.public.delivery_risk` through the `query` tool, joins it to
-   `core.public.warehouses` for city names, and groups by warehouse in SQL.
-1. Answers with the stalled orders split by warehouse and by recoverable or
-   unrecoverable, citing the Materialize views as current to within seconds.
-
-If the agent searches AWS Context but never calls a `materialize_*` tool,
-check that the table descriptions in AWS Context name the Materialize views,
-and rerun Step 3.
-
-## Operate the integration
-
-### Keep the agent context current
-
-Rerun `register_views.py` after every deploy that adds, renames or
-re-comments views. Its writes overwrite the existing entities, but it does not
-remove views that were dropped. A new view must be a data product, with an
-index or as a materialized view, and `mcp_agent` needs `SELECT` on it before
-the script can see it.
-
-### Use other MCP clients
-
-Any MCP client can follow the same pattern with both servers configured. For
-example, in Claude Code:
+Agents can also reach the same agent context through the AWS Context MCP
+server. For example, in Claude Code:
 
 ```bash
 claude mcp add agent-context \
@@ -435,42 +475,72 @@ claude mcp add agent-context \
   -- uvx mcp-proxy-for-aws https://context-mcp.us-east-1.api.aws/mcp \
     --service context-mcp \
     --region us-east-1
-
-claude mcp add --transport http materialize-agent "$MZ_MCP_URL" \
-  --header "Authorization: Basic $MZ_MCP_TOKEN"
 ```
 
 Tell the agent which agent context ID to use, in the prompt or in its
 instructions.
 
+## Operate the integration
+
+### Keep the gateway current
+
+Watch for the questions AWS Context gets wrong. A repeated mistake points to a
+missing business object: add it as a view, and the next discovery pass picks
+it up.
+
+After every deploy that adds or renames views, or changes their columns:
+
+1. Grant `gateway_reader` `SELECT` on any new view.
+1. In the gateway, import and wrap each new view, as in Step 2. For a view
+   whose columns changed, drop and recreate its gateway view and foreign
+   table:
+
+   ```sql
+   DROP VIEW context.delivery_risk;
+   DROP FOREIGN TABLE mz_fdw.delivery_risk;
+   IMPORT FOREIGN SCHEMA public LIMIT TO (delivery_risk)
+     FROM SERVER materialize INTO mz_fdw;
+   CREATE VIEW context.delivery_risk AS
+     SELECT * FROM mz_fdw.delivery_risk;
+   COMMENT ON VIEW context.delivery_risk IS '...';
+   GRANT SELECT ON context.delivery_risk TO context_reader;
+   ```
+
+1. Wait for Glue discovery to pick up the changes.
+
+To change a description, run `COMMENT ON` against the gateway view again.
+
 ### Considerations
 
-- AWS Context only describes these views. Its own query features,
-  `ExecuteSql` and agentic retrieval, cannot read them, so the agent must
-  query through the `materialize-agent` MCP server.
-- Materialize controls data access, through the grants on the service
-  account. AWS Context controls metadata access: anyone who can read the agent
-  context sees every registered view's name, comments and columns.
-- Each agent identity reads Materialize as one role. To show different agents
-  different rows, give each its own service account and its own filtered
+- Aurora runs the gateway's queries in a `REPEATABLE READ` transaction, which
+  Materialize serves at
+  [serializable](/serve-results/isolation-level/#serializable) isolation.
+  Answers are consistent and typically lag a source write by about a second.
+- `postgres_fdw` sends filters, `GROUP BY` and aggregates to Materialize, but
+  not `ORDER BY ... LIMIT`. Aurora fetches every matching row to sort it, so
+  publish rankings and top-N lists as Materialize views. Do not run `ANALYZE`
+  on the foreign tables. It fails against Materialize.
+- AWS Context returns at most 50 rows or 20,000 characters per answer. Its
+  `ExecuteSql` operation does not reach Aurora sources.
+- Every query reaches Materialize as `aws_gateway`. The identity of the person
+  or agent who asked does not pass through, so anyone who can query the agent
+  context sees every view the gateway exposes. To show different agents
+  different rows, give each its own gateway, service account and filtered
   views.
-- Ask the agent to compute totals in SQL. Models sometimes add up result rows
-  by hand and get the sum wrong.
+- If AWS Context keeps getting a question wrong, usually by joining several
+  views the wrong way, that question likely needs its own business object.
+  Define it as a view in Materialize, add it to the gateway with comments, and
+  wait for discovery. A [verified
+  query](https://docs.aws.amazon.com/context/latest/userguide/upload-query-examples.html)
+  can cover the gap until you do.
+- Size the gateway's maximum capacity for the query rate.
 
 ## Related pages
 
-- [MCP server for agents](/developer-tools/mcp-server/mcp-agent/)
-- [`materialize-agent` MCP server available
-  tools](/developer-tools/mcp-server/mcp-agent-tools/)
-- [`materialize-agent` MCP server
-  configuration](/developer-tools/mcp-server/mcp-agent-config/)
-- [COMMENT ON](/sql/comment-on)
+- [`postgres_fdw`](https://www.postgresql.org/docs/current/postgres-fdw.html)
+- [Postgres `COMMENT`](https://www.postgresql.org/docs/current/sql-comment.html)
 - [CREATE INDEX](/sql/create-index)
 - [CREATE ROLE](/sql/create-role)
 - [GRANT PRIVILEGE](/sql/grant-privilege)
 - [AWS Context User
   Guide](https://docs.aws.amazon.com/context/latest/userguide/what-is-service.html)
-- [Amazon Bedrock User
-  Guide](https://docs.aws.amazon.com/bedrock/latest/userguide/what-is-bedrock.html)
-- [Bedrock Converse
-  API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html)
