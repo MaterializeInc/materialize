@@ -29,7 +29,7 @@
 //! [`mz_repr::Timestamp`] and [`mz_repr::Diff`], respectively.
 //!
 //! [`CorrectionV2`] holds onto a list of `Chain`s containing `Chunk`s of stashed updates. Each
-//! `Chunk` is a columnation region containing a fixed maximum number of updates. All updates in
+//! `Chunk` holds a [`ColumnBody`] of updates, filled to a bounded serialized size. All updates in
 //! a chunk, and all updates in a chain, are ordered by (time, data) and consolidated.
 //!
 //! Chains live in three places:
@@ -219,8 +219,8 @@ type ChunkView<'a, D> =
 
 /// A data structure used to store corrections in the MV sink implementation.
 ///
-/// In contrast to `CorrectionV1`, this implementation stores updates in columnation regions,
-/// allowing their memory to be transparently spilled to disk.
+/// In contrast to `CorrectionV1`, this implementation stores updates in columnar chunks that it
+/// offers to the buffer pool, which can spill them out of memory.
 #[derive(Debug)]
 pub struct CorrectionV2<D: Data> {
     /// Bucketed storage for updates at times at or beyond `boundary`.
