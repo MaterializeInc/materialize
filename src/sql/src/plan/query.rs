@@ -487,11 +487,16 @@ pub fn plan_copy_item(
         }
 
         // Fill in any omitted columns and rearrange into correct order
-        let source_column_names: Vec<_> = columns
-            .iter()
-            .cloned()
-            .map(normalize::column_name)
-            .collect();
+        let source_column_names: Vec<_> = if columns.is_empty() {
+            // No column list means the source data has every column, in table order.
+            table_desc.iter_names().cloned().collect()
+        } else {
+            columns
+                .iter()
+                .cloned()
+                .map(normalize::column_name)
+                .collect()
+        };
 
         let mut default_exprs = Vec::new();
         let mut project_keys = Vec::with_capacity(table_desc.arity());

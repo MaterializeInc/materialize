@@ -596,3 +596,35 @@ $ s3-verify-data bucket=copytos3 key=parquet_test/10 sort-rows=true
 
 > SELECT COUNT(*) FROM (SELECT * FROM t_scalars_from_parquet EXCEPT SELECT * FROM t_scalars_src) AS diff
 0
+
+# Regression (SS-361): without a column list every column comes from the file,
+# also when two columns share a type and a DEFAULT, and no default is evaluated.
+> CREATE TABLE t_defaults (a BIGINT DEFAULT 0, b BIGINT DEFAULT 0, c BIGINT)
+> INSERT INTO t_defaults VALUES (10, 20, 30)
+
+> COPY t_defaults TO 's3://copytos3/roundtrip/defaults_csv'
+  WITH (AWS CONNECTION = aws_conn, FORMAT = 'csv')
+
+> COPY t_defaults TO 's3://copytos3/roundtrip/defaults_parquet'
+  WITH (AWS CONNECTION = aws_conn, FORMAT = 'parquet')
+
+> COPY INTO t_defaults FROM 's3://copytos3/roundtrip/defaults_csv' (FORMAT CSV, AWS CONNECTION = aws_conn)
+
+> COPY INTO t_defaults FROM 's3://copytos3/roundtrip/defaults_parquet' (FORMAT PARQUET, AWS CONNECTION = aws_conn)
+
+> SELECT * FROM t_defaults
+10 20 30
+10 20 30
+10 20 30
+
+> CREATE TABLE t_default_now (a BIGINT, ts TIMESTAMPTZ DEFAULT now(), c BIGINT)
+> INSERT INTO t_default_now VALUES (1, '2020-01-01 00:00:00+00', 3)
+
+> COPY t_default_now TO 's3://copytos3/roundtrip/default_now'
+  WITH (AWS CONNECTION = aws_conn, FORMAT = 'csv')
+
+> COPY INTO t_default_now FROM 's3://copytos3/roundtrip/default_now' (FORMAT CSV, AWS CONNECTION = aws_conn)
+
+> SELECT * FROM t_default_now
+1 "2020-01-01 00:00:00 UTC" 3
+1 "2020-01-01 00:00:00 UTC" 3
