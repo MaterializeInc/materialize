@@ -180,6 +180,20 @@ SELECT count(*) FROM mixed_nan WHERE value = 0.0::double precision
 ----
 1
 
+# `->>` maps a JSON null to SQL NULL, so a part where key "k" is JSON null in
+# every row matches a filter that tests a comparison on it for NULL.
+
+statement ok
+CREATE TABLE json_nulls (j jsonb)
+
+statement ok
+INSERT INTO json_nulls VALUES ('{"k": null}')
+
+query I
+SELECT count(*) FROM json_nulls WHERE COALESCE(((j ->> 'k') = 'a')::int, 2) = 2
+----
+1
+
 simple conn=mz_system,user=mz_system
 ALTER SYSTEM RESET persist_stats_audit_percent
 ----
