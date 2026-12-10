@@ -86,11 +86,12 @@ use mz_repr::adt::timestamp::CheckedTimestamp;
 use mz_repr::{ColumnName, DatumVec, Diff, GlobalId, Row, Timestamp};
 use mz_storage_client::client::{AppendOnlyUpdate, Status, TimestamplessUpdate};
 use mz_storage_client::controller::{IntrospectionType, MonotonicAppender, StorageWriteOp};
+use mz_storage_client::freshness_histogram::FreshnessHistogramSender;
 use mz_storage_client::healthcheck::{
     MZ_SINK_STATUS_HISTORY_DESC, MZ_SOURCE_STATUS_HISTORY_DESC, REPLICA_METRICS_HISTORY_DESC,
     WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RAW_DESC, WALLCLOCK_LAG_HISTORY_DESC,
 };
-use mz_storage_client::metrics::StorageControllerMetrics;
+use mz_storage_client::metrics::{FreshnessHistogramMetrics, StorageControllerMetrics};
 use mz_storage_client::statistics::ControllerSinkStatistics;
 use mz_storage_client::storage_collections::StorageCollections;
 use mz_storage_types::StorageDiff;
@@ -145,6 +146,8 @@ type ShutdownSender = oneshot::Sender<()>;
 pub enum CollectionManagerKind {
     AppendOnly,
     Differential,
+    /// Written by the [`crate::freshness_histogram`] writer.
+    FreshnessHistogram,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +170,18 @@ pub struct CollectionManager {
     /// actual contents of the collection (in persist) are.
     append_only_collections:
         Arc<Mutex<BTreeMap<GlobalId, (AppendOnlyWriteChannel, WriteTask, ShutdownSender)>>>,
+
+    /// The freshness histogram collection and its writer, once registered.
+    freshness_histogram: Arc<
+        Mutex<
+            Option<(
+                GlobalId,
+                FreshnessHistogramSender,
+                WriteTask,
+                ShutdownSender,
+            )>,
+        >,
+    >,
 
     /// Amount of time we'll wait before sending a batch of inserts to Persist, for user
     /// collections.
@@ -194,6 +209,7 @@ impl CollectionManager {
             read_only,
             differential_collections: Arc::new(Mutex::new(BTreeMap::new())),
             append_only_collections: Arc::new(Mutex::new(BTreeMap::new())),
+            freshness_histogram: Arc::new(Mutex::new(None)),
             user_batch_duration_ms: Arc::new(AtomicU64::new(batch_duration_ms)),
             now,
         }
@@ -312,6 +328,48 @@ impl CollectionManager {
         }
     }
 
+    /// Registers the freshness histogram collection and spawns its writer.
+    pub(super) fn register_freshness_histogram<R>(
+        &self,
+        id: GlobalId,
+        write_handle: WriteHandle<SourceData, (), Timestamp, StorageDiff>,
+        read_handle_fn: R,
+        force_writable: bool,
+        config: Arc<ConfigSet>,
+        metrics: FreshnessHistogramMetrics,
+    ) where
+        R: FnMut() -> BoxFuture<'static, ReadHandle<SourceData, (), Timestamp, StorageDiff>>
+            + Send
+            + 'static,
+    {
+        let mut guard = self.freshness_histogram.lock().expect("poisoned");
+        if let Some((_, _, task, _)) = &*guard {
+            if !task.is_finished() {
+                tracing::error!("Registered a collection twice! {id:?}");
+                return;
+            }
+        }
+        let (sender, task, shutdown_tx) = crate::freshness_histogram::spawn(
+            write_handle,
+            read_handle_fn,
+            self.get_read_only(id, force_writable),
+            self.now.clone(),
+            config,
+            metrics,
+        );
+        *guard = Some((id, sender, task, shutdown_tx));
+    }
+
+    /// Returns the sender for freshness histogram observations.
+    ///
+    /// # Panics
+    /// - If the freshness histogram collection is not registered.
+    pub(super) fn freshness_histogram_sender(&self) -> FreshnessHistogramSender {
+        let guard = self.freshness_histogram.lock().expect("poisoned");
+        let (_, sender, _, _) = guard.as_ref().expect("freshness histogram registered");
+        sender.clone()
+    }
+
     /// Unregisters the given collection.
     ///
     /// Also waits until the `CollectionManager` has completed all outstanding work to ensure that
@@ -344,6 +402,16 @@ impl CollectionManager {
             // Notify the task it needs to shutdown.
             //
             // We can ignore errors here because they indicate the task is already done.
+            let _ = shutdown_tx.send(());
+            return Box::pin(prev_task.map(|_| ()));
+        }
+
+        let mut histogram = self.freshness_histogram.lock().expect("poisoned");
+        if histogram
+            .as_ref()
+            .is_some_and(|(prev_id, ..)| *prev_id == id)
+        {
+            let (_, _, prev_task, shutdown_tx) = histogram.take().expect("checked above");
             let _ = shutdown_tx.send(());
             return Box::pin(prev_task.map(|_| ()));
         }
@@ -695,7 +763,8 @@ where
             | introspection_type @ IntrospectionType::SourceStatusHistory
             | introspection_type @ IntrospectionType::SinkStatusHistory
             | introspection_type @ IntrospectionType::PrivatelinkConnectionStatusHistory
-            | introspection_type @ IntrospectionType::ReplicaStatusHistory => {
+            | introspection_type @ IntrospectionType::ReplicaStatusHistory
+            | introspection_type @ IntrospectionType::FreshnessHistogram => {
                 unreachable!("not differential collection: {introspection_type:?}")
             }
         }
@@ -1086,6 +1155,7 @@ impl AppendOnlyWriteTask {
                 | Some(IntrospectionType::SessionHistory)
                 | Some(IntrospectionType::StatementLifecycleHistory)
                 | Some(IntrospectionType::SqlText)
+                | Some(IntrospectionType::FreshnessHistogram)
                 | None => None,
 
                 Some(introspection_type @ IntrospectionType::ShardMapping)
@@ -1276,7 +1346,8 @@ impl AppendOnlyWriteTask {
             | introspection_type @ IntrospectionType::ComputeMaterializedViewRefreshes
             | introspection_type @ IntrospectionType::ComputeErrorCounts
             | introspection_type @ IntrospectionType::ComputeHydrationTimes
-            | introspection_type @ IntrospectionType::ComputeObjectArrangementSizes => {
+            | introspection_type @ IntrospectionType::ComputeObjectArrangementSizes
+            | introspection_type @ IntrospectionType::FreshnessHistogram => {
                 unreachable!("not append-only collection: {introspection_type:?}")
             }
         };

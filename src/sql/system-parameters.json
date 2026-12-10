@@ -1922,6 +1922,42 @@
       "dyncfg": false
     },
     {
+      "name": "freshness_histogram_enabled",
+      "typeName": "boolean",
+      "default": "on",
+      "description": "Whether controllers sample wallclock lag into `mz_internal.mz_freshness_histogram`.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "freshness_histogram_flush_interval",
+      "typeName": "duration",
+      "default": "1 min",
+      "description": "How often the freshness histogram writer commits the samples it has collected.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "freshness_histogram_hour_retention_interval",
+      "typeName": "duration",
+      "default": "30 d",
+      "description": "How long to keep a per-hour freshness histogram after its hour ends.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "freshness_histogram_minute_retention_interval",
+      "typeName": "duration",
+      "default": "10 d",
+      "description": "How long to keep a per-minute freshness histogram after its minute ends.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "group_commit_max_attempts",
       "typeName": "unsigned integer",
       "default": "100",

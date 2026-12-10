@@ -48,6 +48,13 @@ pub const WALLCLOCK_LAG_HISTOGRAM_PERIOD_INTERVAL: Config<Duration> = Config::ne
 // process configuration, so a change reaches a replica only when it is next
 // provisioned.
 
+pub const FRESHNESS_HISTOGRAM_ENABLED: Config<bool> = Config::new(
+    "freshness_histogram_enabled",
+    true,
+    "Whether controllers sample wallclock lag into `mz_internal.mz_freshness_histogram`.",
+    ParameterScope::Environment,
+);
+
 pub const ENABLE_TIMELY_ZERO_COPY: Config<bool> = Config::new(
     "enable_timely_zero_copy",
     false,
@@ -100,6 +107,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&ENABLE_0DT_DEPLOYMENT_SOURCES)
         .add(&WALLCLOCK_LAG_RECORDING_INTERVAL)
         .add(&WALLCLOCK_LAG_HISTOGRAM_PERIOD_INTERVAL)
+        .add(&FRESHNESS_HISTOGRAM_ENABLED)
         .add(&ENABLE_TIMELY_ZERO_COPY)
         .add(&ENABLE_TIMELY_ZERO_COPY_LGALLOC)
         .add(&TIMELY_ZERO_COPY_LIMIT)

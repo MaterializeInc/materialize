@@ -25,7 +25,8 @@ use mz_compute_types::sinks::{
 };
 use mz_compute_types::sources::SourceInstanceDesc;
 use mz_controller_types::dyncfgs::{
-    ENABLE_PAUSED_CLUSTER_READHOLD_DOWNGRADE, WALLCLOCK_LAG_RECORDING_INTERVAL,
+    ENABLE_PAUSED_CLUSTER_READHOLD_DOWNGRADE, FRESHNESS_HISTOGRAM_ENABLED,
+    WALLCLOCK_LAG_RECORDING_INTERVAL,
 };
 use mz_dyncfg::{ConfigSet, ConfigUpdates};
 use mz_expr::RowSetFinishing;
@@ -39,6 +40,7 @@ use mz_repr::adt::timestamp::CheckedTimestamp;
 use mz_repr::refresh_schedule::RefreshSchedule;
 use mz_repr::{Datum, Diff, GlobalId, RelationDesc, Row, Timestamp};
 use mz_storage_client::controller::{IntrospectionType, WallclockLag, WallclockLagHistogramPeriod};
+use mz_storage_client::freshness_histogram::Observation;
 use mz_storage_types::read_holds::{self, ReadHold};
 use mz_storage_types::read_policy::ReadPolicy;
 use thiserror::Error;
@@ -432,7 +434,9 @@ impl Instance {
     fn deliver_introspection_updates(&self, type_: IntrospectionType, updates: Vec<(Row, Diff)>) {
         // Failure to send means the `ComputeController` has been dropped and doesn't care about
         // introspection updates anymore.
-        let _ = self.introspection_tx.send((type_, updates));
+        let _ = self
+            .introspection_tx
+            .send(IntrospectionUpdates::Rows(type_, updates));
     }
 
     /// Returns whether the identified replica exists.
@@ -566,6 +570,9 @@ impl Instance {
             })
             .collect();
 
+        let sample_freshness = !self.read_only && FRESHNESS_HISTOGRAM_ENABLED.get(&self.dyncfg);
+        let mut observations = Vec::new();
+
         // First, iterate over all collections and collect histogram measurements.
         for (id, collection) in &mut self.collections {
             let write_frontier = collection.write_frontier();
@@ -586,7 +593,27 @@ impl Instance {
 
                 let key = (histogram_period, bucket, histogram_labels.clone());
                 *stash.entry(key).or_default() += Diff::ONE;
+
+                if sample_freshness {
+                    let lag_ms = readable.then(|| {
+                        let lag = frontier_lag(&write_frontier);
+                        u64::try_from(lag.as_millis()).unwrap_or(u64::MAX)
+                    });
+                    observations.push(Observation {
+                        object_id: *id,
+                        observed_at_ms: now_ms,
+                        lag_ms,
+                        labels: histogram_labels.clone(),
+                    });
+                }
             }
+        }
+
+        if !observations.is_empty() {
+            // Failure to send means the `ComputeController` has been dropped.
+            let _ = self
+                .introspection_tx
+                .send(IntrospectionUpdates::Freshness(observations));
         }
 
         // Second, iterate over all per-replica collections and collect history measurements.
@@ -2926,7 +2953,9 @@ impl CollectionIntrospection {
     fn send(&self, introspection_type: IntrospectionType, updates: Vec<(Row, Diff)>) {
         // Failure to send means the `ComputeController` has been dropped and doesn't care about
         // introspection updates anymore.
-        let _ = self.introspection_tx.send((introspection_type, updates));
+        let _ = self
+            .introspection_tx
+            .send(IntrospectionUpdates::Rows(introspection_type, updates));
     }
 }
 
@@ -3471,7 +3500,9 @@ impl ReplicaCollectionIntrospection {
     fn send(&self, introspection_type: IntrospectionType, updates: Vec<(Row, Diff)>) {
         // Failure to send means the `ComputeController` has been dropped and doesn't care about
         // introspection updates anymore.
-        let _ = self.introspection_tx.send((introspection_type, updates));
+        let _ = self
+            .introspection_tx
+            .send(IntrospectionUpdates::Rows(introspection_type, updates));
     }
 }
 

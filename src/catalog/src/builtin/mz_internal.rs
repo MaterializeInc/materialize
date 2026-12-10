@@ -24,6 +24,7 @@ use mz_sql::rbac;
 use mz_sql::session::user::{MZ_ANALYTICS_ROLE_ID, MZ_SYSTEM_ROLE_ID};
 use mz_sql::session::vars::METRICS_RETENTION;
 use mz_storage_client::controller::IntrospectionType;
+use mz_storage_client::freshness_histogram::FRESHNESS_HISTOGRAM_RAW_DESC;
 use mz_storage_client::healthcheck::{
     MZ_AWS_PRIVATELINK_CONNECTION_STATUS_HISTORY_DESC, MZ_PREPARED_STATEMENT_HISTORY_DESC,
     MZ_SESSION_HISTORY_DESC, MZ_SINK_STATUS_HISTORY_DESC, MZ_SOURCE_STATUS_HISTORY_DESC,
@@ -3598,6 +3599,87 @@ GROUP BY period_start, period_end, object_id, lag_seconds, labels",
         access: vec![PUBLIC_SELECT],
         ontology: None,
     });
+
+pub static MZ_FRESHNESS_HISTOGRAM_RAW: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSource {
+    name: "mz_freshness_histogram_raw",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::SOURCE_MZ_FRESHNESS_HISTOGRAM_RAW_OID,
+    desc: FRESHNESS_HISTOGRAM_RAW_DESC.clone(),
+    column_comments: BTreeMap::new(),
+    data_source: IntrospectionType::FreshnessHistogram.into(),
+    is_retained_metrics_object: false,
+    access: vec![PUBLIC_SELECT],
+    ontology: None,
+});
+
+pub static MZ_FRESHNESS_HISTOGRAM: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+    name: "mz_freshness_histogram",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::VIEW_MZ_FRESHNESS_HISTOGRAM_OID,
+    desc: RelationDesc::builder()
+        .with_column(
+            "period_start",
+            SqlScalarType::TimestampTz { precision: None }.nullable(false),
+        )
+        .with_column(
+            "period_end",
+            SqlScalarType::TimestampTz { precision: None }.nullable(false),
+        )
+        .with_column("period", SqlScalarType::Interval.nullable(false))
+        .with_column("object_id", SqlScalarType::String.nullable(false))
+        .with_column("lower_bound_ms", SqlScalarType::UInt64.nullable(true))
+        .with_column("upper_bound_ms", SqlScalarType::UInt64.nullable(true))
+        .with_column("labels", SqlScalarType::Jsonb.nullable(false))
+        .with_column("count", SqlScalarType::Int64.nullable(false))
+        .finish(),
+    column_comments: BTreeMap::from_iter([
+        (
+            "period_start",
+            "The inclusive start of the UTC-aligned period the histogram covers.",
+        ),
+        ("period_end", "The exclusive end of the period."),
+        (
+            "period",
+            "The resolution of the histogram: `1 minute` or `1 hour`. Both resolutions count the same samples, so aggregate over one of them.",
+        ),
+        (
+            "object_id",
+            "The ID of the object whose wallclock lag was sampled.",
+        ),
+        (
+            "lower_bound_ms",
+            "The inclusive lower bound of the lag bucket, in milliseconds. `NULL` if the object was unreadable when sampled.",
+        ),
+        (
+            "upper_bound_ms",
+            "The exclusive upper bound of the lag bucket, in milliseconds. `NULL` if the object was unreadable when sampled.",
+        ),
+        (
+            "labels",
+            "Labels of the sampled object, such as the workload class of its cluster.",
+        ),
+        (
+            "count",
+            "The number of samples in the bucket. An object is sampled at most once per second.",
+        ),
+    ]),
+    // Rows of any other kind are the writer's control state.
+    sql: "
+SELECT
+    period_start,
+    period_end,
+    CASE kind WHEN 'minute' THEN INTERVAL '1 minute' ELSE INTERVAL '1 hour' END AS period,
+    object_id,
+    lower_bound_ms,
+    upper_bound_ms,
+    labels,
+    count(*) AS count
+FROM mz_internal.mz_freshness_histogram_raw
+WHERE kind IN ('minute', 'hour')
+GROUP BY period_start, period_end, kind, object_id, lower_bound_ms, upper_bound_ms, labels",
+    access: vec![PUBLIC_SELECT],
+    ontology: None,
+});
 
 pub static MZ_MATERIALIZED_VIEW_REFRESHES: LazyLock<BuiltinSource> = LazyLock::new(|| {
     BuiltinSource {

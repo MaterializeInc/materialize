@@ -10,11 +10,18 @@
 use mz_repr::{Diff, Row};
 use mz_storage_client::client::AppendOnlyUpdate;
 use mz_storage_client::controller::{IntrospectionType, StorageController, StorageWriteOp};
+use mz_storage_client::freshness_histogram::{FreshnessHistogramSender, Observation};
 use mz_storage_types::controller::StorageError;
 use tokio::sync::{mpsc, oneshot};
 use tracing::info;
 
-pub type IntrospectionUpdates = (IntrospectionType, Vec<(Row, Diff)>);
+/// A batch of updates on its way from a compute instance to storage.
+pub enum IntrospectionUpdates {
+    Rows(IntrospectionType, Vec<(Row, Diff)>),
+    /// Samples for [`IntrospectionType::FreshnessHistogram`], which the
+    /// storage controller turns into rows.
+    Freshness(Vec<Observation>),
+}
 
 /// Spawn a task sinking introspection updates produced by the compute controller to storage.
 pub fn spawn_introspection_sink(
@@ -26,8 +33,13 @@ pub fn spawn_introspection_sink(
     mz_ore::task::spawn(|| "compute-introspection-sink", async move {
         info!("running introspection sink task");
 
-        while let Some((type_, updates)) = rx.recv().await {
-            sink.send(type_, updates);
+        while let Some(updates) = rx.recv().await {
+            match updates {
+                IntrospectionUpdates::Rows(type_, updates) => sink.send(type_, updates),
+                IntrospectionUpdates::Freshness(observations) => {
+                    sink.freshness_histogram_tx.send(observations);
+                }
+            }
         }
 
         info!("introspection sink task shutting down");
@@ -56,6 +68,7 @@ struct IntrospectionSink {
     wallclock_lag_history_tx: AppendOnlySender,
     /// Sender for [`IntrospectionType::WallclockLagHistogram`] updates.
     wallclock_lag_histogram_tx: AppendOnlySender,
+    freshness_histogram_tx: FreshnessHistogramSender,
 }
 
 impl IntrospectionSink {
@@ -74,6 +87,7 @@ impl IntrospectionSink {
                 .append_only_introspection_tx(WallclockLagHistory),
             wallclock_lag_histogram_tx: storage_controller
                 .append_only_introspection_tx(WallclockLagHistogram),
+            freshness_histogram_tx: storage_controller.freshness_histogram_tx(),
         }
     }
 
