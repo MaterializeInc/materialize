@@ -3839,7 +3839,10 @@ class CreateOrReplaceViewAction(Action):
 
     def run(self, exe: Executor) -> bool:
         with exe.db.lock:
-            views = [view for view in exe.db.views if not view.temp]
+            # TODO: Reenable materialized views when SQL-521 is fixed
+            views = [
+                view for view in exe.db.views if not view.temp and not view.materialized
+            ]
             if not views:
                 return False
             view = self.rng.choice(views)
