@@ -58,7 +58,7 @@ indexes in memory.
 | Aurora PostgreSQL | An Aurora PostgreSQL 16 Serverless v2 cluster with a database named `gateway`. Set the maximum capacity at least 4 ACUs above the minimum, for example 0.5 to 8 ACUs. AWS Context collects metadata only when the database has that much spare capacity. |
 | Network | A private subnet for the Glue connection, with a security group that allows all TCP traffic from itself. The Aurora security group must allow port 5432 from that group, and Aurora needs outbound access to Materialize on port 6875, for example through a NAT gateway. If you use [network policies](/security/cloud/manage-network-policies/), allow the NAT gateway's address. |
 | Python | Python 3.11 or later with `boto3` 1.44.19 or later. |
-| AWS CLI | Version 2.43.1 or later. Earlier versions lack the `context` commands. |
+| AWS CLI | Version 2, for the IAM and Secrets Manager commands. |
 
 The AWS identity that runs the setup needs these permissions:
 
@@ -67,17 +67,21 @@ The AWS identity that runs the setup needs these permissions:
 - `secretsmanager:CreateSecret`.
 - `glue:PutCatalogDiscovery` and `glue:CreateConnection`.
 - `context:CreateConnection`, `context:CreateAgentContext`,
-  `context:GetAgentContext`, `context:SearchAgentContext`,
-  `context:StartTask` and `context:GetTask`.
+  `context:GetAgentContext` and `context:SearchAgentContext`.
 
 The identity that asks questions needs `context:AgenticRetrieve`.
 
 ## Step 1: Prepare Materialize
 
 Put the views AWS Context should answer from in one schema, index them, and
-create a service account for the gateway to connect as. The
-examples use the `core.public` schema and the `serving` cluster. Substitute
-your own.
+create a service account for the gateway to connect as. The examples use the
+`core.public` schema and the `serving` cluster. Substitute your own.
+
+Make each view one business object, such as a customer or an order at risk of
+late delivery, with the joins and business rules already applied in
+Materialize. AWS Context then only picks the right view and filters or
+aggregates it, so it does not need example queries to learn how your source
+tables fit together.
 
 1. Index each view on the cluster that serves the gateway, or make it a
    materialized view. Every read of an unindexed view recomputes it.
@@ -420,67 +424,31 @@ tables through Glue discovery.
    export AGENT_CONTEXT_ID=<printed AGENT_CONTEXT_ID>
    ```
 
-## Step 5: Import verified queries
+## Step 5: Wait for discovery
 
 Glue discovery copies the gateway's views and their comments into the agent
 context as tables. It can take up to 24 hours, and runs only while Aurora has
 spare capacity. The foreign tables in `mz_fdw` stay hidden, because
 `context_reader` cannot read them.
 
-1. Wait until discovery has run. This search returns the gateway's views once
-   it has:
+This search returns the gateway's views once discovery has run:
 
-   ```python
-   import os, boto3
+```python
+import os, boto3
 
-   ctx = boto3.client("context", region_name=os.environ["AWS_REGION"])
-   items = ctx.search_agent_context(
-       agentContextId=os.environ["AGENT_CONTEXT_ID"],
-       query="delivery_risk",
-       searchType="AUTO",
-       maxResults=5,
-   )["items"]
-   for i in items:
-       print(
-           i["properties"]["nodeType"]["stringValue"],
-           i["properties"]["name"]["stringValue"],
-       )
-   ```
-
-1. Write verified queries for the questions that matter. A verified query is
-   SQL against the gateway's views, preceded by a comment that states the
-   question it answers. Save them in a file such as `queries.sql`:
-
-   ```sql
-   -- Question: Which orders are at risk of missing delivery right now,
-   -- and which warehouse are they stuck at?
-   SELECT warehouse_id, risk_level, count(*) AS orders
-   FROM context.delivery_risk
-   GROUP BY warehouse_id, risk_level;
-   ```
-
-1. Import the verified queries with a `StartTask` import task. The AWS CLI
-   sends file contents base64-encoded:
-
-   ```bash
-   cat > import-queries.json <<EOF
-   {"importVerifiedQueries": {"documents": [{
-     "name": "queries.sql",
-     "contentType": "SQL",
-     "content": "$(base64 < queries.sql | tr -d '\n')"
-   }]}}
-   EOF
-
-   aws context start-task \
-     --agent-context-id "$AGENT_CONTEXT_ID" \
-     --input-configuration file://import-queries.json
-   ```
-
-   The task runs asynchronously. Check it with `aws context get-task` until
-   its status is `COMPLETED`. Run the import only after the search above
-   returns the views. You can also upload the file in the AWS Context console.
-   See [Upload query
-   examples](https://docs.aws.amazon.com/context/latest/userguide/upload-query-examples.html).
+ctx = boto3.client("context", region_name=os.environ["AWS_REGION"])
+items = ctx.search_agent_context(
+    agentContextId=os.environ["AGENT_CONTEXT_ID"],
+    query="delivery_risk",
+    searchType="AUTO",
+    maxResults=5,
+)["items"]
+for i in items:
+    print(
+        i["properties"]["nodeType"]["stringValue"],
+        i["properties"]["name"]["stringValue"],
+    )
+```
 
 ## Step 6: Ask questions
 
@@ -545,8 +513,6 @@ After every deploy that adds or renames views, or changes their columns:
    Dropping the view drops its comments, so add them again.
 
 1. Wait for Glue discovery to pick up the changes.
-1. Update the verified queries if the questions changed, and import them
-   again.
 
 To change a description, run `COMMENT ON` against the gateway view again.
 
