@@ -40,3 +40,51 @@ ParseComplete
 BindComplete
 CommandComplete {"tag":"CLOSE CURSOR"}
 ReadyForQuery {"status":"I"}
+
+# A `FETCH` from a `SUBSCRIBE` cursor sends `BindComplete` before the first row.
+send
+Query {"query": "CREATE TABLE t (a int)"}
+----
+
+until
+ReadyForQuery
+----
+CommandComplete {"tag":"CREATE TABLE"}
+ReadyForQuery {"status":"I"}
+
+send conn=sub
+Query {"query": "BEGIN"}
+Query {"query": "DECLARE c CURSOR FOR SUBSCRIBE t"}
+Parse {"query": "FETCH c"}
+Bind
+Execute
+Sync
+----
+
+until conn=sub
+ReadyForQuery
+ReadyForQuery
+BindComplete
+----
+CommandComplete {"tag":"BEGIN"}
+ReadyForQuery {"status":"T"}
+CommandComplete {"tag":"DECLARE CURSOR"}
+ReadyForQuery {"status":"T"}
+ParseComplete
+BindComplete
+
+send
+Query {"query": "INSERT INTO t VALUES (1)"}
+----
+
+until
+ReadyForQuery
+----
+CommandComplete {"tag":"INSERT 0 1"}
+ReadyForQuery {"status":"I"}
+
+until conn=sub ignore=DataRow
+ReadyForQuery
+----
+CommandComplete {"tag":"FETCH 1"}
+ReadyForQuery {"status":"T"}
