@@ -19,6 +19,14 @@
         "deprecated": false
       },
       {
+        "name": "additionalTrustBundle",
+        "type": "AdditionalTrustBundle",
+        "description": "PEM-encoded CA certificates that environmentd and clusterd trust for\noutbound TLS connections, in addition to the CAs in their image.\nUse this when an OIDC provider, a source, a sink, or object storage\npresents a certificate signed by a private or self-signed CA.\n\nenvironmentd and clusterd read the certificates when they start, so\nchanges to the contents of the ConfigMap or Secret take effect the\nnext time their pods restart.",
+        "default": null,
+        "required": false,
+        "deprecated": false
+      },
+      {
         "name": "authenticatorKind",
         "type": "Enum",
         "description": "How to authenticate with Materialize.\n\nValid values:\n- `Frontegg`:<br>  Authenticate users using Frontegg.\n- `Password`:<br>  Authenticate users using internally stored password hashes.\n  The backend secret must contain external_login_password_mz_system.\n- `Sasl`:<br>  Authenticate users using SASL.\n- `Oidc`:<br>  Authenticate users using OIDC (JWT tokens).\n- `None` (default):<br>  Do not authenticate users. Trust they are who they say they are without verification.",
@@ -391,6 +399,48 @@
         "description": "Kind of the resource being referred to.",
         "default": null,
         "required": false,
+        "deprecated": false
+      }
+    ]
+  ],
+  [
+    "AdditionalTrustBundle",
+    [
+      {
+        "name": "configMapKeyRef",
+        "type": "TrustBundleKeyRef",
+        "description": "A key in a ConfigMap.",
+        "default": null,
+        "required": false,
+        "deprecated": false
+      },
+      {
+        "name": "secretKeyRef",
+        "type": "TrustBundleKeyRef",
+        "description": "A key in a Secret.",
+        "default": null,
+        "required": false,
+        "deprecated": false
+      }
+    ]
+  ],
+  [
+    "TrustBundleKeyRef",
+    [
+      {
+        "name": "key",
+        "type": "String",
+        "description": "The key whose value holds the PEM-encoded certificates.",
+        "default": null,
+        "required": true,
+        "deprecated": false
+      },
+      {
+        "name": "name",
+        "type": "String",
+        "description": "The name of the ConfigMap or Secret.",
+        "default": null,
+        "required": true,
         "deprecated": false
       }
     ]
