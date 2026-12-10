@@ -1,0 +1,68 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+# Part of the LIR corpus. See README.md in this directory.
+#
+# DATUMS is the only deterministic append-only input, and the monotonic plans
+# need one. Its row count follows the scalar types' interesting values and can
+# change between releases, so queries over it read a fixed range of rowids.
+
+mode cockroach
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_load_generator_datums = true
+----
+COMPLETE 0
+
+statement ok
+CREATE TABLE t (k int, v int)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (1, 20), (1, 30), (2, 5), (2, 6)
+
+statement ok
+CREATE SOURCE datums_src FROM LOAD GENERATOR DATUMS
+
+statement ok
+CREATE TABLE datums FROM SOURCE datums_src
+
+query II rowsort
+SELECT k, v FROM (SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v DESC) AS n FROM t) WHERE n <= 2
+----
+1  20
+1  30
+2  5
+2  6
+
+query II rowsort
+SELECT k, v FROM t ORDER BY v LIMIT 2 OFFSET 1
+----
+2  6
+1  10
+
+query II rowsort
+SELECT DISTINCT ON (rowid % 3) rowid % 3, rowid FROM datums WHERE rowid <= 10 ORDER BY rowid % 3, rowid
+----
+0  3
+1  1
+2  2
+
+query I rowsort
+SELECT rowid FROM datums WHERE rowid <= 10 ORDER BY rowid DESC LIMIT 3
+----
+8
+9
+10
+
+query III rowsort
+SELECT rowid % 3, min(rowid), max(rowid) FROM datums WHERE rowid <= 10 GROUP BY rowid % 3
+----
+0  3  9
+1  1  10
+2  2  8

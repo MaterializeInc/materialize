@@ -1,0 +1,66 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+# Part of the LIR corpus. See README.md in this directory.
+
+mode cockroach
+
+statement ok
+CREATE TABLE t (a int, b bigint, s text)
+
+statement ok
+INSERT INTO t VALUES (1, 99999999999999, 'x'), (2, 99999999999999, NULL), (-3, 99999999999999, 'zz')
+
+query IIT rowsort
+SELECT a, a + 1, upper(coalesce(s, 'none')) FROM t
+----
+-3  -2  ZZ
+1  2  X
+2  3  NONE
+
+query IT rowsort
+SELECT a, CASE WHEN a > 1 THEN 'big' WHEN a < 0 THEN 'neg' ELSE 'small' END FROM t
+----
+-3  neg
+1  small
+2  big
+
+query II rowsort
+SELECT a, CASE WHEN a > 100 THEN 1 / 0 ELSE a END FROM t
+----
+-3  -3
+1  1
+2  2
+
+query II rowsort
+SELECT a, g FROM t, generate_series(1, a) AS g
+----
+1  1
+2  1
+2  2
+
+query I rowsort
+SELECT * FROM (VALUES (1), (2)) AS v (x)
+----
+1
+2
+
+query II rowsort
+SELECT a, count(*) FROM t WHERE mz_now() <= b GROUP BY a
+----
+-3  1
+1  1
+2  1
+
+query IT rowsort
+SELECT a, pg_encoding_to_char(a + 5) FROM t
+----
+-3  NULL
+1  UTF8
+2  NULL

@@ -60,5 +60,10 @@ tower-http.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
 
+[dev-dependencies]
+mz-compute-types = { path = "../compute-types" }
+mz-environmentd = { path = "../environmentd", default-features = false, features = ["test"] }
+postgres.workspace = true
+
 [features]
 default = []
