@@ -47,6 +47,7 @@ use crate::names::Aug;
 use crate::plan::query::{self, ExprContext, QueryLifetime};
 use crate::plan::scope::Scope;
 use crate::plan::statement::StatementContext;
+use crate::plan::transform_ast;
 use crate::plan::typeconv::CastContext;
 use crate::plan::{HirScalarExpr, Params};
 use crate::plan::{PlanError, QueryContext};
@@ -227,10 +228,12 @@ fn extract_sef_call(
         allow_windows: false,
     };
     for (arg, ty) in args.iter().zip_eq(sef_impl.param_types) {
+        let mut arg = arg.clone();
+        transform_ast::transform(scx, &mut arg)?;
         // If we encounter an error when planning the argument expression, that
         // error is unrelated to planning the function call and can be returned
         // directly to the user.
-        let arg = query::plan_expr(&ecx, arg)?;
+        let arg = query::plan_expr(&ecx, &arg)?;
 
         // Implicitly cast the argument to the correct type. This matches what
         // the standard function selection code will do.
