@@ -153,3 +153,134 @@ FlatMap generate_series(5, 6, 1)
 ----
 FlatMap generate_series(5, 6, 1)
   Get t0
+
+
+## Equality filters on table functions with literal arguments
+## -----------------------------------------------------------
+
+# Example SQL: select * from t0 where c0 = any(array[1, 2, 3]);
+# Without the feature flag the FlatMap stays.
+apply pipeline=FlatMapElimination
+Filter (#0 = #2)
+  FlatMap unnest_array({1, 2, 3})
+    Get t0
+----
+Filter (#0 = #2)
+  FlatMap unnest_array({1, 2, 3})
+    Get t0
+
+# Elements without duplicates become a filter on the input.
+apply pipeline=FlatMapElimination enable_flat_map_equality_rewrite=true
+Filter (#0 = #2)
+  FlatMap unnest_array({1, 2, 3})
+    Get t0
+----
+Map (case when (#0 = 1) then 1 else case when (#0 = 2) then 2 else case when (#0 = 3) then 3 else null end end end)
+  Filter ((#0 = 1) OR (#0 = 2) OR (#0 = 3))
+    Get t0
+
+# The equality may be written either way round, and other predicates stay.
+apply pipeline=FlatMapElimination enable_flat_map_equality_rewrite=true
+Filter (#2 = (#0 + #1)) AND (#1 > 5)
+  FlatMap wrap1(1, 2)
+    Get t0
+----
+Filter (#1 > 5)
+  Map (case when ((#0 + #1) = 1) then 1 else case when ((#0 + #1) = 2) then 2 else null end end)
+    Filter (((#0 + #1) = 1) OR ((#0 + #1) = 2))
+      Get t0
+
+# NULL elements match nothing.
+apply pipeline=FlatMapElimination enable_flat_map_equality_rewrite=true
+Filter (#0 = #2)
+  FlatMap wrap1(1, null::bigint, 3, null::bigint)
+    Get t0
+----
+Map (case when (#0 = 1) then 1 else case when (#0 = 3) then 3 else null end end)
+  Filter ((#0 = 1) OR (#0 = 3))
+    Get t0
+
+apply pipeline=FlatMapElimination enable_flat_map_equality_rewrite=true
+Filter (#0 = #2)
+  FlatMap wrap1(null::bigint, null::bigint)
+    Get t0
+----
+Map (null)
+  Filter false
+    Get t0
+
+# A filter would lose the multiplicity of the repeated element.
+apply pipeline=FlatMapElimination enable_flat_map_equality_rewrite=true
+Filter (#0 = #2)
+  FlatMap wrap1(1, 3, 3)
+    Get t0
+----
+Filter (#0 = #2)
+  CrossJoin
+    Get t0
+    FlatMap wrap1(1, 3, 3)
+      Constant
+        - ()
+
+# Too many elements for a filter.
+apply pipeline=FlatMapElimination enable_flat_map_equality_rewrite=true
+Filter (#0 = #2)
+  FlatMap generate_series(1, 1000000, 1)
+    Get t0
+----
+Filter (#0 = #2)
+  CrossJoin
+    Get t0
+    FlatMap generate_series(1, 1000000, 1)
+      Constant
+        - ()
+
+# Not rewritten: no equality with the output of the table function.
+apply pipeline=FlatMapElimination enable_flat_map_equality_rewrite=true
+Filter (#0 < #2)
+  FlatMap wrap1(1, 2, 3)
+    Get t0
+----
+Filter (#0 < #2)
+  FlatMap wrap1(1, 2, 3)
+    Get t0
+
+# Not rewritten: the other side of the equality reads no input column.
+apply pipeline=FlatMapElimination enable_flat_map_equality_rewrite=true
+Filter (#2 = 2)
+  FlatMap wrap1(1, 2, 3)
+    Get t0
+----
+Filter (#2 = 2)
+  FlatMap wrap1(1, 2, 3)
+    Get t0
+
+# Not rewritten: the other side of the equality reads the output of the table function.
+apply pipeline=FlatMapElimination enable_flat_map_equality_rewrite=true
+Filter (#2 = (#0 + #2))
+  FlatMap wrap1(1, 2, 3)
+    Get t0
+----
+Filter (#2 = (#0 + #2))
+  FlatMap wrap1(1, 2, 3)
+    Get t0
+
+# Not rewritten: an argument is not a literal.
+apply pipeline=FlatMapElimination enable_flat_map_equality_rewrite=true
+Filter (#0 = #2)
+  FlatMap wrap1(1, #1)
+    Get t0
+----
+Filter (#0 = #2)
+  FlatMap wrap1(1, #1)
+    Get t0
+
+# Not rewritten: the table function has several output columns.
+apply pipeline=FlatMapElimination enable_flat_map_equality_rewrite=true
+Filter (#0 = #2)
+  FlatMap wrap2(1, 2, 3, 4)
+    Get t0
+----
+Filter (#0 = #2)
+  FlatMap wrap2(1, 2, 3, 4)
+    Get t0

@@ -264,6 +264,7 @@ KNOWN_MISSING_FROM_LD: set[str] = set("""
     enable_eq_classes_withholding_errors
     enable_extended_protocol_implicit_transaction
     enable_fixed_correlated_cte_lowering
+    enable_flat_map_equality_rewrite
     enable_hydration_burst
     enable_introspection_subscribes
     enable_less_reduce_in_eqprop
@@ -289,6 +290,7 @@ KNOWN_MISSING_FROM_LD: set[str] = set("""
     enable_raise_statement
     enable_rbac_checks
     enable_redacted_test_option
+    enable_redundant_join_through_filters
     enable_repeat_row
     enable_repeat_row_non_negative
     enable_replica_targeted_materialized_views

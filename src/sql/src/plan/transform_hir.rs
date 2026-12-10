@@ -17,13 +17,13 @@ use itertools::Itertools;
 use mz_expr::WindowFrame;
 use mz_expr::func::variadic::RecordCreate;
 use mz_expr::visit::{Visit, VisitChildren};
-use mz_expr::{BinaryFunc, ColumnOrder, TableFunc, UnaryFunc, VariadicFunc};
+use mz_expr::{ColumnOrder, UnaryFunc, VariadicFunc};
 use mz_ore::stack::{RecursionLimitError, maybe_grow};
-use mz_repr::{ColumnName, Datum, SqlColumnType, SqlRelationType, SqlScalarType};
+use mz_repr::{ColumnName, SqlColumnType, SqlRelationType, SqlScalarType};
 
 use crate::plan::hir::{
     AbstractExpr, AggregateFunc, AggregateWindowExpr, ColumnRef, HirRelationExpr, HirScalarExpr,
-    JoinKind, ValueWindowExpr, ValueWindowFunc, WindowExpr,
+    ValueWindowExpr, ValueWindowFunc, WindowExpr,
 };
 use crate::plan::{AggregateExpr, WindowExprType};
 
@@ -145,150 +145,6 @@ pub fn split_subquery_predicates(expr: &mut HirRelationExpr) -> Result<(), Recur
     }
 
     walk_relation(expr)
-}
-
-/// Rewrites a filter conjunct `<column> = ANY(<constant array or list>)` or
-/// `<column> IN (VALUES <constants>)` into a semijoin with the distinct
-/// elements, which an index on `<column>` can serve as a lookup. Decorrelation
-/// would instead unnest the constant against every value of `<column>`.
-///
-/// Must run before [`try_simplify_quantified_comparisons`], which turns the
-/// unguarded form into an `EXISTS`.
-pub fn semijoin_constant_any_predicates(expr: &mut HirRelationExpr) {
-    // Grow the stack: recurses over a user-controlled-depth relation tree.
-    maybe_grow(|| {
-        match expr {
-            // Decorrelation lowers a correlated right side once per row of the
-            // left, so its semijoins would hold every left row times every
-            // element. The same holds for subqueries, which `visit1_mut` skips.
-            HirRelationExpr::Join { left, right, .. } if right.is_correlated() => {
-                semijoin_constant_any_predicates(left)
-            }
-            _ => {
-                #[allow(deprecated)]
-                let _ = expr.visit1_mut(0, |e, _| -> Result<(), ()> {
-                    semijoin_constant_any_predicates(e);
-                    Ok(())
-                });
-            }
-        }
-        let HirRelationExpr::Filter { input, predicates } = expr else {
-            return;
-        };
-        // The semijoins go below the remaining predicates. That only shrinks
-        // the rows those predicates see, and a column cannot fail to evaluate.
-        let mut rest = Vec::new();
-        for pred in mem::take(predicates) {
-            let Some((column, elems, eq)) = constant_any_parts(&pred) else {
-                rest.push(pred);
-                continue;
-            };
-            let arity = input.arity();
-            let on = HirScalarExpr::column(column).call_binary(HirScalarExpr::column(arity), eq);
-            **input = input
-                .take()
-                .join(elems.distinct(), on, JoinKind::Inner)
-                .project((0..arity).collect());
-        }
-        *predicates = rest;
-        if predicates.is_empty() {
-            *expr = input.take();
-        }
-    })
-}
-
-/// If `pred` is a conjunct that [`semijoin_constant_any_predicates`] rewrites,
-/// returns the column of the filter's input, the elements, and the equality.
-fn constant_any_parts(pred: &HirScalarExpr) -> Option<(usize, HirRelationExpr, BinaryFunc)> {
-    // `transform_ast` guards `<column> = ANY(<array>)` with
-    // `CASE WHEN <array> IS NULL THEN NULL ELSE <subquery> END`.
-    let pred = match pred {
-        HirScalarExpr::If {
-            cond, then, els, ..
-        } if then.is_literal_null()
-            && cond
-                .clone()
-                .simplify_to_literal()
-                .is_some_and(|row| row.unpack_first() == Datum::False) =>
-        {
-            &**els
-        }
-        pred => pred,
-    };
-    let HirScalarExpr::Select(subquery, _) = pred else {
-        return None;
-    };
-    let HirRelationExpr::Reduce {
-        input: elems,
-        group_key,
-        aggregates,
-        ..
-    } = &**subquery
-    else {
-        return None;
-    };
-    let [
-        AggregateExpr {
-            func: AggregateFunc::Any,
-            expr,
-            ..
-        },
-    ] = &aggregates[..]
-    else {
-        return None;
-    };
-    let HirScalarExpr::CallBinary {
-        func: eq @ BinaryFunc::Eq(_),
-        expr1,
-        expr2,
-        ..
-    } = &**expr
-    else {
-        return None;
-    };
-    let HirScalarExpr::Column(ColumnRef { level: 1, column }, _) = **expr1 else {
-        return None;
-    };
-    let HirRelationExpr::CallTable { func, exprs } = &**elems else {
-        return None;
-    };
-    let elem_type = match func {
-        TableFunc::UnnestArray { el_typ } | TableFunc::UnnestList { el_typ } => el_typ,
-        TableFunc::Wrap { types, width: 1 } => &types[0].scalar_type,
-        _ => return None,
-    };
-    // The semijoin computes the elements even when the filter's input is empty,
-    // and decorrelation does not, so computing them must not fail.
-    if !group_key.is_empty()
-        || **expr2 != HirScalarExpr::column(0)
-        || contains_float(elem_type)
-        || !exprs
-            .iter()
-            .all(|e| e.clone().simplify_to_literal().is_some())
-    {
-        return None;
-    }
-    Some((column, (**elems).clone(), eq.clone()))
-}
-
-/// Whether values of `typ` can compare equal while their encodings differ, as
-/// `-0.0` and `0.0` do. A join matches encodings, `=` matches values.
-fn contains_float(typ: &SqlScalarType) -> bool {
-    match typ {
-        SqlScalarType::Float32 | SqlScalarType::Float64 => true,
-        SqlScalarType::Array(inner)
-        | SqlScalarType::List {
-            element_type: inner,
-            ..
-        }
-        | SqlScalarType::Map {
-            value_type: inner, ..
-        } => contains_float(inner),
-        SqlScalarType::Record { fields, .. } => fields
-            .iter()
-            .any(|(_, field)| contains_float(&field.scalar_type)),
-        _ => false,
-    }
 }
 
 /// Rewrites quantified comparisons into simpler EXISTS operators.

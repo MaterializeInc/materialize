@@ -31,13 +31,14 @@ impl crate::Transform for NormalizeOps {
     fn actually_perform_transform(
         &self,
         relation: &mut MirRelationExpr,
-        _ctx: &mut TransformCtx,
+        ctx: &mut TransformCtx,
     ) -> Result<(), crate::TransformError> {
+        let equality_rewrite = ctx.features.enable_flat_map_equality_rewrite;
         // Canonicalize and fuse various operators as a bottom-up transforms.
         relation.try_visit_mut_post::<_, crate::TransformError>(
             &mut |expr: &mut MirRelationExpr| {
                 // (a) Might enable fusion in the next step.
-                crate::canonicalization::FlatMapElimination::action(expr);
+                crate::canonicalization::FlatMapElimination::action(expr, equality_rewrite);
                 crate::canonicalization::TopKElision::action(expr);
                 // (b) Fuse various like-kinded operators. Might enable further canonicalization.
                 crate::fusion::Fusion::action(expr);

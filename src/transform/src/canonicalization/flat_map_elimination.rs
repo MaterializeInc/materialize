@@ -15,21 +15,29 @@
 //! than its number of arguments, it removes the `FlatMap Wrap ...`, because such `Wrap`s would have
 //! no effect.
 //!
-//! A `FlatMap` with constant arguments whose output is equated to an input expression by a `Filter`
-//! above it becomes a `Filter` on its input that tests the expression against each element. This is
-//! the shape decorrelation gives `<expr> = ANY(<constant array>)` and `<expr> IN (VALUES ..)`, and
-//! the filter lets `LiteralConstraints` serve it from an index on `<expr>`.
+//! A `FlatMap` with constant arguments whose output a `Filter` above it equates to an expression
+//! over the `FlatMap`'s input no longer runs the table function for every input row. This is the
+//! shape decorrelation gives `<expr> = ANY(<constant array>)` and `<expr> IN (VALUES ..)`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use mz_expr::func::variadic::Or;
 use mz_expr::visit::Visit;
 use mz_expr::{BinaryFunc, Columns, MirRelationExpr, MirScalarExpr, TableFunc};
 use mz_ore::collections::CollectionExt;
-use mz_repr::{Diff, ReprScalarType, Row, RowArena};
+use mz_repr::{Diff, ReprRelationType, ReprScalarType, RowArena};
 
 use crate::TransformCtx;
+
+/// The most elements that [`FlatMapElimination`] tests with a `Filter`.
+///
+/// `LiteralConstraints` stops turning such a `Filter` into index lookups at a predicate size of
+/// 1000, which is about 330 elements. On a 100k-row table, 300 elements were still looked up
+/// and 1000 took a full scan. Without an index the `Filter` costs time per row and element,
+/// 0.5 s at 100 elements and 1.7 s at 300 for that table, where the join took 0.06 s at any
+/// count.
+const MAX_FILTER_ELEMENTS: usize = 100;
 
 /// Attempts to eliminate FlatMaps that are sure to have 0 or 1 results on each input row.
 #[derive(Debug)]
@@ -48,9 +56,10 @@ impl crate::Transform for FlatMapElimination {
     fn actually_perform_transform(
         &self,
         relation: &mut MirRelationExpr,
-        _: &mut TransformCtx,
+        ctx: &mut TransformCtx,
     ) -> Result<(), crate::TransformError> {
-        relation.visit_mut_post(&mut Self::action);
+        let equality_rewrite = ctx.features.enable_flat_map_equality_rewrite;
+        relation.visit_mut_post(&mut |e| Self::action(e, equality_rewrite));
         mz_repr::explain::trace_plan(&*relation);
         Ok(())
     }
@@ -58,11 +67,12 @@ impl crate::Transform for FlatMapElimination {
 
 impl FlatMapElimination {
     /// Rewrites `Filter(key = #e)(FlatMap f(<literals>)(X))`, where `#e` is the sole output column
-    /// of `f` and `key` reads only columns of `X`, into
-    /// `Filter(rest)(Map(key)(Union_i Filter(key = l1 OR .. OR key = ln)(X)))`.
+    /// of `f` and `key` reads only columns of `X`.
     ///
-    /// Branch `i` tests the non-null elements that `f` produces at least `i` times, so each row of
-    /// `X` keeps the multiplicity the `FlatMap` gave it.
+    /// Up to [`MAX_FILTER_ELEMENTS`] elements without duplicates become
+    /// `Map(<matched element>)(Filter(key = l1 OR .. OR key = ln)(X))`, which `LiteralConstraints`
+    /// can serve from an index on `key`. Anything else becomes a cross join of `X` with `f`
+    /// applied to a single row, which `PredicatePushdown` turns into a join on `key = #e`.
     fn equality_filter_over_literal_flat_map(relation: &mut MirRelationExpr) {
         let MirRelationExpr::Filter { input, predicates } = relation else {
             return;
@@ -71,25 +81,18 @@ impl FlatMapElimination {
             func,
             exprs,
             input: inner,
-        } = &**input
+        } = &mut **input
         else {
             return;
         };
         let out_types = func.output_type().column_types;
-        // `Map(key)` reproduces `#e` only when equal values have equal encodings.
+        // A join and an index lookup match `key` to an element by encoding, so both forms would
+        // lose the rows where `key` is `-0.0` and the element is `0.0`.
         if out_types.len() != 1 || contains_float(&out_types[0].scalar_type) {
             return;
         }
-        let elem_type = out_types[0].scalar_type.clone();
         let e = inner.arity();
-        let Some(args) = exprs
-            .iter()
-            .map(|x| x.as_literal_non_error())
-            .collect::<Option<Vec<_>>>()
-        else {
-            return;
-        };
-        let Some((pos, key, e_first, eq)) = predicates.iter().enumerate().find_map(|(i, p)| {
+        let Some((pos, key, eq)) = predicates.iter().enumerate().find_map(|(i, p)| {
             let MirScalarExpr::CallBinary {
                 func: eq @ BinaryFunc::Eq(_),
                 expr1,
@@ -98,71 +101,84 @@ impl FlatMapElimination {
             else {
                 return None;
             };
-            let (key, e_first) = if expr1.as_column() == Some(e) {
-                (expr2, true)
+            let key = if expr1.as_column() == Some(e) {
+                expr2
             } else if expr2.as_column() == Some(e) {
-                (expr1, false)
+                expr1
             } else {
                 return None;
             };
-            let mut support = BTreeSet::new();
-            key.support_into(&mut support);
-            if support.iter().any(|c| *c >= e) {
-                return None;
-            }
-            Some((i, (**key).clone(), e_first, eq.clone()))
+            let support = key.support();
+            (!support.is_empty() && support.iter().all(|c| *c < e))
+                .then(|| (i, (**key).clone(), eq.clone()))
         }) else {
             return;
         };
-        let arena = RowArena::new();
-        let Ok(rows) = func.eval(&args, &arena) else {
-            return;
-        };
-        let mut counts = BTreeMap::<Row, i64>::new();
-        for (row, diff) in rows {
-            if !diff.is_positive() {
+        // The elements to test `key` against in a `Filter`, if that form applies.
+        let elements = {
+            let Some(args) = exprs
+                .iter()
+                .map(|x| x.as_literal_non_error())
+                .collect::<Option<Vec<_>>>()
+            else {
                 return;
+            };
+            let arena = RowArena::new();
+            // The `FlatMap` does not run `f` over an empty `X`, and both rewrites do.
+            let Ok(rows) = func.eval(&args, &arena) else {
+                return;
+            };
+            let mut elements = Some(BTreeSet::new());
+            for (i, (row, diff)) in rows.enumerate() {
+                // `key = NULL` is never true.
+                let is_null = row.unpack_first().is_null();
+                let fits = i < MAX_FILTER_ELEMENTS
+                    && diff == Diff::ONE
+                    && (is_null || elements.as_mut().is_some_and(|e| e.insert(row)));
+                if !fits {
+                    elements = None;
+                    break;
+                }
             }
-            // `key = NULL` is never true.
-            if row.unpack_first().is_null() {
-                continue;
+            elements
+        };
+        if let Some(elements) = elements {
+            let elem_type = out_types.into_element().scalar_type;
+            // `#e` is the element that matched. `key` can equal it and still differ from it, as
+            // a numeric with another scale does.
+            let mut matched = MirScalarExpr::literal_null(elem_type.clone());
+            let mut tests = Vec::new();
+            for row in elements.iter().rev() {
+                let lit = MirScalarExpr::literal_ok(row.unpack_first(), elem_type.clone());
+                let test = key.clone().call_binary(lit.clone(), eq.clone());
+                matched = test.clone().if_then_else(lit, matched);
+                tests.push(test);
             }
-            *counts.entry(row).or_default() += diff.into_inner();
+            tests.reverse();
+            let test = match tests.len() {
+                0 => MirScalarExpr::literal_false(),
+                1 => tests.into_element(),
+                _ => MirScalarExpr::call_variadic(Or, tests),
+            };
+            let inner = inner.take_dangerous();
+            let mut rest = std::mem::take(predicates);
+            rest.remove(pos);
+            *relation = inner.filter([test]).map(vec![matched]).filter(rest);
+        } else {
+            let unit = MirRelationExpr::constant(vec![vec![]], ReprRelationType::new(vec![]));
+            let elements = unit.flat_map(func.clone(), std::mem::take(exprs));
+            let joined = inner.take_dangerous().product(elements);
+            **input = joined;
         }
-        let max = counts.values().copied().max().unwrap_or(1);
-        let typ = inner.typ();
-        let branches = (1..=max)
-            .map(|level| {
-                let disjuncts = counts
-                    .iter()
-                    .filter(|(_, c)| **c >= level)
-                    .map(|(row, _)| {
-                        let lit = MirScalarExpr::literal_ok(row.unpack_first(), elem_type.clone());
-                        if e_first {
-                            lit.call_binary(key.clone(), eq.clone())
-                        } else {
-                            key.clone().call_binary(lit, eq.clone())
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let pred = match disjuncts.len() {
-                    0 => MirScalarExpr::literal_false(),
-                    1 => disjuncts.into_element(),
-                    _ => MirScalarExpr::call_variadic(Or, disjuncts),
-                };
-                inner.clone().filter([pred])
-            })
-            .collect::<Vec<_>>();
-        let mut rest = predicates.clone();
-        rest.remove(pos);
-        *relation = MirRelationExpr::union_many(branches, typ)
-            .map(vec![key])
-            .filter(rest);
     }
 
     /// Apply `FlatMapElimination` to the root of the given `MirRelationExpr`.
-    pub fn action(relation: &mut MirRelationExpr) {
-        Self::equality_filter_over_literal_flat_map(relation);
+    ///
+    /// `equality_rewrite` is the `enable_flat_map_equality_rewrite` feature flag.
+    pub fn action(relation: &mut MirRelationExpr, equality_rewrite: bool) {
+        if equality_rewrite {
+            Self::equality_filter_over_literal_flat_map(relation);
+        }
         // Treat Wrap specially: we can sometimes optimize it out even when it has non-literal
         // arguments.
         //
