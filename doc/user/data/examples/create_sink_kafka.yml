@@ -35,7 +35,7 @@
           )
         ]
     [ENVELOPE DEBEZIUM | UPSERT]
-    [WITH (SNAPSHOT = <snapshot>)]
+    [WITH (<with_option> [, ...])]
   syntax_elements:
     - name: "`<sink_name>`"
       description: |
@@ -144,6 +144,7 @@
         | Option | Description |
         |--------|-------------|
         | `SNAPSHOT = <snapshot>` | Default: `true`. Whether to emit the consolidated results of the query before the sink was created at the start of the sink. To see only results after the sink is created, specify `WITH (SNAPSHOT = false)`. |
+        | `COMMIT INTERVAL = '<interval>'` | Optional. How frequently to commit Kafka transactions (e.g., `'10s'`). Must be at least `'1s'` and is capped at half of the Kafka transaction timeout. By default, the sink commits each time new data is available. A longer interval produces fewer, larger transactions, but delays when consumers that read committed data see new messages and buffers the data of each interval in memory. |
 
 - name: "syntax-json"
   code: |
@@ -164,7 +165,7 @@
     [HEADERS <headers_column>]
     FORMAT JSON
     [ENVELOPE DEBEZIUM | UPSERT]
-    [WITH (SNAPSHOT = <snapshot>)]
+    [WITH (<with_option> [, ...])]
   syntax_elements:
     - name: "`<sink_name>`"
       description: |
@@ -229,6 +230,7 @@
         | Option | Description |
         |--------|-------------|
         | `SNAPSHOT = <snapshot>` | Default: `true`. Whether to emit the consolidated results of the query before the sink was created at the start of the sink. To see only results after the sink is created, specify `WITH (SNAPSHOT = false)`. |
+        | `COMMIT INTERVAL = '<interval>'` | Optional. How frequently to commit Kafka transactions (e.g., `'10s'`). Must be at least `'1s'` and is capped at half of the Kafka transaction timeout. By default, the sink commits each time new data is available. A longer interval produces fewer, larger transactions, but delays when consumers that read committed data see new messages and buffers the data of each interval in memory. |
 
 - name: "syntax-text-bytes"
   code: |
@@ -247,7 +249,7 @@
     )
     FORMAT TEXT | BYTES
     [ENVELOPE DEBEZIUM | UPSERT]
-    [WITH (SNAPSHOT = <snapshot>)]
+    [WITH (<with_option> [, ...])]
   syntax_elements:
     - name: "`<sink_name>`"
       description: |
@@ -309,6 +311,7 @@
         | Option | Description |
         |--------|-------------|
         | `SNAPSHOT = <snapshot>` | Default: `true`. Whether to emit the consolidated results of the query before the sink was created at the start of the sink. To see only results after the sink is created, specify `WITH (SNAPSHOT = false)`. |
+        | `COMMIT INTERVAL = '<interval>'` | Optional. How frequently to commit Kafka transactions (e.g., `'10s'`). Must be at least `'1s'` and is capped at half of the Kafka transaction timeout. By default, the sink commits each time new data is available. A longer interval produces fewer, larger transactions, but delays when consumers that read committed data see new messages and buffers the data of each interval in memory. |
 
 - name: "syntax-key-value-format"
   code: |
@@ -349,7 +352,7 @@
     -- ]
     -- | JSON | TEXT | BYTES
     [ENVELOPE DEBEZIUM | UPSERT]
-    [WITH (SNAPSHOT = <snapshot>)]
+    [WITH (<with_option> [, ...])]
   syntax_elements:
     - name: "`<sink_name>`"
       description: |
@@ -417,3 +420,4 @@
         | Option | Description |
         |--------|-------------|
         | `SNAPSHOT = <snapshot>` | Default: `true`. Whether to emit the consolidated results of the query before the sink was created at the start of the sink. To see only results after the sink is created, specify `WITH (SNAPSHOT = false)`. |
+        | `COMMIT INTERVAL = '<interval>'` | Optional. How frequently to commit Kafka transactions (e.g., `'10s'`). Must be at least `'1s'` and is capped at half of the Kafka transaction timeout. By default, the sink commits each time new data is available. A longer interval produces fewer, larger transactions, but delays when consumers that read committed data see new messages and buffers the data of each interval in memory. |

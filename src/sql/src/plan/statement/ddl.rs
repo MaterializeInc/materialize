@@ -3594,6 +3594,15 @@ fn plan_sink(
         commit_interval,
     } = with_options.try_into()?;
 
+    // The Iceberg sink truncates the interval to whole milliseconds, and a
+    // truncated interval of zero would make it mint zero-width batches in a
+    // busy loop, never committing any data. Require a full second so
+    // truncation is irrelevant, matching the TOPIC METADATA REFRESH INTERVAL
+    // minimum.
+    if commit_interval.is_some_and(|interval| interval < Duration::from_secs(1)) {
+        sql_bail!("COMMIT INTERVAL must be at least 1 second");
+    }
+
     let connection_builder = match connection {
         CreateSinkConnection::Kafka {
             connection,
@@ -3610,7 +3619,6 @@ fn plan_sink(
             desc.into_owned(),
             envelope,
             from.id(),
-            commit_interval,
         )?,
         CreateSinkConnection::Iceberg {
             catalog_connection,
@@ -3844,17 +3852,8 @@ fn iceberg_sink_builder(
     let Some(namespace) = namespace else {
         sql_bail!("Iceberg sink must specify NAMESPACE");
     };
-    match commit_interval {
-        None => sql_bail!("Iceberg sink must specify COMMIT INTERVAL"),
-        // The sink truncates the interval to whole milliseconds, and a
-        // truncated interval of zero would make it mint zero-width batches in
-        // a busy loop, never committing any data. Require a full second so
-        // truncation is irrelevant, matching the TOPIC METADATA REFRESH
-        // INTERVAL minimum.
-        Some(interval) if interval < Duration::from_secs(1) => {
-            sql_bail!("COMMIT INTERVAL must be at least 1 second")
-        }
-        Some(_) => {}
+    if commit_interval.is_none() {
+        sql_bail!("Iceberg sink must specify COMMIT INTERVAL");
     }
 
     Ok(StorageSinkConnection::Iceberg(IcebergSinkConnection {
@@ -3880,7 +3879,6 @@ fn kafka_sink_builder(
     value_desc: RelationDesc,
     envelope: SinkEnvelope,
     sink_from: CatalogItemId,
-    commit_interval: Option<Duration>,
 ) -> Result<StorageSinkConnection<ReferencedConnection>, PlanError> {
     // Get Kafka connection.
     let connection_item = scx.get_item_by_resolved_name(&connection)?;
@@ -3892,10 +3890,6 @@ fn kafka_sink_builder(
             scx.catalog.resolve_full_name(connection_item.name())
         ),
     };
-
-    if commit_interval.is_some() {
-        sql_bail!("COMMIT INTERVAL option is not supported with KAFKA sinks");
-    }
 
     let KafkaSinkConfigOptionExtracted {
         topic,

@@ -186,12 +186,28 @@ $ kafka-verify-data format=json sink=materialize.public.same_shape_sink key=fals
 $ kafka-verify-data format=json sink=materialize.public.same_shape_sink key=false
 {"before": null, "after": {"a": 3}}
 
-# COMMIT INTERVAL only applies to Iceberg sinks.
-! ALTER SINK sink SET (COMMIT INTERVAL = '1s');
-contains: COMMIT INTERVAL option is not supported with KAFKA sinks
-
-! ALTER SINK sink RESET (COMMIT INTERVAL);
+! ALTER SINK same_shape_sink RESET (COMMIT INTERVAL);
 contains: cannot RESET COMMIT INTERVAL: option is not set
+
+! ALTER SINK same_shape_sink SET (COMMIT INTERVAL = '999ms');
+contains: COMMIT INTERVAL must be at least 1 second
+
+> ALTER SINK same_shape_sink SET (COMMIT INTERVAL = '2s');
+
+> SELECT create_sql LIKE '%COMMIT INTERVAL = ''2s''%' FROM (SHOW CREATE SINK same_shape_sink);
+true
+
+> INSERT INTO same_shape_b VALUES (4);
+
+$ kafka-verify-data format=json sink=materialize.public.same_shape_sink key=false
+{"before": null, "after": {"a": 4}}
+
+> ALTER SINK same_shape_sink RESET (COMMIT INTERVAL);
+
+> INSERT INTO same_shape_b VALUES (5);
+
+$ kafka-verify-data format=json sink=materialize.public.same_shape_sink key=false
+{"before": null, "after": {"a": 5}}
 
 # Other sink options are not alterable.
 ! ALTER SINK sink SET (SNAPSHOT = false);

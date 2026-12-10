@@ -47,11 +47,8 @@ pub struct StorageSinkDesc<S, T = mz_repr::Timestamp> {
     pub as_of: Antichain<T>,
     pub from_storage_metadata: S,
     pub to_storage_metadata: S,
-    /// The interval at which to commit data to the sink.
-    /// This isn't universally supported by all sinks
-    /// yet, so it is optional. Even for sinks that might
-    /// support it in the future (ahem, kafka) users might
-    /// not want to set it.
+    /// The interval at which to commit data to the sink. Kafka sinks without
+    /// one commit on every frontier advance.
     pub commit_interval: Option<Duration>,
 }
 

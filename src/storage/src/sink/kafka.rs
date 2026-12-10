@@ -717,6 +717,23 @@ fn sink_collection<'scope>(
 
     let as_of = sink.as_of.clone();
     let sink_version = sink.version;
+    // NOTE: A transaction can stay open for a whole commit interval, and the broker aborts
+    // transactions older than the transaction timeout, so the interval is capped below it.
+    let max_commit_interval = storage_configuration
+        .parameters
+        .kafka_timeout_config
+        .transaction_timeout
+        / 2;
+    let commit_interval = sink.commit_interval.map(|interval| {
+        if interval > max_commit_interval {
+            warn!(
+                "{name}: capping commit interval {interval:?} to {max_commit_interval:?}, \
+                 half of the Kafka transaction timeout"
+            );
+        }
+        let millis = interval.min(max_commit_interval).as_millis();
+        Timestamp::new(u64::try_from(millis).unwrap_or(u64::MAX))
+    });
     let (button, errors) = builder.build_fallible(move |_caps| {
         Box::pin(async move {
             if !is_active_worker {
@@ -830,6 +847,14 @@ fn sink_collection<'scope>(
                         // Note: !PartialOrder::less_than(as_of, progress) would not be equivalent
                         // nor correct for partially ordered times.
                         if !as_of.iter().all(|t| !progress.less_equal(t)) {
+                            continue;
+                        }
+                        // Updates beyond `upper` stay in `deferred_updates` until the commit
+                        // interval has passed.
+                        if let (Some(interval), Some(time)) =
+                            (commit_interval, progress.as_option())
+                            && *time < upper.saturating_add(interval)
+                        {
                             continue;
                         }
                         if !transaction_begun {

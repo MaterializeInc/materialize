@@ -1217,8 +1217,8 @@ fn ast_rewrite_kafka_metadata_refresh_intervals(
 /// unable to ever commit). Rewrite any persisted smaller interval to 1s so
 /// the sink still plans after an upgrade.
 ///
-/// `COMMIT INTERVAL` is a generic `CREATE SINK` option in the grammar, but only
-/// Iceberg sinks accept it and only Iceberg planning enforces the 1s floor.
+/// Only Iceberg sinks ever accepted a smaller interval, so only they are
+/// rewritten.
 fn ast_rewrite_small_commit_intervals(stmt: &mut Statement<Raw>) -> Result<(), anyhow::Error> {
     use mz_sql::ast::{CreateSinkConnection, CreateSinkOptionName};
 
