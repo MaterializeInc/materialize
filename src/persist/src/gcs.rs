@@ -34,6 +34,10 @@ use crate::cfg::BlobKnobs;
 use crate::location::{Blob, BlobMetadata, Determinate, ExternalError};
 use crate::metrics::S3BlobMetrics;
 
+// TODO: Remove the `allow` once `GcsBlob::set` uses the XML client.
+#[cfg_attr(not(test), allow(dead_code))]
+mod multipart;
+
 /// The size of each concurrent range read in [GcsBlob::get], matching the
 /// part size S3 multipart uploads use.
 const GET_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
