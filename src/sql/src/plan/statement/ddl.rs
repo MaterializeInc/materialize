@@ -4222,7 +4222,12 @@ fn kafka_sink_builder(
                 allow_parameters: false,
                 allow_windows: false,
             };
-            transform_ast::transform(scx, &mut partition_by)?;
+            // Bare identifiers stay column references, even those that name a
+            // keyword function such as `current_timestamp`. A sink can
+            // partition by a column of such a name. Planning that as the
+            // function fails, which panics at boot when the catalog replans
+            // the sink.
+            transform_ast::transform_without_keywords(scx, &mut partition_by)?;
             let expr = plan_expr(ecx, &partition_by)?.cast_to(
                 ecx,
                 CastContext::Assignment,
