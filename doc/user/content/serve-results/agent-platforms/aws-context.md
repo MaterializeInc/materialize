@@ -20,6 +20,9 @@ AWS Context answers from live Materialize data.
 
 ## How it works
 
+AWS Context knows what your business objects mean and where they live.
+Materialize keeps them fresh, up to the second.
+
 The gateway holds no data. Each of its views wraps a foreign table that reads a
 Materialize view, so a query against the gateway runs in Materialize, on the
 cluster that holds the view's index. Glue discovery copies the gateway's views
@@ -77,11 +80,11 @@ Put the views AWS Context should answer from in one schema, index them, and
 create a service account for the gateway to connect as. The examples use the
 `core.public` schema and the `serving` cluster. Substitute your own.
 
-Make each view one business object, such as a customer or an order at risk of
-late delivery, with the joins and business rules already applied in
-Materialize. AWS Context then only picks the right view and filters or
-aggregates it, so it does not need example queries to learn how your source
-tables fit together.
+Model each view as a business object, such as a customer, an order or a
+shipment, with the joins and business rules already applied in SQL. AWS
+Context then never has to learn how your source tables fit together. It finds
+the right object and filters or aggregates it. The business logic lives in the
+view, in one place, and changes with your deploys.
 
 1. Index each view on the cluster that serves the gateway, or make it a
    materialized view. Every read of an unindexed view recomputes it.
@@ -189,8 +192,10 @@ aggregates still reach Materialize.
    views but not the foreign tables behind them.
 
    Glue discovery carries the comments into AWS Context, where they are what
-   AWS Context searches on and plans its SQL from. Write them for an agent:
-   what one row is, when to use the view, and what coded values mean.
+   AWS Context searches on and plans its SQL from. Your comments, not example
+   queries, are how AWS Context learns what each object means. Write them for
+   an agent: what one row is, when to use the view, and what coded values
+   mean.
 
 1. Check the gateway. As `context_reader`, query a view:
 
@@ -492,6 +497,10 @@ instructions.
 
 ### Keep the gateway current
 
+Watch for the questions AWS Context gets wrong. A repeated mistake points to a
+missing business object: add it as a view, and the next discovery pass picks
+it up.
+
 After every deploy that adds or renames views, or changes their columns:
 
 1. Grant `gateway_reader` `SELECT` on any new view.
@@ -536,6 +545,12 @@ live.
   context sees every view the gateway exposes. To show different agents
   different rows, give each its own gateway, service account and filtered
   views.
+- If AWS Context keeps getting a question wrong, usually by joining several
+  views the wrong way, that question likely needs its own business object.
+  Define it as a view in Materialize, add it to the gateway with comments, and
+  wait for discovery. A [verified
+  query](https://docs.aws.amazon.com/context/latest/userguide/upload-query-examples.html)
+  can cover the gap until you do.
 - Size the gateway for the query rate. Aurora runs the `postgres_fdw` work
   and any sorting, and Serverless v2 scales only up to its maximum capacity.
 
