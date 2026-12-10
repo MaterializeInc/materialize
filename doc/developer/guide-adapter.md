@@ -38,7 +38,9 @@ the framework is built so that capability is achievable.
 
 Environment-wide and replica-scoped configuration changes are parsed updates.
 Runtime configuration refreshes and callbacks consume committed configuration
-changes, including retractions that restore defaults.
+changes, including retractions that restore defaults. Bootstrap must initialize
+runtime consumers from the effective configuration. An identical SET need not
+produce a durable diff and cannot repair missing initialization.
 
 Two contracts on the implications phase:
 

@@ -1496,7 +1496,7 @@ impl Coordinator {
             .update_orchestrator_scheduling_config(config);
     }
 
-    fn update_secrets_caching_config(&self) {
+    pub(super) fn update_secrets_caching_config(&self) {
         let config = flags::caching_config(self.catalog.system_config());
         self.caching_secrets_reader.set_policy(config);
     }
@@ -1565,7 +1565,7 @@ impl Coordinator {
             .update_configuration(sys_config.dyncfg_updates());
     }
 
-    fn update_http_config(&mut self) {
+    pub(super) fn update_http_config(&mut self) {
         let webhook_request_limit = self
             .catalog()
             .system_config()

@@ -4183,6 +4183,70 @@ async fn webhook_concurrent_actions() {
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
+fn webhook_concurrency_limit_at_startup() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default().data_directory(data_dir.path());
+
+    for default in ["0", "1"] {
+        let server = harness
+            .clone()
+            .with_system_parameter_default(
+                "webhook_concurrent_request_limit".into(),
+                default.into(),
+            )
+            .start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        if default == "0" {
+            client
+                .batch_execute(
+                    "CREATE CLUSTER startup_webhook_cluster REPLICAS (r1 (SIZE 'scale=1,workers=1'));
+                     CREATE SOURCE startup_webhook IN CLUSTER startup_webhook_cluster
+                     FROM WEBHOOK BODY FORMAT TEXT",
+                )
+                .unwrap();
+        }
+        let http = Client::new();
+        let url = format!(
+            "http://{}/api/webhook/materialize/public/startup_webhook",
+            server.http_local_addr(),
+        );
+        let assert_admission = |expected| {
+            // Bootstrap permit removal is asynchronous, as for runtime changes.
+            Retry::default()
+                .max_duration(Duration::from_secs(20))
+                .retry(|_| {
+                    let status = http.post(&url).body("").send().unwrap().status();
+                    if status != expected {
+                        bail!("expected {expected}, got {status}");
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        };
+        // First boot uses the dynamic default. Restart must use the persisted
+        // zero override even though the dynamic default is now one.
+        assert_admission(StatusCode::TOO_MANY_REQUESTS);
+        let mut system = server
+            .pg_config_internal()
+            .user(&SYSTEM_USER.name)
+            .connect(postgres::NoTls)
+            .unwrap();
+        system
+            .batch_execute("ALTER SYSTEM SET webhook_concurrent_request_limit = 0")
+            .unwrap();
+        assert_admission(StatusCode::TOO_MANY_REQUESTS);
+        if default == "1" {
+            system
+                .batch_execute("ALTER SYSTEM RESET webhook_concurrent_request_limit")
+                .unwrap();
+            assert_admission(StatusCode::OK);
+        }
+    }
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
 fn webhook_concurrency_limit() {
     let concurrency_limit = 15;
     let server = test_util::TestHarness::default()
