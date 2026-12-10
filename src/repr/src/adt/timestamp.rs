@@ -45,6 +45,7 @@ use crate::adt::interval::Interval;
 use crate::adt::numeric::DecimalLike;
 #[cfg(any(test, feature = "proptest"))]
 use crate::scalar::{arb_naive_date_time, arb_utc_date_time};
+use crate::strconv::roll_over_leap_second;
 
 include!(concat!(env!("OUT_DIR"), "/mz_repr.adt.timestamp.rs"));
 
@@ -630,14 +631,11 @@ impl<T: TimestampLike> CheckedTimestamp<T> {
     pub fn diff_as(&self, other: &Self, unit: DateTimePart) -> Result<i64, TimestampError> {
         const QUARTERS_PER_YEAR: i64 = 4;
 
-        fn diff_inner<U>(
-            a: &CheckedTimestamp<U>,
-            b: &CheckedTimestamp<U>,
-            unit: DateTimePart,
-        ) -> Option<i64>
-        where
-            U: TimestampLike,
-        {
+        fn diff_inner<U: TimestampLike>(a: &U, b: &U, unit: DateTimePart) -> Option<i64> {
+            // A `TIME` keeps a parsed `:60` as chrono's leap second, which the truncations below
+            // would drop.
+            let a = U::from_date_time(roll_over_leap_second(a.date_time())?);
+            let b = U::from_date_time(roll_over_leap_second(b.date_time())?);
             match unit {
                 DateTimePart::Millennium => {
                     i64::cast_from(a.millennium()).checked_sub(i64::cast_from(b.millennium()))
@@ -694,7 +692,7 @@ impl<T: TimestampLike> CheckedTimestamp<T> {
             }
         }
 
-        diff_inner(self, other, unit).ok_or(TimestampError::OutOfRange)
+        diff_inner(&self.t, &other.t, unit).ok_or(TimestampError::OutOfRange)
     }
 
     /// Implementation was roughly ported from Postgres's `timestamp.c`.

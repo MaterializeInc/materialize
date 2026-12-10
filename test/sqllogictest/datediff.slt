@@ -108,6 +108,15 @@ SELECT
 ----
 1 1 1 1 1 1 -1 2
 
+# A `TIME` keeps a `:60` second, which counts as the start of the next second.
+query III
+SELECT
+    datediff('second', TIME '12:34:59', TIME '12:34:60'),
+    datediff('hour', TIME '12:00:00', TIME '12:59:60'),
+    datediff('day', TIME '23:59:59', TIME '23:59:60')
+----
+1 1 1
+
 query T
 SELECT to_timestamp(-210833720368);
 ----
