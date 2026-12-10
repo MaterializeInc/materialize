@@ -105,10 +105,7 @@ impl Coordinator {
         // batch. The push re-pushes the complete per-replica dyncfg layer, so we
         // only track that a change happened, not the individual rows.
         let mut replica_scoped_config_changed = false;
-        // Whether any environment-wide system-parameter changed in this batch.
-        // We re-run all `SystemVars` callbacks against the committed values, so
-        // we only track that a change happened, not the individual vars.
-        let mut system_config_changed = false;
+        let mut system_configuration_updates = BTreeSet::new();
 
         // Whether to wake the cluster controller once the implications below are
         // applied. Decided from the committed diff, see the method.
@@ -169,13 +166,19 @@ impl Coordinator {
                     // does not matter here.
                     replica_scoped_config_changed = true;
                 }
-                ParsedStateUpdateKind::SystemConfiguration { durable: _ } => {
-                    // Additions and retractions both re-run the callbacks
-                    // against the committed values, so the diff sign does not
-                    // matter here.
-                    system_config_changed = true;
+                ParsedStateUpdateKind::SystemConfiguration { durable } => {
+                    // Internal callers can persist mixed-case names, while refresh
+                    // classifiers use the canonical lowercase parameter names.
+                    system_configuration_updates.insert(durable.name.to_ascii_lowercase());
                 }
             }
+        }
+
+        // Retractions restore defaults. Refresh from the committed catalog before
+        // applying object changes that may create new controller resources.
+        if !system_configuration_updates.is_empty() {
+            self.apply_system_configuration_updates(&system_configuration_updates)
+                .await;
         }
 
         self.apply_catalog_implications_inner(
@@ -185,7 +188,7 @@ impl Coordinator {
             cluster_replica_commands.into_iter().collect_vec(),
             introspection_source_indexes,
             replica_scoped_config_changed,
-            system_config_changed,
+            !system_configuration_updates.is_empty(),
         )
         .await?;
 

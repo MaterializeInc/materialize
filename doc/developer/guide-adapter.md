@@ -36,6 +36,10 @@ below, and a more scalable multi-`environmentd` coordinator depends on it (PR
 #29673, `database-issues#8488`). No code applies another node's diff today, but
 the framework is built so that capability is achievable.
 
+Environment-wide and replica-scoped configuration changes are parsed updates.
+Runtime configuration refreshes and callbacks consume committed configuration
+changes, including retractions that restore defaults.
+
 Two contracts on the implications phase:
 
 - It is treated as infallible. `catalog_transact_with_context` does
@@ -54,17 +58,6 @@ logic to them. Extend the implications framework instead.
 - `catalog_transact_with_side_effects` runs a sequencer-provided side-effect
   closure. It carries a `TODO(aljoscha)` to migrate its call sites to
   `catalog_transact_with_context`.
-- The op-scan plus the block guarded by "No error returns are allowed after this
-  point" in `catalog_transact_inner` (for example `update_compute_config` /
-  `update_storage_config`) is keyed off the input ops, so it cannot fire for a
-  follower observing a committed diff. It is not where new controller pushes
-  belong, even though existing system-config pushes happen there today.
-- Several `StateUpdateKind`s are not yet represented as implications.
-  `parse_state_update` returns `None` for them via its catch-all arm (this
-  covers the environment-wide and cluster-scoped system-config kinds, among
-  others; the replica-scoped kind is represented as a `ParsedStateUpdateKind`).
-  Representing a new kind may require extending `ParsedStateUpdate` /
-  `ParsedStateUpdateKind` first.
 
 ### Index imports are not catalog dependencies
 
