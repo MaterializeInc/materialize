@@ -4422,6 +4422,167 @@ def wait_for_rollout_complete() -> None:
     raise RuntimeError("Rollout never completed")
 
 
+def workflow_spec_change_during_promotion(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    """A spec change made while a rollout is promoting must not disturb that
+    rollout. With a new request it is rolled out right after, and without one
+    it waits for approval."""
+    parser.add_argument(
+        "--recreate-cluster",
+        action=argparse.BooleanOptionalAction,
+        help="Recreate cluster if it exists already",
+    )
+    parser.add_argument("--tag", type=str, help="Custom version tag to use")
+    parser.add_argument(
+        "--orchestratord-override",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Override orchestratord tag",
+    )
+    args = parser.parse_args()
+
+    definition = setup(c, args)
+    init(definition)
+    run(definition, False)
+    mz = get_materialize_at_stored_version()
+    mz_name = mz["metadata"]["name"]
+    initial_generation = mz["status"]["activeGeneration"]
+
+    # Patched at the stored version, which needs no conversion webhook, so
+    # that it works while the operator is down.
+    def patch_materialize(patch: dict[str, Any], subresource: str | None = None):
+        spawn.runv(
+            [
+                "kubectl",
+                "patch",
+                "materializes.v1alpha1.materialize.cloud",
+                mz_name,
+                "-n",
+                "materialize-environment",
+                "--type=merge",
+                *([f"--subresource={subresource}"] if subresource else []),
+                "-p",
+                json.dumps(patch),
+            ]
+        )
+
+    def request_rollout(env_name: str, strategy: str) -> str:
+        request = str(uuid.uuid4())
+        patch_materialize(
+            {
+                "spec": {
+                    "requestRollout": request,
+                    "rolloutStrategy": strategy,
+                    "environmentdExtraEnv": [{"name": env_name, "value": "true"}],
+                }
+            }
+        )
+        return request
+
+    operator_replicas = int(
+        spawn.capture(
+            [
+                "kubectl",
+                "get",
+                f"deployment/{OPERATOR_DEPLOYMENT}",
+                "-n",
+                "materialize",
+                "-o",
+                "jsonpath={.spec.replicas}",
+            ]
+        )
+    )
+
+    def stop_operator_at_promoting(candidate_generation: int) -> None:
+        """Take the rollout parked at ReadyToPromote to Promoting with the
+        operator stopped.
+
+        The operator writes the `Promoting` status and promotes right after,
+        so a spec change cannot be timed to land in between. Stop the operator
+        and write that status by hand instead, as if it had crashed after the
+        write."""
+        scale_operator(0)
+        wait_for_operator_gone()
+
+        status = get_materialize_status_at_stored_version()
+        assert status is not None and status["phase"] == "ReadyToPromote", status
+        assert status["rollout"]["generation"] == candidate_generation, status
+        patch_materialize(
+            {
+                "status": {
+                    "phase": "Promoting",
+                    "conditions": [
+                        {
+                            **status["conditions"][0],
+                            "reason": "Promoting",
+                            "message": f"Attempting to promote generation {candidate_generation}",
+                        }
+                    ],
+                }
+            },
+            subresource="status",
+        )
+
+    def wait_for_status(
+        done: Callable[[dict[str, Any]], bool], error: str
+    ) -> dict[str, Any]:
+        for _ in range(900):
+            time.sleep(1)
+            try:
+                status = get_materialize_status_at_stored_version() or {}
+            except subprocess.CalledProcessError:
+                continue
+            if done(status):
+                return status
+        print(yaml.dump(get_materialize_at_stored_version()))
+        raise RuntimeError(error)
+
+    # A spec change with a new request.
+    request_rollout("SPEC_CHANGE_DURING_PROMOTION_1", "ManuallyPromote")
+    wait_for_ready_to_promote()
+    stop_operator_at_promoting(initial_generation + 1)
+    second_request = request_rollout("SPEC_CHANGE_DURING_PROMOTION_2", "WaitUntilReady")
+    scale_operator(operator_replicas)
+
+    # The second change must roll out as soon as the first rollout completes.
+    status = wait_for_status(
+        lambda status: status.get("lastCompletedRolloutRequest") == second_request,
+        "The second rollout never completed",
+    )
+
+    # The first rollout completed as its own generation, so the second one is
+    # two generations past the initial deployment.
+    assert status["activeGeneration"] == initial_generation + 2, status
+    condition = status["conditions"][0]
+    assert condition["status"] == "True" and condition["reason"] == "Applied", status
+
+    # A spec change without a new request. The rollout completes for the
+    # request it was started for, and the change waits for approval.
+    third_request = request_rollout("SPEC_CHANGE_DURING_PROMOTION_3", "ManuallyPromote")
+    wait_for_ready_to_promote()
+    stop_operator_at_promoting(initial_generation + 3)
+    patch_materialize(
+        {
+            "spec": {
+                "environmentdExtraEnv": [
+                    {"name": "SPEC_CHANGE_DURING_PROMOTION_4", "value": "true"}
+                ]
+            }
+        }
+    )
+    scale_operator(operator_replicas)
+
+    status = wait_for_status(
+        lambda status: status.get("lastCompletedRolloutRequest") == third_request
+        and status["conditions"][0]["reason"] == "WaitingForApproval",
+        "The change made during promotion never waited for approval",
+    )
+    assert status["activeGeneration"] == initial_generation + 3, status
+    assert status["conditions"][0]["status"] == "False", status
+    assert status.get("rollout") is None, status
+
+
 def workflow_orchestratord_upgrade(
     c: Composition,
     parser: WorkflowArgumentParser,
@@ -4738,6 +4899,8 @@ def workflow_revert_rollout(c: Composition, parser: WorkflowArgumentParser) -> N
 
     initial_mz = get_materialize_at_stored_version()
     initial_request = initial_mz["spec"]["requestRollout"]
+    initial_definition = copy.deepcopy(definition["materialize"])
+    initial_definition["spec"]["requestRollout"] = initial_request
     assert initial_mz["status"]["lastCompletedRolloutRequest"] == initial_request
     assert (
         initial_mz["status"]["lastCompletedRolloutEnvironmentdImageRef"]
@@ -4836,6 +4999,52 @@ def workflow_revert_rollout(c: Composition, parser: WorkflowArgumentParser) -> N
         f"the last completed rollout image: "
         f"{initial_console_image_ref!r} -> {final_console_image_ref!r}"
     )
+
+    # Park a second upgrade at ReadyToPromote, then revert the whole spec. The
+    # candidate must be torn down and the resource must report `Applied`,
+    # since the spec again matches the active generation.
+    definition["materialize"]["spec"]["requestRollout"] = str(uuid.uuid4())
+    spawn.runv(
+        ["kubectl", "apply", "-f", "-"],
+        stdin=yaml.dump(definition["materialize"]).encode(),
+    )
+    for _ in range(900):
+        time.sleep(1)
+        if is_ready_to_manually_promote():
+            break
+    else:
+        print(yaml.dump(get_materialize_at_stored_version()))
+        raise RuntimeError("second upgrade never became ready for manual promotion")
+
+    spawn.runv(
+        ["kubectl", "apply", "-f", "-"],
+        stdin=yaml.dump(initial_definition).encode(),
+    )
+
+    def check_full_revert_applied() -> None:
+        status = get_materialize_at_stored_version()["status"]
+        condition = status["conditions"][0]
+        assert (
+            condition["status"] == "True" and condition["reason"] == "Applied"
+        ), status
+        assert status.get("rollout") is None, status
+        assert status["activeGeneration"] == initial_mz["status"]["activeGeneration"]
+        assert status["lastCompletedRolloutRequest"] == initial_request
+        statefulsets = spawn.capture(
+            [
+                "kubectl",
+                "get",
+                "statefulsets",
+                "-n",
+                "materialize-environment",
+                "-o",
+                "name",
+            ]
+        ).split()
+        environmentds = [name for name in statefulsets if "environmentd-" in name]
+        assert len(environmentds) == 1, environmentds
+
+    retry(check_full_revert_applied, 120)
 
 
 def workflow_rollout_timeout(c: Composition, parser: WorkflowArgumentParser) -> None:
@@ -4989,6 +5198,21 @@ def scale_operator(replicas: int) -> None:
     )
 
 
+def wait_for_operator_gone() -> None:
+    def check_operator_gone() -> None:
+        # Terminating pods count, they can still be reconciling.
+        pods = [
+            pod["metadata"]["name"]
+            for pod in get_pod_data(
+                labels={"app.kubernetes.io/instance": "operator"},
+                namespace="materialize",
+            )["items"]
+        ]
+        assert not pods, f"orchestratord pods still exist: {pods}"
+
+    retry(check_operator_gone, 120)
+
+
 def workflow_force_promote_without_skip(
     c: Composition, parser: WorkflowArgumentParser
 ) -> None:
@@ -5071,19 +5295,7 @@ def workflow_force_promote_without_skip(
     retry(check_new_generation_applied, 300)
 
     scale_operator(0)
-
-    def check_operator_gone() -> None:
-        # Terminating pods count, they can still be reconciling.
-        pods = [
-            pod["metadata"]["name"]
-            for pod in get_pod_data(
-                labels={"app.kubernetes.io/instance": "operator"},
-                namespace="materialize",
-            )["items"]
-        ]
-        assert not pods, f"orchestratord pods still exist: {pods}"
-
-    retry(check_operator_gone, 120)
+    wait_for_operator_gone()
 
     mz = get_materialize_at_stored_version()
     mz_name = mz["metadata"]["name"]
@@ -5093,7 +5305,10 @@ def workflow_force_promote_without_skip(
     condition["message"] = "Attempting to promote"
     for subresource, patch in [
         (None, {"spec": {"forcePromote": request_rollout}}),
-        ("status", {"status": {"conditions": [condition]}}),
+        (
+            "status",
+            {"status": {"phase": "Promoting", "conditions": [condition]}},
+        ),
     ]:
         spawn.runv(
             [
