@@ -391,7 +391,7 @@ mod tests {
     use futures_util::future::try_join_all;
     use tracing::info;
 
-    use crate::gcs::{GcsBlob, GcsBlobConfig};
+    use crate::gcs::{GcsBlob, GcsBlobConfig, MULTIPART_THRESHOLD};
     use crate::location::Blob;
 
     use super::*;
@@ -402,7 +402,7 @@ mod tests {
     /// Returns a blob for reading back and cleaning up what the XML client
     /// writes, or `None` if the test bucket isn't configured.
     async fn setup() -> Result<Option<(GcsBlob, GcsXmlClient)>, ExternalError> {
-        let Some(config) = GcsBlobConfig::new_for_test().await? else {
+        let Some(config) = GcsBlobConfig::new_for_test(MULTIPART_THRESHOLD).await? else {
             info!(
                 "{} env not set: skipping test that uses external service",
                 GcsBlobConfig::EXTERNAL_TESTS_GCS_BUCKET

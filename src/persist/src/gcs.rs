@@ -11,6 +11,7 @@
 
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,29 +19,57 @@ use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures_util::future::{try_join_all, try_join3};
+use google_cloud_auth::credentials::Builder as CredentialsBuilder;
 use google_cloud_gax::error::rpc::Code;
 use google_cloud_gax::options::RequestOptionsBuilder;
 use google_cloud_gax::paginator::ItemPaginator;
 use google_cloud_storage::client::{Storage, StorageControl};
 use google_cloud_storage::model_ext::ReadRange;
 use google_cloud_storage::read_object::ReadObjectResponse;
+use tracing::warn;
 use uuid::Uuid;
 
+use mz_dyncfg::{Config, ParameterScope};
 use mz_ore::bytes::SegmentedBytes;
 use mz_ore::cast::CastFrom;
 use mz_ore::metrics::MetricsRegistry;
 
 use crate::cfg::BlobKnobs;
+use crate::gcs::multipart::{GcsXmlClient, PartNumber};
 use crate::location::{Blob, BlobMetadata, Determinate, ExternalError};
 use crate::metrics::S3BlobMetrics;
 
-// TODO: Remove the `allow` once `GcsBlob::set` uses the XML client.
-#[cfg_attr(not(test), allow(dead_code))]
 mod multipart;
+
+/// Whether [GcsBlob::set] writes blobs over `MULTIPART_THRESHOLD` bytes with a
+/// multipart upload.
+///
+/// Read on every set, so a change takes effect without reopening the blob.
+pub const GCS_MULTIPART_UPLOAD_ENABLED: Config<bool> = Config::new(
+    "persist_gcs_multipart_upload_enabled",
+    false,
+    "Whether persist writes blobs above a threshold size to a gcs:// blob location as \
+    multipart uploads, with the parts uploaded in parallel.",
+    ParameterScope::Environment,
+);
 
 /// The size of each concurrent range read in [GcsBlob::get], matching the
 /// part size S3 multipart uploads use.
 const GET_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Blobs larger than this use a multipart upload, when
+/// [GCS_MULTIPART_UPLOAD_ENABLED] is on.
+/// According to persistcli's blob-write benchmark on a GCP VM,
+/// multipart upload only shows significant performance benefit past 32MiB.
+pub const MULTIPART_THRESHOLD: usize = 32 * 1024 * 1024;
+
+/// The default size of every part but the last in a multipart upload, unless the blob
+/// needs larger parts to stay within [MAX_PARTS]. Matches [crate::s3::S3Blob],
+/// and is above GCS's 5 MiB minimum.
+pub(crate) const MULTIPART_PART_SIZE: usize = 8 * 1024 * 1024;
+
+/// The most parts GCS allows in one multipart upload.
+const MAX_PARTS: usize = 10_000;
 
 /// Configuration for opening a [GcsBlob]
 #[derive(Clone, Debug)]
@@ -49,8 +78,11 @@ pub struct GcsBlobConfig {
     knobs: Arc<dyn BlobKnobs>,
     storage_client: Storage,
     storage_control_client: StorageControl,
+    xml_client: GcsXmlClient,
     bucket: String,
     prefix: String,
+    multipart_threshold: usize,
+    multipart_part_size: usize,
 }
 
 impl GcsBlobConfig {
@@ -63,30 +95,49 @@ impl GcsBlobConfig {
     pub async fn new(
         bucket: String,
         prefix: String,
+        multipart_threshold: usize,
+        multipart_part_size: usize,
         knobs: Box<dyn BlobKnobs>,
         metrics: S3BlobMetrics,
     ) -> Result<Self, ExternalError> {
+        // The SDK clients would build these same default credentials, but the
+        // XML API client needs them too.
+        let credentials = CredentialsBuilder::default()
+            .build()
+            .map_err(|e| anyhow!("GCS credentials builder error: {e}"))?;
         let storage_client = Storage::builder()
+            .with_credentials(credentials.clone())
             .build()
             .await
             .map_err(|e| anyhow!("GCS Storage builder error: {}", e))?;
         let storage_control_client = StorageControl::builder()
+            .with_credentials(credentials.clone())
             .build()
             .await
             .map_err(|e| anyhow!("GCS StorageControl builder error: {}", e))?;
+        let knobs: Arc<dyn BlobKnobs> = Arc::from(knobs);
+        let xml_client = GcsXmlClient::new(
+            credentials,
+            bucket.clone(),
+            Arc::clone(&knobs),
+            metrics.clone(),
+        )?;
 
         Ok(GcsBlobConfig {
             metrics,
-            knobs: Arc::from(knobs),
+            knobs,
             storage_client,
             storage_control_client,
+            xml_client,
             bucket,
             prefix,
+            multipart_threshold,
+            multipart_part_size,
         })
     }
 
     /// Returns a new [GcsBlobConfig] for use in tests.
-    pub async fn new_for_test() -> Result<Option<Self>, ExternalError> {
+    pub async fn new_for_test(multipart_threshold: usize) -> Result<Option<Self>, ExternalError> {
         struct TestBlobKnobs;
         impl Debug for TestBlobKnobs {
             fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -113,6 +164,10 @@ impl GcsBlobConfig {
             fn is_cc_active(&self) -> bool {
                 false
             }
+
+            fn gcs_multipart_upload_enabled(&self) -> bool {
+                true
+            }
         }
 
         let bucket = match std::env::var(Self::EXTERNAL_TESTS_GCS_BUCKET) {
@@ -127,7 +182,15 @@ impl GcsBlobConfig {
         let prefix = Uuid::new_v4().to_string();
         let metrics = S3BlobMetrics::new(&MetricsRegistry::new());
         Ok(Some(
-            GcsBlobConfig::new(bucket, prefix, Box::new(TestBlobKnobs), metrics).await?,
+            GcsBlobConfig::new(
+                bucket,
+                prefix,
+                multipart_threshold,
+                MULTIPART_PART_SIZE,
+                Box::new(TestBlobKnobs),
+                metrics,
+            )
+            .await?,
         ))
     }
 }
@@ -139,8 +202,11 @@ pub struct GcsBlob {
     knobs: Arc<dyn BlobKnobs>,
     storage_client: Storage,
     storage_control_client: StorageControl,
+    xml_client: GcsXmlClient,
     bucket: String,
     prefix: String,
+    multipart_threshold: usize,
+    multipart_part_size: usize,
 }
 
 impl GcsBlob {
@@ -151,8 +217,11 @@ impl GcsBlob {
             knobs: config.knobs,
             storage_client: config.storage_client,
             storage_control_client: config.storage_control_client,
+            xml_client: config.xml_client,
             bucket: config.bucket,
             prefix: config.prefix,
+            multipart_threshold: config.multipart_threshold,
+            multipart_part_size: config.multipart_part_size,
         };
         // Connect before returning success. Listing fails if the bucket is
         // missing or we lack access to it, while reading a missing key would
@@ -371,6 +440,9 @@ impl GcsBlob {
     }
 
     async fn set_inner(&self, key: &str, value: Bytes) -> Result<(), ExternalError> {
+        if self.knobs.gcs_multipart_upload_enabled() && value.len() > self.multipart_threshold {
+            return self.set_multi_part(key, value).await;
+        }
         let path = self.get_path(key);
         self.metrics.set_single.inc();
         self.storage_client
@@ -379,6 +451,58 @@ impl GcsBlob {
             .await
             .map_err(|e| self.error("WriteObject", e))?;
         Ok(())
+    }
+
+    async fn set_multi_part(&self, key: &str, value: Bytes) -> Result<(), ExternalError> {
+        let path = self.get_path(key);
+        self.metrics.set_multi_create.inc();
+        let upload_id = self.xml_client.initiate(&path).await?;
+
+        // Spawning spreads the parts' checksums and TLS over several threads.
+        let parts =
+            part_ranges(value.len(), self.multipart_part_size).map(|(part_number, range)| {
+                self.metrics.set_multi_part.inc();
+                let client = self.xml_client.clone();
+                let path = path.clone();
+                let upload_id = upload_id.clone();
+                let data = value.slice(range);
+                mz_ore::task::spawn(|| "persist_gcsblob_upload_part", async move {
+                    let len = data.len();
+                    let crc32c = crc32c::crc32c(&data);
+                    let etag = client
+                        .upload_part(&path, &upload_id, part_number, data, crc32c)
+                        .await?;
+                    Ok::<_, ExternalError>(((part_number, etag), crc32c, len))
+                })
+                // A failed part, or the set timing out, cancels the other parts.
+                .abort_on_drop()
+            });
+        let uploaded = match try_join_all(parts).await {
+            Ok(uploaded) => uploaded,
+            Err(e) => {
+                if let Err(abort_err) = self.xml_client.abort(&path, &upload_id).await {
+                    warn!("GCS {path}: abort after a failed part failed: {abort_err}");
+                }
+                return Err(e);
+            }
+        };
+
+        // Combining the parts' checksums gives the object's checksum without
+        // a second pass over `value`.
+        let mut object_crc32c = 0;
+        let mut parts = Vec::with_capacity(uploaded.len());
+        for (part, crc32c, len) in uploaded {
+            object_crc32c = crc32c::crc32c_combine(object_crc32c, crc32c, len);
+            parts.push(part);
+        }
+
+        // A failed `complete` isn't aborted: if only its response was lost,
+        // the upload has completed, and we haven't tested what aborting a
+        // completed upload does.
+        self.metrics.set_multi_complete.inc();
+        self.xml_client
+            .complete(&path, &upload_id, &parts, object_crc32c)
+            .await
     }
 
     async fn delete_inner(&self, key: &str) -> Result<Option<usize>, ExternalError> {
@@ -525,6 +649,19 @@ impl Blob for GcsBlob {
     }
 }
 
+/// Splits `len` bytes into the numbered byte ranges of a multipart upload's
+/// parts.
+fn part_ranges(len: usize, part_size: usize) -> impl Iterator<Item = (PartNumber, Range<usize>)> {
+    let part_size = part_size.max(len.div_ceil(MAX_PARTS));
+    (0..len)
+        .step_by(part_size)
+        .enumerate()
+        .map(move |(i, start)| {
+            let part_number = PartNumber(u16::try_from(i + 1).expect("at most MAX_PARTS parts"));
+            (part_number, start..len.min(start + part_size))
+        })
+}
+
 fn is_not_found(e: &google_cloud_storage::Error) -> bool {
     e.status().is_some_and(|s| s.code == Code::NotFound) || e.http_status_code() == Some(404)
 }
@@ -549,7 +686,7 @@ mod tests {
     #[cfg_attr(miri, ignore)] // error: unsupported operation: can't call foreign function `TLS_method` on OS `linux`
     #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
     async fn gcs_blob() -> Result<(), ExternalError> {
-        let config = match GcsBlobConfig::new_for_test().await? {
+        let config = match GcsBlobConfig::new_for_test(MULTIPART_THRESHOLD).await? {
             Some(client) => client,
             None => {
                 info!(
@@ -566,12 +703,56 @@ mod tests {
         .await
     }
 
+    #[cfg_attr(miri, ignore)] // error: unsupported operation: can't call foreign function `TLS_method` on OS `linux`
+    #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+    async fn gcs_blob_multipart() -> Result<(), ExternalError> {
+        // Every non-empty set goes through a multipart upload.
+        let Some(config) = GcsBlobConfig::new_for_test(0).await? else {
+            info!(
+                "{} env not set: skipping test that uses external service",
+                GcsBlobConfig::EXTERNAL_TESTS_GCS_BUCKET
+            );
+            return Ok(());
+        };
+        blob_impl_test(move |_path| {
+            let config = config.clone();
+            async move { GcsBlob::open(config).await }
+        })
+        .await
+    }
+
+    #[mz_ore::test]
+    fn gcs_part_ranges() {
+        let size = MULTIPART_PART_SIZE;
+        let parts = |len| {
+            part_ranges(len, size)
+                .map(|(n, range)| (n.0, range))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(parts(0), vec![]);
+        assert_eq!(parts(1), vec![(1, 0..1)]);
+        assert_eq!(parts(size), vec![(1, 0..size)]);
+        assert_eq!(
+            parts(2 * size + 1),
+            vec![
+                (1, 0..size),
+                (2, size..2 * size),
+                (3, 2 * size..2 * size + 1)
+            ]
+        );
+        // Past `MAX_PARTS` full parts, parts grow to stay within the limit.
+        let len = MAX_PARTS * size + 1;
+        let ranges = parts(len);
+        assert_eq!(ranges.len(), MAX_PARTS);
+        assert_eq!(ranges.last().map(|(_, r)| r.end), Some(len));
+    }
+
     /// `blob_impl_test` accepts a backend that cannot restore, but `GcsBlob`
     /// must restore from a versioned bucket, which the test bucket is.
     #[cfg_attr(miri, ignore)] // error: unsupported operation: can't call foreign function `TLS_method` on OS `linux`
     #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
     async fn gcs_blob_restore() -> Result<(), ExternalError> {
-        let Some(config) = GcsBlobConfig::new_for_test().await? else {
+        let Some(config) = GcsBlobConfig::new_for_test(MULTIPART_THRESHOLD).await? else {
             info!(
                 "{} env not set: skipping test that uses external service",
                 GcsBlobConfig::EXTERNAL_TESTS_GCS_BUCKET
@@ -594,7 +775,7 @@ mod tests {
     #[cfg_attr(miri, ignore)] // error: unsupported operation: can't call foreign function `TLS_method` on OS `linux`
     #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
     async fn gcs_blob_get_chunk_boundaries() -> Result<(), ExternalError> {
-        let Some(config) = GcsBlobConfig::new_for_test().await? else {
+        let Some(config) = GcsBlobConfig::new_for_test(MULTIPART_THRESHOLD).await? else {
             info!(
                 "{} env not set: skipping test that uses external service",
                 GcsBlobConfig::EXTERNAL_TESTS_GCS_BUCKET
@@ -676,7 +857,7 @@ mod tests {
             Ok(())
         }
 
-        let config = GcsBlobConfig::new_for_test()
+        let config = GcsBlobConfig::new_for_test(MULTIPART_THRESHOLD)
             .await?
             .expect("bucket env var must be set");
         let bucket = config.bucket.clone();
@@ -738,7 +919,7 @@ mod tests {
     #[cfg_attr(miri, ignore)] // error: unsupported operation: can't call foreign function `TLS_method` on OS `linux`
     #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
     async fn gcs_blob_open_missing_bucket() -> Result<(), ExternalError> {
-        let Some(mut config) = GcsBlobConfig::new_for_test().await? else {
+        let Some(mut config) = GcsBlobConfig::new_for_test(MULTIPART_THRESHOLD).await? else {
             info!(
                 "{} env not set: skipping test that uses external service",
                 GcsBlobConfig::EXTERNAL_TESTS_GCS_BUCKET
