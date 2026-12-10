@@ -4759,8 +4759,13 @@ pub fn serve(
         let oracle_init_start = Instant::now();
         info!("startup: coordinator init: timestamp oracle init beginning");
 
+        // The oracle shares the metadata store with persist consensus.
+        let tls_profile = controller_config
+            .persist_clients
+            .cfg()
+            .metadata_store_tls_profile;
         let timestamp_oracle_config = timestamp_oracle_url
-            .map(|url| TimestampOracleConfig::from_url(&url, &metrics_registry))
+            .map(|url| TimestampOracleConfig::from_url(&url, &metrics_registry, tls_profile))
             .transpose()?;
         let mut initial_timestamps =
             get_initial_oracle_timestamps(&timestamp_oracle_config).await?;

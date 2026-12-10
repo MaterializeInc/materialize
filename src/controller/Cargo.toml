@@ -29,6 +29,7 @@ mz-secrets-cli = { path = "../secrets-cli" }
 mz-storage-client = { path = "../storage-client" }
 mz-storage-controller = { path = "../storage-controller" }
 mz-storage-types = { path = "../storage-types" }
+mz-tls-util = { path = "../tls-util" }
 mz-txn-wal = { path = "../txn-wal" }
 regex.workspace = true
 serde.workspace = true
