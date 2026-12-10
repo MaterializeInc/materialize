@@ -2488,9 +2488,6 @@ mod tests {
     /// desired input runs ahead, batches are written one timestamp at a time, and written updates
     /// come back negated through the persist feedback.
     #[mz_ore::test]
-    // Columnation regions are not Stacked Borrows compliant: later pushes invalidate the
-    // provenance of previously stored items under Miri.
-    #[cfg_attr(miri, ignore)]
     fn equivalence_with_v1() {
         let sink_metrics = sink_metrics();
 
@@ -2673,9 +2670,6 @@ mod tests {
 
     /// A since jump across many distinct buffered timestamps must collapse them onto the since.
     #[mz_ore::test]
-    // Columnation regions are not Stacked Borrows compliant: later pushes invalidate the
-    // provenance of previously stored items under Miri.
-    #[cfg_attr(miri, ignore)]
     fn since_jump() {
         let sink_metrics = sink_metrics();
         let mut v2 = CorrectionV2::<String>::new(
@@ -2857,9 +2851,6 @@ mod tests {
     /// Reads must not observe updates at or beyond their `upper`, even when the `upper` is not
     /// beyond the `since`.
     #[mz_ore::test]
-    // Columnation regions are not Stacked Borrows compliant: later pushes invalidate the
-    // provenance of previously stored items under Miri.
-    #[cfg_attr(miri, ignore)]
     fn upper_not_beyond_since() {
         let sink_metrics = sink_metrics();
         let mut v2 = CorrectionV2::<String>::new(
