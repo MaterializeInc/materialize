@@ -60,7 +60,9 @@ The AWS identity that runs the setup needs these permissions:
 
 - `iam:CreateRole`, `iam:PutRolePolicy` and `iam:PassRole` for the ingestion
   role.
-- `glue:CreateDatabase`.
+- `glue:CreateDatabase`, `glue:GetCatalog`, `glue:GetDatabase` and
+  `glue:GetDatabases`. AWS Context reads the catalog and database with these
+  permissions when creating the connection.
 - `context:CreateConnection`, `context:CreateAgentContext`,
   `context:GetAgentContext`, `context:CreateChangeSet`,
   `context:GetChangeSet`, `context:ListCurationProposals`,
