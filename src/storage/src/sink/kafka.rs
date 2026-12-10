@@ -114,7 +114,7 @@ use mz_storage_types::controller::CollectionMetadata;
 use mz_storage_types::dyncfgs::{
     KAFKA_BUFFERED_EVENT_RESIZE_THRESHOLD_ELEMENTS, KAFKA_SINK_BATCH_NUM_MESSAGES,
     KAFKA_SINK_BATCH_SIZE, KAFKA_SINK_EMIT_SINK_ID_HEADER, KAFKA_SINK_MESSAGE_MAX_BYTES,
-    SINK_ENSURE_TOPIC_CONFIG, SINK_PROGRESS_SEARCH,
+    KAFKA_SINK_TRANSACTION_COALESCE_BYTES, SINK_ENSURE_TOPIC_CONFIG, SINK_PROGRESS_SEARCH,
 };
 use mz_storage_types::errors::{ContextCreationError, ContextCreationErrorExt, DataflowError};
 use mz_storage_types::sinks::{
@@ -539,14 +539,7 @@ impl TransactionalProducer {
             timestamp: None,
             delivery_opaque: (),
         };
-        let key_size = message.key.as_ref().map(|k| k.len()).unwrap_or(0);
-        let value_size = message.value.as_ref().map(|k| k.len()).unwrap_or(0);
-        let headers_size = message
-            .headers
-            .iter()
-            .map(|h| h.key.len() + h.value.as_ref().map(|v| v.len()).unwrap_or(0))
-            .sum::<usize>();
-        let record_size = u64::cast_from(key_size + value_size + headers_size);
+        let record_size = u64::cast_from(message.byte_len());
         self.statistics.inc_messages_staged_by(1);
         self.staged_messages += 1;
         self.statistics.inc_bytes_staged_by(record_size);
@@ -570,11 +563,14 @@ impl TransactionalProducer {
             .key(&self.progress_key);
         self.producer.send(record).map_err(|(e, _)| e)?;
 
-        fail::fail_point!("kafka_sink_commit_transaction");
-
         let timeout = self.transaction_timeout;
         match self
-            .spawn_blocking(move |p| p.commit_transaction(timeout))
+            .spawn_blocking(move |p| {
+                // NOTE: A sleep here delays the commit without blocking the timely worker, so
+                // the input keeps stepping meanwhile, as it does behind a slow broker.
+                fail::fail_point!("kafka_sink_commit_transaction");
+                p.commit_transaction(timeout)
+            })
             .await
         {
             Ok(()) => {
@@ -672,6 +668,20 @@ struct KafkaMessage {
     headers: Vec<KafkaHeader>,
 }
 
+impl KafkaMessage {
+    /// The combined size in bytes of the key, the value and the headers.
+    fn byte_len(&self) -> usize {
+        let key_size = self.key.as_ref().map(|k| k.len()).unwrap_or(0);
+        let value_size = self.value.as_ref().map(|k| k.len()).unwrap_or(0);
+        let headers_size = self
+            .headers
+            .iter()
+            .map(|h| h.key.len() + h.value.as_ref().map(|v| v.len()).unwrap_or(0))
+            .sum::<usize>();
+        key_size + value_size + headers_size
+    }
+}
+
 /// A header to attach to a Kafka message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct KafkaHeader {
@@ -712,6 +722,9 @@ fn sink_collection<'scope>(
     let is_active_worker = usize::cast_from(hashed_id) % scope.peers() == scope.index();
     let buffer_min_capacity =
         KAFKA_BUFFERED_EVENT_RESIZE_THRESHOLD_ELEMENTS.handle(storage_configuration.config_set());
+
+    let coalesce_bytes =
+        KAFKA_SINK_TRANSACTION_COALESCE_BYTES.handle(storage_configuration.config_set());
 
     let mut input = builder.new_disconnected_input(input.inner, Exchange::new(move |_| hashed_id));
 
@@ -781,31 +794,46 @@ fn sink_collection<'scope>(
             while let Some(event) = input.next().await {
                 match event {
                     Event::Data(_cap, batch) => {
-                        for (message, time, diff) in batch {
-                            // We want to publish updates in time order and we know that we have
-                            // already committed all times not beyond `upper`. Therefore, if this
-                            // update happens *exactly* at upper then it is the minimum pending
-                            // time and so emitting it now will not violate the timestamp publish
-                            // order. This optimization is load bearing because it is the mechanism
-                            // by which we incrementally stream the initial snapshot out to Kafka
-                            // instead of buffering it all in memory first. This argument doesn't
-                            // hold for partially ordered time because many different timestamps
-                            // can be *exactly* at upper but we can't know ahead of time which one
-                            // will be advanced in the next progress message.
-                            match upper.cmp(&time) {
-                                Ordering::Less => deferred_updates.push((message, time, diff)),
-                                Ordering::Equal => {
-                                    if !transaction_begun {
-                                        producer.begin_transaction().await?;
-                                        transaction_begun = true;
-                                    }
-                                    producer.send(&message, time, diff)?;
+                        stage_batch(
+                            &mut producer,
+                            batch,
+                            upper,
+                            &mut transaction_begun,
+                            &mut deferred_updates,
+                        )
+                        .await?;
+                    }
+                    Event::Progress(mut progress) => {
+                        // Fold the frontier steps that queued up behind the previous commit
+                        // into this transaction. Committing each of them separately never
+                        // shrinks the queue while a commit takes longer than the input takes
+                        // to step. The byte budget bounds how far a transaction grows this
+                        // way, for brokers that enforce a transaction timeout.
+                        // NOTE: A step that is not beyond `upper` must not drain. The updates at
+                        // `upper` would commit under a progress record that does not cover them.
+                        let coalesce_budget = if progress.less_equal(&upper) {
+                            0
+                        } else {
+                            coalesce_bytes.get()
+                        };
+                        let mut coalesced_bytes = 0;
+                        while coalesced_bytes < coalesce_budget {
+                            match input.next_sync() {
+                                Some(Event::Data(_cap, batch)) => {
+                                    coalesced_bytes += stage_batch(
+                                        &mut producer,
+                                        batch,
+                                        upper,
+                                        &mut transaction_begun,
+                                        &mut deferred_updates,
+                                    )
+                                    .await?;
                                 }
-                                Ordering::Greater => continue,
+                                Some(Event::Progress(next)) => progress = next,
+                                None => break,
                             }
                         }
-                    }
-                    Event::Progress(progress) => {
+
                         // Ignore progress updates before our resumption frontier
                         if !PartialOrder::less_equal(&resume_upper, &progress) {
                             continue;
@@ -915,6 +943,44 @@ fn sink_collection<'scope>(
     });
 
     (statuses, button.press_on_drop())
+}
+
+/// Sends the updates of `batch` at `upper` to the producer, beginning a transaction if none is
+/// open, and defers the updates beyond `upper`. Returns the size in bytes of both.
+async fn stage_batch(
+    producer: &mut TransactionalProducer,
+    batch: Vec<(KafkaMessage, Timestamp, Diff)>,
+    upper: Timestamp,
+    transaction_begun: &mut bool,
+    deferred_updates: &mut Vec<(KafkaMessage, Timestamp, Diff)>,
+) -> Result<usize, ContextCreationError> {
+    let mut bytes = 0;
+    for (message, time, diff) in batch {
+        // We want to publish updates in time order and we know that we have already committed
+        // all times not beyond `upper`. Therefore, if this update happens *exactly* at upper then
+        // it is the minimum pending time and so emitting it now will not violate the timestamp
+        // publish order. This optimization is load bearing because it is the mechanism by which
+        // we incrementally stream the initial snapshot out to Kafka instead of buffering it all
+        // in memory first. This argument doesn't hold for partially ordered time because many
+        // different timestamps can be *exactly* at upper but we can't know ahead of time which
+        // one will be advanced in the next progress message.
+        match upper.cmp(&time) {
+            Ordering::Less => {
+                bytes += message.byte_len();
+                deferred_updates.push((message, time, diff));
+            }
+            Ordering::Equal => {
+                if !*transaction_begun {
+                    producer.begin_transaction().await?;
+                    *transaction_begun = true;
+                }
+                bytes += message.byte_len();
+                producer.send(&message, time, diff)?;
+            }
+            Ordering::Greater => continue,
+        }
+    }
+    Ok(bytes)
 }
 
 /// Determines the latest progress record from the specified topic for the given

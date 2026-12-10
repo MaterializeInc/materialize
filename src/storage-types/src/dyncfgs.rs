@@ -254,6 +254,18 @@ pub const KAFKA_SINK_BATCH_NUM_MESSAGES: Config<usize> = Config::new(
     ParameterScope::Environment,
 );
 
+/// The size in bytes of queued input up to which a Kafka sink that is behind folds further input
+/// frontier steps into the transaction it is about to commit. `0` commits one transaction per
+/// step.
+pub const KAFKA_SINK_TRANSACTION_COALESCE_BYTES: Config<usize> = Config::new(
+    "kafka_sink_transaction_coalesce_bytes",
+    0,
+    "The size in bytes of queued input up to which a Kafka sink that is behind folds further \
+        input frontier steps into the transaction it is about to commit. 0 commits one \
+        transaction per step.",
+    ParameterScope::Replica,
+);
+
 /// Whether Kafka sinks attach a `materialize-sink-id` header, holding the
 /// sink's `GlobalId`, to every message they produce.
 ///
@@ -611,6 +623,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&KAFKA_SINK_BATCH_SIZE)
         .add(&KAFKA_SINK_BATCH_NUM_MESSAGES)
         .add(&KAFKA_SINK_EMIT_SINK_ID_HEADER)
+        .add(&KAFKA_SINK_TRANSACTION_COALESCE_BYTES)
         .add(&KAFKA_SOURCE_FETCH_MESSAGE_MAX_BYTES)
         .add(&KAFKA_SOURCE_RECEIVE_MESSAGE_MAX_BYTES)
         .add(&MYSQL_REPLICATION_HEARTBEAT_INTERVAL)

@@ -2120,6 +2120,15 @@
       "dyncfg": true
     },
     {
+      "name": "kafka_sink_transaction_coalesce_bytes",
+      "typeName": "unsigned integer",
+      "default": "0",
+      "description": "The size in bytes of queued input up to which a Kafka sink that is behind folds further input frontier steps into the transaction it is about to commit. 0 commits one transaction per step.",
+      "scope": "replica",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "kafka_socket_connection_setup_timeout",
       "typeName": "duration",
       "default": "30 s",

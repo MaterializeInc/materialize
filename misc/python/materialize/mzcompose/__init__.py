@@ -471,6 +471,14 @@ def get_variable_system_parameters(
         VariableSystemParameter(
             "kafka_sink_emit_sink_id_header", "true", ["true", "false"]
         ),
+        # 0 commits one transaction per input frontier step. Otherwise a sink
+        # that is behind folds up to this many bytes of queued input into one
+        # transaction (1 MiB, 128 MiB).
+        VariableSystemParameter(
+            "kafka_sink_transaction_coalesce_bytes",
+            "134217728",
+            ["0", "1048576", "134217728"],
+        ),
         VariableSystemParameter(
             "mysql_source_snapshot_parallelism", "true", ["true", "false"]
         ),
