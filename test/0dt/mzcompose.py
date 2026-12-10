@@ -17,7 +17,7 @@ import re
 import time
 from datetime import UTC, datetime, timedelta
 from textwrap import dedent
-from threading import Thread
+from threading import Event, Thread
 
 import psycopg
 import pymysql
@@ -4345,3 +4345,89 @@ def workflow_system_replica_id_collision(c: Composition) -> None:
             time.time() < deadline
         ), f"mz_new runs {ids}, expected one id other than {old_id}"
         time.sleep(1)
+
+
+def workflow_expression_cache_open_during_leader_writes(c: Composition) -> None:
+    """Verify that mz_new opens the expression cache while mz_old keeps writing to it."""
+    c.down(destroy_volumes=True)
+    c.up("mz_old")
+    c.sql(
+        "ALTER SYSTEM SET enable_drop_in_use_index = true",
+        service="mz_old",
+        port=6877,
+        user="mz_system",
+    )
+    # mv's cached plan imports t_idx, so dropping t_idx leaves a stale entry for mz_new's open.
+    # Its 200 columns make the entry larger than persist inlines (persist_inline_writes_single_max_bytes),
+    # so an open that removed it would write it to blob on every attempt.
+    columns = ", ".join(f"a + {i} AS c{i}" for i in range(200))
+    c.sql(
+        f"""
+        CREATE TABLE t (a int);
+        CREATE INDEX t_idx ON t (a);
+        CREATE MATERIALIZED VIEW mv AS SELECT {columns} FROM t;
+        DROP INDEX t_idx;
+        """,
+        service="mz_old",
+    )
+
+    stop = Event()
+    writes = [0]
+    errors: list[Exception] = []
+
+    def write_expression_cache() -> None:
+        try:
+            cursor = c.sql_cursor(service="mz_old")
+            while not stop.is_set():
+                # Replacing a view appends its invalidation to the expression cache shard, an empty
+                # one for a temporary view, which advances the shard's upper. Temporary items do not
+                # make mz_new restart for DDL.
+                cursor.execute(b"CREATE OR REPLACE TEMPORARY VIEW churn AS SELECT 1")
+                writes[0] += 1
+        except Exception as e:
+            errors.append(e)
+
+    writer = Thread(target=write_expression_cache)
+    writer.start()
+    try:
+        with c.override(
+            Materialized(
+                name="mz_new",
+                sanity_restart=False,
+                deploy_generation=1,
+                system_parameter_defaults=SYSTEM_PARAMETER_DEFAULTS,
+                restart="on-failure",
+                external_metadata_store=True,
+                default_replication_factor=2,
+                # Slow blob writes, like S3 PUTs, widen the race for an open that writes: mz_old
+                # advances the upper between mz_new reading it and mz_new's compare_and_append.
+                environment_extra=["FAILPOINTS=fileblob_set_sync=sleep(500)"],
+            )
+        ):
+            writes_before_boot = writes[0]
+            c.up("mz_new", wait=False)
+            deadline = time.time() + 180
+            while True:
+                try:
+                    c.sql("SELECT 1", service="mz_new", reuse_connection=False)
+                    break
+                except (OperationalError, CommandFailureCausedUIError):
+                    assert (
+                        time.time() < deadline
+                    ), "mz_new did not boot while mz_old was writing to the expression cache"
+                    time.sleep(1)
+            assert (
+                writes[0] > writes_before_boot
+            ), "mz_old did not write the expression cache during mz_new's boot"
+            logs = c.invoke("logs", "mz_new", capture=True).stdout
+            assert (
+                "Unable to open expression cache" not in logs
+            ), "mz_new panicked in a boot"
+            assert re.search(
+                r"reconciled the expression cache .*read_only=true.*removed_dropped_index_import=[1-9]",
+                logs,
+            ), "mz_new's read-only open did not see mv's stale entry"
+    finally:
+        stop.set()
+        writer.join()
+    assert not errors, f"the writer on mz_old failed: {errors}"
