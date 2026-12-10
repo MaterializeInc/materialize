@@ -24,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 from statistics import quantiles
 from textwrap import dedent
 from threading import Event, Thread
-from typing import Any, Literal
+from typing import Any, Literal, LiteralString
 
 import psycopg
 import requests
@@ -97,14 +97,16 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
 
     slow_tests = [
         "crash-on-replica-expiration-index",
+        "pg-late-add-restart",
         "test-incident-70",
         "test-refresh-mv-restart",
         "test-slow-seqno-hold",
     ]
 
     def process(name: str) -> None:
-        # incident-70, crash-on-replica-expiration-index, refresh-mv-restart
-        # and slow-seqno-hold are slow, run in separate CI step
+        # incident-70, crash-on-replica-expiration-index, pg-late-add-restart,
+        # refresh-mv-restart and slow-seqno-hold are slow, run in separate CI
+        # step
         # concurrent-connections is too flaky
         if name in (
             "default",
@@ -1751,6 +1753,55 @@ def workflow_sink_failure(c: Composition) -> None:
         ):
             c.up("clusterd1")
             c.run_testdrive_files("sink-failure/03-verify-data.td")
+
+
+def workflow_test_kafka_sink_incompatible_schema(c: Composition) -> None:
+    """A Kafka sink whose schema the registry rejects as incompatible must be
+    suspended. A sink that restarts or wedges can also show a single stall."""
+
+    with c.override(Testdrive(no_reset=True)):
+        c.up("materialized", "kafka", "schema-registry")
+
+        c.testdrive(dedent("""
+            > CREATE CONNECTION incompatible_kafka_conn
+              TO KAFKA (BROKER '${testdrive.kafka-addr}', SECURITY PROTOCOL PLAINTEXT)
+
+            > CREATE CONNECTION incompatible_csr_conn TO CONFLUENT SCHEMA REGISTRY (
+                URL '${testdrive.schema-registry-url}'
+              )
+
+            > CREATE TABLE incompatible_before (a text NOT NULL)
+
+            > INSERT INTO incompatible_before VALUES ('one')
+
+            > CREATE TABLE incompatible_after (b int NOT NULL)
+
+            > CREATE SINK incompatible_sink
+              IN CLUSTER quickstart
+              FROM incompatible_before
+              INTO KAFKA CONNECTION incompatible_kafka_conn (TOPIC 'testdrive-incompatible-sink-${testdrive.seed}')
+              FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION incompatible_csr_conn
+              ENVELOPE DEBEZIUM
+
+            $ kafka-verify-data format=avro sink=materialize.public.incompatible_sink sort-messages=true
+            {"before": null, "after": {"row": {"a": "one"}}}
+
+            > ALTER SINK incompatible_sink SET FROM incompatible_after
+
+            > SELECT st.status, st.error LIKE '%incompatible with an earlier schema%'
+              FROM mz_sinks s JOIN mz_internal.mz_sink_statuses st ON s.id = st.id
+              WHERE s.name = 'incompatible_sink'
+            stalled true
+            """))
+
+        logs = c.invoke("logs", "materialized", capture=True)
+        assert re.search(
+            r"suspending \S+ because of: .*incompatible with an earlier schema",
+            logs.stdout,
+        ), "sink dataflow was not suspended after the schema incompatibility"
+
+        # The composition's sanity check rejects a sink left stalled.
+        c.testdrive("> DROP SINK incompatible_sink\n")
 
 
 def workflow_test_sink_restart_after_drop(c: Composition) -> None:
@@ -4577,6 +4628,116 @@ def workflow_statement_logging(c: Composition, parser: WorkflowArgumentParser) -
         ), "environmentd unreachable after char-param test"
 
 
+def workflow_statement_logging_throttled_count(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    """Executions dropped by throttling between two logged executions of the
+    same prepared statement must be reported by the later one, in
+    `mz_recent_activity_log.throttled_count`. Runs once per logging path: the
+    frontend peek sequencing logs the SELECT, the coordinator logs the SET."""
+
+    application_name = "throttled_count_repro"
+    num_throttled_executions = 20
+
+    def set_throttle(target_data_rate: str, max_data_credit: str) -> None:
+        # The empty string disables throttling, whatever the composition's
+        # system parameter mode passed as the default.
+        c.sql(
+            f"""
+            ALTER SYSTEM SET statement_logging_target_data_rate = {target_data_rate};
+            ALTER SYSTEM SET statement_logging_max_data_credit = {max_data_credit};
+            """,
+            port=6877,
+            user="mz_system",
+        )
+
+    def logged_counts(cur: Cursor, sql: str) -> list[int]:
+        cur.execute(
+            """
+            SELECT throttled_count
+            FROM mz_internal.mz_recent_activity_log
+            WHERE application_name = %s AND sql = %s
+            ORDER BY began_at
+            """,
+            (application_name, sql),
+        )
+        return [int(row[0]) for row in cur.fetchall()]
+
+    def wait_for_counts(
+        cur: Cursor, sql: str, done: Callable[[list[int]], bool]
+    ) -> list[int]:
+        # Statement logging flushes asynchronously; wait for the executions to land.
+        deadline = time.time() + 30
+        while True:
+            counts = logged_counts(cur, sql)
+            if done(counts):
+                return counts
+            assert time.time() < deadline, f"{sql!r}: logged executions: {counts}"
+            time.sleep(0.5)
+
+    def check(
+        cur: Cursor,
+        sys_cur: Cursor,
+        query: LiteralString,
+        params: tuple,
+        logged_sql: str,
+    ) -> None:
+        # The first execution logs the prepared statement itself.
+        cur.execute(query, params, prepare=True)
+        assert wait_for_counts(
+            sys_cur, logged_sql, lambda counts: len(counts) == 1
+        ) == [0]
+
+        # Cap the credit at a single byte so that every execution is throttled.
+        set_throttle("1", "1")
+        for _ in range(num_throttled_executions):
+            cur.execute(query, params, prepare=True)
+
+        # Lift the throttle. The next execution is logged and reports the
+        # throttled ones, so every execution is either logged or counted by the
+        # next logged one.
+        set_throttle("''", "''")
+        cur.execute(query, params, prepare=True)
+        counts = wait_for_counts(
+            sys_cur,
+            logged_sql,
+            lambda counts: len(counts) + sum(counts) == num_throttled_executions + 2,
+        )
+        assert (
+            counts[-1] > 0
+        ), f"{logged_sql!r}: the last execution must report the throttled ones: {counts}"
+
+    with c.override(Materialized()):
+        c.up("materialized")
+
+        c.sql(
+            """
+            ALTER SYSTEM SET statement_logging_max_sample_rate = 1.0;
+            ALTER SYSTEM SET statement_logging_default_sample_rate = 1.0;
+            """,
+            port=6877,
+            user="mz_system",
+        )
+        set_throttle("''", "''")
+
+        conn = c.sql_connection(startup_params={"application_name": application_name})
+        cur = conn.cursor()
+        sys_cur = c.sql_cursor(port=6877, user="mz_system")
+
+        check(cur, sys_cur, "SELECT %s::text", ("marker",), "SELECT $1::text")
+        check(
+            cur,
+            sys_cur,
+            "SET statement_timeout = '10s'",
+            (),
+            "SET statement_timeout = '10s'",
+        )
+
+        cur.close()
+        conn.close()
+        sys_cur.close()
+
+
 def workflow_blue_green_deployment(
     c: Composition, parser: WorkflowArgumentParser
 ) -> None:
@@ -5046,7 +5207,7 @@ def workflow_test_drop_cluster_during_registered_peeks(c: Composition) -> None:
         # but it means the end-of-execution ownership handoff regressed.
         logs = c.invoke("logs", "materialized", capture=True)
         assert (
-            "duplicate end_statement_execution" not in logs.stdout
+            "duplicate end of statement execution" not in logs.stdout
         ), "statement execution was ended twice; end-of-execution ownership handoff regressed"
 
 
@@ -5177,7 +5338,7 @@ def registered_fast_peek_during_ddl(
         # survives it, but it means the ownership handoff regressed.
         logs = c.invoke("logs", "materialized", capture=True)
         assert (
-            "duplicate end_statement_execution" not in logs.stdout
+            "duplicate end of statement execution" not in logs.stdout
         ), "statement execution was ended twice; end-of-execution ownership handoff regressed"
 
 
@@ -5282,7 +5443,7 @@ def workflow_test_drop_index_during_subscribe_sequencing(c: Composition) -> None
         # (the frontend logs the error end; the coordinator defuses its guard).
         logs = c.invoke("logs", "materialized", capture=True)
         assert (
-            "duplicate end_statement_execution" not in logs.stdout
+            "duplicate end of statement execution" not in logs.stdout
         ), "statement execution was ended twice; end-of-execution ownership handoff regressed"
 
 
@@ -6601,9 +6762,9 @@ def workflow_test_adhoc_system_indexes(
         WHERE i.name = 'mz_test_idx1'
         """)
     assert output[0] == ("u1", "mz_tables", "mz_catalog_server"), output
-    output = c.sql_query("EXPLAIN SELECT * FROM mz_tables WHERE char_length(name) = 8")
+    output = c.sql_query("EXPLAIN SELECT * FROM mz_tables WHERE char_length(name) = 12")
     assert "mz_test_idx1" in output[0][0], output
-    output = c.sql_query("SELECT * FROM mz_tables WHERE char_length(name) = 8")
+    output = c.sql_query("SELECT * FROM mz_tables WHERE char_length(name) = 12")
     assert len(output) > 0
 
     # The system user should be able to create a new index on an unstable

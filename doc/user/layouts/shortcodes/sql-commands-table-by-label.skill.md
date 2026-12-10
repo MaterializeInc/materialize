@@ -9,7 +9,7 @@
 {{- end -}}
 
 {{- $parts := split $dataPath "/" -}}
-{{- $data := index site.Data (index $parts 0) -}}
+{{- $data := index hugo.Data (index $parts 0) -}}
 {{- range $i, $key := after 1 $parts -}}
   {{- $data = index $data $key -}}
 {{- end -}}

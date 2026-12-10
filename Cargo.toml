@@ -356,7 +356,7 @@ darling = "0.24.1"
 data-encoding = "2.3.2"
 datadriven = "0.9.0"
 deadpool = { version = "0.13.1", default-features = false, features = ["managed"] }
-deadpool-postgres = "0.14.2"
+deadpool-postgres = "0.15.0"
 dec = "0.4.9"
 derivative = "2.2.0"
 differential-dataflow = "0.26.0"
@@ -377,6 +377,7 @@ futures = "0.3.32"
 futures-core = "0.3.32"
 futures-task = "0.3.32"
 futures-util = "0.3.32"
+# gcp_auth 0.13 requires jiff 1.x. Most other crates still require jiff 0.2.
 gcp_auth = { version = "0.12.6", default-features = false, features = ["aws-lc-rs"] }
 glob = "0.3.3"
 globset = "0.4.18"
@@ -416,7 +417,7 @@ jaq-std = "3.0.3"
 jemalloc_pprof = "0.9.0"
 jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 junit-report = "0.9.1"
-k8s-controller = "0.17.0"
+k8s-controller = "0.17.1"
 k8s-openapi = { version = "0.29.0", features = ["schemars", "v1_34"] }
 kube = { version = "5.2.0", default-features = false, features = ["aws-lc-rs", "client", "derive", "runtime", "rustls-tls"] }
 # Only the `hyper` feature on both LaunchDarkly crates. `hyper-rustls-native-roots`
@@ -434,6 +435,7 @@ lz4_flex = { version = "0.14.0", default-features = false, features = ["frame", 
 maplit = "1.0.2"
 mappings = "0.7.2"
 md-5 = "0.11.0"
+memchr = "2.8.3"
 mime = "0.3.16"
 murmur2 = "0.1.0"
 mysql_async = { version = "0.37.1", default-features = false, features = ["aws-lc-rs", "binlog", "chrono", "minimal", "rustls-tls", "tls12", "tracing"] }
@@ -514,7 +516,6 @@ rustls-native-certs = "0.8.3"
 rustls-platform-verifier = "0.7.0"
 rpassword = "7.5.1"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-ryu = "1.0.23"
 schemars = { version = "1.2.1", features = ["uuid1"] }
 scopeguard = "1.2.0"
 seahash = "4.1.0"
@@ -606,6 +607,7 @@ x509-cert = { version = "0.3.0", default-features = false }
 yansi = "1.0.1"
 zeroize = { version = "1.8.2", features = ["derive", "serde"] }
 zip = { version = "9.1.2", default-features = false, features = ["deflate-flate2"] }
+zmij = "1.0.23"
 
 [profile.dev]
 split-debuginfo = "unpacked"

@@ -80,7 +80,7 @@ use crate::catalog::migrate::get_migration_version;
 /// can delete all migration steps with versions before `(N-1).0.0`.
 ///
 /// Exception: when a builtin's `SystemObjectDescription` changes — e.g. a builtin table is
-/// converted to a materialized view (see `migrate_builtin_tables_to_mvs`), or a builtin is
+/// converted to a materialized view (see `migrate_builtin_item_types`), or a builtin is
 /// renamed or removed — existing steps naming the old description must be removed regardless
 /// of version, because `validate_migration_steps` panics on steps that don't resolve to a
 /// current builtin. This is safe only if a `Replacement` step for the new description is added
@@ -328,24 +328,6 @@ static MIGRATIONS: LazyLock<Vec<MigrationStep>> = LazyLock::new(|| {
             CatalogItemType::MaterializedView,
             MZ_INTERNAL_SCHEMA,
             "mz_kafka_source_tables",
-        ),
-        // `mz_type_pg_metadata` gained a trailing `typsend` column. See the NOTE
-        // above: this version must stay at the workspace's current dev version
-        // until the change ships.
-        MigrationStep::replacement(
-            "26.40.0-dev.0",
-            CatalogItemType::Table,
-            MZ_INTERNAL_SCHEMA,
-            "mz_type_pg_metadata",
-        ),
-        // `mz_type_pg_metadata` gained a trailing `typlen` column. See the NOTE
-        // above: this version must stay at the workspace's current dev version
-        // until the change ships.
-        MigrationStep::replacement(
-            "26.47.0-dev.0",
-            CatalogItemType::Table,
-            MZ_INTERNAL_SCHEMA,
-            "mz_type_pg_metadata",
         ),
         // Converting the connection-detail builtin tables to materialized views
         // changes their catalog fingerprint, so each needs an explicit
@@ -602,6 +584,21 @@ static MIGRATIONS: LazyLock<Vec<MigrationStep>> = LazyLock::new(|| {
             CatalogItemType::MaterializedView,
             MZ_INTERNAL_SCHEMA,
             "mz_comments",
+        ),
+        // `throttled_count` is recorded per execution: appended to
+        // `mz_statement_execution_history` as a nullable column, and retired on
+        // `mz_prepared_statement_history` by making it nullable (evolution cannot drop it).
+        MigrationStep::evolution(
+            "26.55.0-dev.0",
+            CatalogItemType::Source,
+            MZ_INTERNAL_SCHEMA,
+            "mz_prepared_statement_history",
+        ),
+        MigrationStep::evolution(
+            "26.55.0-dev.0",
+            CatalogItemType::Source,
+            MZ_INTERNAL_SCHEMA,
+            "mz_statement_execution_history",
         ),
     ]
 });
@@ -910,7 +907,7 @@ impl Migration {
             Some("replacement") => (true, self.plan_forced_migration(Mechanism::Replacement)),
             Some(other) => panic!("unknown force migration mechanism: {other}"),
         };
-        let plan = self.drop_shardless(plan);
+        let (plan, allocate) = self.plan_allocation(plan);
 
         if self.source_version == self.target_version && !force {
             info!("skipping migration: already at target version");
@@ -924,8 +921,6 @@ impl Migration {
         if !self.config.read_only {
             self.upgrade_migration_shard_version().await;
         }
-
-        let allocate = self.plan_allocation();
 
         info!(?allocate, "executing migration plan: {plan:?}");
 
@@ -1088,40 +1083,32 @@ impl Migration {
         plan
     }
 
-    /// Drop objects that have no shard registered from the plan.
+    /// Select the builtin storage collections that get a shard allocated from the migration shard,
+    /// and remove them from `plan`: those without a registered shard.
     ///
     /// A builtin without a shard does not exist in persist yet: either it was added in the target
     /// version, or the source version predates it entirely (an upgrade from before the builtin
     /// was introduced can reach an `Evolution` step registered for a later version). In both
-    /// cases the shard gets allocated at the target schema, from the migration shard (see
-    /// `plan_allocation`), and there is nothing to evolve or replace. Applied to every plan,
-    /// forced or versioned, so that both paths agree; a read-only process that reached
-    /// `migrate_evolve_one` with such an object would otherwise bail out and crash-loop.
-    fn drop_shardless(&self, mut plan: Plan) -> Plan {
-        let has_shard = |object: &SystemObjectDescription| {
-            self.system_objects
-                .get(object)
-                .is_none_or(|info| info.shard_id.is_some())
-        };
-        plan.evolve.retain(has_shard);
-        plan.replace.retain(has_shard);
-        plan
-    }
-
-    /// Select the builtin storage collections that get a shard allocated from the migration shard:
-    /// those without a registered shard, in practice those added since the source version.
+    /// cases the shard gets allocated at the target schema, and there is nothing to evolve or
+    /// replace. Applied to every plan, forced or versioned, so that both paths agree; a read-only
+    /// process that reached `migrate_evolve_one` with such an object would otherwise bail out and
+    /// crash-loop.
     ///
     /// A read-only process never commits the shard the storage controller would allocate for
     /// them, so the promoted leader would allocate another. From the migration shard, every
     /// process of this version and deploy generation gets the same shards for them, given the same
     /// global ids (see `get_or_insert_shards`). The current leader does not know these shards, so the
     /// read-only process can write them, and what it writes survives promotion.
-    fn plan_allocation(&self) -> Vec<SystemObjectDescription> {
-        self.system_objects
+    fn plan_allocation(&self, mut plan: Plan) -> (Plan, Vec<SystemObjectDescription>) {
+        let allocate: BTreeSet<_> = self
+            .system_objects
             .iter()
             .filter(|(_, info)| info.shard_id.is_none() && has_own_shard(info.builtin))
             .map(|(object, _)| object.clone())
-            .collect()
+            .collect();
+        plan.evolve.retain(|object| !allocate.contains(object));
+        plan.replace.retain(|object| !allocate.contains(object));
+        (plan, allocate.into_iter().collect())
     }
 
     /// Upgrade the migration shard to the target version.
@@ -1163,7 +1150,7 @@ impl Migration {
             // be racing with the leader to register the shard and it's unclear what sort of
             // confusion can arise from that -- better to bail out in this case.
             //
-            // TODO: Consider removing this branch. `drop_shardless` keeps objects without a shard
+            // TODO: Consider removing this branch. `plan_allocation` keeps objects without a shard
             // out of every plan, so it is unreachable.
             if self.config.read_only {
                 bail!("missing shard ID for builtin {object:?} ({id})");

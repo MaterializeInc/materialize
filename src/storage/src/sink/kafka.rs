@@ -84,6 +84,7 @@ use anyhow::{Context, anyhow, bail};
 use differential_dataflow::{AsCollection, Hashable, VecCollection};
 use futures::StreamExt;
 use maplit::btreemap;
+use mz_ccsr::PublishError;
 use mz_expr::{Eval, MirScalarExpr};
 use mz_interchange::avro::{AvroEncoder, AvroSchemaId};
 use mz_interchange::encode::Encode;
@@ -105,6 +106,7 @@ use mz_persist_client::Diagnostics;
 use mz_persist_client::write::WriteHandle;
 use mz_persist_types::codec_impls::UnitSchema;
 use mz_repr::{Datum, DatumVec, Diff, GlobalId, RelationDesc, Row, RowArena, Timestamp};
+use mz_storage_client::sink::GlueSchemaIncompatibleError;
 use mz_storage_client::sink::progress_key::ProgressKey;
 use mz_storage_types::StorageDiff;
 use mz_storage_types::configuration::StorageConfiguration;
@@ -568,11 +570,14 @@ impl TransactionalProducer {
             .key(&self.progress_key);
         self.producer.send(record).map_err(|(e, _)| e)?;
 
-        fail::fail_point!("kafka_sink_commit_transaction");
-
         let timeout = self.transaction_timeout;
         match self
-            .spawn_blocking(move |p| p.commit_transaction(timeout))
+            .spawn_blocking(move |p| {
+                // NOTE: A sleep here delays the commit without blocking the timely worker, so
+                // the input keeps stepping meanwhile, as it does behind a slow broker.
+                fail::fail_point!("kafka_sink_commit_transaction");
+                p.commit_transaction(timeout)
+            })
             .await
         {
             Ok(()) => {
@@ -661,8 +666,10 @@ struct KafkaMessage {
     /// A hash of the key that can be used for partitioning.
     hash: u64,
     /// The message key.
+    #[serde(with = "serde_bytes")]
     key: Option<Vec<u8>>,
     /// The message value.
+    #[serde(with = "serde_bytes")]
     value: Option<Vec<u8>>,
     /// Message headers.
     headers: Vec<KafkaHeader>,
@@ -674,6 +681,7 @@ struct KafkaHeader {
     /// The header key.
     key: String,
     /// The header value.
+    #[serde(with = "serde_bytes")]
     value: Option<Vec<u8>>,
 }
 
@@ -773,110 +781,127 @@ fn sink_collection<'scope>(
             // Kafka doesn't have a heartbeating mechanism to keep a transaction open indefinitely.
             // This flag tracks whether we have started the transaction.
             let mut transaction_begun = false;
-            while let Some(event) = input.next().await {
-                match event {
-                    Event::Data(_cap, batch) => {
-                        for (message, time, diff) in batch {
-                            // We want to publish updates in time order and we know that we have
-                            // already committed all times not beyond `upper`. Therefore, if this
-                            // update happens *exactly* at upper then it is the minimum pending
-                            // time and so emitting it now will not violate the timestamp publish
-                            // order. This optimization is load bearing because it is the mechanism
-                            // by which we incrementally stream the initial snapshot out to Kafka
-                            // instead of buffering it all in memory first. This argument doesn't
-                            // hold for partially ordered time because many different timestamps
-                            // can be *exactly* at upper but we can't know ahead of time which one
-                            // will be advanced in the next progress message.
-                            match upper.cmp(&time) {
-                                Ordering::Less => deferred_updates.push((message, time, diff)),
-                                Ordering::Equal => {
-                                    if !transaction_begun {
-                                        producer.begin_transaction().await?;
-                                        transaction_begun = true;
+            loop {
+                // Stage all the queued input and commit once at its latest frontier, so a sink
+                // whose commits are slower than its input steps catches up.
+                input.ready().await;
+                let mut progress = None;
+                while let Some(event) = input.next_sync() {
+                    match event {
+                        Event::Data(_cap, batch) => {
+                            for (message, time, diff) in batch {
+                                // We want to publish updates in time order and we know that we
+                                // have already committed all times not beyond `upper`. Therefore,
+                                // if this update happens *exactly* at upper then it is the minimum
+                                // pending time and so emitting it now will not violate the
+                                // timestamp publish order. This optimization is load bearing
+                                // because it is the mechanism by which we incrementally stream the
+                                // initial snapshot out to Kafka instead of buffering it all in
+                                // memory first. This argument doesn't hold for partially ordered
+                                // time because many different timestamps can be *exactly* at upper
+                                // but we can't know ahead of time which one will be advanced in
+                                // the next progress message.
+                                match upper.cmp(&time) {
+                                    Ordering::Less => deferred_updates.push((message, time, diff)),
+                                    Ordering::Equal => {
+                                        if !transaction_begun {
+                                            producer.begin_transaction().await?;
+                                            transaction_begun = true;
+                                        }
+                                        producer.send(&message, time, diff)?;
                                     }
-                                    producer.send(&message, time, diff)?;
+                                    Ordering::Greater => continue,
                                 }
-                                Ordering::Greater => continue,
                             }
                         }
-                    }
-                    Event::Progress(progress) => {
-                        // Ignore progress updates before our resumption frontier
-                        if !PartialOrder::less_equal(&resume_upper, &progress) {
-                            continue;
-                        }
-                        // Also ignore progress updates until we are past the as_of frontier. This
-                        // is to avoid the following pathological scenario:
-                        // 1. Sink gets instantiated with an as_of = {10}, resume_upper = {0}.
-                        //    `progress` initially jumps at {10}, then the snapshot appears at time
-                        //    10.
-                        // 2. `progress` would normally advance to say {11} and we would commit the
-                        //    snapshot but clusterd crashes instead.
-                        // 3. A new cluster restarts the sink with an earlier as_of, say {5}. This
-                        //    is valid, the earlier as_of has strictly more information. The
-                        //    snapshot now appears at time 5.
-                        //
-                        // If we were to commit an empty transaction in step 1 and advanced the
-                        // resume_upper to {10} then in step 3 we would ignore the snapshot that
-                        // now appears at 5 completely. So it is important to only start committing
-                        // transactions after we're strictly beyond the as_of.
-                        // TODO(petrosagg): is this logic an indication of us holding something
-                        // wrong elsewhere? Investigate.
-                        // Note: !PartialOrder::less_than(as_of, progress) would not be equivalent
-                        // nor correct for partially ordered times.
-                        if !as_of.iter().all(|t| !progress.less_equal(t)) {
-                            continue;
-                        }
-                        if !transaction_begun {
-                            producer.begin_transaction().await?;
-                        }
-
-                        extra_updates.extend(
-                            deferred_updates
-                                .extract_if(.., |(_, time, _)| !progress.less_equal(time)),
-                        );
-                        // Shrink after draining items out, so the call actually
-                        // reduces capacity in the oversized-buffer scenario
-                        // (e.g. progress topic was deleted and resume upper is 0).
-                        deferred_updates.shrink_to(buffer_min_capacity.get());
-                        extra_updates.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-
-                        for (message, time, diff) in extra_updates.drain(..) {
-                            producer.send(&message, time, diff)?;
-                        }
-                        extra_updates.shrink_to(buffer_min_capacity.get());
-
-                        debug!("{name}: committing transaction for {}", progress.pretty());
-                        producer.commit_transaction(progress.clone()).await?;
-                        transaction_begun = false;
-                        let mut expect_upper = write_handle.shared_upper();
-                        loop {
-                            if PartialOrder::less_equal(&progress, &expect_upper) {
-                                // The frontier has already been advanced as far as necessary.
+                        Event::Progress(next) => {
+                            // NOTE: Reading past a step that is not beyond `upper` would commit
+                            // updates at `upper` under a progress record that excludes them.
+                            let beyond_upper = !next.less_equal(&upper);
+                            progress = Some(next);
+                            if !beyond_upper {
                                 break;
                             }
-                            // TODO(sinks): include the high water mark in the output topic for
-                            // the messages we've published, if and when we allow reads to the sink
-                            // directly, to allow monitoring the progress of the sink in terms of
-                            // the output system.
-                            const EMPTY: &[((SourceData, ()), Timestamp, StorageDiff)] = &[];
-                            match write_handle
-                                .compare_and_append(EMPTY, expect_upper, progress.clone())
-                                .await
-                                .expect("valid usage")
-                            {
-                                Ok(()) => break,
-                                Err(mismatch) => {
-                                    expect_upper = mismatch.current;
-                                }
-                            }
-                        }
-                        write_frontier.borrow_mut().clone_from(&progress);
-                        match progress.into_option() {
-                            Some(new_upper) => upper = new_upper,
-                            None => break,
                         }
                     }
+                }
+                let Some(progress) = progress else {
+                    continue;
+                };
+
+                // Ignore progress updates before our resumption frontier
+                if !PartialOrder::less_equal(&resume_upper, &progress) {
+                    continue;
+                }
+                // Also ignore progress updates until we are past the as_of frontier. This
+                // is to avoid the following pathological scenario:
+                // 1. Sink gets instantiated with an as_of = {10}, resume_upper = {0}.
+                //    `progress` initially jumps at {10}, then the snapshot appears at time
+                //    10.
+                // 2. `progress` would normally advance to say {11} and we would commit the
+                //    snapshot but clusterd crashes instead.
+                // 3. A new cluster restarts the sink with an earlier as_of, say {5}. This
+                //    is valid, the earlier as_of has strictly more information. The
+                //    snapshot now appears at time 5.
+                //
+                // If we were to commit an empty transaction in step 1 and advanced the
+                // resume_upper to {10} then in step 3 we would ignore the snapshot that
+                // now appears at 5 completely. So it is important to only start committing
+                // transactions after we're strictly beyond the as_of.
+                // TODO(petrosagg): is this logic an indication of us holding something
+                // wrong elsewhere? Investigate.
+                // Note: !PartialOrder::less_than(as_of, progress) would not be equivalent
+                // nor correct for partially ordered times.
+                if !as_of.iter().all(|t| !progress.less_equal(t)) {
+                    continue;
+                }
+                if !transaction_begun {
+                    producer.begin_transaction().await?;
+                }
+
+                extra_updates.extend(
+                    deferred_updates.extract_if(.., |(_, time, _)| !progress.less_equal(time)),
+                );
+                // Shrink after draining items out, so the call actually
+                // reduces capacity in the oversized-buffer scenario
+                // (e.g. progress topic was deleted and resume upper is 0).
+                deferred_updates.shrink_to(buffer_min_capacity.get());
+                extra_updates.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+
+                for (message, time, diff) in extra_updates.drain(..) {
+                    producer.send(&message, time, diff)?;
+                }
+                extra_updates.shrink_to(buffer_min_capacity.get());
+
+                debug!("{name}: committing transaction for {}", progress.pretty());
+                producer.commit_transaction(progress.clone()).await?;
+                transaction_begun = false;
+                let mut expect_upper = write_handle.shared_upper();
+                loop {
+                    if PartialOrder::less_equal(&progress, &expect_upper) {
+                        // The frontier has already been advanced as far as necessary.
+                        break;
+                    }
+                    // TODO(sinks): include the high water mark in the output topic for
+                    // the messages we've published, if and when we allow reads to the sink
+                    // directly, to allow monitoring the progress of the sink in terms of
+                    // the output system.
+                    const EMPTY: &[((SourceData, ()), Timestamp, StorageDiff)] = &[];
+                    match write_handle
+                        .compare_and_append(EMPTY, expect_upper, progress.clone())
+                        .await
+                        .expect("valid usage")
+                    {
+                        Ok(()) => break,
+                        Err(mismatch) => {
+                            expect_upper = mismatch.current;
+                        }
+                    }
+                }
+                write_frontier.borrow_mut().clone_from(&progress);
+                match progress.into_option() {
+                    Some(new_upper) => upper = new_upper,
+                    None => break,
                 }
             }
             Ok(())
@@ -1701,13 +1726,30 @@ fn encode_collection<'scope>(
         })
     });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Kafka,
-    });
+    let statuses = errors.map(|error| encode_error_status(&error));
 
     (stream.as_collection(), statuses, button.press_on_drop())
+}
+
+/// The status the encode operator reports for `error`.
+fn encode_error_status(error: &anyhow::Error) -> HealthStatusMessage {
+    let message = format!("{}", error.display_with_causes());
+    // A restart publishes the same schema. NOTE: a fix made in the registry needs a sink restart.
+    let incompatible = error.is::<GlueSchemaIncompatibleError>()
+        || matches!(
+            error.downcast_ref::<PublishError>(),
+            Some(PublishError::IncompatibleSchema)
+        );
+    let update = if incompatible {
+        HealthStatusUpdate::suspending(message, None)
+    } else {
+        HealthStatusUpdate::halting(message, None)
+    };
+    HealthStatusMessage {
+        id: None,
+        update,
+        namespace: StatusNamespace::Kafka,
+    }
 }
 
 fn encode_headers(datum: Datum) -> Vec<KafkaHeader> {
@@ -1763,6 +1805,35 @@ mod test {
     use mz_ore::assert_err;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn encode_error_status_suspends_only_schema_incompatibility() {
+        use crate::healthcheck::StallAction;
+
+        let action = |error: anyhow::Error| {
+            let error = error.context("error publishing schemas for sink");
+            encode_error_status(&error).update.stall_action()
+        };
+
+        let glue = GlueSchemaIncompatibleError {
+            version_id: uuid::Uuid::nil(),
+        };
+        assert_eq!(action(glue.into()), StallAction::Suspend);
+        assert_eq!(
+            action(PublishError::IncompatibleSchema.into()),
+            StallAction::Suspend
+        );
+
+        let server = PublishError::Server {
+            code: 500,
+            message: "unavailable".into(),
+        };
+        assert_eq!(action(server.into()), StallAction::Restart);
+        assert_eq!(
+            action(anyhow!("registry unreachable")),
+            StallAction::Restart
+        );
+    }
 
     #[mz_ore::test]
     fn progress_record_migration() {

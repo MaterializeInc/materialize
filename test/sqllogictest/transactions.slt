@@ -144,6 +144,18 @@ CREATE TABLE u (i INT); SELECT 1;
 ----
 db error: ERROR: CREATE TABLE u (i int4) cannot be run inside a transaction block
 
+# FROM SOURCE or FROM WEBHOOK in a later statement must not make the first one
+# parse as CREATE TABLE ... FROM SOURCE.
+simple
+CREATE TABLE u (i INT); CREATE TABLE v FROM SOURCE s (REFERENCE r);
+----
+db error: ERROR: CREATE TABLE u (i int4) cannot be run inside a transaction block
+
+simple
+CREATE TABLE u (i INT); CREATE SOURCE w FROM WEBHOOK BODY FORMAT TEXT;
+----
+db error: ERROR: CREATE TABLE u (i int4) cannot be run inside a transaction block
+
 # Multiple reads in the same query string are ok.
 simple
 SELECT 1; SELECT 2
@@ -296,19 +308,12 @@ DETAIL: The following relations in the query are outside the transaction's time 
 Only the following relations are available:
 "materialize.public.t"
 "materialize.public.t5727"
-"mz_catalog.mz_array_types"
-"mz_catalog.mz_base_types"
 "mz_catalog.mz_columns"
 "mz_catalog.mz_connections"
 "mz_catalog.mz_databases"
-"mz_catalog.mz_functions"
 "mz_catalog.mz_index_columns"
 "mz_catalog.mz_indexes"
-"mz_catalog.mz_list_types"
-"mz_catalog.mz_map_types"
 "mz_catalog.mz_materialized_views"
-"mz_catalog.mz_operators"
-"mz_catalog.mz_pseudo_types"
 "mz_catalog.mz_role_auth"
 "mz_catalog.mz_role_members"
 "mz_catalog.mz_role_parameters"
@@ -319,13 +324,12 @@ Only the following relations are available:
 "mz_catalog.mz_sources"
 "mz_catalog.mz_system_privileges"
 "mz_catalog.mz_tables"
-"mz_catalog.mz_types"
 "mz_catalog.mz_views"
-"mz_internal.mz_aggregates"
+"mz_internal.mz_catalog_items"
+"mz_internal.mz_catalog_state"
 "mz_internal.mz_comments"
 "mz_internal.mz_metric_sinks"
 "mz_internal.mz_object_dependencies"
-"mz_internal.mz_type_pg_metadata"
 
 # Verify that changed tables and views don't change during a transaction.
 
@@ -1556,6 +1560,33 @@ SELECT * FROM s2.const_mv AS OF 7;
 COMPLETE 0
 1
 COMPLETE 1
+
+# A SUBSCRIBE in a transaction must not release the read holds that an earlier
+# SELECT of the transaction took: the second SELECT needs them.
+
+statement ok
+CREATE TABLE subscribe_txn_holds (a int)
+
+statement ok
+BEGIN
+
+query I
+SELECT * FROM subscribe_txn_holds
+----
+
+statement ok
+DECLARE c CURSOR FOR SUBSCRIBE (SELECT 1) AS OF 0
+
+query III
+FETCH 0 c
+----
+
+query I
+SELECT * FROM subscribe_txn_holds
+----
+
+statement ok
+ROLLBACK
 
 # Cleanup.
 

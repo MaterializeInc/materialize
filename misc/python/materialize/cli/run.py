@@ -78,15 +78,18 @@ def update_sqlite_repo() -> None:
                 spawn.runv(["git", "-C", str(path), "pull"])
     else:
         path.mkdir(exist_ok=True)
-        spawn.runv(
-            [
-                "git",
-                "clone",
-                # This is currently way slower, I guess GitHub doesn't have it cached:
-                # "--depth=1",
-                "https://github.com/MaterializeInc/sqllogictest",
-                str(path),
-            ]
+        # A failed clone empties `path` again, so a retry starts clean.
+        spawn.run_with_retries(
+            lambda: spawn.runv(
+                [
+                    "git",
+                    "clone",
+                    # This is currently way slower, I guess GitHub doesn't have it cached:
+                    # "--depth=1",
+                    "https://github.com/MaterializeInc/sqllogictest",
+                    str(path),
+                ]
+            )
         )
 
 

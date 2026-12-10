@@ -34,6 +34,7 @@ use jsonwebtoken::{DecodingKey, EncodingKey};
 use mz_adapter::session::SessionConfig;
 use mz_auth::password::Password;
 use mz_auth::{Authenticated, AuthenticatorKind};
+use mz_compute_types::plan::pinned::PinnedDataflow;
 use mz_environmentd::test_util::{self, Ca, KAFKA_ADDRS, PostgresErrorExt, make_pg_tls};
 use mz_environmentd::{WebSocketAuth, WebSocketResponse};
 use mz_frontegg_auth::{
@@ -3647,6 +3648,44 @@ fn test_invalid_webhook_body() {
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
+fn test_webhook_source_url_follows_http_host_name() {
+    let data_dir = TempDir::new().unwrap();
+    let harness = test_util::TestHarness::default().data_directory(data_dir.path());
+
+    // The harness passes the address of its HTTP listener as the host name, and
+    // every start binds a new port, so a restart changes the host name.
+    let assert_url = |server: &test_util::TestServerWithRuntime| {
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        let url: String = client
+            .query_one(
+                "SELECT url FROM mz_internal.mz_webhook_sources WHERE name = 'webhook_text'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        let port = server.http_local_addr().port();
+        assert_eq!(
+            url,
+            format!("https://localhost:{port}/api/webhook/materialize/public/webhook_text"),
+        );
+    };
+
+    {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        client
+            .batch_execute("CREATE SOURCE webhook_text FROM WEBHOOK BODY FORMAT TEXT")
+            .unwrap();
+        assert_url(&server);
+    }
+
+    let server = harness.start_blocking();
+    assert_url(&server);
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
 fn test_webhook_duplicate_headers() {
     let server = test_util::TestHarness::default().start_blocking();
 
@@ -6288,19 +6327,13 @@ fn test_mcp_developer_request_timeout() {
         }),
     );
 
-    // The request is still answered: a timeout is a JSON-RPC error, not a hang
-    // and not a 5xx.
+    // The request is still answered: a timed out tool call is a failed tool
+    // run, not a hang and not a 5xx.
     assert_eq!(status, StatusCode::OK);
-    let message = body["error"]["message"].as_str().unwrap_or_default();
+    let message = mcp_tool_error(body);
     assert!(
         message.contains("timed out"),
-        "expected a timeout error, got: {body}"
-    );
-    assert_eq!(body["error"]["code"].as_i64(), Some(-32603), "{body}");
-    assert_eq!(
-        body["error"]["data"]["error_type"].as_str(),
-        Some("ExecutionError"),
-        "{body}"
+        "expected a timeout error, got: {message}"
     );
 }
 
@@ -6394,18 +6427,11 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
+    // Unqualified mz_leak must not resolve to the user view.
+    let message = mcp_tool_error(body);
     assert!(
-        body["error"].is_object(),
-        "unqualified mz_leak should not resolve to the user view, got: {body}"
-    );
-    let result_text = body
-        .get("result")
-        .and_then(|r| r["content"].get(0))
-        .and_then(|c| c["text"].as_str())
-        .unwrap_or("");
-    assert!(
-        !result_text.contains("leaked_secret"),
-        "user view contents must not leak through MCP, got: {body}"
+        !message.contains("leaked_secret"),
+        "user view contents must not leak through MCP, got: {message}"
     );
 
     // Explicit qualification with a non-system schema is still rejected by the
@@ -6423,12 +6449,10 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
+    let message = mcp_tool_error(body);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("non-system"),
-        "public.mz_leak should be rejected by the validator, got: {body}"
+        message.contains("non-system"),
+        "public.mz_leak should be rejected by the validator, got: {message}"
     );
 
     // Same attack via the `pg_` prefix: unqualified `pg_leak` must not
@@ -6446,18 +6470,11 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
+    // Unqualified pg_leak must not resolve to the user view.
+    let message = mcp_tool_error(body);
     assert!(
-        body["error"].is_object(),
-        "unqualified pg_leak should not resolve to the user view, got: {body}"
-    );
-    let result_text = body
-        .get("result")
-        .and_then(|r| r["content"].get(0))
-        .and_then(|c| c["text"].as_str())
-        .unwrap_or("");
-    assert!(
-        !result_text.contains("pg_leaked_secret"),
-        "user view contents must not leak through MCP, got: {body}"
+        !message.contains("pg_leaked_secret"),
+        "user view contents must not leak through MCP, got: {message}"
     );
 
     // And qualified `public.pg_leak` is rejected by the validator, same as
@@ -6475,12 +6492,10 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
+    let message = mcp_tool_error(body);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("non-system"),
-        "public.pg_leak should be rejected by the validator, got: {body}"
+        message.contains("non-system"),
+        "public.pg_leak should be rejected by the validator, got: {message}"
     );
 
     // Legitimate unqualified system queries must still work: the tight
@@ -6498,11 +6513,7 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        body["error"].is_null(),
-        "legitimate unqualified system query should succeed, got: {body}"
-    );
-    let result_text = body["result"]["content"][0]["text"].as_str().unwrap();
+    let result_text = mcp_tool_text(body);
     assert!(
         result_text.contains("materialize"),
         "query should return the default database, got: {result_text}"
@@ -6612,11 +6623,10 @@ fn test_mcp_developer_schema_shadowing() {
         (21, "SHOW VIEWS FROM materialize.information_schema"),
         (22, "SHOW OBJECTS FROM information_schema"),
     ] {
-        let body = query(id, sql);
-        let message = body["error"]["message"].as_str().unwrap_or_default();
+        let message = mcp_tool_error(query(id, sql));
         assert!(
             message.starts_with("Query validation failed"),
-            "{sql} should fail validation, got: {body}"
+            "{sql} should fail validation, got: {message}"
         );
     }
 
@@ -6626,7 +6636,7 @@ fn test_mcp_developer_schema_shadowing() {
         "SELECT * FROM (WITH mz_cte_leak AS (SELECT 1) SELECT * FROM mz_cte_leak) x, \
          mz_cte_leak, mz_catalog.mz_databases",
     );
-    assert!(body["error"].is_object(), "got: {body}");
+    mcp_tool_error(body);
 
     // Names of system relations read the system relation, even while a user
     // schema could take the name.
@@ -6739,19 +6749,17 @@ fn test_mcp_developer_rbac_passthrough() {
             .unwrap();
     }
 
-    // The developer `query` tool wraps adapter errors in `result.isError`
-    // rather than raising a JSON-RPC `error`, so both shapes have to be
-    // handled here.
-    let error_message = |body: &serde_json::Value| -> String {
-        if let Some(msg) = body["error"]["message"].as_str() {
-            return msg.to_string();
+    // An empty string means the query succeeded.
+    let error_message = |body: serde_json::Value| -> String {
+        let result = serde_json::from_value::<McpToolCallResponse>(body.clone())
+            .ok()
+            .and_then(|response| response.result)
+            .unwrap_or_else(|| panic!("expected a tool result: {body}"));
+        if result.is_error {
+            result.content.into_iter().map(|c| c.text).collect()
+        } else {
+            String::new()
         }
-        if body["result"]["isError"].as_bool() == Some(true) {
-            if let Some(text) = body["result"]["content"][0]["text"].as_str() {
-                return text.to_string();
-            }
-        }
-        String::new()
     };
 
     let mcp_query = |sql: &str, id: i64| -> String {
@@ -6768,7 +6776,7 @@ fn test_mcp_developer_rbac_passthrough() {
             }),
         );
         assert_eq!(status, StatusCode::OK, "unexpected HTTP status for {sql}");
-        error_message(&body)
+        error_message(body)
     };
 
     let pgwire_query = |sql: &str| -> String {
@@ -7088,26 +7096,6 @@ fn test_mcp_unified_ignores_route_query_flags() {
 #[cfg_attr(miri, ignore)]
 #[allow(clippy::disallowed_methods)]
 fn test_mcp_query_rejects_side_effecting_functions() {
-    #[derive(serde::Deserialize)]
-    struct ToolCallResponse {
-        result: Option<ToolCallResult>,
-        error: Option<RpcError>,
-    }
-    #[derive(serde::Deserialize)]
-    struct ToolCallResult {
-        content: Vec<TextContent>,
-        #[serde(rename = "isError")]
-        is_error: bool,
-    }
-    #[derive(serde::Deserialize)]
-    struct TextContent {
-        text: String,
-    }
-    #[derive(serde::Deserialize)]
-    struct RpcError {
-        message: String,
-    }
-
     let server = test_util::TestHarness::default()
         .with_mcp_routes(true, true)
         .with_mcp_unified_route()
@@ -7147,21 +7135,62 @@ fn test_mcp_query_rejects_side_effecting_functions() {
             .send()
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let body: ToolCallResponse = res.json().unwrap();
-        let message = match (body.result, body.error) {
-            (_, Some(error)) => error.message,
-            (Some(result), None) => {
-                let text: String = result.content.into_iter().map(|c| c.text).collect();
-                assert!(result.is_error, "{route}: must be rejected, got: {text}");
-                text
-            }
-            (None, None) => panic!("{route}: empty JSON-RPC response"),
-        };
+        let message = mcp_tool_error(res.json().unwrap());
         assert!(
             message.contains("pg_cancel_backend"),
             "{route}: unexpected error: {message}"
         );
     }
+}
+
+/// A `tools/call` response, typed as far as the MCP tests read it.
+#[derive(Debug, serde::Deserialize)]
+struct McpToolCallResponse {
+    result: Option<McpToolCallResult>,
+    error: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct McpToolCallResult {
+    content: Vec<McpTextContent>,
+    #[serde(rename = "isError")]
+    is_error: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct McpTextContent {
+    text: String,
+}
+
+/// Returns the text of a failed tool run. Panics unless `body` is a result with
+/// `isError` set.
+fn mcp_tool_error(body: serde_json::Value) -> String {
+    let response: McpToolCallResponse = serde_json::from_value(body.clone())
+        .unwrap_or_else(|e| panic!("not a tools/call response ({e}): {body}"));
+    assert!(
+        response.error.is_none(),
+        "expected an isError result: {body}"
+    );
+    let result = response
+        .result
+        .unwrap_or_else(|| panic!("expected a result: {body}"));
+    assert!(result.is_error, "expected isError: {body}");
+    result.content.into_iter().map(|c| c.text).collect()
+}
+
+/// Returns the text of a successful tool run. Panics on an error of either kind.
+fn mcp_tool_text(body: serde_json::Value) -> String {
+    let response: McpToolCallResponse = serde_json::from_value(body.clone())
+        .unwrap_or_else(|e| panic!("not a tools/call response ({e}): {body}"));
+    assert!(
+        response.error.is_none(),
+        "unexpected JSON-RPC error: {body}"
+    );
+    let result = response
+        .result
+        .unwrap_or_else(|| panic!("expected a result: {body}"));
+    assert!(!result.is_error, "unexpected isError: {body}");
+    result.content.into_iter().map(|c| c.text).collect()
 }
 
 /// Helper to POST a JSON-RPC request to an MCP endpoint and return the parsed response.
@@ -7669,10 +7698,7 @@ fn test_mcp_agent_with_data_product() {
     );
     assert_eq!(status, StatusCode::OK);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Data product not found"),
+        mcp_tool_error(body).contains("Data product not found"),
         "SQL injection in name should be safely handled"
     );
 
@@ -7691,10 +7717,7 @@ fn test_mcp_agent_with_data_product() {
     );
     assert_eq!(status, StatusCode::OK);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Invalid data product name"),
+        mcp_tool_error(body).contains("Invalid data product name"),
         "SQL injection in read_data_product name should be rejected by validation"
     );
 
@@ -7715,10 +7738,7 @@ fn test_mcp_agent_with_data_product() {
     // The cluster name is escaped, so this should fail as an invalid cluster, not execute
     // injection. It may be a query execution error (bad cluster name) which is fine - the key
     // is no injection.
-    assert!(
-        body["error"].is_object(),
-        "injection in cluster should produce an error, not succeed"
-    );
+    mcp_tool_error(body);
 }
 
 /// Verifies that the `WWW-Authenticate` challenge on a 401 for an MCP
@@ -8614,10 +8634,7 @@ fn test_mcp_agent_rbac() {
     );
     assert_eq!(status, StatusCode::OK);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Data product not found"),
+        mcp_tool_error(body).contains("Data product not found"),
         "read_data_product should fail with not-found when SELECT is revoked"
     );
 
@@ -8703,22 +8720,14 @@ fn test_mcp_agent_query_reads_null_cluster_product() {
     ] {
         let (status, body) = call(2, "query", arguments.clone());
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            body["error"].is_null() && body["result"]["isError"] != true,
-            "{arguments} should read on the default cluster: {body}"
-        );
-        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        let text = mcp_tool_text(body);
         assert!(text.contains("42"), "{arguments} returned {text}");
     }
 
     // `read_data_product` without an override falls back the same way.
     let (status, body) = call(4, "read_data_product", serde_json::json!({"name": product}));
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        body["error"].is_null() && body["result"]["isError"] != true,
-        "read_data_product should read on the default cluster: {body}"
-    );
-    let text = body["result"]["content"][0]["text"].as_str().unwrap();
+    let text = mcp_tool_text(body);
     assert!(text.contains("42"), "read_data_product returned {text}");
 
     let (status, body) = call(
@@ -8727,13 +8736,10 @@ fn test_mcp_agent_query_reads_null_cluster_product() {
         serde_json::json!({"cluster": "hidden", "sql_query": sql_query}),
     );
     assert_eq!(status, StatusCode::OK);
-    let error = body["error"]["message"]
-        .as_str()
-        .or_else(|| body["result"]["content"][0]["text"].as_str())
-        .unwrap_or_default();
+    let error = mcp_tool_error(body);
     assert!(
         error.contains("permission denied"),
-        "naming the hidden cluster should be refused: {body}"
+        "naming the hidden cluster should be refused: {error}"
     );
 }
 
@@ -9142,4 +9148,395 @@ fn test_cluster_labeled_metrics_are_removed_at_zero_replicas() {
             "peek after scaling back up recorded no {family} series"
         );
     }
+}
+
+/// With `--unsafe-pinned-plans-dir`, indexes and materialized views run their
+/// pinned plans after a restart, even when the optimizer would now plan them
+/// differently. Here the difference is an index on `t1` created after the
+/// items, which replanning at boot picks up.
+///
+/// Within one build, items are only replanned at boot when the optimizer
+/// features differ from their cached plans', so the restart changes
+/// `persist_fast_path_limit`, which affects no index or materialized view
+/// plan. The `control` view, whose pin is made unreadable, checks that the
+/// restart replanned: otherwise the pinned items would keep their plans
+/// regardless. It is also the only fallback to a fresh plan.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_dir() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let pins_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path())
+        .with_pinned_plans_dir(pins_dir.path());
+    let join = "SELECT t1.a FROM t1 JOIN t2 ON t1.a = t2.a";
+    let global_id = |client: &mut postgres::Client, name: &str| -> String {
+        client
+            .query_one(
+                "SELECT g.global_id
+                 FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
+                 WHERE o.name = $1",
+                &[&name],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let explain = |client: &mut postgres::Client, item: &str| -> String {
+        client
+            .query_one(&format!("EXPLAIN PHYSICAL PLAN FOR {item}"), &[])
+            .unwrap()
+            .get(0)
+    };
+    let pin_file = |id: &str| pins_dir.path().join(format!("{id}.json"));
+    let fallbacks = |server: &test_util::TestServerWithRuntime| {
+        test_util::get_counter_value(
+            server.metrics_registry(),
+            "mz_pinned_plan_fallbacks_total",
+            &[],
+        )
+    };
+
+    let (mv, idx, control) = {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        for statement in [
+            "CREATE TABLE t1 (a int)",
+            "CREATE TABLE t2 (a int)",
+            "INSERT INTO t1 VALUES (1), (2)",
+            "INSERT INTO t2 VALUES (2)",
+            &format!("CREATE MATERIALIZED VIEW mv AS {join}"),
+            &format!("CREATE MATERIALIZED VIEW control AS {join}"),
+            &format!("CREATE VIEW v AS {join}"),
+            "CREATE INDEX idx ON v (a)",
+            "CREATE MATERIALIZED VIEW builtin_mv AS SELECT count(*) FROM mz_tables",
+            "CREATE MATERIALIZED VIEW builtin_relation_mv AS SELECT name FROM mz_timezone_names",
+            "CREATE MATERIALIZED VIEW unstable_mv AS \
+             SELECT mz_catalog.has_role(NULL::oid, 1::oid, 'USAGE')",
+            "CREATE INDEX t1_a ON t1 (a)",
+        ] {
+            client.batch_execute(statement).unwrap();
+        }
+        let mv = global_id(&mut client, "mv");
+        let idx = global_id(&mut client, "idx");
+        let control = global_id(&mut client, "control");
+        assert!(pin_file(&mv).exists(), "creating {mv} pinned it");
+        assert!(pin_file(&idx).exists(), "creating {idx} pinned it");
+        // Refused pins do not count as fallbacks, which the assertion below
+        // checks.
+        for (name, refusal) in [
+            ("builtin_mv", "reads a builtin collection"),
+            ("builtin_relation_mv", "depends on a builtin relation"),
+            ("unstable_mv", "depends on an unstable builtin"),
+        ] {
+            let id = global_id(&mut client, name);
+            assert!(!pin_file(&id).exists(), "{name} ({id}) {refusal}");
+        }
+        for (create, name, drop) in [
+            (
+                "CREATE MATERIALIZED VIEW dropped_mv AS SELECT a FROM t1",
+                "dropped_mv",
+                "DROP MATERIALIZED VIEW dropped_mv",
+            ),
+            (
+                "CREATE INDEX dropped_idx ON t2 (a)",
+                "dropped_idx",
+                "DROP INDEX dropped_idx",
+            ),
+        ] {
+            client.batch_execute(create).unwrap();
+            let id = global_id(&mut client, name);
+            assert!(pin_file(&id).exists(), "creating {name} ({id}) pinned it");
+            client.batch_execute(drop).unwrap();
+            assert!(
+                !pin_file(&id).exists(),
+                "dropping {name} ({id}) removed its pin"
+            );
+        }
+        assert_eq!(fallbacks(&server), 0);
+        std::fs::write(pin_file(&control), "not a pinned plan").unwrap();
+        (mv, idx, control)
+    };
+
+    let server = harness
+        .with_system_parameter_default("persist_fast_path_limit".into(), "26".into())
+        .start_blocking();
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    let plan = explain(&mut client, "MATERIALIZED VIEW control");
+    assert!(
+        plan.contains("t1_a"),
+        "the restart replanned the control, which now uses the newer index:\n{plan}"
+    );
+    assert_eq!(fallbacks(&server), 1, "only the control fell back");
+    let t1_a = global_id(&mut client, "t1_a");
+    let repinned: PinnedDataflow =
+        serde_json::from_slice(&std::fs::read(pin_file(&control)).unwrap())
+            .expect("the control's unreadable pin was replaced by a loadable one");
+    assert!(
+        repinned
+            .sink_exports
+            .contains_key(&control.parse().unwrap())
+            && repinned.index_imports.contains_key(&t1_a.parse().unwrap()),
+        "the control's pin is its fresh plan, which reads t1_a"
+    );
+    for item in ["MATERIALIZED VIEW mv", "INDEX idx"] {
+        let plan = explain(&mut client, item);
+        assert!(
+            !plan.contains("t1_a"),
+            "{item} kept its pinned plan, which predates the index:\n{plan}"
+        );
+    }
+    // The catalog's plans above could disagree with what compute runs, so
+    // check the dependencies compute reports too. A replanned item would
+    // depend on `t1_a`, as the control does.
+    let tables = BTreeSet::from([global_id(&mut client, "t1"), global_id(&mut client, "t2")]);
+    let mut compute_dependencies = |id: &str| -> BTreeSet<String> {
+        Retry::default()
+            .retry(|_state| {
+                let dependencies: BTreeSet<String> = client
+                    .query(
+                        "SELECT dependency_id FROM mz_internal.mz_compute_dependencies \
+                         WHERE object_id = $1",
+                        &[&id],
+                    )
+                    .map_err(|_| ())?
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                if dependencies.is_empty() {
+                    Err(())
+                } else {
+                    Ok(dependencies)
+                }
+            })
+            .expect("compute reports the dependencies")
+    };
+    assert!(
+        compute_dependencies(&control).contains(&t1_a),
+        "the replanned control reads t1_a in compute"
+    );
+    for id in [&mv, &idx] {
+        assert_eq!(
+            compute_dependencies(id),
+            tables,
+            "{id} runs its pinned plan in compute"
+        );
+    }
+    client.batch_execute("INSERT INTO t2 VALUES (1)").unwrap();
+    for (relation, id) in [("mv", &mv), ("v", &idx)] {
+        let rows: Vec<i32> = client
+            .query(&format!("SELECT a FROM {relation} ORDER BY a"), &[])
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(
+            rows,
+            [1, 2],
+            "{relation} ({id}) runs its pinned plan, including on new input"
+        );
+    }
+}
+
+/// A read-only deployment counts a stored plan it cannot load but leaves the
+/// file alone, so the leader it becomes, which restarts with a fresh counter,
+/// counts the failure too.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_read_only() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let pins_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path())
+        .with_pinned_plans_dir(pins_dir.path())
+        .with_deploy_generation(1);
+    let unreadable = "not a pinned plan";
+
+    let leader = harness.clone().start_blocking();
+    let mut client = leader.connect(postgres::NoTls).unwrap();
+    for statement in [
+        "CREATE TABLE t (a int)",
+        "CREATE MATERIALIZED VIEW mv AS SELECT a FROM t",
+    ] {
+        client.batch_execute(statement).unwrap();
+    }
+    let id: String = client
+        .query_one(
+            "SELECT g.global_id
+             FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
+             WHERE o.name = 'mv'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let pin_file = pins_dir.path().join(format!("{id}.json"));
+    std::fs::write(&pin_file, unreadable).unwrap();
+
+    let follower = harness.with_deploy_generation(2).start_blocking();
+    Retry::default()
+        .max_duration(Duration::from_secs(60))
+        .retry(|_state| {
+            let fallbacks = test_util::get_counter_value(
+                follower.metrics_registry(),
+                "mz_pinned_plan_fallbacks_total",
+                &[],
+            );
+            if fallbacks == 1 {
+                Ok(())
+            } else {
+                Err(fallbacks)
+            }
+        })
+        .expect("the read-only deployment counted the unreadable pin");
+    assert_eq!(
+        std::fs::read_to_string(&pin_file).unwrap(),
+        unreadable,
+        "the read-only deployment left the pin for the leader"
+    );
+}
+
+/// After `APPLY REPLACEMENT`, an index on the materialized view keeps its
+/// pinned plan, which reads the view's id from before the apply, and serves the
+/// replacement's output, including on new input.
+///
+/// A freshly planned index reads the replacement's id instead, so the id tells
+/// the two plans apart. A plan cached from before the apply also reads the old
+/// id, so the restart forces a cache miss as `test_pinned_plans_dir` does. The
+/// `control` index, on a second view with its own applied replacement and
+/// with its pin made unreadable, checks both.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_survive_apply_replacement() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let pins_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path())
+        .with_pinned_plans_dir(pins_dir.path())
+        .with_system_parameter_default(
+            "enable_replacement_materialized_views".into(),
+            "true".into(),
+        );
+    // The item's ids, oldest first.
+    let global_ids = |client: &mut postgres::Client, name: &str| -> Vec<String> {
+        let mut ids: Vec<String> = client
+            .query(
+                "SELECT g.global_id
+                 FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
+                 WHERE o.name = $1",
+                &[&name],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        ids.sort_by_key(|id| id[1..].parse::<u64>().unwrap());
+        ids
+    };
+    let pin_file = |id: &str| pins_dir.path().join(format!("{id}.json"));
+    let rows = |client: &mut postgres::Client| -> Vec<(i32, i32)> {
+        client
+            .query("SELECT a, b FROM tgt ORDER BY a", &[])
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    };
+
+    let (old, index, control, control_new) = {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        for statement in [
+            "CREATE TABLE t (a int, b int)",
+            "INSERT INTO t VALUES (1, 1)",
+            "CREATE MATERIALIZED VIEW tgt AS SELECT a, b FROM t",
+            "CREATE INDEX tgt_i ON tgt (a)",
+            "CREATE MATERIALIZED VIEW control_tgt AS SELECT a, b FROM t",
+            "CREATE INDEX control ON control_tgt (a)",
+            "CREATE REPLACEMENT MATERIALIZED VIEW r FOR tgt AS SELECT a, b + 1 AS b FROM t",
+            "CREATE REPLACEMENT MATERIALIZED VIEW control_r FOR control_tgt \
+             AS SELECT a, b + 1 AS b FROM t",
+            "ALTER MATERIALIZED VIEW control_tgt APPLY REPLACEMENT control_r",
+        ] {
+            client.batch_execute(statement).unwrap();
+        }
+        let [old] = <[String; 1]>::try_from(global_ids(&mut client, "tgt")).unwrap();
+        client
+            .batch_execute("ALTER MATERIALIZED VIEW tgt APPLY REPLACEMENT r")
+            .unwrap();
+        assert_eq!(rows(&mut client), [(1, 2)]);
+        let [_, new] = <[String; 2]>::try_from(global_ids(&mut client, "tgt")).unwrap();
+        let [index] = <[String; 1]>::try_from(global_ids(&mut client, "tgt_i")).unwrap();
+        let [control] = <[String; 1]>::try_from(global_ids(&mut client, "control")).unwrap();
+        let [_, control_new] =
+            <[String; 2]>::try_from(global_ids(&mut client, "control_tgt")).unwrap();
+        for (name, id) in [("tgt", &new), ("tgt_i", &index)] {
+            assert!(
+                pin_file(id).exists(),
+                "{name} ({id}) keeps its pin through the apply"
+            );
+        }
+        std::fs::write(pin_file(&control), "not a pinned plan").unwrap();
+        (old, index, control, control_new)
+    };
+
+    let server = harness
+        .with_system_parameter_default("persist_fast_path_limit".into(), "26".into())
+        .start_blocking();
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    assert_eq!(
+        test_util::get_counter_value(
+            server.metrics_registry(),
+            "mz_pinned_plan_fallbacks_total",
+            &[],
+        ),
+        1,
+        "only the control fell back"
+    );
+    let mut compute_dependencies = |id: &str| -> Vec<String> {
+        Retry::default()
+            .retry(|_state| {
+                let dependencies: Vec<String> = client
+                    .query(
+                        "SELECT dependency_id FROM mz_internal.mz_compute_dependencies \
+                         WHERE object_id = $1",
+                        &[&id],
+                    )
+                    .map_err(|_| ())?
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                if dependencies.is_empty() {
+                    Err(())
+                } else {
+                    Ok(dependencies)
+                }
+            })
+            .expect("compute reports the dependencies")
+    };
+    assert_eq!(
+        compute_dependencies(&control),
+        [control_new],
+        "the restart replanned the control, which reads the replacement's id"
+    );
+    assert_eq!(
+        compute_dependencies(&index),
+        [old],
+        "tgt_i runs its pinned plan, which reads the id from before the apply"
+    );
+    let plan: String = client
+        .query_one("EXPLAIN SELECT a, b FROM tgt", &[])
+        .unwrap()
+        .get(0);
+    assert!(plan.contains("tgt_i"), "the index serves the read:\n{plan}");
+    client.batch_execute("INSERT INTO t VALUES (2, 2)").unwrap();
+    assert_eq!(
+        rows(&mut client),
+        [(1, 2), (2, 3)],
+        "the pinned index serves the replacement's output, including on new input"
+    );
 }

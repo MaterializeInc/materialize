@@ -36,9 +36,10 @@ $ kafka-ingest format=avro topic=topic1 schema=${schema} repeat=1
   ENVELOPE NONE
 
 > CREATE CLUSTER source1_cluster SIZE '${arg.default-storage-size}';
+# Exercise migration of a topic written as a quoted identifier.
 > CREATE SOURCE source1
   IN CLUSTER source1_cluster
-  FROM KAFKA CONNECTION kafka_conn (TOPIC 'testdrive-topic1-${testdrive.seed}')
+  FROM KAFKA CONNECTION kafka_conn (TOPIC "testdrive-topic1-${testdrive.seed}")
   FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION csr_conn
   ENVELOPE NONE
 

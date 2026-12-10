@@ -17,7 +17,7 @@ import re
 import time
 from datetime import UTC, datetime, timedelta
 from textwrap import dedent
-from threading import Thread
+from threading import Event, Thread
 
 import psycopg
 import pymysql
@@ -77,7 +77,7 @@ SERVICES = [
         name="hydration-flags",
         config={
             # renovate: datasource=docker depName=python versioning=docker
-            "image": "python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b",
+            "image": "python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e",
             "volumes": ["./mock_hydration_flags.py:/app/server.py"],
             "command": ["python3", "-u", "/app/server.py"],
             "healthcheck": {
@@ -1864,25 +1864,26 @@ def await_reconciliation_metrics(c: Composition, process: str) -> tuple[int, int
     return metrics
 
 
+def get_persist_shard_id(c: Composition, item_id: str, service: str) -> str:
+    # `mz_storage_shards` is not linearizable, so we might have to wait for
+    # the shard to show up.
+    for _ in range(5):
+        result = c.sql_query(
+            f"SELECT shard_id FROM mz_internal.mz_storage_shards WHERE object_id = '{item_id}'",
+            service=service,
+            reuse_connection=False,
+        )
+        if result:
+            return result[0][0]
+        time.sleep(1)
+
+    raise RuntimeError(f"no shard found for item {item_id}")
+
+
 def workflow_builtin_schema_migrations_replacement(c: Composition) -> None:
     """
     Verify builtin schema migrations by shard replacement.
     """
-
-    def get_persist_shard_id(item_id: str, service: str) -> str:
-        # `mz_storage_shards` is not linearizable, so we might have to wait for
-        # the shard to show up.
-        for _ in range(5):
-            result = c.sql_query(
-                f"SELECT shard_id FROM mz_internal.mz_storage_shards WHERE object_id = '{item_id}'",
-                service=service,
-                reuse_connection=False,
-            )
-            if result:
-                return result[0][0]
-            time.sleep(1)
-
-        raise RuntimeError(f"no shard found for item {item_id}")
 
     c.down(destroy_volumes=True)
     c.up("mz_old")
@@ -1902,8 +1903,8 @@ def workflow_builtin_schema_migrations_replacement(c: Composition) -> None:
         service="mz_old",
     )[0][0]
 
-    mz_tables_shard_id = get_persist_shard_id(mz_tables_gid, "mz_old")
-    mv_shard_id = get_persist_shard_id(mv_gid, "mz_old")
+    mz_tables_shard_id = get_persist_shard_id(c, mz_tables_gid, "mz_old")
+    mv_shard_id = get_persist_shard_id(c, mv_gid, "mz_old")
 
     with c.override(
         Materialized(
@@ -1954,8 +1955,8 @@ def workflow_builtin_schema_migrations_replacement(c: Composition) -> None:
         )[0][0]
         assert new_mz_tables_gid == mz_tables_gid
         assert new_mv_gid == mv_gid
-        new_mz_tables_shard_id = get_persist_shard_id(mz_tables_gid, "mz_new")
-        new_mv_shard_id = get_persist_shard_id(mv_gid, "mz_new")
+        new_mz_tables_shard_id = get_persist_shard_id(c, mz_tables_gid, "mz_new")
+        new_mv_shard_id = get_persist_shard_id(c, mv_gid, "mz_new")
         assert new_mz_tables_shard_id != mz_tables_shard_id
         assert new_mv_shard_id == mv_shard_id
 
@@ -2133,25 +2134,160 @@ def check_new_builtins_survive_promotion(
             ), f"global ids changed across promotion for {name}: {ids} -> {leader_ids}"
 
 
+def workflow_builtin_views_drop_shards(c: Composition) -> None:
+    """
+    Verify that a builtin table or materialized view that became a view keeps
+    its id across the upgrade and loses its shard.
+    """
+    # The old generation runs v0.147.0, the oldest release that we still support
+    # upgrading from. Some of the current version's builtin views are tables
+    # there.
+    from_version = "v0.147.0"
+    c.down(destroy_volumes=True)
+    with c.override(
+        Materialized(
+            name="mz_old",
+            image=mz_image("materialized", from_version),
+            sanity_restart=False,
+            deploy_generation=0,
+            system_parameter_defaults=get_default_system_parameters(
+                version=MzVersion.parse_mz(from_version)
+            ),
+            external_metadata_store=True,
+            default_replication_factor=2,
+        ),
+        Materialized(
+            name="mz_new",
+            sanity_restart=False,
+            deploy_generation=1,
+            system_parameter_defaults=SYSTEM_PARAMETER_DEFAULTS,
+            restart="on-failure",
+            external_metadata_store=True,
+            healthcheck=LEADER_STATUS_HEALTHCHECK,
+            default_replication_factor=2,
+        ),
+    ):
+        c.up("mz_old")
+        c.up("mz_new")
+        c.await_mz_deployment_status(DeploymentStatus.READY_TO_PROMOTE, "mz_new")
+
+        # Take the views from the list built into the new version.
+        views = {
+            row[0]
+            for row in c.sql_query(
+                "SELECT schema_name || '.' || name FROM mz_internal.mz_builtin_views",
+                service="mz_new",
+                reuse_connection=False,
+            )
+        }
+
+        # Get the builtin tables and materialized views that were converted into views, with
+        # their ids and shards.
+        rows = c.sql_query(
+            """
+            SELECT s.name || '.' || o.name, o.id
+            FROM mz_objects o JOIN mz_schemas s ON s.id = o.schema_id
+            WHERE o.id LIKE 's%' AND o.type IN ('table', 'materialized-view')
+            """,
+            service="mz_old",
+        )
+        converted = {
+            name: (item_id, get_persist_shard_id(c, item_id, "mz_old"))
+            for name, item_id in rows
+            if name in views
+        }
+        assert (
+            converted
+        ), f"no builtin table or materialized view of {from_version} is a view now, pick an older pin"
+
+        c.promote_mz("mz_new", retire_mz_service="mz_old")
+        c.await_mz_deployment_status(DeploymentStatus.IS_LEADER, "mz_new")
+
+        view_ids = dict(
+            c.sql_query(
+                """
+                SELECT s.name || '.' || o.name, o.id
+                FROM mz_objects o JOIN mz_schemas s ON s.id = o.schema_id
+                WHERE o.id LIKE 's%' AND o.type = 'view'
+                """,
+                service="mz_new",
+                reuse_connection=False,
+            )
+        )
+
+        # The shards that the durable catalog holds in rows of the given kind.
+        def durable_shards(kind: str, field: str) -> set[str]:
+            rows = c.sql_query(
+                f"""
+                SELECT data->'{field}'->>'shard'
+                FROM mz_internal.mz_catalog_raw
+                WHERE data->>'kind' = '{kind}'
+                """,
+                service="mz_new",
+                user="mz_system",
+                port=6877,
+                reuse_connection=False,
+            )
+            return {row[0] for row in rows}
+
+        # A finalized shard only leaves the finalization queue with the next catalog transaction,
+        # and nothing has run DDL since the promotion.
+        registered = durable_shards("StorageCollectionMetadata", "value")
+        unfinalized = durable_shards("UnfinalizedShard", "key")
+
+        # The builtins that have collection metadata under their global id, whatever the shard.
+        registered_builtins = {
+            row[0]
+            for row in c.sql_query(
+                """
+                SELECT (gm.data->'key'->>'schema_name') || '.' || (gm.data->'key'->>'object_name')
+                FROM mz_internal.mz_catalog_raw gm
+                JOIN mz_internal.mz_catalog_raw m
+                    ON m.data->'key'->'id'->>'System' = gm.data->'value'->>'global_id'
+                WHERE gm.data->>'kind' = 'GidMapping'
+                    AND m.data->>'kind' = 'StorageCollectionMetadata'
+                """,
+                service="mz_new",
+                user="mz_system",
+                port=6877,
+                reuse_connection=False,
+            )
+        }
+        assert registered_builtins, "no builtin has collection metadata"
+
+        for name, (item_id, shard) in sorted(converted.items()):
+            assert (
+                view_ids.get(name) == item_id
+            ), f"{name} is not a view with id {item_id}: {view_ids.get(name)}"
+            assert shard not in registered, f"{name} kept its shard {shard}"
+            assert (
+                name not in registered_builtins
+            ), f"{name} has collection metadata under its global id"
+            assert (
+                shard in unfinalized
+            ), f"shard {shard} of {name} was not queued for finalization"
+            # Each converted view can be read.
+            c.sql_query(
+                f"SELECT count(*) FROM {name}",
+                service="mz_new",
+                user="mz_system",
+                port=6877,
+                reuse_connection=False,
+            )
+
+        # The read-only generation hydrated its dataflows on the views, so the leader has
+        # nothing to rebuild.
+        reused, replaced = await_reconciliation_metrics(c, "mz_new")
+        assert reused > 0
+        assert (
+            replaced == 0
+        ), f"{replaced} dataflows have been replaced, expected all to be reused"
+
+
 def workflow_builtin_schema_migrations_evolution(c: Composition) -> None:
     """
     Verify builtin schema migrations by schema evolution.
     """
-
-    def get_persist_shard_id(item_id: str, service: str) -> str:
-        # `mz_storage_shards` is not linearizable, so we might have to wait for
-        # the shard to show up.
-        for _ in range(5):
-            result = c.sql_query(
-                f"SELECT shard_id FROM mz_internal.mz_storage_shards WHERE object_id = '{item_id}'",
-                service=service,
-                reuse_connection=False,
-            )
-            if result:
-                return result[0][0]
-            time.sleep(1)
-
-        raise RuntimeError(f"no shard found for item {item_id}")
 
     c.down(destroy_volumes=True)
     c.up("mz_old")
@@ -2171,8 +2307,8 @@ def workflow_builtin_schema_migrations_evolution(c: Composition) -> None:
         service="mz_old",
     )[0][0]
 
-    mz_tables_shard_id = get_persist_shard_id(mz_tables_gid, "mz_old")
-    mv_shard_id = get_persist_shard_id(mv_gid, "mz_old")
+    mz_tables_shard_id = get_persist_shard_id(c, mz_tables_gid, "mz_old")
+    mv_shard_id = get_persist_shard_id(c, mv_gid, "mz_old")
 
     with c.override(
         Materialized(
@@ -2205,8 +2341,8 @@ def workflow_builtin_schema_migrations_evolution(c: Composition) -> None:
         )[0][0]
         assert new_mz_tables_gid == mz_tables_gid
         assert new_mv_gid == mv_gid
-        new_mz_tables_shard_id = get_persist_shard_id(mz_tables_gid, "mz_new")
-        new_mv_shard_id = get_persist_shard_id(mv_gid, "mz_new")
+        new_mz_tables_shard_id = get_persist_shard_id(c, mz_tables_gid, "mz_new")
+        new_mv_shard_id = get_persist_shard_id(c, mv_gid, "mz_new")
         assert new_mz_tables_shard_id == mz_tables_shard_id
         assert new_mv_shard_id == mv_shard_id
 
@@ -4209,3 +4345,89 @@ def workflow_system_replica_id_collision(c: Composition) -> None:
             time.time() < deadline
         ), f"mz_new runs {ids}, expected one id other than {old_id}"
         time.sleep(1)
+
+
+def workflow_expression_cache_open_during_leader_writes(c: Composition) -> None:
+    """Verify that mz_new opens the expression cache while mz_old keeps writing to it."""
+    c.down(destroy_volumes=True)
+    c.up("mz_old")
+    c.sql(
+        "ALTER SYSTEM SET enable_drop_in_use_index = true",
+        service="mz_old",
+        port=6877,
+        user="mz_system",
+    )
+    # mv's cached plan imports t_idx, so dropping t_idx leaves a stale entry for mz_new's open.
+    # Its 200 columns make the entry larger than persist inlines (persist_inline_writes_single_max_bytes),
+    # so an open that removed it would write it to blob on every attempt.
+    columns = ", ".join(f"a + {i} AS c{i}" for i in range(200))
+    c.sql(
+        f"""
+        CREATE TABLE t (a int);
+        CREATE INDEX t_idx ON t (a);
+        CREATE MATERIALIZED VIEW mv AS SELECT {columns} FROM t;
+        DROP INDEX t_idx;
+        """,
+        service="mz_old",
+    )
+
+    stop = Event()
+    writes = [0]
+    errors: list[Exception] = []
+
+    def write_expression_cache() -> None:
+        try:
+            cursor = c.sql_cursor(service="mz_old")
+            while not stop.is_set():
+                # Replacing a view appends its invalidation to the expression cache shard, an empty
+                # one for a temporary view, which advances the shard's upper. Temporary items do not
+                # make mz_new restart for DDL.
+                cursor.execute(b"CREATE OR REPLACE TEMPORARY VIEW churn AS SELECT 1")
+                writes[0] += 1
+        except Exception as e:
+            errors.append(e)
+
+    writer = Thread(target=write_expression_cache)
+    writer.start()
+    try:
+        with c.override(
+            Materialized(
+                name="mz_new",
+                sanity_restart=False,
+                deploy_generation=1,
+                system_parameter_defaults=SYSTEM_PARAMETER_DEFAULTS,
+                restart="on-failure",
+                external_metadata_store=True,
+                default_replication_factor=2,
+                # Slow blob writes, like S3 PUTs, widen the race for an open that writes: mz_old
+                # advances the upper between mz_new reading it and mz_new's compare_and_append.
+                environment_extra=["FAILPOINTS=fileblob_set_sync=sleep(500)"],
+            )
+        ):
+            writes_before_boot = writes[0]
+            c.up("mz_new", wait=False)
+            deadline = time.time() + 180
+            while True:
+                try:
+                    c.sql("SELECT 1", service="mz_new", reuse_connection=False)
+                    break
+                except (OperationalError, CommandFailureCausedUIError):
+                    assert (
+                        time.time() < deadline
+                    ), "mz_new did not boot while mz_old was writing to the expression cache"
+                    time.sleep(1)
+            assert (
+                writes[0] > writes_before_boot
+            ), "mz_old did not write the expression cache during mz_new's boot"
+            logs = c.invoke("logs", "mz_new", capture=True).stdout
+            assert (
+                "Unable to open expression cache" not in logs
+            ), "mz_new panicked in a boot"
+            assert re.search(
+                r"reconciled the expression cache .*read_only=true.*removed_dropped_index_import=[1-9]",
+                logs,
+            ), "mz_new's read-only open did not see mv's stale entry"
+    finally:
+        stop.set()
+        writer.join()
+    assert not errors, f"the writer on mz_old failed: {errors}"

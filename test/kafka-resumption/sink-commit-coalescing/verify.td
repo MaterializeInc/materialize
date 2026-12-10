@@ -7,12 +7,14 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 
-mode cockroach
+> SELECT messages_committed
+  FROM mz_internal.mz_sink_statistics
+  JOIN mz_sinks USING (id)
+  WHERE name = 'coalesce_sink'
+31
 
-statement ok
-CREATE MATERIALIZED VIEW v AS SELECT 1 AS n
+> DROP SINK coalesce_sink CASCADE;
 
-query I
-SELECT n FROM v
-----
-1
+> DROP CONNECTION coalesce_kafka_conn;
+
+> DROP TABLE coalesce_t CASCADE;

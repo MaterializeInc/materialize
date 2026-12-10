@@ -35,6 +35,7 @@ rdkafka.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smallvec = { workspace = true, features = ["serde", "union"] }
+thiserror.workspace = true
 timely.workspace = true
 tokio.workspace = true
 tracing.workspace = true

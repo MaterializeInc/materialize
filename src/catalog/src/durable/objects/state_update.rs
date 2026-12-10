@@ -357,7 +357,7 @@ impl StateUpdateKindJson {
         serde_json::from_value::<D>(serde_value)
     }
 
-    fn kind(&self) -> &str {
+    pub(crate) fn kind(&self) -> &str {
         let row = self.0.row();
         let mut iter = row.unpack_first().unwrap_map().iter();
         let datum = iter
@@ -416,6 +416,11 @@ impl StateUpdateKindJson {
 
     /// Returns true if this is an audit log update. Otherwise, returns false.
     pub(crate) fn is_audit_log(&self) -> bool {
+        Self::audit_log_kind() == self.kind()
+    }
+
+    /// The value of the `kind` field of an audit log update.
+    pub(crate) fn audit_log_kind() -> &'static str {
         // Construct a fake audit log so we can extract exactly what the kind field will serialize
         // as.
         static AUDIT_LOG_KIND: LazyLock<String> = LazyLock::new(|| {
@@ -435,7 +440,7 @@ impl StateUpdateKindJson {
             let json_kind: StateUpdateKindJson = audit_log.into();
             json_kind.kind().to_string()
         });
-        &*AUDIT_LOG_KIND == self.kind()
+        &AUDIT_LOG_KIND
     }
 }
 

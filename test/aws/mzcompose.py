@@ -59,7 +59,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     parser.add_argument(
         "--iam-propagation-seconds",
         type=int,
-        default=10,
+        default=30,
         help="how long to wait for IAM policies to propagate",
     )
     args = parser.parse_args()

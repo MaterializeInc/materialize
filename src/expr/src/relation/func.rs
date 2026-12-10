@@ -21,7 +21,7 @@ use itertools::{Either, Itertools};
 use mz_ore::cast::CastFrom;
 
 use mz_ore::str::separated;
-use mz_ore::{soft_assert_eq_no_log, soft_assert_or_log};
+use mz_ore::{soft_assert_eq_no_log, soft_assert_or_log, soft_panic_or_log};
 use mz_repr::adt::array::ArrayDimension;
 use mz_repr::adt::date::Date;
 use mz_repr::adt::interval::Interval;
@@ -29,8 +29,8 @@ use mz_repr::adt::numeric::{self, Numeric, NumericMaxScale};
 use mz_repr::adt::regex::{Regex as ReprRegex, RegexCompilationError};
 use mz_repr::adt::timestamp::{CheckedTimestamp, TimestampLike};
 use mz_repr::{
-    ColumnName, Datum, Diff, ReprColumnType, ReprRelationType, Row, RowArena, RowPacker, SharedRow,
-    SqlColumnType, SqlRelationType, SqlScalarType, datum_size,
+    ColumnName, Datum, Diff, ReprColumnType, ReprRelationType, ReprScalarType, Row, RowArena,
+    RowPacker, SharedRow, SqlColumnType, SqlRelationType, SqlScalarType, StableRow, datum_size,
 };
 use num::{CheckedAdd, Integer, Signed, ToPrimitive};
 use ordered_float::OrderedFloat;
@@ -689,13 +689,15 @@ where
 /// The expected input is in the format of `[((OriginalRow, EncodedArgs), OrderByExprs...)]`
 /// For example,
 ///
-/// lag(x*y, 1, null) over (partition by x+y order by x-y, x/y)
+/// lag(x*y, x, null) over (partition by x+y order by x-y, x/y)
+///
+/// (with a per-row `offset`, so that `EncodedArgs` is the full record, see [`ConstantLagLeadArgs`])
 ///
 /// list of:
 /// row(
 ///   row(
 ///     row(#0, #1),
-///     row((#0 * #1), 1, null)
+///     row((#0 * #1), #0, null)
 ///   ),
 ///   (#0 - #1),
 ///   (#0 / #1)
@@ -713,12 +715,20 @@ fn lag_lead<'a, I>(
     order_by: &[ColumnOrder],
     lag_lead_type: &LagLeadType,
     ignore_nulls: &bool,
+    constant_args: &Option<ConstantLagLeadArgs>,
 ) -> Datum<'a>
 where
     I: IntoIterator<Item = Datum<'a>>,
 {
     let temp_storage = RowArena::new();
-    let iter = lag_lead_no_list(datums, &temp_storage, order_by, lag_lead_type, ignore_nulls);
+    let iter = lag_lead_no_list(
+        datums,
+        &temp_storage,
+        order_by,
+        lag_lead_type,
+        ignore_nulls,
+        constant_args,
+    );
     callers_temp_storage.make_datum(|packer| {
         packer.push_list(iter);
     })
@@ -732,6 +742,7 @@ fn lag_lead_no_list<'a: 'b, 'b, I>(
     order_by: &[ColumnOrder],
     lag_lead_type: &LagLeadType,
     ignore_nulls: &bool,
+    constant_args: &Option<ConstantLagLeadArgs>,
 ) -> impl Iterator<Item = Datum<'b>>
 where
     I: IntoIterator<Item = Datum<'a>>,
@@ -740,16 +751,14 @@ where
     let datums = order_aggregate_datums(datums, order_by);
 
     // Take the (OriginalRow, EncodedArgs) records and unwrap them into separate datums.
-    // EncodedArgs = (InputValue, Offset, DefaultValue) for Lag/Lead
     // (`OriginalRow` is kept in a record form, as we don't need to look inside that.)
+    let unwrap_args = lag_lead_arg_unwrapper(callers_temp_storage, constant_args);
     let (orig_rows, unwrapped_args): (Vec<_>, Vec<_>) = datums
         .into_iter()
         .map(|d| {
             let mut iter = d.unwrap_list().iter();
             let original_row = iter.next().unwrap();
-            let (input_value, offset, default_value) =
-                unwrap_lag_lead_encoded_args(iter.next().unwrap());
-            (original_row, (input_value, offset, default_value))
+            (original_row, unwrap_args(iter.next().unwrap()))
         })
         .unzip();
 
@@ -769,15 +778,34 @@ where
         })
 }
 
-/// lag/lead's arguments are in a record. This function unwraps this record.
-fn unwrap_lag_lead_encoded_args(encoded_args: Datum) -> (Datum, Datum, Datum) {
-    let mut encoded_args_iter = encoded_args.unwrap_list().iter();
-    let (input_value, offset, default_value) = (
-        encoded_args_iter.next().unwrap(),
-        encoded_args_iter.next().unwrap(),
-        encoded_args_iter.next().unwrap(),
+/// Returns a closure that turns one row's encoded `lag`/`lead` arguments into a
+/// `(value, offset, default)` triple, see [`ConstantLagLeadArgs`]. A constant
+/// `default` is copied into `temp_storage` once.
+fn lag_lead_arg_unwrapper<'a>(
+    temp_storage: &'a RowArena,
+    constant_args: &Option<ConstantLagLeadArgs>,
+) -> impl Fn(Datum<'a>) -> (Datum<'a>, Datum<'a>, Datum<'a>) {
+    let constants = constant_args.as_ref().map(
+        |ConstantLagLeadArgs {
+             offset, default, ..
+         }| {
+            (
+                Datum::Int32(*offset),
+                temp_storage.make_datum(|packer| packer.push(default.unpack_first())),
+            )
+        },
     );
-    (input_value, offset, default_value)
+    move |encoded_args| match constants {
+        Some((offset, default)) => (encoded_args, offset, default),
+        None => {
+            let mut iter = encoded_args.unwrap_list().iter();
+            (
+                iter.next().unwrap(),
+                iter.next().unwrap(),
+                iter.next().unwrap(),
+            )
+        }
+    }
 }
 
 /// Each element of `args` has the 3 arguments evaluated for a single input row.
@@ -1227,8 +1255,9 @@ fn last_value_inner<'a>(
 /// Executes `FusedValueWindowFunc` on a reduction group.
 /// The expected input is in the format of `[((OriginalRow, (Args1, Args2, ...)), OrderByExprs...)]`
 /// where `Args1`, `Args2`, are the arguments of each of the fused functions. For functions that
-/// have only a single argument (first_value/last_value), these are simple values. For functions
-/// that have multiple arguments (lag/lead), these are also records.
+/// have only a single argument (first_value/last_value), these are simple values. For lag/lead,
+/// these are `(value, offset, default)` records, or the bare `value` when `offset` and `default`
+/// are hoisted, see [`ConstantLagLeadArgs`].
 fn fused_value_window_func<'a, I>(
     input_datums: I,
     callers_temp_storage: &'a RowArena,
@@ -1287,12 +1316,11 @@ where
                 order_by: inner_order_by,
                 lag_lead,
                 ignore_nulls,
+                constant_args,
             } => {
                 assert_eq!(order_by, inner_order_by);
-                let unwrapped_argss = encoded_argss
-                    .into_iter()
-                    .map(|encoded_args| unwrap_lag_lead_encoded_args(encoded_args))
-                    .collect();
+                let unwrap_args = lag_lead_arg_unwrapper(callers_temp_storage, constant_args);
+                let unwrapped_argss = encoded_argss.into_iter().map(unwrap_args).collect();
                 lag_lead_inner(unwrapped_argss, lag_lead, ignore_nulls)
             }
             AggregateFunc::FirstValue {
@@ -1921,6 +1949,50 @@ pub enum LagLeadType {
     Lead,
 }
 
+/// The `offset` and `default` arguments of a `lag`/`lead` call, when both are
+/// known at planning time and can be hoisted, see [`ConstantLagLeadArgs::new`].
+///
+/// The per-row encoded argument is then the bare `value` datum instead of a
+/// `(value, offset, default)` record.
+#[derive(
+    Clone,
+    Debug,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    Serialize,
+    Deserialize,
+    Hash
+)]
+pub struct ConstantLagLeadArgs {
+    pub(crate) offset: i32,
+    /// The `default` argument, as a single-datum row.
+    pub(crate) default: StableRow,
+    /// The type of `default`. A literal of `default` needs this type: the `value`
+    /// argument's type can declare a record field NOT NULL where `default` holds a
+    /// NULL, and a literal of that type fails typechecking.
+    pub(crate) default_type: ReprScalarType,
+}
+
+impl ConstantLagLeadArgs {
+    /// Returns the hoisted form of a constant `offset` and a constant `default` of
+    /// type `default_type`, or `None` if they must stay in the per-row record.
+    ///
+    /// A NULL `offset`, which makes every result NULL, stays per row, because it
+    /// is too rare to be worth an optional field.
+    pub fn new(offset: Datum, default: Datum, default_type: ReprScalarType) -> Option<Self> {
+        let Datum::Int32(offset) = offset else {
+            return None;
+        };
+        Some(ConstantLagLeadArgs {
+            offset,
+            default: StableRow(Row::pack([default])),
+            default_type,
+        })
+    }
+}
+
 #[derive(
     Clone,
     Debug,
@@ -2035,6 +2107,8 @@ pub enum AggregateFunc {
         order_by: Vec<ColumnOrder>,
         lag_lead: LagLeadType,
         ignore_nulls: bool,
+        /// The hoisted `offset` and `default`, see [`ConstantLagLeadArgs`].
+        constant_args: Option<ConstantLagLeadArgs>,
     },
     FirstValue {
         order_by: Vec<ColumnOrder>,
@@ -2090,7 +2164,7 @@ impl AggregateFunc {
     /// Such aggregates can ignore the `diff` of each input, evaluating over the
     /// distinct datums rather than expanding by count. This keeps idempotent
     /// reductions linear in the number of distinct inputs.
-    fn ignores_multiplicity(&self) -> bool {
+    pub(crate) fn ignores_multiplicity(&self) -> bool {
         use AggregateFunc::*;
         matches!(
             self,
@@ -2261,7 +2335,15 @@ impl AggregateFunc {
                 order_by,
                 lag_lead: lag_lead_type,
                 ignore_nulls,
-            } => lag_lead(datums, temp_storage, order_by, lag_lead_type, ignore_nulls),
+                constant_args,
+            } => lag_lead(
+                datums,
+                temp_storage,
+                order_by,
+                lag_lead_type,
+                ignore_nulls,
+                constant_args,
+            ),
             AggregateFunc::FirstValue {
                 order_by,
                 window_frame,
@@ -2365,8 +2447,16 @@ impl AggregateFunc {
                 order_by,
                 lag_lead: lag_lead_type,
                 ignore_nulls,
-            } => lag_lead_no_list(datums, temp_storage, order_by, lag_lead_type, ignore_nulls)
-                .collect_vec(),
+                constant_args,
+            } => lag_lead_no_list(
+                datums,
+                temp_storage,
+                order_by,
+                lag_lead_type,
+                ignore_nulls,
+                constant_args,
+            )
+            .collect_vec(),
             AggregateFunc::FirstValue {
                 order_by,
                 window_frame,
@@ -2608,7 +2698,7 @@ impl AggregateFunc {
             AggregateFunc::DenseRank { .. } => {
                 AggregateFunc::output_type_ranking_window_funcs(&input_type, "?dense_rank?")
             }
-            AggregateFunc::LagLead { lag_lead: lag_lead_type, .. } => {
+            AggregateFunc::LagLead { lag_lead: lag_lead_type, constant_args, .. } => {
                 // The input type for Lag is ((OriginalRow, EncodedArgs), OrderByExprs...)
                 let fields = input_type.scalar_type.unwrap_record_element_type();
                 let original_row_type = fields[0].unwrap_record_element_type()[0]
@@ -2616,7 +2706,10 @@ impl AggregateFunc {
                     .nullable(false);
                 let encoded_args = fields[0].unwrap_record_element_type()[1];
                 let output_type_inner =
-                    Self::lag_lead_output_type_inner_from_encoded_args(encoded_args);
+                    Self::lag_lead_output_type_inner_from_encoded_args(
+                        encoded_args,
+                        constant_args.as_ref(),
+                    );
                 let column_name = Self::lag_lead_result_column_name(lag_lead_type);
 
                 SqlScalarType::List {
@@ -2732,8 +2825,9 @@ impl AggregateFunc {
             AggregateFunc::FusedValueWindowFunc { funcs, order_by: _ } => {
                 // The input type is ((OriginalRow, EncodedArgs), OrderByExprs...)
                 // where EncodedArgs is a record, where each element is the argument to one of the
-                // function calls that got fused. This is a record for lag/lead, and a simple type
-                // for first_value/last_value.
+                // function calls that got fused. This is a record for lag/lead (unless their
+                // `offset` and `default` are hoisted, see `ConstantLagLeadArgs`), and a simple
+                // type for first_value/last_value.
                 let fields = input_type.scalar_type.unwrap_record_element_type();
                 let original_row_type = fields[0].unwrap_record_element_type()[0]
                     .clone()
@@ -2752,7 +2846,7 @@ impl AggregateFunc {
                                     |(arg_type, func)| {
                                     match func {
                                         AggregateFunc::LagLead {
-                                            lag_lead: lag_lead_type, ..
+                                            lag_lead: lag_lead_type, constant_args, ..
                                         } => {
                                             let name = Self::lag_lead_result_column_name(
                                                 lag_lead_type,
@@ -2760,6 +2854,7 @@ impl AggregateFunc {
                                             let ty = Self
                                                 ::lag_lead_output_type_inner_from_encoded_args(
                                                     arg_type,
+                                                    constant_args.as_ref(),
                                                 );
                                             (name, ty)
                                         },
@@ -2890,18 +2985,53 @@ impl AggregateFunc {
         }
     }
 
-    /// Given the `EncodedArgs` part of `((OriginalRow, EncodedArgs), OrderByExprs...)`,
-    /// this computes the type of the first field of the output type. (The first field is the
-    /// real result, the rest is the original row.)
+    /// The type of a `lag`/`lead` result, given the `EncodedArgs` part of
+    /// `((OriginalRow, EncodedArgs), OrderByExprs...)` and the call's
+    /// `constant_args` (see [`ConstantLagLeadArgs`]), computed by
+    /// [`Self::lag_lead_result_type`]. This is the first field of the
+    /// aggregate's output type. The rest is the original row.
     fn lag_lead_output_type_inner_from_encoded_args(
         encoded_args_type: &SqlScalarType,
+        constant_args: Option<&ConstantLagLeadArgs>,
     ) -> SqlColumnType {
-        // lag/lead have 3 arguments, and the output type is
-        // the same as the first of these, but always nullable. (It's null when the
-        // lag/lead computation reaches over the bounds of the window partition.)
-        encoded_args_type.unwrap_record_element_type()[0]
-            .clone()
-            .nullable(true)
+        match constant_args {
+            Some(ConstantLagLeadArgs { default_type, .. }) => Self::lag_lead_result_type(
+                &encoded_args_type.clone().nullable(true),
+                &ReprColumnType {
+                    scalar_type: default_type.clone(),
+                    nullable: true,
+                },
+            ),
+            None => {
+                let args = encoded_args_type.unwrap_record_element_column_type();
+                Self::lag_lead_result_type(args[0], &ReprColumnType::from(args[2]))
+            }
+        }
+    }
+
+    /// The type of a `lag`/`lead` result, given the types of its `value` and
+    /// `default` arguments.
+    ///
+    /// `default` is a repr type, because a hoisted default has no SQL type. It
+    /// must be the value's type up to nullability. Otherwise this soft-panics and
+    /// returns the value's type.
+    ///
+    /// The result is `value`, or `default` where the offset reaches past the
+    /// partition's bounds, so it is nullable wherever the default's type is, at
+    /// any nesting depth. It is also nullable at the top level, because a NULL
+    /// `offset`, a NULL `value` at the target row, or a NULL `default` yields
+    /// NULL. (The type is nullable even where none of these can be NULL.)
+    ///
+    /// Otherwise the result keeps the value's SQL type. A SQL union with the
+    /// default's type would drop modifiers that the default's type lacks, such
+    /// as the length of a `char(n)` value, which changes how the values print.
+    pub fn lag_lead_result_type(value: &SqlColumnType, default: &ReprColumnType) -> SqlColumnType {
+        let mut typ = value.clone().nullable(true);
+        match ReprColumnType::from(&typ).union(default) {
+            Ok(union) => typ.backport_nullability(&union),
+            Err(e) => soft_panic_or_log!("lag/lead default type differs from the value's: {e}"),
+        }
+        typ
     }
 
     fn lag_lead_result_column_name(lag_lead_type: &LagLeadType) -> ColumnName {
@@ -3380,10 +3510,21 @@ where
                 lag_lead: _,
                 ignore_nulls,
                 order_by,
+                constant_args,
             } => {
                 let order_by = order_by.iter().map(|col| self.child(col));
                 f.write_str(name)?;
                 f.write_str("[")?;
+                if let Some(ConstantLagLeadArgs {
+                    offset, default, ..
+                }) = constant_args
+                {
+                    f.write_str("offset=")?;
+                    self.mode.humanize_datum(Datum::Int32(*offset), f)?;
+                    f.write_str(", default=")?;
+                    self.mode.humanize_datum(default.unpack_first(), f)?;
+                    f.write_str(", ")?;
+                }
                 if *ignore_nulls {
                     f.write_str("ignore_nulls=true, ")?;
                 }

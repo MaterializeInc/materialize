@@ -55,6 +55,18 @@ contains:column "noexist" does not exist
   FORMAT JSON ENVELOPE DEBEZIUM
 contains:PARTITION BY expression cannot refer to non-key column "b"
 
+# Test that `PARTITION BY` supports `mod`.
+
+> CREATE SINK mod_output
+  IN CLUSTER ${arg.single-replica-cluster}
+  FROM input
+  INTO KAFKA CONNECTION k (
+    TOPIC 'testdrive-mod-${testdrive.seed}',
+    PARTITION BY mod(a, 4)
+  )
+  KEY (a) NOT ENFORCED
+  FORMAT JSON ENVELOPE UPSERT
+
 # Test that `PARTITION BY` works for direct partition assignment.
 
 > DROP TABLE input CASCADE
@@ -213,3 +225,26 @@ $ kafka-verify-data format=json sink=materialize.public.debezium_output sort-mes
 $ kafka-verify-data format=json sink=materialize.public.debezium_output sort-messages=true
 {"before": {"k": 0, "v": "apples"}, "after": null} partition=0
 {"before": {"k": 1, "v": "bananas"}, "after": null} partition=1
+
+# Test that `PARTITION BY` reads an identifier that names a keyword function
+# as a column reference.
+
+> DROP TABLE input CASCADE
+> CREATE MATERIALIZED VIEW input ("current_timestamp", value) AS
+  VALUES (0, 'apple'), (1, 'banana')
+
+> CREATE SINK keyword_output
+  IN CLUSTER ${arg.single-replica-cluster}
+  FROM input
+  INTO KAFKA CONNECTION k (
+    TOPIC 'testdrive-keyword-${testdrive.seed}',
+    TOPIC PARTITION COUNT 2,
+    PARTITION BY "current_timestamp"
+  )
+  KEY (value) NOT ENFORCED
+  FORMAT JSON
+  ENVELOPE UPSERT
+
+$ kafka-verify-data format=json sink=materialize.public.keyword_output sort-messages=true
+{"current_timestamp": 0, "value": "apple"} partition=0
+{"current_timestamp": 1, "value": "banana"} partition=1

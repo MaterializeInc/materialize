@@ -10,7 +10,7 @@
 # The CA bundle comes from this pinned image, so certificate updates arrive
 # only through Renovate's digest bumps of it. Only the bundle is copied, since
 # the `ca-certificates` package depends on the `openssl` CLI.
-FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:36978857457484568ebc541e7b47b291c30ffa2ae292d3d15ea5d294c0247f27 AS ca-certs
+FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:05f88e288b11f6194f6f962387816daf3e8f7f2436c7a3a405695585fa8d948b AS ca-certs
 
 FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 

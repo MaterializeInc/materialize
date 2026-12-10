@@ -22,7 +22,7 @@ use mz_ore::error::ErrorExt;
 use mz_ore::num::NonNeg;
 use mz_ore::soft_panic_or_log;
 use mz_ore::str::separated;
-use mz_pgcopy::{CopyCsvFormatParams, CopyFormatParams, CopyTextFormatParams};
+use mz_pgcopy::{CopyCsvFormatParams, CopyFormatParams, CopyTextFormatParams, ends_with_escape};
 use mz_repr::adt::numeric::NumericMaxScale;
 use mz_repr::bytes::ByteSize;
 use mz_repr::explain::{ExplainConfig, ExplainFormat};
@@ -105,12 +105,18 @@ pub fn plan_insert(
 ) -> Result<Plan, PlanError> {
     let (id, mut expr, returning) =
         query::plan_insert_query(scx, table_name, columns, source, returning)?;
-    expr.bind_parameters_and_simplify_offset(scx, QueryLifetime::OneShot, params)?;
+    let param_datums = params.datums.unpack();
+    expr.bind_parameters_and_simplify_offset(scx, QueryLifetime::OneShot, params, &param_datums)?;
     let returning = returning
         .expr
         .into_iter()
         .map(|mut expr| {
-            expr.bind_parameters_and_simplify_offset(scx, QueryLifetime::OneShot, params)?;
+            expr.bind_parameters_and_simplify_offset(
+                scx,
+                QueryLifetime::OneShot,
+                params,
+                &param_datums,
+            )?;
             expr.lower_uncorrelated(scx.catalog.system_vars())
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -174,10 +180,21 @@ pub fn plan_read_then_write(
         assignments,
     }: query::ReadThenWritePlan,
 ) -> Result<Plan, PlanError> {
-    selection.bind_parameters_and_simplify_offset(scx, QueryLifetime::OneShot, params)?;
+    let param_datums = params.datums.unpack();
+    selection.bind_parameters_and_simplify_offset(
+        scx,
+        QueryLifetime::OneShot,
+        params,
+        &param_datums,
+    )?;
     let mut assignments_outer = BTreeMap::new();
     for (idx, mut set) in assignments {
-        set.bind_parameters_and_simplify_offset(scx, QueryLifetime::OneShot, params)?;
+        set.bind_parameters_and_simplify_offset(
+            scx,
+            QueryLifetime::OneShot,
+            params,
+            &param_datums,
+        )?;
         let set = set.lower_uncorrelated(scx.catalog.system_vars())?;
         assignments_outer.insert(idx, set);
     }
@@ -233,7 +250,8 @@ fn plan_select_inner(
         finishing,
         scope: _,
     } = query::plan_root_query(scx, select.query.clone(), lifetime)?;
-    expr.bind_parameters_and_simplify_offset(scx, lifetime, params)?;
+    let param_datums = params.datums.unpack();
+    expr.bind_parameters_and_simplify_offset(scx, lifetime, params, &param_datums)?;
 
     // We need to concretize the `limit` and `offset` of the RowSetFinishing, so that we go from
     // `RowSetFinishing<HirScalarExpr, HirScalarExpr>` to `RowSetFinishing`.
@@ -243,7 +261,7 @@ fn plan_select_inner(
     let limit = match finishing.limit {
         None => None,
         Some(mut limit) => {
-            limit.bind_parameters_and_simplify_offset(scx, lifetime, params)?;
+            limit.bind_parameters_and_simplify_offset(scx, lifetime, params, &param_datums)?;
             // Evaluate the expression to a literal instead of matching on a bare literal
             // node. Parameter binding can leave the bound value wrapped in casts, e.g.
             // `integer_to_bigint($1)`.
@@ -259,7 +277,7 @@ fn plan_select_inner(
     };
     let offset = {
         let mut offset = finishing.offset.clone();
-        offset.bind_parameters_and_simplify_offset(scx, lifetime, params)?;
+        offset.bind_parameters_and_simplify_offset(scx, lifetime, params, &param_datums)?;
         let offset = offset_into_value(offset.take())?;
         offset.try_into().map_err(|_| {
             // We already checked in bind_parameters_and_simplify_offset / offset_into_value.
@@ -1685,7 +1703,12 @@ pub fn plan_subscribe(
                 finishing,
                 scope,
             } = query::plan_root_query(scx, query, QueryLifetime::Subscribe)?;
-            expr.bind_parameters_and_simplify_offset(scx, QueryLifetime::Subscribe, params)?;
+            expr.bind_parameters_and_simplify_offset(
+                scx,
+                QueryLifetime::Subscribe,
+                params,
+                &params.datums.unpack(),
+            )?;
             let query = query::PlannedRootQuery {
                 expr,
                 desc,
@@ -2051,10 +2074,22 @@ fn plan_copy_from(
             only_available_with_csv(options.header, "HEADER")?;
             let delimiter =
                 extract_byte_param_value(options.delimiter, "delimiter")?.unwrap_or(b'\t');
+            if matches!(delimiter, b'\r' | b'\n') {
+                sql_bail!("COPY delimiter cannot be newline or carriage return");
+            }
             let null = match options.null {
                 Some(null) => Cow::from(null),
                 None => Cow::from("\\N"),
             };
+            if null.contains(['\r', '\n']) {
+                sql_bail!("COPY null representation cannot use newline or carriage return");
+            }
+            // The marker's last backslash would escape the delimiter or newline that ends its
+            // field. The decoder matches the marker anyway, but the row scanner in pgwire
+            // continues the row.
+            if ends_with_escape(null.as_bytes()) {
+                sql_bail!("COPY null representation cannot end with an unescaped backslash");
+            }
             CopyFormatParams::Text(CopyTextFormatParams { null, delimiter })
         }
         CopyFormat::Csv => {

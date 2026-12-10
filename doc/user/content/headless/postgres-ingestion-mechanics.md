@@ -14,6 +14,11 @@ name="postgres-replication-slots-tip-list" %}}
 {{% include-from-yaml data="postgres_source_details"
 name="postgres-snapshot-behavior" %}}
 
+### Row-level security
+
+{{% include-from-yaml data="postgres_source_details"
+name="postgres-row-level-security" %}}
+
 ### Publication membership
 
 {{% include-from-yaml data="postgres_source_details"

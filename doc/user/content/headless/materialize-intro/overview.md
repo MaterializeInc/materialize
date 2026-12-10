@@ -14,19 +14,19 @@ Enterprises including Notion, Bilt Rewards, General Mills, Mercari and Crane Wor
 Materialize to handle:
 
 {{< cards >}}
-{{< card title="Live business objects for context layers" >}}
+{{< card title="Live business objects for context layers" href="/fundamentals/architecture-patterns/live-context-graph/" >}}
 Turn the data siloed across your microservices into business objects that
 agents and apps can use, kept up to date as the data changes.
 {{< /card >}}
-{{< card title="Proactive agents" >}}
+{{< card title="Proactive agents" href="/fundamentals/architecture-patterns/proactive-agents/" >}}
 Define business events in SQL. Materialize pushes each one the moment it
 happens, so agents wake up when the business needs them instead of polling.
 {{< /card >}}
-{{< card title="Vector search pipelines" >}}
+{{< card title="Vector search pipelines" href="/fundamentals/architecture-patterns/search-index/" >}}
 Keep search and vector indexes current as operational data changes, without
 rebuilding them.
 {{< /card >}}
-{{< card title="Query offload" >}}
+{{< card title="Query offload" href="/fundamentals/architecture-patterns/query-offload/" >}}
 Move the heavy, joined queries that agents and apps run off the databases that
 run your business.
 {{< /card >}}
@@ -88,9 +88,11 @@ Run on Materialize Cloud, deploy Self-Managed in your own environment, or
 develop locally with the Materialize Emulator.
 {{< /card >}}
 {{< card title="Secure access" href="/security/" >}}
-Single sign-on with SAML and OIDC, and user provisioning with SCIM.
+Configure single sign-on with OIDC and SAML, and automate user provisioning with
+SCIM and role mapping.
 {{< /card >}}
-{{< card title="Monitor" href="/observability/" >}}
-Monitor the performance of your Materialize region with Datadog and Grafana.
+{{< card title="Monitor in production" href="/observability/" >}}
+Be confident in production by connecting to your observability stack and using
+our recommended alerts.
 {{< /card >}}
 {{< /cards >}}

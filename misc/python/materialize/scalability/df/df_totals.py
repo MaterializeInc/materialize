@@ -132,7 +132,7 @@ class DfTotalsExtended(DfTotalsBase):
         other_endpoint: Endpoint,
     ) -> list[SCALABILITY_CHANGE_TYPE]:
         result = []
-        for index, row in self.data.iterrows():
+        for row in self.data.to_dict(orient="records"):
             regression = change_type(
                 workload_name,
                 concurrency=int(row[df_totals_ext_cols.CONCURRENCY]),

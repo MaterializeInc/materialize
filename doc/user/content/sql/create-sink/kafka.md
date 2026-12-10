@@ -225,6 +225,7 @@ SQL type                         | Avro type
 [`timestamp (p)`][`timestamp`]   | If precision `p` is less than or equal to 3:<br>`{"type": "long", "logicalType: "timestamp-millis"}`<br>Otherwise:<br>`{"type": "long", "logicalType: "timestamp-micros"}`
 [`timestamptz (p)`][`timestamp`] | Same as `timestamp (p)`.
 [Arrays]                         | `{"type": "array", "items": ...}`
+`"char"`                         | `{"type": "fixed", "size": 1, "name": "com.materialize.sink.uint1"}`
 
 If a SQL column is nullable, and its type converts to Avro type `t`
 according to the above table, the Avro type generated for that column

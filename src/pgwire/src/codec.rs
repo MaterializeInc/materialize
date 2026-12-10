@@ -35,11 +35,24 @@ use tracing::trace;
 
 use crate::message::{BackendMessage, BackendMessageKind, SASLServerFinalMessageKinds};
 
+const LARGE_BUFFER_CAPACITY: usize = 1 << 20;
+
+/// Moves the contents of `buf` into a fresh buffer of `capacity` bytes, if they fit and `buf`
+/// holds an allocation of at least [`LARGE_BUFFER_CAPACITY`] bytes.
+fn release_if_large(buf: &mut BytesMut, capacity: usize) {
+    if buf.len() <= capacity && buf.try_reclaim(LARGE_BUFFER_CAPACITY) {
+        let mut fresh = BytesMut::with_capacity(capacity);
+        fresh.extend_from_slice(buf);
+        *buf = fresh;
+    }
+}
+
 /// A connection that manages the encoding and decoding of pgwire frames.
 pub struct FramedConn<A> {
     conn_id: ConnectionId,
     peer_addr: Option<IpAddr>,
     inner: sink::Buffer<Framed<Conn<A>, Codec>, BackendMessage>,
+    initial_buffer_capacity: usize,
 }
 
 impl<A> FramedConn<A>
@@ -55,10 +68,12 @@ where
     /// The supplied `conn_id` is used to identify the connection in logging
     /// messages.
     pub fn new(conn_id: ConnectionId, peer_addr: Option<IpAddr>, inner: Conn<A>) -> FramedConn<A> {
+        let framed = Framed::new(inner, Codec::new());
         FramedConn {
             conn_id,
             peer_addr,
-            inner: Framed::new(inner, Codec::new()).buffer(32),
+            initial_buffer_capacity: framed.read_buffer().capacity(),
+            inner: framed.buffer(32),
         }
     }
 
@@ -126,6 +141,24 @@ where
     /// Flushes all outstanding messages.
     pub async fn flush(&mut self) -> Result<(), io::Error> {
         self.inner.flush().await
+    }
+
+    /// Replaces the read buffer and the write buffer with a fresh buffer of `Framed`'s initial
+    /// capacity each, if the buffer holds an allocation of at least [`LARGE_BUFFER_CAPACITY`]
+    /// bytes and its contents fit the fresh one. Unread and unsent bytes carry over.
+    ///
+    /// `Framed` never shrinks its buffers, so without this a connection keeps the largest
+    /// message it ever received or sent until it closes. The next large message regrows a
+    /// released buffer, so calling this between the messages of a response makes every large
+    /// row regrow the write buffer.
+    pub fn release_large_buffers(&mut self) {
+        let capacity = self.initial_buffer_capacity;
+        let framed = self.inner.get_mut();
+        // The decoder consumes a frame's header and reserves its body before the body arrives.
+        if matches!(framed.codec().decode_state, DecodeState::Head) {
+            release_if_large(framed.read_buffer_mut(), capacity);
+        }
+        release_if_large(framed.write_buffer_mut(), capacity);
     }
 
     /// Injects state that affects how certain backend messages are encoded.
@@ -922,4 +955,137 @@ fn decode_copy_done(mut _buf: Cursor) -> Result<FrontendMessage, io::Error> {
 
 fn decode_copy_fail(mut buf: Cursor) -> Result<FrontendMessage, io::Error> {
     Ok(FrontendMessage::CopyFail(buf.read_cstr()?.to_string()))
+}
+
+#[cfg(test)]
+mod test {
+    use futures::FutureExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    use super::*;
+
+    fn query(sql: &str) -> BytesMut {
+        let mut msg = BytesMut::new();
+        msg.put_u8(b'Q');
+        msg.put_u32(u32::try_from(4 + sql.len() + 1).unwrap());
+        msg.put_slice(sql.as_bytes());
+        msg.put_u8(0);
+        msg
+    }
+
+    /// Returns a client and a connection whose read and write buffers each grew past 2 MiB
+    /// serving a query.
+    async fn conn_after_large_query() -> (DuplexStream, FramedConn<DuplexStream>) {
+        let (mut client, server) = tokio::io::duplex(4 << 20);
+        let mut conn = FramedConn::new(ConnectionId::Static(1), None, Conn::Unencrypted(server));
+        conn.allow_post_auth_frames();
+        client
+            .write_all(&query(&"x".repeat(2 << 20)))
+            .await
+            .unwrap();
+        let received = conn.recv().await.unwrap();
+        assert!(matches!(received, Some(FrontendMessage::Query { .. })));
+        conn.send(BackendMessage::CopyData(vec![0; 2 << 20]))
+            .await
+            .unwrap();
+        conn.flush().await.unwrap();
+        (client, conn)
+    }
+
+    /// Returns whether the read and write buffers hold large allocations.
+    ///
+    /// NOTE: The probe reclaims both buffers, which would hide a release that fails to. Call it
+    /// only after the release under test.
+    fn large_allocations(conn: &mut FramedConn<DuplexStream>) -> (bool, bool) {
+        let framed = conn.inner.get_mut();
+        (
+            framed.read_buffer_mut().try_reclaim(LARGE_BUFFER_CAPACITY),
+            framed.write_buffer_mut().try_reclaim(LARGE_BUFFER_CAPACITY),
+        )
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_release_drops_large_buffers() {
+        let (_client, mut conn) = conn_after_large_query().await;
+        assert_eq!(large_allocations(&mut conn), (true, true));
+        let (_client, mut conn) = conn_after_large_query().await;
+        conn.release_large_buffers();
+        assert_eq!(large_allocations(&mut conn), (false, false));
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_release_drops_read_buffer_with_queued_flush() {
+        // For example, psycopg ends a pipeline with `Sync` and then `Flush`. Nothing answers the
+        // `Flush` with a `ReadyForQuery`, so the release at the `Sync` is the last one.
+        let (mut client, mut conn) = conn_after_large_query().await;
+        client.write_all(b"S\0\0\0\x04H\0\0\0\x04").await.unwrap();
+        let received = conn.recv().await.unwrap();
+        assert!(matches!(received, Some(FrontendMessage::Sync)));
+        conn.release_large_buffers();
+        let received = conn.recv().now_or_never().expect("queued").unwrap();
+        assert!(matches!(received, Some(FrontendMessage::Flush)));
+        assert_eq!(large_allocations(&mut conn), (false, false));
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_release_keeps_arriving_request() {
+        let msg = query("SELECT 1");
+        // (bytes that arrive before the release, whether the read buffer stays large)
+        let cases = [
+            // Part of the header, which moves to the fresh buffer.
+            (3, false),
+            // The decoder has consumed the header and reserved the body.
+            (5, true),
+        ];
+        for (split, read_large) in cases {
+            let (mut client, mut conn) = conn_after_large_query().await;
+            client.write_all(&msg[..split]).await.unwrap();
+            assert!(conn.recv().now_or_never().is_none());
+            conn.release_large_buffers();
+            client.write_all(&msg[split..]).await.unwrap();
+            let received = conn.recv().await.unwrap();
+            assert!(matches!(received, Some(FrontendMessage::Query { sql }) if sql == "SELECT 1"));
+            assert_eq!(
+                large_allocations(&mut conn),
+                (read_large, false),
+                "split at {split}"
+            );
+        }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_release_keeps_queued_large_request() {
+        let (mut client, mut conn) = conn_after_large_query().await;
+        // Decoding the first request reclaims the allocation, so the read that completes it also
+        // takes in all of the second, which is more than a fresh buffer holds.
+        let mut requests = query(&"x".repeat(10_000));
+        requests.extend_from_slice(&query(&"y".repeat(100_000)));
+        client.write_all(&requests).await.unwrap();
+        let received = conn.recv().await.unwrap();
+        assert!(matches!(received, Some(FrontendMessage::Query { .. })));
+        conn.release_large_buffers();
+        let received = conn.recv().now_or_never().expect("queued").unwrap();
+        assert!(matches!(received, Some(FrontendMessage::Query { sql }) if sql.len() == 100_000));
+        assert_eq!(large_allocations(&mut conn), (true, false));
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_release_keeps_unflushed_messages() {
+        let (mut client, mut conn) = conn_after_large_query().await;
+        let mut sink = vec![0; 1 << 20];
+        while let Some(n) = client.read(&mut sink).now_or_never() {
+            assert!(n.unwrap() > 0);
+        }
+        // Queueing the second message encodes the first into the write buffer.
+        conn.send(BackendMessage::ParseComplete).await.unwrap();
+        conn.send(BackendMessage::BindComplete).await.unwrap();
+        conn.release_large_buffers();
+        conn.flush().await.unwrap();
+        let n = client
+            .read(&mut sink)
+            .now_or_never()
+            .expect("flushed")
+            .unwrap();
+        assert_eq!(&sink[..n], b"1\0\0\0\x042\0\0\0\x04");
+    }
 }

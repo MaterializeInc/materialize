@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 520" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" role="img" aria-labelledby="t">
+  <title id="t">Query offload architecture: the app writes to Postgres. Postgres tables flow through CDC into Materialize source tables on an ingest cluster. A view defines the page query, and an index on a serving cluster keeps its results in memory. The app sends the page query to Materialize instead of Postgres.</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#c9c4dc"/>
+    </marker>
+    <marker id="am" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#d14be0"/>
+    </marker>
+  </defs>
+  <rect width="1280" height="520" fill="#14121f"/>
+
+  <!-- App -->
+  <rect x="40" y="200" width="150" height="120" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+  <text x="115" y="255" fill="#f2f0fa" font-size="18" text-anchor="middle" letter-spacing="2">APP</text>
+  <text x="115" y="280" fill="#c9c4dc" font-size="13" text-anchor="middle">apps and agents</text>
+
+  <!-- Postgres -->
+  <rect x="290" y="300" width="190" height="190" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+  <text x="385" y="332" fill="#f2f0fa" font-size="16" text-anchor="middle" letter-spacing="1">POSTGRES</text>
+  <g font-size="15" fill="#f2f0fa" text-anchor="middle">
+    <rect x="315" y="350" width="140" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="385" y="372">projects</text>
+    <rect x="315" y="394" width="140" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="385" y="416">tasks</text>
+    <rect x="315" y="438" width="140" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="385" y="460">comments</text>
+  </g>
+
+  <!-- writes: app -> postgres -->
+  <path d="M190 290 C 240 290, 250 400, 288 400" stroke="#c9c4dc" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+  <text x="222" y="370" fill="#c9c4dc" font-size="14" text-anchor="middle">writes</text>
+
+  <!-- Materialize -->
+  <rect x="580" y="40" width="660" height="450" rx="14" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+  <text x="910" y="76" fill="#f2f0fa" font-size="18" text-anchor="middle" letter-spacing="2">MATERIALIZE</text>
+
+  <!-- ingest cluster -->
+  <rect x="605" y="250" width="200" height="220" rx="8" fill="none" stroke="#6d4fd8" stroke-dasharray="4 4"/>
+  <text x="705" y="276" fill="#a8a4b8" font-size="13" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">ingest cluster</text>
+  <g font-size="14" fill="#f2f0fa" text-anchor="middle">
+    <rect x="630" y="296" width="150" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="705" y="318">projects</text>
+    <rect x="630" y="342" width="150" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="705" y="364">tasks</text>
+    <rect x="630" y="388" width="150" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="705" y="410">comments</text>
+  </g>
+  <text x="705" y="452" fill="#a8a4b8" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">source tables</text>
+
+  <!-- CDC arrow -->
+  <path d="M480 400 H602" stroke="#c9c4dc" stroke-width="1.5" stroke-dasharray="6 5" fill="none" marker-end="url(#a)"/>
+  <text x="541" y="388" fill="#c9c4dc" font-size="14" text-anchor="middle">CDC</text>
+
+  <!-- view -->
+  <rect x="845" y="320" width="200" height="60" rx="8" fill="#2a2739" stroke="#8b86a3"/>
+  <text x="945" y="346" fill="#f2f0fa" font-size="14" text-anchor="middle">workspace_overview</text>
+  <text x="945" y="366" fill="#a8a4b8" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">view (the page query)</text>
+  <path d="M805 360 H843" stroke="#c9c4dc" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+
+  <!-- serving cluster with index -->
+  <rect x="845" y="110" width="370" height="150" rx="8" fill="none" stroke="#6d4fd8" stroke-dasharray="4 4"/>
+  <text x="1030" y="136" fill="#a8a4b8" font-size="13" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">serving cluster</text>
+  <rect x="880" y="156" width="300" height="70" rx="8" fill="#3a2350" stroke="#d14be0" stroke-width="1.5"/>
+  <text x="1030" y="186" fill="#f2f0fa" font-size="14" text-anchor="middle">INDEX ON (workspace_id)</text>
+  <text x="1030" y="208" fill="#e7c6f0" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">results in memory, updated incrementally</text>
+  <path d="M945 320 V228" stroke="#c9c4dc" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+
+  <!-- reads: app -> index -->
+  <path d="M190 230 C 400 230, 600 190, 878 190" stroke="#d14be0" stroke-width="2" fill="none" marker-end="url(#am)"/>
+  <text x="430" y="168" fill="#d14be0" font-size="14" text-anchor="middle">SELECT ... WHERE workspace_id = $1</text>
+  <text x="430" y="186" fill="#e7c6f0" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">same SQL, index lookup</text>
+</svg>

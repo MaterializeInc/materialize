@@ -710,6 +710,26 @@ metrics:
   - stage
   source: src/timely-util/src/columnar/chunk/metrics.rs
   visibility: internal
+- name: mz_column_pool_adaptive_heap_bytes
+  help: >-
+    The heap bytes outside the buffer pool that the adaptive budget last read, 0
+    while the budget is static.
+  source: src/timely-util/src/pool_config/metrics.rs
+  visibility: internal
+- name: mz_column_pool_adaptive_heap_growth_bucket
+  help: >-
+    Cumulative count of 10 s periods, while the adaptive budget runs, whose largest
+    rise of the heap over any 10 s span was at most `le` bytes.
+  labels:
+  - le
+  source: src/timely-util/src/pool_config/metrics.rs
+  visibility: internal
+- name: mz_column_pool_adaptive_shed_bytes_per_second
+  help: >-
+    The rate the adaptive budget last assumed the buffer pool evicts at, measured
+    while its spill threads are saturated, 0 while the budget is static.
+  source: src/timely-util/src/pool_config/metrics.rs
+  visibility: internal
 - name: mz_column_pool_admissions_budget_total
   help: >-
     Evicted chunks re-admitted to compressed-but-resident by an admitting read out
@@ -736,6 +756,26 @@ metrics:
   visibility: internal
 - name: mz_column_pool_backend_fallback
   help: "1 if the buffer pool was configured for the file store and installed on swap instead, else 0. Covers installation only: a store that later disables writes on an I/O error reports through mz_column_pool_extent_file_write_errors_total."
+  source: src/timely-util/src/pool_config/metrics.rs
+  visibility: internal
+- name: mz_column_pool_band_extent_bytes_read_total
+  help: >-
+    Compressed bytes of extents read back while their chunk was evicted, by the
+    chunk's depth band.
+  labels:
+  - depth_band
+  source: src/timely-util/src/pool_config/metrics.rs
+  visibility: internal
+- name: mz_column_pool_band_extent_bytes_written_total
+  help: Compressed bytes written into extents by chunks of the labeled depth band.
+  labels:
+  - depth_band
+  source: src/timely-util/src/pool_config/metrics.rs
+  visibility: internal
+- name: mz_column_pool_budget_bytes
+  help: >-
+    The resident-bytes budget last applied to the buffer pool, configured or
+    adaptive.
   source: src/timely-util/src/pool_config/metrics.rs
   visibility: internal
 - name: mz_column_pool_direct_extent_inserts_total
@@ -883,6 +923,10 @@ metrics:
   visibility: internal
 - name: mz_column_pool_resident_bytes
   help: Uncompressed bytes resident in the buffer pool.
+  source: src/timely-util/src/pool_config/metrics.rs
+  visibility: internal
+- name: mz_column_pool_rss_target_bytes
+  help: The RSS target last applied to the buffer pool, configured or adaptive.
   source: src/timely-util/src/pool_config/metrics.rs
   visibility: internal
 - name: mz_column_pool_slot_exhausted_fallbacks_total
@@ -3524,6 +3568,12 @@ metrics:
     data and getting polled.
   labels:
   - message_type
+  source: src/adapter/src/metrics.rs
+  visibility: internal
+- name: mz_pinned_plan_fallbacks_total
+  help: >-
+    The number of times a pinned plan could not be loaded, instantiated, pinned, or
+    stored since process start.
   source: src/adapter/src/metrics.rs
   visibility: internal
 - name: mz_postgres_per_source_deletes

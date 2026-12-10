@@ -227,6 +227,42 @@
       "dyncfg": true
     },
     {
+      "name": "column_paged_batcher_adaptive_budget",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Let the buffer pool's budget grow into the heap's headroom, with the configured budget and RSS target as floors. Applies only to replicas under a cgroup memory limit.",
+      "scope": "replica",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "column_paged_batcher_adaptive_ceiling_fraction",
+      "typeName": "double-precision floating-point number",
+      "default": "0.9",
+      "description": "With the adaptive pool budget, the largest share of physical RAM the buffer pool's RSS target may grow to.",
+      "scope": "replica",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "column_paged_batcher_adaptive_shed_window",
+      "typeName": "duration",
+      "default": "2 min",
+      "description": "With the adaptive pool budget, the time the buffer pool may take to evict the memory it holds above its configured RSS target.",
+      "scope": "replica",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "column_paged_batcher_adaptive_target_fraction",
+      "typeName": "double-precision floating-point number",
+      "default": "0.95",
+      "description": "With the adaptive pool budget, the share of physical RAM the heap and the buffer pool together may keep resident.",
+      "scope": "replica",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "column_paged_batcher_budget_fraction",
       "typeName": "double-precision floating-point number",
       "default": "0.2",

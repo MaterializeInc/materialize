@@ -364,6 +364,9 @@ pub struct Args {
     /// transition of power from the prior generation.
     #[clap(long, env = "DEPLOY_GENERATION", default_value = "0")]
     deploy_generation: u64,
+    /// Fetch every catalog part at startup, including parts that hold only audit log entries.
+    #[clap(long, env = "CATALOG_DISABLE_AUDIT_LOG_SKIP")]
+    catalog_disable_audit_log_skip: bool,
 
     /// Can be provided in place of both persist_consensus_url and
     /// timestamp_oracle_url in order to point both at the same backend
@@ -656,6 +659,10 @@ pub struct Args {
     /// Testing only.
     #[clap(long, requires = "unsafe_mode")]
     unsafe_force_catalog_migration: bool,
+    /// A directory of pinned plans that indexes and materialized views run
+    /// in place of freshly optimized ones. Testing only.
+    #[clap(long, requires = "unsafe_mode", value_name = "PATH")]
+    unsafe_pinned_plans_dir: Option<PathBuf>,
 }
 
 #[derive(ValueEnum, Debug, Clone)]
@@ -1147,6 +1154,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
         let catalog_config = CatalogConfig {
             persist_clients,
             metrics: Arc::new(mz_catalog::durable::Metrics::new(&metrics_registry)),
+            skip_audit_log_parts: !args.catalog_disable_audit_log_skip,
         };
         let server = listeners
             .serve(crate::Config {
@@ -1236,6 +1244,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
                 now,
                 force_builtin_schema_migration,
                 force_catalog_migration: args.unsafe_force_catalog_migration,
+                pinned_plans_dir: args.unsafe_pinned_plans_dir,
             })
             .await
             .maybe_terminate("booting server")?;

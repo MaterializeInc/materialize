@@ -1808,10 +1808,10 @@ impl<'a> Parser<'a> {
     }
 
     /// Returns whether the sequence of keywords is found at any point before
-    /// the end of the unprocessed tokens.
+    /// the end of the current statement.
     fn peek_keywords_lookahead(&self, keywords: &[Keyword]) -> bool {
         let mut index = 0;
-        while index < self.tokens.len() {
+        while !matches!(self.peek_nth_token(index), None | Some(Token::Semicolon)) {
             if self.peek_keywords_from(index, keywords) {
                 return true;
             }
@@ -8800,7 +8800,7 @@ impl<'a> Parser<'a> {
         Ok(TableWithJoins { relation, joins })
     }
 
-    /// A table name or a parenthesized subquery, followed by optional `[AS] alias`
+    /// Parses a [`TableFactor`].
     fn parse_table_factor(&mut self) -> Result<TableFactor<Raw>, ParserError> {
         // Guard the nested table-factor recursion. `FROM ((((…` descends
         // parse_table_factor -> parse_table_and_joins -> parse_table_factor,

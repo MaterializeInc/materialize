@@ -69,10 +69,10 @@ pub enum ConnectionError {
     #[error(
         "no CA bundle found for TLS verification\n\
          \n\
-         help: Set sslrootcert = \"/path/to/ca.pem\" on the profile to point at\n\
-         \x20     a specific CA bundle, or install the system CA bundle at one\n\
-         \x20     of: /etc/ssl/cert.pem, /etc/ssl/certs/ca-certificates.crt, or\n\
-         \x20     the platform-appropriate equivalent."
+         help: Set sslrootcert = \"/path/to/ca.pem\" on the profile to the CA\n\
+         \x20     that issued the server's certificate. sslmode = \"verify-ca\"\n\
+         \x20     requires it. sslmode = \"verify-full\" without it trusts the\n\
+         \x20     platform's root certificates."
     )]
     TlsCaNotFound,
 

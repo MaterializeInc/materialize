@@ -78,6 +78,7 @@ pub(crate) const CATALOG_CONTENT_VERSION_KEY: &str = "catalog_content_version";
 pub const BUILTIN_MIGRATION_SHARD_KEY: &str = "builtin_migration_shard";
 pub const EXPRESSION_CACHE_SHARD_KEY: &str = "expression_cache_shard";
 pub const MOCK_AUTHENTICATION_NONCE_KEY: &str = "mock_authentication_nonce";
+pub const WEBHOOK_HOST_NAME_KEY: &str = "webhook_host_name";
 
 #[derive(Clone, Debug)]
 pub struct BootstrapArgs {
@@ -433,6 +434,20 @@ pub fn persist_desc() -> RelationDesc {
         .finish()
 }
 
+/// How opening the catalog treats the persist parts that hold only audit log entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditLogParts {
+    /// Fetch every part.
+    Fetch,
+    /// Skip the parts whose stats show that they hold only audit log entries. If any were skipped,
+    /// the debug and consolidated-trace methods return an error, because they need every audit log
+    /// entry. With soft assertions enabled, this verifies the skip like `SkipAndVerify`.
+    Skip,
+    /// Skip like `Skip`, then also read the full snapshot and return an error if the two differ in
+    /// anything other than audit log entries.
+    SkipAndVerify,
+}
+
 /// A builder to help create an [`OpenableDurableCatalogState`] for tests.
 #[derive(Debug, Clone)]
 pub struct TestCatalogStateBuilder {
@@ -441,6 +456,7 @@ pub struct TestCatalogStateBuilder {
     version: semver::Version,
     deploy_generation: Option<u64>,
     metrics: Arc<Metrics>,
+    skip_audit_log_parts: bool,
 }
 
 impl TestCatalogStateBuilder {
@@ -451,6 +467,7 @@ impl TestCatalogStateBuilder {
             version: semver::Version::new(0, 0, 0),
             deploy_generation: None,
             metrics: Arc::new(Metrics::new(&MetricsRegistry::new())),
+            skip_audit_log_parts: false,
         }
     }
 
@@ -478,6 +495,11 @@ impl TestCatalogStateBuilder {
         self
     }
 
+    pub fn with_skip_audit_log_parts(mut self, skip_audit_log_parts: bool) -> Self {
+        self.skip_audit_log_parts = skip_audit_log_parts;
+        self
+    }
+
     pub async fn build(self) -> Result<Box<dyn OpenableDurableCatalogState>, DurableCatalogError> {
         persist_backed_catalog_state(
             self.persist_client,
@@ -485,6 +507,11 @@ impl TestCatalogStateBuilder {
             self.version,
             self.deploy_generation,
             self.metrics,
+            if self.skip_audit_log_parts {
+                AuditLogParts::Skip
+            } else {
+                AuditLogParts::Fetch
+            },
         )
         .await
     }
@@ -507,6 +534,7 @@ pub async fn persist_backed_catalog_state(
     version: semver::Version,
     deploy_generation: Option<u64>,
     metrics: Arc<Metrics>,
+    audit_log_parts: AuditLogParts,
 ) -> Result<Box<dyn OpenableDurableCatalogState>, DurableCatalogError> {
     let state = UnopenedPersistCatalogState::new(
         persist_client,
@@ -514,6 +542,7 @@ pub async fn persist_backed_catalog_state(
         version,
         deploy_generation,
         metrics,
+        audit_log_parts,
     )
     .await?;
     Ok(Box::new(state))

@@ -8,7 +8,7 @@
     {{< proof name="bilt" >}}Markdown explanation.{{< /proof >}}
 */ -}}
 {{- $name := .Get "name" -}}
-{{- $p := index site.Data.homepage.proof $name -}}
+{{- $p := index hugo.Data.homepage.proof $name -}}
 {{- if not $p -}}{{- errorf "proof: no entry %q in data/homepage/proof.yml (%s)" $name .Position -}}{{- end -}}
 <div class="proof">
   <div class="proof__text">{{ .Inner | $.Page.RenderString (dict "display" "block") }}</div>

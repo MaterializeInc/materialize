@@ -110,35 +110,35 @@ mcp-developer
 {"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"CREATE TABLE evil (id int)"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":20,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":20,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # DROP TABLE rejected.
 mcp-developer
 {"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"DROP TABLE IF EXISTS evil"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":21,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":21,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # INSERT rejected.
 mcp-developer
 {"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"INSERT INTO evil VALUES (1)"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":22,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":22,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # UPDATE rejected.
 mcp-developer
 {"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"UPDATE evil SET id = 1"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":23,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":23,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # DELETE rejected.
 mcp-developer
 {"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"DELETE FROM evil"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":24,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":24,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # =============================================================================
 # query - multi-statement rejected
@@ -148,14 +148,14 @@ mcp-developer
 {"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"SELECT 1; SELECT 2"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":30,"error":{"code":-32602,"message":"Query validation failed: Only one query allowed at a time. Found 2 statements.","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":30,"result":{"content":[{"type":"text","text":"Query validation failed: Only one query allowed at a time. Found 2 statements."}],"isError":true}}
 
 # SELECT followed by DDL: still caught by multi-statement validation.
 mcp-developer
 {"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"SELECT 1; DROP TABLE evil"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":31,"error":{"code":-32602,"message":"Query validation failed: Only one query allowed at a time. Found 2 statements.","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":31,"result":{"content":[{"type":"text","text":"Query validation failed: Only one query allowed at a time. Found 2 statements."}],"isError":true}}
 
 # =============================================================================
 # query - empty / whitespace queries
@@ -165,13 +165,13 @@ mcp-developer
 {"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":""}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":40,"error":{"code":-32602,"message":"Query validation failed: Empty query","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":40,"result":{"content":[{"type":"text","text":"Query validation failed: Empty query"}],"isError":true}}
 
 mcp-developer
 {"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"   "}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":41,"error":{"code":-32602,"message":"Query validation failed: Empty query","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":41,"result":{"content":[{"type":"text","text":"Query validation failed: Empty query"}],"isError":true}}
 
 # =============================================================================
 # query_system_catalog stays available
@@ -193,14 +193,14 @@ mcp-developer
 {"jsonrpc":"2.0","id":60,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","cluster_replica":"","sql_query":"SELECT 1"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":60,"error":{"code":-32602,"message":"Query validation failed: cluster_replica must not be empty or whitespace-only","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":60,"result":{"content":[{"type":"text","text":"Query validation failed: cluster_replica must not be empty or whitespace-only"}],"isError":true}}
 
 # Whitespace-only cluster_replica is rejected too.
 mcp-developer
 {"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","cluster_replica":"   ","sql_query":"SELECT 1"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":61,"error":{"code":-32602,"message":"Query validation failed: cluster_replica must not be empty or whitespace-only","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":61,"result":{"content":[{"type":"text","text":"Query validation failed: cluster_replica must not be empty or whitespace-only"}],"isError":true}}
 
 # A replica that does not exist on the target cluster fails at execution with
 # an error naming the replica, so agents can self-correct.
@@ -208,7 +208,7 @@ mcp-developer
 {"jsonrpc":"2.0","id":62,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","cluster_replica":"r99","sql_query":"SELECT 1"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":62,"error":{"code":-32603,"message":"Query execution failed: cluster replica 'quickstart.r99' does not exist","data":{"error_type":"ExecutionError"}}}
+{"jsonrpc":"2.0","id":62,"result":{"content":[{"type":"text","text":"Query execution failed: cluster replica 'quickstart.r99' does not exist"}],"isError":true}}
 
 # The developer endpoint keeps `cluster` required. The agent endpoint and
 # `/api/mcp` accept it missing, to read data products whose cluster discovery
@@ -217,4 +217,4 @@ mcp-developer
 {"jsonrpc":"2.0","id":63,"method":"tools/call","params":{"name":"query","arguments":{"sql_query":"SELECT 1"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":63,"error":{"code":-32602,"message":"Query validation failed: cluster is required","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":63,"result":{"content":[{"type":"text","text":"Query validation failed: cluster is required"}],"isError":true}}

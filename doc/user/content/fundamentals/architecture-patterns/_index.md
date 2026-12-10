@@ -14,4 +14,7 @@ aliases:
 
 Pattern | Description
 --------|------------
-[Live Context Graph](/fundamentals/architecture-patterns/live-context-graph/) | Model your business as a compounding ontology of live data products and build apps, services, and AI agents on top of it.
+[Live business objects for context layers](/fundamentals/architecture-patterns/live-business-objects/) | Turn data siloed across microservices into business objects that Materialize keeps fresh and serves to agents and apps.
+[Proactive Agents](/fundamentals/architecture-patterns/proactive-agents/) | Trigger AI agents from live business conditions by sinking exceptions to Kafka.
+[Interactive vector search pipelines](/fundamentals/architecture-patterns/search-index/) | Keep a vector or hybrid search index up to date, and re-embed only the documents whose text changed.
+[Query offload](/fundamentals/architecture-patterns/query-offload/) | Move expensive, repeated reads off your primary database and serve them from an index in Materialize.

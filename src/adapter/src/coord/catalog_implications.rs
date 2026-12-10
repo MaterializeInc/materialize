@@ -448,6 +448,7 @@ impl Coordinator {
                 }
                 CatalogImplication::Index(CatalogImplicationKind::Dropped(index, full_name)) => {
                     indexes_to_drop.push((index.cluster_id, index.global_id()));
+                    self.drop_pinned_plan(index.global_id());
                     dropped_item_names.insert(index.global_id(), full_name);
                 }
                 CatalogImplication::MetricSink(CatalogImplicationKind::Added(_metric_sink)) => {
@@ -523,6 +524,7 @@ impl Coordinator {
                     full_name,
                 )) => {
                     compute_sinks_to_drop.push((mv.cluster_id, mv.global_id_writes()));
+                    self.drop_pinned_plan(mv.global_id_writes());
                     for gid in mv.global_ids() {
                         sources_to_drop.push((catalog_id, gid));
                         dropped_item_names.insert(gid, full_name.clone());
@@ -633,6 +635,8 @@ impl Coordinator {
 
             match command {
                 CatalogImplication::Cluster(CatalogImplicationKind::Added(cluster)) => {
+                    self.cluster_replica_statuses
+                        .initialize_cluster_statuses(cluster_id);
                     // The Cluster's log_indexes is empty at parse time
                     // because IntrospectionSourceIndex updates are applied
                     // after the Cluster update. Use the separately collected
@@ -709,11 +713,19 @@ impl Coordinator {
             self.push_replica_dyncfg_overrides();
         }
 
+        let now = self.now_datetime();
         for ((cluster_id, replica_id), command) in cluster_replica_commands {
             tracing::trace!(?command, "have cluster replica command to apply!");
 
             match command {
                 CatalogImplication::ClusterReplica(CatalogImplicationKind::Added(replica)) => {
+                    self.cluster_replica_statuses
+                        .initialize_cluster_replica_statuses(
+                            cluster_id,
+                            replica_id,
+                            replica.config.location.num_processes(),
+                            now,
+                        );
                     // Read the cluster name and role from the current catalog
                     // state. This is correct as long as implications are
                     // processed right after each catalog transaction. For a
@@ -757,6 +769,16 @@ impl Coordinator {
                     );
                 }
             }
+        }
+
+        // Replica status removal requires its parent cluster's status map.
+        for (cluster_id, replica_id) in &cluster_replicas_to_drop {
+            self.cluster_replica_statuses
+                .remove_cluster_replica_statuses(cluster_id, replica_id);
+        }
+        for cluster_id in &clusters_to_drop {
+            self.cluster_replica_statuses
+                .remove_cluster_statuses(cluster_id);
         }
 
         let clusters_with_replica_creates = cluster_replicas_to_create

@@ -1473,11 +1473,6 @@ impl Catalog {
         self.state.default_privileges.iter()
     }
 
-    pub fn pack_item_update(&self, id: CatalogItemId, diff: Diff) -> Vec<BuiltinTableUpdate> {
-        self.state
-            .resolve_builtin_table_updates(self.state.pack_item_update(id, diff))
-    }
-
     pub fn pack_storage_usage_update(
         &self,
         event: VersionedStorageUsage,
@@ -3972,7 +3967,7 @@ mod tests {
 
         // Execute the function as much as possible, ensuring no panics occur, but
         // otherwise ignoring eval errors. We also do various other checks.
-        let res = (op.0)(&ecx, scalars, &imp.params, vec![]);
+        let res = (op.build)(&ecx, scalars, &imp.params, vec![]);
         if let Ok(hir) = res {
             let uneliminated_result_row = {
                 if let HirScalarExpr::CallUnary { func, .. } = &hir
@@ -4147,6 +4142,51 @@ mod tests {
             }
             _ => None,
         }
+    }
+
+    // Make sure the typlen from `from_builtin_oid` equals the one pgwire sends.
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
+    async fn test_builtin_type_typlen_known_and_matches_pgwire() {
+        Catalog::with_debug(|catalog| async move {
+            let conn_catalog = catalog.for_system_session();
+
+            for ty in BUILTINS::types() {
+                let id = conn_catalog
+                    .resolve_type(&PartialItemName {
+                        database: None,
+                        schema: Some(ty.schema.into()),
+                        item: ty.name.to_string(),
+                    })
+                    .expect("unable to resolve type")
+                    .id();
+                let builtin_type = mz_pgrepr::Type::from_builtin_oid(ty.oid);
+                if !matches!(ty.details.typ, CatalogType::Pseudo) {
+                    assert!(
+                        builtin_type.is_some(),
+                        "mz_pgrepr::Type::from_builtin_oid does not know {}, so mz_builtin_types would report a NULL typlen for it",
+                        ty.name
+                    );
+                }
+                let Some(builtin_type) = builtin_type else {
+                    continue;
+                };
+                let Ok(scalar_type) =
+                    mz_sql::plan::scalar_type_from_catalog(&conn_catalog, id, &[])
+                else {
+                    continue;
+                };
+                let pgwire_typlen = mz_pgrepr::Type::from(&scalar_type).typlen();
+                let builtin_typlen = builtin_type.typlen();
+                assert_eq!(
+                    builtin_typlen, pgwire_typlen,
+                    "type {} has typlen {} in mz_builtin_types but pgwire sends {}",
+                    ty.name, builtin_typlen, pgwire_typlen,
+                );
+            }
+            catalog.expire().await;
+        })
+        .await;
     }
 
     // Make sure pg views don't use types that only exist in Materialize.

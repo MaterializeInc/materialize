@@ -110,6 +110,7 @@ ERROR_RE = re.compile(
     | :\ test\ timed\ out
     | :\ ci-cleanup\ workflow\ failed
     | very\ slow\ coordinator\ message
+    | malicious\ package: # ci/lint-malicious-deps.sh
     # Only notifying on unexpected failures. INT, TRAP, BUS, FPE, SEGV, PIPE
     | \ ANOM_ABEND\ .*\ sig=(2|5|7|8|11|13)
     # \s\S is any character including newlines, so this matches multiline strings
@@ -135,8 +136,6 @@ ERROR_RE = re.compile(
     | Assertion\ `.*'\ failed\.
     | Invalid\ data\ in\ source\ errors,\ saw\ retractions
     | \+\+\+\ Expected\ builds\ to\ be\ available,\ the\ build\ probably\ failed
-    # cargo-deny advisories
-    | ^error\[(?:vulnerability|unmaintained|unsound|notice|yanked)\]:[^\n]*(?:\n(?!error\[|warning\[)[^\n]+)*
     )
     .* $
     """,
@@ -259,11 +258,28 @@ PRODUCT_LIMITS_FIND_IGNORE_RE = re.compile(
     re.VERBOSE | re.MULTILINE,
 )
 
+# `try` in misc/shlib/shlib.bash and `run_parallel` in parallel_task.py print a
+# heading naming a command, its output, then FAILED_COMMAND_RE if it failed.
+COMMAND_HEADING_RE = re.compile(r"^(?:---|\+\+\+) (?:✗ (?:\[[\d. ]+s\] )?)?(.+)$")
+FAILED_COMMAND_RE = re.compile(r"^(?:\^\^\^ )?🚨 Failed: (.+)$")
+# A failed libtest test's output, without the backtrace.
+TEST_FAILURE_RE = re.compile(
+    r"^---- .* stdout ----(?:\n(?!---- |failures:$|stack backtrace:$).*)*",
+    re.MULTILINE,
+)
+# A rustc, Clippy, rustdoc, rustfmt or cargo-deny error. Requiring a location
+# skips Cargo's own summaries, like "error: doctest failed".
+COMPILER_ERROR_RE = re.compile(
+    r"^error(?:\[[\w-]+\])?: .*\n *(?:-->|┌─) .*(?:\n(?!error|warning).+)*",
+    re.MULTILINE,
+)
+
 
 @dataclass
 class ErrorLog:
     match: bytes
     file: str
+    max_lines: int | None = None
 
 
 @dataclass
@@ -294,15 +310,22 @@ class ObservedError(ObservedBaseError):
     location_url: str | None = None
     max_error_length: int = 10000
     max_details_length: int = 10000
+    # Cut only in the markdown, so that a known issue's ci-regexp sees the
+    # whole message.
+    max_error_lines: int | None = None
     occurrences: int = 1
     report_url: str | None = None
 
     def error_message_as_markdown(self) -> str:
         message = self.error_message
-        if os.getenv("BUILDKITE_STEP_KEY") == "cargo-deny-check-advisories":
+        if self.max_error_lines is not None:
             lines = message.splitlines()
-            if len(lines) > 20:
-                message = "\n".join([*lines[:20], "[...]"])
+            if len(lines) > self.max_error_lines:
+                n = self.max_error_lines // 2
+                lines = [*lines[:n], "[...]", *lines[len(lines) - n :]]
+            # Narrow enough that cropping to max_error_length keeps the last line.
+            width = self.max_error_length // (self.max_error_lines + 1) - 1
+            message = "\n".join(line[:width] for line in lines)
         return format_message_as_code_block(message, self.max_error_length)
 
     def error_details_as_markdown(self) -> str:
@@ -735,6 +758,7 @@ def annotate_logged_errors(
         additional_collapsed_error_details_header: str | None = None,
         additional_collapsed_error_details: str | None = None,
         report_url: str | None = None,
+        max_error_lines: int | None = None,
     ):
         search_string = error_message.encode()
         if error_details is not None:
@@ -768,6 +792,7 @@ def annotate_logged_errors(
                             additional_collapsed_error_details=additional_collapsed_error_details,
                             additional_collapsed_error_details_header=additional_collapsed_error_details_header,
                             report_url=report_url,
+                            max_error_lines=max_error_lines,
                         )
                     )
                     already_reported_issue_numbers.add(issue.info["number"])
@@ -801,6 +826,7 @@ def annotate_logged_errors(
                                 additional_collapsed_error_details=additional_collapsed_error_details,
                                 additional_collapsed_error_details_header=additional_collapsed_error_details_header,
                                 report_url=report_url,
+                                max_error_lines=max_error_lines,
                             )
                         )
                         already_reported_issue_numbers.add(issue.info["number"])
@@ -817,6 +843,7 @@ def annotate_logged_errors(
                         additional_collapsed_error_details=additional_collapsed_error_details,
                         additional_collapsed_error_details_header=additional_collapsed_error_details_header,
                         report_url=report_url,
+                        max_error_lines=max_error_lines,
                     )
                 )
 
@@ -831,7 +858,8 @@ def annotate_logged_errors(
                         break
                 else:
                     location: str = error.file
-                    location_url = None
+                    # The job's own log is not an artifact.
+                    location_url = f"#{job}" if location == "buildkite.log" else None
 
                 message = error.match.decode("utf-8", errors="replace")
                 report_url = None
@@ -845,6 +873,7 @@ def annotate_logged_errors(
                     location,
                     location_url,
                     report_url=report_url,
+                    max_error_lines=error.max_lines,
                 )
             elif isinstance(error, JunitError):
                 if "in Code Coverage" in error.text or "covered" in error.message:
@@ -1028,8 +1057,62 @@ def _get_errors_from_log_file(
         error_logs.extend(
             _collect_service_panics_in_logs(data, log_file_name, start_position)
         )
+        if log_file_name == "buildkite.log":
+            log = data[start_position:].decode(errors="replace")
+            error_logs.extend(_collect_failures_in_buildkite_log(log))
 
     return error_logs
+
+
+def _collect_failures_in_buildkite_log(log: str) -> list[ErrorLog]:
+    """Returns the innermost failed commands, else the failed tests, else the
+    compiler errors."""
+    lines = log.splitlines()
+    headings: dict[str, int] = {}
+    blocks: list[tuple[int, int, str]] = []
+    for i, line in enumerate(lines):
+        if failed := FAILED_COMMAND_RE.match(line):
+            if failed[1] in headings:
+                blocks.append((headings[failed[1]], i, failed[1]))
+        elif heading := COMMAND_HEADING_RE.match(line):
+            headings[heading[1]] = i
+
+    def output(block: tuple[int, int, str]) -> str:
+        start, end, _ = block
+        return "\n".join(l for l in lines[start + 1 : end] if l != "^^^ +++")
+
+    def inside(a: tuple[int, int, str], b: tuple[int, int, str]) -> bool:
+        return b[0] < a[0] and a[1] < b[1]
+
+    def failure(text: str, location: str) -> ErrorLog:
+        text = text.strip("\n")
+        # A ci-regexp like `A.*B` takes 10 s on 1 MB of output that repeats A.
+        if len(text) > 100_000:
+            text = f"{text[:50_000]}\n[...]\n{text[-50_000:]}"
+        return ErrorLog(text.encode(), location, max_lines=20)
+
+    blocks.sort()
+    failures = []
+    for block in blocks:
+        if any(inside(b, block) for b in blocks):
+            continue
+        # The failed commands around `block`, outermost first, then `block`.
+        chain = [b for b in blocks if inside(block, b)] + [block]
+        text = output(block)
+        # A check like check-slack-links.sh prints what is wrong, then runs
+        # `try false`.
+        if not text.strip() and len(chain) > 1:
+            text = output(chain[-2])
+        location = " › ".join(f"`{name}`" for _, _, name in chain)
+        failures.append(failure(text, location))
+    if failures:
+        return failures
+    # Test failures go first: a doctest that fails to compile prints its
+    # compiler errors inside its test output.
+    for pattern in (TEST_FAILURE_RE, COMPILER_ERROR_RE):
+        if errors := [failure(m[0], "buildkite.log") for m in pattern.finditer(log)]:
+            return errors
+    return []
 
 
 def _collect_errors_in_logs(

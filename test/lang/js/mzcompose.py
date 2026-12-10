@@ -21,7 +21,7 @@ SERVICES = [
         name="js",
         config={
             # renovate: datasource=docker depName=node versioning=docker
-            "image": "node:24@sha256:49f7adaf9f1574bc45c20ea317139b39a59d7e758d0e93745e112fd85cb42623",
+            "image": "node:24@sha256:9a870218441ce75f25e49dff2ab2a8eefd47004b77da810b4b51986adf4cffcc",
             "volumes": [
                 "../../../:/workdir",
             ],

@@ -401,6 +401,13 @@ pub async fn publish_glue_schema(
     .context("unable to publish schema to registry in kafka sink")
 }
 
+/// Glue rejected a schema version as incompatible with the schema's earlier versions.
+#[derive(Debug, thiserror::Error)]
+#[error("Glue schema version {version_id} failed its compatibility check")]
+pub struct GlueSchemaIncompatibleError {
+    pub version_id: Uuid,
+}
+
 /// Wait until Glue reports the schema version `registered` as `Available`,
 /// returning its id.
 ///
@@ -447,9 +454,9 @@ async fn await_glue_schema_version_available(
                 };
                 match status {
                     Some(SchemaVersionLifecycleStatus::Available) => RetryResult::Ok(id),
-                    Some(SchemaVersionLifecycleStatus::Failure) => RetryResult::FatalErr(anyhow!(
-                        "Glue schema version {id} failed its compatibility check"
-                    )),
+                    Some(SchemaVersionLifecycleStatus::Failure) => {
+                        RetryResult::FatalErr(GlueSchemaIncompatibleError { version_id: id }.into())
+                    }
                     Some(SchemaVersionLifecycleStatus::Deleting) => {
                         RetryResult::FatalErr(anyhow!("Glue schema version {id} is being deleted"))
                     }
@@ -594,6 +601,10 @@ mod tests {
         assert!(
             format!("{err:#}").contains("failed its compatibility check"),
             "unexpected error: {err:#}"
+        );
+        assert!(
+            err.is::<GlueSchemaIncompatibleError>(),
+            "error lost its type: {err:#}"
         );
     }
 

@@ -176,6 +176,11 @@
       },
       "LagLead": {
         "STRUCT": {
+          "constant_args": {
+            "OPTION": {
+              "TYPENAME": "ConstantLagLeadArgs"
+            }
+          },
           "ignore_nulls": "BOOL",
           "lag_lead": {
             "TYPENAME": "LagLeadType"
@@ -2072,6 +2077,17 @@
   },
   "Concat": "UNITSTRUCT",
   "ConcatWs": "UNITSTRUCT",
+  "ConstantLagLeadArgs": {
+    "STRUCT": {
+      "default": {
+        "TYPENAME": "StableRow"
+      },
+      "default_type": {
+        "TYPENAME": "ReprScalarType"
+      },
+      "offset": "I32"
+    }
+  },
   "ConstantRows": {
     "ENUM": {
       "Err": {
@@ -2403,6 +2419,20 @@
     }
   },
   "Initcap": "UNITSTRUCT",
+  "InlinedBuiltin": {
+    "STRUCT": {
+      "kind": {
+        "TYPENAME": "InlinedBuiltinKind"
+      },
+      "name": "STR",
+      "schema": "STR"
+    }
+  },
+  "InlinedBuiltinKind": {
+    "ENUM": {
+      "Func": "UNIT"
+    }
+  },
   "IsFalse": "UNITSTRUCT",
   "IsLikeMatch": {
     "NEWTYPESTRUCT": {
@@ -3063,6 +3093,7 @@
   "MzTypeName": "UNITSTRUCT",
   "MzValidatePrivileges": "UNITSTRUCT",
   "MzValidateRolePrivilege": "UNITSTRUCT",
+  "MzWebhookUrl": "UNITSTRUCT",
   "NegFloat32": "UNITSTRUCT",
   "NegFloat64": "UNITSTRUCT",
   "NegInt16": "UNITSTRUCT",
@@ -3129,6 +3160,11 @@
           "VALUE": {
             "TYPENAME": "PinnedIndexImport"
           }
+        }
+      },
+      "inlined_builtins": {
+        "SEQ": {
+          "TYPENAME": "InlinedBuiltin"
         }
       },
       "objects_to_build": {
@@ -5664,6 +5700,11 @@
       "MapBuild": {
         "NEWTYPE": {
           "TYPENAME": "MapBuild"
+        }
+      },
+      "MzWebhookUrl": {
+        "NEWTYPE": {
+          "TYPENAME": "MzWebhookUrl"
         }
       },
       "Or": {

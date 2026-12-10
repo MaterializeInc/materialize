@@ -1111,7 +1111,7 @@ mod tests {
                 write.expect_compare_and_append(&[row], t, t + 1).await;
             }
 
-            timely::execute::execute_directly(move |worker| {
+            let hydrate = move |worker: &mut timely::worker::Worker| {
                 let (probe, receiver, _token) = worker.dataflow::<u64, _, _>(|outer| {
                     let (stream, token) = outer.scoped::<u64, _, _>("hybrid", |scope| {
                         let (stream, tokens) = shard_source::<String, String, u64, u64, _, _, _>(
@@ -1162,7 +1162,15 @@ mod tests {
                     }
                 }
                 max_msg_time
-            })
+            };
+            // NOTE: Driven inline, the worker shares the test body's tokio cooperative budget,
+            // which the appends above can spend entirely. The source's polls then return
+            // `Pending` and re-wake themselves forever. Blocking threads have no budget.
+            mz_ore::task::spawn_blocking(
+                || "shard_source_test_worker",
+                move || timely::execute::execute_directly(hydrate),
+            )
+            .await
         }
 
         // Coalescing disabled (default) and enabled with a budget larger than

@@ -33,7 +33,30 @@ pub(crate) fn transform<N>(scx: &StatementContext, node: &mut N) -> Result<(), P
 where
     N: for<'a> VisitMutNode<'a, Aug>,
 {
-    let mut func_rewriter = FuncRewriter::new(scx);
+    transform_inner(scx, node, true)
+}
+
+/// Like [`transform`], but leaves identifiers that name a keyword function,
+/// such as `current_timestamp`, to resolve as columns.
+pub(crate) fn transform_without_keywords<N>(
+    scx: &StatementContext,
+    node: &mut N,
+) -> Result<(), PlanError>
+where
+    N: for<'a> VisitMutNode<'a, Aug>,
+{
+    transform_inner(scx, node, false)
+}
+
+fn transform_inner<N>(
+    scx: &StatementContext,
+    node: &mut N,
+    rewrite_keywords: bool,
+) -> Result<(), PlanError>
+where
+    N: for<'a> VisitMutNode<'a, Aug>,
+{
+    let mut func_rewriter = FuncRewriter::new(scx, rewrite_keywords);
     node.visit_mut(&mut func_rewriter);
     func_rewriter.status?;
 
@@ -66,14 +89,16 @@ struct FuncRewriter<'a> {
     scx: &'a StatementContext<'a>,
     status: Result<(), PlanError>,
     rewriting_table_factor: bool,
+    rewrite_keywords: bool,
 }
 
 impl<'a> FuncRewriter<'a> {
-    fn new(scx: &'a StatementContext<'a>) -> FuncRewriter<'a> {
+    fn new(scx: &'a StatementContext<'a>, rewrite_keywords: bool) -> FuncRewriter<'a> {
         FuncRewriter {
             scx,
             status: Ok(()),
             rewriting_table_factor: false,
+            rewrite_keywords,
         }
     }
 
@@ -501,7 +526,7 @@ impl<'a> FuncRewriter<'a> {
             // Rewrites special keywords that SQL considers to be function calls
             // to actual function calls. For example, `SELECT current_timestamp`
             // is rewritten to `SELECT current_timestamp()`.
-            Expr::Identifier(ident) if ident.len() == 1 => {
+            Expr::Identifier(ident) if self.rewrite_keywords && ident.len() == 1 => {
                 let ident = normalize::ident(ident[0].clone());
                 let fn_ident = match ident.as_str() {
                     "current_role" => Some("current_user"),
@@ -540,50 +565,77 @@ impl<'ast> VisitMut<'ast, Aug> for FuncRewriter<'_> {
         }
     }
 
-    fn visit_table_with_joins_mut(&mut self, item: &'ast mut TableWithJoins<Aug>) {
-        visit_mut::visit_table_with_joins_mut(self, item);
-        match &mut item.relation {
+    fn visit_table_factor_mut(&mut self, factor: &'ast mut TableFactor<Aug>) {
+        visit_mut::visit_table_factor_mut(self, factor);
+        let (function, alias, with_ordinality) = match factor {
             TableFactor::Function {
                 function,
                 alias,
                 with_ordinality,
-            } => {
-                self.rewriting_table_factor = true;
-                // Functions that get rewritten must be rewritten as exprs
-                // because their catalog functions cannot be planned.
-                if let Some((ident, expr)) = self.rewrite_function(function) {
-                    let mut select = Select::default().project(SelectItem::Expr {
-                        expr,
-                        alias: Some(match &alias {
-                            Some(TableAlias { name, columns, .. }) => {
-                                columns.get(0).unwrap_or(name).clone()
-                            }
-                            None => ident,
-                        }),
-                    });
-
-                    if *with_ordinality {
-                        select = select.project(SelectItem::Expr {
-                            expr: Expr::Value(Value::Number("1".into())),
-                            alias: Some(ident!(ORDINALITY_COL_NAME)),
-                        });
+            } => (&*function, &*alias, *with_ordinality),
+            TableFactor::RowsFrom {
+                functions,
+                alias,
+                with_ordinality,
+            } => match &functions[..] {
+                // `ROWS FROM` with one function is planned like the bare
+                // function.
+                [function] => (function, &*alias, *with_ordinality),
+                functions => {
+                    // A subquery cannot stand in for one of several functions.
+                    self.rewriting_table_factor = true;
+                    for function in functions {
+                        if let Some((ident, _)) = self.rewrite_function(function)
+                            && self.status.is_ok()
+                        {
+                            self.status = Err(PlanError::Unsupported {
+                                feature: format!("{ident} in ROWS FROM with multiple functions"),
+                                discussion_no: None,
+                            });
+                        }
                     }
-
-                    item.relation = TableFactor::Derived {
-                        lateral: false,
-                        subquery: Box::new(Query {
-                            ctes: mz_sql_parser::ast::CteBlock::Simple(vec![]),
-                            body: mz_sql_parser::ast::SetExpr::Select(Box::new(select)),
-                            order_by: vec![],
-                            limit: None,
-                            offset: None,
-                        }),
-                        alias: alias.clone(),
-                    }
+                    self.rewriting_table_factor = false;
+                    return;
                 }
-                self.rewriting_table_factor = false;
+            },
+            _ => return,
+        };
+        self.rewriting_table_factor = true;
+        let rewritten = self.rewrite_function(function);
+        self.rewriting_table_factor = false;
+        // Functions that get rewritten must be rewritten as exprs
+        // because their catalog functions cannot be planned.
+        if let Some((ident, expr)) = rewritten {
+            let mut select = Select::default().project(SelectItem::Expr {
+                expr,
+                alias: Some(match alias {
+                    Some(TableAlias { name, columns, .. }) => {
+                        columns.get(0).unwrap_or(name).clone()
+                    }
+                    None => ident,
+                }),
+            });
+
+            if with_ordinality {
+                select = select.project(SelectItem::Expr {
+                    expr: Expr::Value(Value::Number("1".into())),
+                    alias: Some(ident!(ORDINALITY_COL_NAME)),
+                });
             }
-            _ => {}
+
+            let alias = alias.clone();
+            *factor = TableFactor::Derived {
+                // Functions in FROM are implicitly lateral.
+                lateral: true,
+                subquery: Box::new(Query {
+                    ctes: mz_sql_parser::ast::CteBlock::Simple(vec![]),
+                    body: mz_sql_parser::ast::SetExpr::Select(Box::new(select)),
+                    order_by: vec![],
+                    limit: None,
+                    offset: None,
+                }),
+                alias,
+            }
         }
     }
 

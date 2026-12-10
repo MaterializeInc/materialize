@@ -3,6 +3,8 @@ pygmentsCodeFences = true
 pygmentsUseClasses = true
 
 disableKinds = ['taxonomy']
+# Agent instructions that live next to the pages they govern.
+ignoreFiles = ['AGENTS\.md$']
 
 [params]
 repo = "//github.com/MaterializeInc/materialize"

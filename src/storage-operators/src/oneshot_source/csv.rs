@@ -59,6 +59,7 @@ pub struct CsvWorkRequest<O, C> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CsvRecord {
+    #[serde(with = "serde_bytes")]
     bytes: Vec<u8>,
     ranges: Vec<std::ops::Range<usize>>,
 }

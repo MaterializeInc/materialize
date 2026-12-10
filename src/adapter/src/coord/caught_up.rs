@@ -792,13 +792,10 @@ impl CaughtUpCheck {
         tracing::debug!(?frontiers, "checking re-hydration status");
         let allowed_lag =
             WITH_0DT_CAUGHT_UP_CHECK_ALLOWED_LAG.get(self.catalog.system_config().dyncfgs());
-        let allowed_lag: u64 = allowed_lag
-            .as_millis()
-            .try_into()
-            .expect("must fit into u64");
+        let allowed_lag = u64::try_from(allowed_lag.as_millis()).unwrap_or(u64::MAX);
 
         let cutoff = WITH_0DT_CAUGHT_UP_CHECK_CUTOFF.get(self.catalog.system_config().dyncfgs());
-        let cutoff: u64 = cutoff.as_millis().try_into().expect("must fit into u64");
+        let cutoff = u64::try_from(cutoff.as_millis()).unwrap_or(u64::MAX);
 
         let now = self.now;
 
@@ -993,9 +990,8 @@ impl CaughtUpCheck {
                 // We can't do comparisons and subtractions, so we bump up the live
                 // write frontier by the cutoff, and then compare that against
                 // `now`.
-                let live_write_frontier_plus_cutoff = live_write_frontier
-                    .iter()
-                    .map(|t| t.step_forward_by(&cutoff));
+                let live_write_frontier_plus_cutoff =
+                    live_write_frontier.iter().map(|t| t.saturating_add(cutoff));
                 let live_write_frontier_plus_cutoff =
                     Antichain::from_iter(live_write_frontier_plus_cutoff);
 
@@ -1361,6 +1357,7 @@ impl LeaderHydration {
 
 #[cfg(test)]
 mod tests {
+    use mz_dyncfg::ConfigUpdates;
     use mz_repr::Datum;
     use mz_repr::adt::timestamp::CheckedTimestamp;
 
@@ -1509,6 +1506,59 @@ mod tests {
                 "write frontier {write_frontier} against the leader's 1_000 with lag 100"
             );
         }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)]
+    async fn oversized_allowed_lag_and_cutoff_saturate() {
+        Catalog::with_debug(|catalog| async move {
+            let catalog = Arc::new(catalog);
+            let id = GlobalId::User(1);
+            let live = Timestamp::from(1_793_885_845_000);
+            let now = 1_793_885_846_000;
+            // The first duration fits a `u64` of milliseconds, the second does not.
+            for duration in [Duration::from_millis(u64::MAX), Duration::MAX] {
+                let mut updates = ConfigUpdates::default();
+                updates.add(&WITH_0DT_CAUGHT_UP_CHECK_ALLOWED_LAG, duration);
+                updates.add(&WITH_0DT_CAUGHT_UP_CHECK_CUTOFF, duration);
+                updates.apply(catalog.system_config().dyncfgs());
+
+                for (hydrated, write_frontier, caught_up, property) in [
+                    (true, Timestamp::from(1), true, "accepts any lag"),
+                    (false, live, false, "ignores no collection"),
+                ] {
+                    let (_tx, rx) = oneshot::channel();
+                    let cluster = ClusterSnapshot {
+                        replicas: BTreeMap::from([(ReplicaId::User(1), ReplicaTarget::Ask)]),
+                        ignored_compute_collections: BTreeSet::new(),
+                        collections: vec![(
+                            id,
+                            Antichain::from_elem(write_frontier),
+                            CollectionType::Storage { hydrated },
+                        )],
+                        compute_hydration: rx,
+                    };
+                    let check = CaughtUpCheck {
+                        catalog: Arc::clone(&catalog),
+                        now,
+                        clusters: BTreeMap::from([(ClusterId::User(1), Ok(cluster))]),
+                    };
+                    let leader = LeaderSnapshot {
+                        frontiers: BTreeMap::from([(id, Antichain::from_elem(live))]),
+                        clock: live,
+                        hydration: LeaderHydration::default(),
+                        unhydrated_collections: BTreeSet::new(),
+                        problematic_replicas: BTreeSet::new(),
+                    };
+                    assert_eq!(
+                        check.run(leader).await.all_caught_up,
+                        caught_up,
+                        "a configured {duration:?} {property}"
+                    );
+                }
+            }
+        })
+        .await;
     }
 
     #[mz_ore::test]

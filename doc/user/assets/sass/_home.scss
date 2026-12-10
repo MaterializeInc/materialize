@@ -73,8 +73,14 @@
 
 .cards {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(rem(26), 1fr));
+    // The home page's card sets hold 4 and 8 cards. An auto-fill grid wraps
+    // them three to a row at some widths, leaving a lone card on the last row.
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--micro);
+
+    @media (max-width: 600px) {
+        grid-template-columns: minmax(0, 1fr);
+    }
     margin: var(--milli) 0 var(--x-small);
 }
 
@@ -118,10 +124,6 @@
 .content.content--home {
     flex: 4;
     max-width: 1120px;
-
-    p {
-        max-width: 72ch;
-    }
 }
 
 // Proof panels use two type sizes: --sm for metadata and --base for the rest.
@@ -138,8 +140,6 @@
     }
 
     &__text {
-        max-width: 72ch;
-
         p:first-child {
             margin-top: 0;
         }

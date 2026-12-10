@@ -12,6 +12,13 @@ Change Data Capture (CDC) implementation which only notifies CDC consumers every
 
 See [Monitoring freshness status](/ingest-data/monitoring-data-ingestion/#monitoring-hydrationdata-freshness-status)
 
+### Row-level security
+
+Tables that use [row-level security](https://learn.microsoft.com/en-us/sql/relational-databases/security/row-level-security)
+are not supported. Ingesting them can produce incorrect results, because
+Materialize can receive updates and deletes for rows that the security policy
+hid from the initial snapshot.
+
 ### Capture Instance Selection
 
 When a new source is created, Materialize selects a capture instance for each

@@ -70,7 +70,17 @@ typeset -A opt_args
 
 if [[ $zsh_eval_context[-1] == eval ]]; then
   # eval/source/. command, register function for later
-  compdef _shtab_environmentd -N environmentd
+  _shtab_environmentd_register() {
+    # `compdef` is defined by `compinit`
+    if (( $+functions[compdef] )); then
+      compdef _shtab_environmentd -N environmentd
+      # drop registration hook (avoid multiple `compdef` calls)
+      add-zsh-hook -d precmd _shtab_environmentd_register
+    fi
+  }
+  # register completer before next prompt
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd _shtab_environmentd_register
 else
   # autoload from fpath, call function directly
   _shtab_environmentd "$@"

@@ -22,6 +22,7 @@ Two workflows are provided:
 """
 
 import os
+import re
 import uuid
 from collections.abc import Iterator
 
@@ -179,6 +180,7 @@ def _run_testdrive(
     other_registry_name: str,
     nonexistent_registry_name: str,
     default_schema_name: str,
+    extra_files: tuple[str, ...] = (),
 ) -> None:
     var_args = _testdrive_var_args(
         registry_name=registry_name,
@@ -196,6 +198,7 @@ def _run_testdrive(
         *var_args,
         "glue-schema-registry.td",
         "glue-schema-registry-sink.td",
+        *extra_files,
     )
 
 
@@ -409,7 +412,15 @@ def workflow_aws(c: Composition) -> None:
                 other_registry_name=other_registry_name,
                 nonexistent_registry_name=nonexistent_registry_name,
                 default_schema_name=default_schema_name,
+                # moto marks every schema version available, so this needs real Glue.
+                extra_files=("glue-schema-registry-incompatible.td",),
             )
+            # A sink that restarts or wedges can also show a single stall.
+            logs = c.invoke("logs", "materialized", capture=True)
+            assert re.search(
+                r"suspending \S+ because of: .*failed its compatibility check",
+                logs.stdout,
+            ), "sink dataflow was not suspended after the Glue incompatibility"
     finally:
         _cleanup_glue(
             glue,

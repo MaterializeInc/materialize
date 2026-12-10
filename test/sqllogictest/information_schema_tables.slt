@@ -94,7 +94,7 @@ VIEW
 materialize
 mz_catalog
 mz_array_types
-BASE TABLE
+VIEW
 materialize
 mz_catalog
 mz_audit_events
@@ -106,7 +106,7 @@ MATERIALIZED VIEW
 materialize
 mz_catalog
 mz_base_types
-BASE TABLE
+VIEW
 materialize
 mz_catalog
 mz_cluster_replica_frontiers
@@ -146,7 +146,7 @@ BASE TABLE
 materialize
 mz_catalog
 mz_functions
-BASE TABLE
+VIEW
 materialize
 mz_catalog
 mz_iceberg_sinks
@@ -174,11 +174,11 @@ MATERIALIZED VIEW
 materialize
 mz_catalog
 mz_list_types
-BASE TABLE
+VIEW
 materialize
 mz_catalog
 mz_map_types
-BASE TABLE
+VIEW
 materialize
 mz_catalog
 mz_materialized_views
@@ -190,11 +190,11 @@ VIEW
 materialize
 mz_catalog
 mz_operators
-BASE TABLE
+VIEW
 materialize
 mz_catalog
 mz_pseudo_types
-BASE TABLE
+VIEW
 materialize
 mz_catalog
 mz_recent_storage_usage
@@ -262,7 +262,7 @@ VIEW
 materialize
 mz_catalog
 mz_types
-BASE TABLE
+VIEW
 materialize
 mz_catalog
 mz_views
@@ -274,7 +274,7 @@ VIEW
 materialize
 mz_internal
 mz_aggregates
-BASE TABLE
+VIEW
 materialize
 mz_internal
 mz_aws_connections
@@ -290,6 +290,10 @@ VIEW
 materialize
 mz_internal
 mz_builtin_columns
+VIEW
+materialize
+mz_internal
+mz_builtin_functions
 VIEW
 materialize
 mz_internal
@@ -313,11 +317,19 @@ mz_builtin_object_mappings
 VIEW
 materialize
 mz_internal
+mz_builtin_operators
+VIEW
+materialize
+mz_internal
 mz_builtin_sources
 VIEW
 materialize
 mz_internal
 mz_builtin_tables
+VIEW
+materialize
+mz_internal
+mz_builtin_types
 VIEW
 materialize
 mz_internal
@@ -486,6 +498,10 @@ SOURCE
 materialize
 mz_internal
 mz_mcp_data_product_details
+VIEW
+materialize
+mz_internal
+mz_mcp_data_product_reads
 VIEW
 materialize
 mz_internal
@@ -874,7 +890,7 @@ BASE TABLE
 materialize
 mz_internal
 mz_type_pg_metadata
-BASE TABLE
+VIEW
 materialize
 mz_internal
 mz_wallclock_global_lag
@@ -902,7 +918,7 @@ SOURCE
 materialize
 mz_internal
 mz_webhook_sources
-BASE TABLE
+VIEW
 materialize
 mz_internal
 pg_attrdef_all_databases

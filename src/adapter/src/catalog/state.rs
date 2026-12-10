@@ -39,6 +39,7 @@ use mz_controller::clusters::{
     ManagedReplicaLocation, ReplicaAllocation, ReplicaLocation, UnmanagedReplicaLocation,
 };
 use mz_controller_types::{ClusterId, ReplicaId};
+use mz_expr::func::variadic::webhook_source_url;
 use mz_expr::{CollectionPlan, MirScalarExpr, OptimizedMirRelationExpr};
 use mz_license_keys::ValidatedLicenseKey;
 use mz_ore::collections::CollectionExt;
@@ -1398,6 +1399,15 @@ impl CatalogState {
             .map(|id| self.get_query_policy(&id))
     }
 
+    /// Returns the host of the URLs of webhook sources, a placeholder if no host name is
+    /// configured.
+    pub(super) fn webhook_host_name(&self) -> &str {
+        self.http_host_name
+            .as_ref()
+            .map(|x| x.as_str())
+            .unwrap_or_else(|| "HOST")
+    }
+
     /// Returns the URL for POST-ing data to a webhook source, if `id` corresponds to a webhook
     /// source.
     ///
@@ -1406,24 +1416,16 @@ impl CatalogState {
         let entry = self.try_get_entry(id)?;
         // Note: Webhook sources can never be created in the temporary schema, hence passing None.
         let name = self.resolve_full_name(entry.name(), None);
-        let host_name = self
-            .http_host_name
-            .as_ref()
-            .map(|x| x.as_str())
-            .unwrap_or_else(|| "HOST");
-
         let RawDatabaseSpecifier::Name(database) = name.database else {
             return None;
         };
 
-        let mut url = url::Url::parse(&format!("https://{host_name}/api/webhook")).ok()?;
-        url.path_segments_mut()
-            .ok()?
-            .push(&database)
-            .push(&name.schema)
-            .push(&name.item);
-
-        Some(url)
+        webhook_source_url(
+            self.webhook_host_name(),
+            &database,
+            &name.schema,
+            &name.item,
+        )
     }
 
     /// Parses the given SQL string into a pair of [`Plan`] and a [`ResolvedIds`].
@@ -1454,19 +1456,21 @@ impl CatalogState {
         })
     }
 
-    /// Parses the given SQL string into a pair of [`Plan`] and a [`ResolvedIds`].
+    /// Parses the given SQL string into a [`Plan`], the ids its names resolve
+    /// to, and the ids resolved inside the bodies of the SQL-defined functions
+    /// it calls.
     #[mz_ore::instrument]
     pub(crate) fn parse_plan(
         create_sql: &str,
         pcx: Option<&PlanContext>,
         catalog: &ConnCatalog,
-    ) -> Result<(Plan, ResolvedIds), AdapterError> {
+    ) -> Result<(Plan, ResolvedIds, ResolvedIds), AdapterError> {
         let stmt = mz_sql::parse::parse(create_sql)?.into_element().ast;
         let (stmt, resolved_ids) = mz_sql::names::resolve(catalog, stmt)?;
-        let (plan, _sql_impl_ids) =
+        let (plan, function_body_ids) =
             mz_sql::plan::plan(pcx, catalog, stmt, &Params::empty(), &resolved_ids)?;
 
-        Ok((plan, resolved_ids))
+        Ok((plan, resolved_ids, function_body_ids))
     }
 
     /// Parses the given SQL string into a pair of [`CatalogItem`].
@@ -1560,10 +1564,11 @@ impl CatalogState {
     > {
         let session_catalog = self.for_system_session();
 
-        let (plan, resolved_ids) = match Self::parse_plan(create_sql, pcx, &session_catalog) {
-            Ok((plan, resolved_ids)) => (plan, resolved_ids),
-            Err(err) => return Err((err, cached_expr)),
-        };
+        let (plan, resolved_ids, function_body_ids) =
+            match Self::parse_plan(create_sql, pcx, &session_catalog) {
+                Ok(parsed) => parsed,
+                Err(err) => return Err((err, cached_expr)),
+            };
 
         let mut uncached_expr = None;
 
@@ -1788,6 +1793,7 @@ impl CatalogState {
                     locally_optimized_expr: optimized_expr,
                     conn_id: None,
                     resolved_ids,
+                    function_body_ids,
                     dependencies: DependencyIds(dependencies),
                 })
             }
@@ -1872,6 +1878,7 @@ impl CatalogState {
                     locally_optimized_expr: optimized_expr,
                     desc,
                     resolved_ids,
+                    function_body_ids,
                     dependencies,
                     replacement_target: materialized_view.replacement_target,
                     cluster_id: materialized_view.cluster_id,
@@ -1892,6 +1899,7 @@ impl CatalogState {
                 keys: index.keys.into(),
                 conn_id: None,
                 resolved_ids,
+                function_body_ids,
                 cluster_id: index.cluster_id,
                 custom_logical_compaction_window: custom_logical_compaction_window
                     .or(index.compaction_window),
@@ -2570,7 +2578,7 @@ impl CatalogState {
                     &SchemaSpecifier::Temporary,
                     conn_id,
                 )
-                .and_then(|schema| schema.items.get(&name.item))
+                .and_then(|schema| get_schema_entries(schema).get(&name.item))
             {
                 Some(id) => return Ok(self.get_entry(id)),
                 None => search_path.to_vec(),
@@ -3142,6 +3150,13 @@ impl CatalogState {
 
     pub fn get_comment_id_entry(&self, id: &CommentObjectId) -> Option<&CatalogEntry> {
         Self::comment_id_to_item_id(id).map(|id| self.get_entry(&id))
+    }
+
+    pub fn get_comment(&self, id: CommentObjectId, sub_component: Option<usize>) -> Option<&str> {
+        self.comments
+            .get_object_comments(id)
+            .and_then(|comments| comments.get(&sub_component))
+            .map(String::as_str)
     }
 
     pub fn comment_id_to_audit_log_name(

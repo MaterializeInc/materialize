@@ -373,7 +373,6 @@ def workflow_migration(c: Composition, parser: WorkflowArgumentParser) -> None:
     )
 
     testdrive = Testdrive(
-        forward_buildkite_shard=True,
         kafka_default_partitions=args.kafka_default_partitions,
         aws_region=args.aws_region,
         default_timeout=args.default_timeout,

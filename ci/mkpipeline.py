@@ -22,10 +22,12 @@ pipeline.template.yml and the docstring on `trim_tests_pipeline` below.
 """
 
 import argparse
+import contextlib
 import copy
 import hashlib
 import os
 import re
+import subprocess
 import sys
 import threading
 import traceback
@@ -198,17 +200,17 @@ def nightly_steps_with_changed_tests() -> list[str]:
     template = "ci/nightly/pipeline.template.yml"
     repo = mzbuild.Repository(Path("."))
     with open(template) as f:
-        # Left out: steps limited to opted-in branches, disabled steps, and
-        # steps using shared external resources or real AWS resources, which a
-        # cancelled build can leak.
+        # Left out: disabled steps and steps limited to main and release
+        # branches, such as the paid Antithesis run. A step that a branch name
+        # opts into, such as with `*terraform*`, is opted into by a change to
+        # its test code too.
         candidates = {
             step["id"]: step
             for step in steps(yaml.safe_load(f))
             if "id" in step
-            and not {"branches", "skip", "concurrency_group"} & step.keys()
-            and not any(
-                "./ci/plugins/scratch-aws-access" in plugin
-                for plugin in step.get("plugins", [])
+            and "skip" not in step
+            and not (
+                "branches" in step and set(step["branches"].split()) <= {"main", "v*.*"}
             )
         }
     compositions = {
@@ -286,6 +288,20 @@ def enable_nightly_for_changed_tests(
             env["CI_PRIORITY"] = str(priority)
 
 
+def use_internal_pipelines(pipeline: Any) -> None:
+    """Point the trigger steps at the `-internal` pipelines, since the others
+    check out the public repository, which lacks the internal commits."""
+    for step in steps(pipeline):
+        if "trigger" not in step:
+            continue
+        # Deploy pipelines publish publicly, for example the Console to Vercel,
+        # the website, and packages to PyPI and npm.
+        if step["trigger"].startswith("deploy"):
+            step["skip"] = "Not deployed from the internal repository"
+        else:
+            step["trigger"] += "-internal"
+
+
 def annotate(style: str, context: str, markdown: str) -> None:
     """Post a Buildkite annotation. Best-effort: a failure here must not break
     pipeline generation."""
@@ -349,7 +365,24 @@ so it is executed.""",
 
     if not args.dry_run:
         # Before any step that installs or builds the dependencies it checks.
-        spawn.runv([str(Path(__file__).parent / "lint-malicious-deps.sh")])
+        scan, log = "ci/lint-malicious-deps.sh", "lint-malicious-deps.log"
+        result = subprocess.run([scan], stderr=subprocess.PIPE, text=True)
+        sys.stderr.write(result.stderr)
+        status = result.returncode
+        flagged = re.findall(r"^malicious package: .*", result.stderr, re.M)
+        # Records findings for the CI ledger. Exit status 1 is a completed scan
+        # with findings. ci-annotate-errors imports ci-builder's PyPI packages,
+        # so it runs only when the scan cleared them. add_build_job asserts
+        # STEP_START_TIMESTAMP_WITH_TZ.
+        if status == 1 and flagged and not any(" PyPI " in f for f in flagged):
+            Path(log).write_text(result.stderr)
+            env = dict(os.environ, STEP_START_TIMESTAMP_WITH_TZ=str(datetime.now(UTC)))
+            flags = [f"--test-cmd={scan}", f"--test-result={status}", log]
+            # It makes network requests without timeouts.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                subprocess.run(["bin/ci-annotate-errors", *flags], env=env, timeout=300)
+        if status:
+            return status
         ci_trigger_thread = threading.Thread(target=post_ci_trigger_status, daemon=True)
         ci_trigger_thread.start()
 
@@ -367,6 +400,9 @@ so it is executed.""",
         for step in steps(pipeline):
             if step.get("id") == "deploy-malware-scan":
                 step["skip"] = True
+
+    if git.get_github_repo().lower() != git.DEFAULT_GITHUB_REPO.lower():
+        use_internal_pipelines(pipeline)
 
     lto = (
         pipeline.get("env", {}).get("CI_LTO", 0) == 1
@@ -433,8 +469,6 @@ so it is executed.""",
         and not args.coverage
         and args.sanitizer == Sanitizer.none
         and not {"ci-no-build", "ci-no-test", "ci-no-nightly"} & pr_labels
-        # The trigger targets this repository's Nightly pipeline.
-        and git.get_github_repo().lower() == git.DEFAULT_GITHUB_REPO.lower()
     ):
         nightly_selection = nightly_steps_with_changed_tests()
     if nightly_selection:
@@ -697,14 +731,17 @@ def handle_sanitizer_skip(pipeline: Any, sanitizer: Sanitizer) -> None:
 # The next size up for each agent queue, used when a run needs more machine
 # than the pipeline asks for.
 NEXT_LARGER_AGENT = {
-    "linux-aarch64-small": "linux-aarch64",
-    "linux-aarch64": "linux-aarch64-medium",
+    "linux-aarch64-small": "linux-aarch64-ondemand",
+    "linux-aarch64": "linux-aarch64-medium-ondemand",
     "linux-aarch64-medium": "linux-aarch64-large",
     "linux-aarch64-large": "builder-linux-aarch64-mem",
-    "linux-x86_64-small": "linux-x86_64",
+    "linux-x86_64-small": "linux-x86_64-ondemand",
     "linux-x86_64": "linux-x86_64-medium",
     "linux-x86_64-medium": "linux-x86_64-large",
     "linux-x86_64-large": "builder-linux-x86_64",
+    "linux-aarch64-ondemand": "linux-aarch64-medium-ondemand",
+    "linux-aarch64-medium-ondemand": "linux-aarch64-large",
+    "linux-x86_64-ondemand": "linux-x86_64-medium",
     "hetzner-aarch64-2cpu-4gb": "hetzner-aarch64-4cpu-8gb",
     "hetzner-aarch64-4cpu-8gb": "hetzner-aarch64-8cpu-16gb",
     "hetzner-aarch64-8cpu-16gb": "hetzner-aarch64-16cpu-32gb",
@@ -830,7 +867,7 @@ def switch_jobs_to_aws(pipeline: Any, priority: int) -> None:
         # if branch == "main" or priority < 0:
         #     return
 
-        # Consider Hetzner to be overloaded/broken when an important job is stuck waiting for an agent for > 20 minutes
+        # Consider Hetzner to be overloaded/broken when an important job is stuck waiting for an agent for > 1 hour
         try:
             builds = generic_api.get_multiple(
                 "builds",
@@ -867,7 +904,7 @@ def switch_jobs_to_aws(pipeline: Any, priority: int) -> None:
                         continue
                     job_priority = (job.get("priority") or {}).get("number") or 0
                     if datetime.now(UTC) - datetime.fromisoformat(runnable) < timedelta(
-                        minutes=140 if job_priority < 0 else 20
+                        minutes=140 if job_priority < 0 else 60
                     ):
                         continue
 
@@ -890,6 +927,8 @@ def switch_jobs_to_aws(pipeline: Any, priority: int) -> None:
 
     print(f"Queues stuck in Hetzner, switching to AWS or another arch: {stuck}")
 
+    # Only on-demand AWS fleets: a spot reclaim cancels a long job, and its
+    # agent_stop retries land on spot again.
     for step in steps(pipeline):
         # Trigger and Wait steps don't have agents
         if "trigger" in step or "wait" in step or "group" in step:
@@ -913,29 +952,29 @@ def switch_jobs_to_aws(pipeline: Any, priority: int) -> None:
                 step["agents"]["queue"] = "hetzner-x86-64-2cpu-4gb"
                 rewrite_step_dependency(step, "build-aarch64", "build-x86_64")
             else:
-                step["agents"]["queue"] = "linux-aarch64"
+                step["agents"]["queue"] = "linux-aarch64-ondemand"
         elif agent == "hetzner-aarch64-4cpu-8gb":
             if "hetzner-x86-64-4cpu-8gb" not in stuck:
                 step["agents"]["queue"] = "hetzner-x86-64-4cpu-8gb"
                 rewrite_step_dependency(step, "build-aarch64", "build-x86_64")
             else:
-                step["agents"]["queue"] = "linux-aarch64"
+                step["agents"]["queue"] = "linux-aarch64-ondemand"
         elif agent == "hetzner-aarch64-8cpu-16gb":
             if "hetzner-x86-64-8cpu-16gb" not in stuck:
                 step["agents"]["queue"] = "hetzner-x86-64-8cpu-16gb"
                 rewrite_step_dependency(step, "build-aarch64", "build-x86_64")
             else:
-                step["agents"]["queue"] = "linux-aarch64-medium"
+                step["agents"]["queue"] = "linux-aarch64-medium-ondemand"
 
         elif agent == "hetzner-aarch64-16cpu-32gb":
             if "hetzner-x86-64-12cpu-24gb" not in stuck:
                 step["agents"]["queue"] = "hetzner-x86-64-12cpu-24gb"
                 rewrite_step_dependency(step, "build-aarch64", "build-x86_64")
             else:
-                step["agents"]["queue"] = "linux-aarch64-medium"
+                step["agents"]["queue"] = "linux-aarch64-medium-ondemand"
 
         elif agent in ("hetzner-x86-64-4cpu-8gb", "hetzner-x86-64-2cpu-4gb"):
-            step["agents"]["queue"] = "linux-x86_64"
+            step["agents"]["queue"] = "linux-x86_64-ondemand"
         elif agent in (
             "hetzner-x86-64-8cpu-16gb",
             "hetzner-x86-64-12cpu-24gb",
@@ -943,7 +982,7 @@ def switch_jobs_to_aws(pipeline: Any, priority: int) -> None:
         ):
             step["agents"]["queue"] = "linux-x86_64-medium"
         elif agent == "hetzner-x86-64-dedi-2cpu-8gb":
-            step["agents"]["queue"] = "linux-x86_64"
+            step["agents"]["queue"] = "linux-x86_64-ondemand"
         elif agent == "hetzner-x86-64-dedi-4cpu-16gb":
             step["agents"]["queue"] = "linux-x86_64-medium"
         elif agent in (
@@ -1226,6 +1265,10 @@ def trim_test_selection_name(pipeline: Any, steps_to_run: set[str]) -> None:
             and not step.get("async")
         ):
             step["skip"] = True
+        elif ident in steps_to_run:
+            # A selected step runs on any branch, including the `-auto` branch
+            # of a PR's Nightly build.
+            step.pop("branches", None)
 
 
 def skip_all_steps(pipeline: Any) -> None:

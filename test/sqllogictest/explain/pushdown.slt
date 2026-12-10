@@ -236,6 +236,26 @@ SELECT count(*) FROM rt WHERE lower(r) IS NULL
 ----
 2
 
+# The element type of `ARRAY[ROW(1), ROW(a)]` has to allow the NULL field
+# that `ROW(a)` holds when `a` is NULL. Otherwise the pushdown interpreter
+# panics on a part where `a` is NULL in every row.
+
+statement ok
+CREATE TABLE null_rows (a int)
+
+statement ok
+INSERT INTO null_rows VALUES (NULL)
+
+query TIIII
+EXPLAIN FILTER PUSHDOWN FOR SELECT * FROM null_rows WHERE array_length(ARRAY[ROW(1), ROW(a)], 1) = 2
+----
+materialize.public.null_rows  1298  1298  1  1
+
+query I
+SELECT count(*) FROM null_rows WHERE array_length(ARRAY[ROW(1), ROW(a)], 1) = 2
+----
+1
+
 # EXPLAIN FILTER PUSHDOWN FOR MATERIALIZED VIEW is also supported
 
 statement ok

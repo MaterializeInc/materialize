@@ -607,7 +607,7 @@ def upload_results_to_test_analytics(
         workload_version = benchmark_result.workload_version_by_name[workload_name]
         workload_group = benchmark_result.workload_group_by_name[workload_name]
 
-        for index, row in result.data.iterrows():
+        for row in result.data.to_dict(orient="records"):
             result_entries.append(
                 scalability_framework_result_storage.ScalabilityFrameworkResultEntry(
                     workload_name=workload_name,

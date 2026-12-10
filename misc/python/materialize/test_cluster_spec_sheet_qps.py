@@ -185,6 +185,11 @@ def test_each_cpu_runs_full_concurrency_sweep(monkeypatch, tmp_path):
         for i in range(1, 2)
     ]
     assert sum("DROP CLUSTER IF EXISTS qps_" in q for q in runner.sql) == 6
+    assert [q for q in runner.sql if q.startswith("GRANT")] == [
+        "GRANT SELECT ON qps_gen_view TO materialize",
+        "GRANT USAGE ON CLUSTER c TO materialize",
+        "GRANT USAGE ON CLUSTER qps_1 TO materialize",
+    ] * 6
 
 
 def test_ten_query_clusters_fit_ten_cluster_account(monkeypatch, tmp_path):
@@ -202,6 +207,7 @@ def test_ten_query_clusters_fit_ten_cluster_account(monkeypatch, tmp_path):
         resized = False
 
         def run_query(self, query, **kwargs):
+            assert not query.startswith("GRANT")
             if query.startswith("CREATE CLUSTER"):
                 assert len(self.clusters) < 10
                 self.clusters.add(query.split()[2])

@@ -52,6 +52,7 @@ pub struct Metrics {
     pub subscribe_outputs: IntCounterVec,
     pub as_of_queries: IntCounterVec,
     pub canceled_peeks: IntCounter,
+    pub pinned_plan_fallbacks: IntCounter,
     pub linearize_message_seconds: HistogramVec,
     pub linearize_read_immediate_seconds: Histogram,
     pub linearize_read_delayed_seconds: Histogram,
@@ -189,6 +190,11 @@ impl Metrics {
             canceled_peeks: registry.register(metric!(
                 name: "mz_canceled_peeks_total",
                 help: "The total number of canceled peeks since process start.",
+            )),
+            pinned_plan_fallbacks: registry.register(metric!(
+                name: "mz_pinned_plan_fallbacks_total",
+                help: "The number of times a pinned plan could not be loaded, \
+                       instantiated, pinned, or stored since process start.",
             )),
             linearize_read_immediate_seconds: linearize_message_seconds.with_label_values(&["read", "true"]),
             linearize_read_delayed_seconds: linearize_message_seconds.with_label_values(&["read", "false"]),

@@ -191,7 +191,7 @@ export const ObjectExplorer = () => {
         { pathname: state.navigateTo, search: location.search },
         { state: { noExpand: true } },
       );
-      dispatch({ type: "updateState", payload: { navigateTo: undefined } });
+      dispatch({ type: "clearNavigateTo" });
     }
   }, [location.search, navigate, state.navigateTo]);
 

@@ -78,6 +78,11 @@ use crate::desc::{SqlServerQualifiedTableName, SqlServerTableRaw};
 use crate::inspect::DDLEvent;
 use crate::{Client, SqlServerCdcMetrics, SqlServerError, TransactionIsolationLevel};
 
+/// How long a snapshot waits for its upstream table lock before it fails.
+///
+/// TODO(#40915): Replace with the configurable lock wait timeout.
+const SNAPSHOT_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
 /// A stream of changes from a table in SQL Server that has CDC enabled.
 ///
 /// SQL Server does not have an API to push or notify consumers of changes, so we periodically
@@ -168,6 +173,15 @@ impl<'a, M: SqlServerCdcMetrics> CdcStream<'a, M> {
         // The client that will be used for fencing does not need any special isolation level
         // as it will be just be locking the table(s).
         let mut fencing_client = self.client.new_connection().await?;
+        // While the lock request waits behind an open upstream transaction, later writers to
+        // the table queue behind the request. The timeout bounds how long they wait.
+        // `LOCK_TIMEOUT` takes milliseconds.
+        fencing_client
+            .simple_query(format!(
+                "SET LOCK_TIMEOUT {};",
+                SNAPSHOT_LOCK_WAIT_TIMEOUT.as_millis()
+            ))
+            .await?;
         let mut fence_txn = fencing_client.transaction().await?;
         let qualified_table_name = format!(
             "{schema_name}.{table_name}",

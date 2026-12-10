@@ -72,10 +72,10 @@ pub enum OpErrorKind {
     },
     #[error("filesystem error: {0:?}")]
     Filesystem(#[from] std::io::Error),
-    #[error("cryptography error: {0:?}")]
-    Crypto(#[from] openssl::error::ErrorStack),
     #[error("failed to initialize file decryption")]
     Decrypt(#[from] aws_lc_rs::error::Unspecified),
+    #[error("TLS configuration error: {0:#}")]
+    Tls(#[from] mz_tls_util::TlsError),
     #[error("failure when parsing csv: {0:?}")]
     CsvReader(#[from] csv_async::Error),
     #[error("failed to map csv to table: {msg}\ntable: {table:?}\ncsv headers: {headers:?}")]
@@ -151,8 +151,8 @@ impl OpErrorKind {
             | InvariantViolated(_)
             | PgTypeError(_)
             | MissingPrivilege { .. }
-            | Crypto(_)
             | Decrypt(_)
+            | Tls(_)
             | CsvMapping { .. }
             | Unsupported(_)
             | IdentError(_)

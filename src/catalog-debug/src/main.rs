@@ -43,7 +43,7 @@ use mz_catalog::durable::debug::{
     UnfinalizedShardsCollection,
 };
 use mz_catalog::durable::{
-    BootstrapArgs, OpenableDurableCatalogState, persist_backed_catalog_state,
+    AuditLogParts, BootstrapArgs, OpenableDurableCatalogState, persist_backed_catalog_state,
 };
 use mz_catalog::memory::objects::CatalogItem;
 use mz_cloud_resources::AwsExternalIdPrefix;
@@ -164,6 +164,10 @@ enum Action {
     /// or error message. Exits with 0 if the upgrade would succeed, otherwise
     /// non-zero. Can be used on a running environmentd. Operates without
     /// interfering with it or committing any data to that catalog.
+    ///
+    /// Also checks the audit log part skip that environmentd uses at boot: if
+    /// opening the catalog skips any part, it fails unless a full read matches
+    /// in everything other than audit log entries.
     UpgradeCheck {
         #[clap(flatten)]
         secrets: SecretsReaderCliArgs,
@@ -216,12 +220,18 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
     let persist_client = persist_clients.open(persist_location).await?;
     let organization_id = args.environment_id.organization_id();
     let metrics = Arc::new(mz_catalog::durable::Metrics::new(&metrics_registry));
+    let audit_log_parts = match args.action {
+        // Checks the audit log part skip that `environmentd` uses at boot against this catalog.
+        Action::UpgradeCheck { .. } => AuditLogParts::SkipAndVerify,
+        _ => AuditLogParts::Fetch,
+    };
     let openable_state = persist_backed_catalog_state(
         persist_client.clone(),
         organization_id,
         BUILD_INFO.semver_version(),
         args.deploy_generation,
         metrics,
+        audit_log_parts,
     )
     .await?;
 

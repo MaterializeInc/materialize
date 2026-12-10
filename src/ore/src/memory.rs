@@ -35,6 +35,14 @@ pub fn physical_memory_bytes() -> Option<usize> {
     }
 }
 
+/// The cgroup memory limit, when it bounds [`physical_memory_bytes`] below
+/// the host's RAM. `None` when the process may use all of the host's RAM, or
+/// when detection fails.
+pub fn cgroup_memory_limit_bytes() -> Option<usize> {
+    let host = host_memory_bytes()?;
+    cgroup_memory_max().filter(|&limit| limit < host)
+}
+
 #[cfg(target_os = "linux")]
 fn host_memory_bytes() -> Option<usize> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;

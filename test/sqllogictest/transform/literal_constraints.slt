@@ -1490,3 +1490,24 @@ SELECT u FROM t_uint_cast WHERE u::int2 = 5::int2
 
 query error "3000000000" uint2 out of range
 SELECT u FROM t_uint_cast WHERE u::uint2 = 5::uint2
+
+# Contradictions and duplicates must be found through all casts, not just one.
+
+statement ok
+CREATE TABLE t_cast_key (s int2)
+
+statement ok
+INSERT INTO t_cast_key VALUES (0), (5), (-5)
+
+statement ok
+CREATE INDEX t_cast_key_s_int ON t_cast_key (s::int)
+
+query I rowsort
+SELECT s FROM t_cast_key WHERE (s::int = 5 AND s::int::bigint = 0) OR (s::int = 0 AND s::int::bigint = 100000) OR s::int = -5
+----
+-5
+
+query I rowsort
+SELECT s FROM t_cast_key WHERE s::int = 5 AND s::int::bigint = 5
+----
+5

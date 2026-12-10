@@ -35,7 +35,7 @@ use mz_catalog::durable::objects::{
 };
 use mz_catalog::durable::{
     ClusterReplica, ClusterReplicaSize, ClusterVariant, ClusterVariantManaged, ReplicaConfig,
-    ReplicaLocation, Transaction, managed_cluster_replica_name,
+    ReplicaLocation, Transaction, WEBHOOK_HOST_NAME_KEY, managed_cluster_replica_name,
 };
 use mz_catalog::expr_cache::{
     ExpressionCacheConfig, ExpressionCacheHandle, GlobalExpressions, LocalExpressions,
@@ -55,7 +55,6 @@ use mz_repr::adt::mz_acl_item::PrivilegeMap;
 use mz_repr::namespaces::is_unstable_schema;
 use mz_repr::{CatalogItemId, Diff, GlobalId, RelationVersion, Timestamp};
 use mz_sql::catalog::{CatalogError as SqlCatalogError, CatalogItemType, RoleMembership, RoleVars};
-use mz_sql::func::OP_IMPLS;
 use mz_sql::names::CommentObjectId;
 use mz_sql::rbac;
 use mz_sql::session::user::{MZ_SYSTEM_ROLE_ID, SYSTEM_USER};
@@ -243,9 +242,14 @@ impl Catalog {
                 config.boot_ts,
             )?;
             add_new_remove_old_builtin_roles_migration(&mut txn)?;
-            // A read-only catalog can't commit, so it uses the durable sizes.
+            // A read-only catalog can't commit, so it uses what the last
+            // writable boot recorded.
             if !txn.is_read_only() {
-                sync_builtin_cluster_replica_sizes(&mut txn, &config.cluster_replica_sizes)?;
+                sync_settings(
+                    &mut txn,
+                    &config.cluster_replica_sizes,
+                    state.webhook_host_name(),
+                )?;
             }
             remove_invalid_config_param_role_defaults_migration(&mut txn)?;
             remove_pending_cluster_replicas_migration(&mut txn, config.boot_ts)?;
@@ -427,7 +431,7 @@ impl Catalog {
                     .expect("expression cache shard should exist for opened catalogs"),
                 persist: config.persist_client,
                 current_items,
-                remove_prior_versions: !config.read_only,
+                read_only: config.read_only,
                 compact_shard: config.read_only,
                 dyncfgs,
             };
@@ -622,21 +626,6 @@ impl Catalog {
                 shared_transient_revision: Arc::new(AtomicU64::new(1)),
                 storage: Arc::new(tokio::sync::Mutex::new(storage)),
             };
-
-            // Operators aren't stored in the catalog, but we would like them in
-            // introspection views.
-            for (op, func) in OP_IMPLS.iter() {
-                match func {
-                    mz_sql::func::Func::Scalar(impls) => {
-                        for imp in impls {
-                            builtin_table_updates.push(catalog.state.resolve_builtin_table_update(
-                                catalog.state.pack_op_update(op, imp.details(), Diff::ONE),
-                            ));
-                        }
-                    }
-                    _ => unreachable!("all operators must be scalar functions"),
-                }
-            }
 
             for ip in &catalog.state.egress_addresses {
                 builtin_table_updates.push(
@@ -996,9 +985,6 @@ fn add_new_remove_old_builtin_items_migration(
     //
     // Objects can be removed from this set after one release.
     let delete_exceptions: HashSet<SystemObjectDescription> = [].into();
-    // TODO(jkosh44) Technically we could support changing the type of a builtin object outside
-    // of unstable schemas (i.e. from a table to a view). However, builtin migrations don't currently
-    // handle that scenario correctly.
     assert!(
         deleted_system_objects
             .iter()
@@ -1166,6 +1152,22 @@ fn add_new_remove_old_builtin_roles_migration(
     let old_roles = durable_roles.values().map(|role| role.id).collect();
     txn.remove_roles(&old_roles)?;
 
+    Ok(())
+}
+
+/// Reconciles the durable catalog with the configuration this process was
+/// started with.
+fn sync_settings(
+    txn: &mut Transaction<'_>,
+    cluster_replica_sizes: &ClusterReplicaSizeMap,
+    webhook_host_name: &str,
+) -> Result<(), AdapterError> {
+    sync_builtin_cluster_replica_sizes(txn, cluster_replica_sizes)?;
+    // `mz_webhook_sources` joins against this setting.
+    txn.set_setting(
+        WEBHOOK_HOST_NAME_KEY.to_string(),
+        Some(webhook_host_name.to_string()),
+    )?;
     Ok(())
 }
 

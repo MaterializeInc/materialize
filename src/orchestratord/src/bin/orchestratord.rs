@@ -683,8 +683,11 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
         .leader_election_identity
         .or_else(|| env::var("HOSTNAME").ok())
         .unwrap_or_else(|| format!("orchestratord-{}", uuid::Uuid::new_v4()));
+    // A lease renewal that shares a connection pool with the controllers'
+    // watches can hang behind them and cost us the lease.
+    let (leader_election_client, _) = create_client(args.kubernetes_context.clone()).await?;
     let leader_election = k8s_controller::LeaderElection::new(
-        client.clone(),
+        leader_election_client,
         &namespace,
         "orchestratord",
         &leader_election_identity,

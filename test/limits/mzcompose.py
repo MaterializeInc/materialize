@@ -1760,7 +1760,7 @@ class PostgresSources(Generator):
 
 
 class PostgresTables(Generator):
-    MAX_COUNT = 2000  # TODO: Bump when SS-533 is fixed, too slow at count=4000
+    MAX_COUNT = 2000  # Expected to be slow, see SS-533
 
     @classmethod
     def body(cls) -> None:

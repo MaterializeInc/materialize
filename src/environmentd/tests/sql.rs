@@ -35,6 +35,7 @@ use mz_environmentd::test_util::{
 };
 use mz_ore::collections::CollectionExt;
 use mz_ore::error::ErrorExt;
+use mz_ore::metrics::MetricsRegistry;
 use mz_ore::now::{EpochMillis, NOW_ZERO, NowFn};
 use mz_ore::result::ResultExt;
 use mz_ore::retry::Retry;
@@ -1090,6 +1091,35 @@ fn test_subscribe_fetch_timeout() {
     }
 }
 
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
+#[allow(clippy::disallowed_methods)]
+async fn test_select_fetch_timeout() {
+    let server = test_util::TestHarness::default().start().await;
+    let client = server.connect().await.unwrap();
+
+    client
+        .batch_execute("CREATE TABLE t (i INT8)")
+        .await
+        .unwrap();
+    client
+        .batch_execute("INSERT INTO t VALUES (1)")
+        .await
+        .unwrap();
+    client.batch_execute("BEGIN").await.unwrap();
+    // The table's upper never passes this timestamp, so the cursor's peek never answers.
+    client
+        .batch_execute("DECLARE c CURSOR FOR SELECT * FROM t AS OF 9223372036854775807")
+        .await
+        .unwrap();
+
+    let fetch = client.query("FETCH ALL c WITH (TIMEOUT = '1s')", &[]);
+    let rows = tokio::time::timeout(Duration::from_secs(60), fetch)
+        .await
+        .expect("FETCH waited for the peek past its TIMEOUT")
+        .unwrap();
+    assert_eq!(rows.len(), 0);
+}
+
 #[mz_ore::test]
 #[allow(clippy::disallowed_methods)]
 fn test_subscribe_fetch_wait() {
@@ -1581,6 +1611,54 @@ fn test_transactional_explain_timestamps() {
     let explain_timestamp = explain.determination.timestamp_context.timestamp().unwrap();
 
     assert_eq!(*explain_timestamp, mz_now_timestamp);
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_cluster_status_publication_and_cleanup() {
+    use mz_postgres_util::{Sql, batch_execute};
+
+    let server = test_util::TestHarness::default().start().await;
+    let client = server.connect().await.expect("connect DDL client");
+    let http = reqwest::Client::new();
+    for sql in [
+        "CREATE CLUSTER empty_status_cluster REPLICAS ()",
+        "ALTER CLUSTER empty_status_cluster RENAME TO renamed_status_cluster",
+        "DROP CLUSTER renamed_status_cluster",
+        "CREATE CLUSTER status_cluster REPLICAS (r1 (SIZE 'scale=1,workers=1'), r2 (SIZE 'scale=1,workers=1'))",
+        "CREATE CLUSTER REPLICA status_cluster.r3 (SIZE 'scale=1,workers=1')",
+        "CREATE CLUSTER REPLICA IF NOT EXISTS status_cluster.r3 (SIZE 'scale=1,workers=1')",
+        "ALTER CLUSTER REPLICA status_cluster.r3 RENAME TO r4",
+        "DROP CLUSTER REPLICA status_cluster.r4",
+        "DROP CLUSTER REPLICA status_cluster.r1",
+        "DROP CLUSTER REPLICA IF EXISTS status_cluster.r1",
+        "DROP CLUSTER status_cluster",
+        "CREATE CLUSTER status_cluster REPLICAS (r1 (SIZE 'scale=1,workers=1'))",
+        "DROP CLUSTER status_cluster",
+        "DROP CLUSTER IF EXISTS status_cluster",
+    ] {
+        batch_execute(&client, Sql::new(sql))
+            .await
+            .expect("cluster status cleanup preserves coordinator consistency");
+        let consistency: serde_json::Value = http
+            .get(format!(
+                "http://{}/api/coordinator/check",
+                server.internal_http_local_addr()
+            ))
+            .header("x-materialize-user", "mz_system")
+            .send()
+            .await
+            .expect("request consistency check")
+            .error_for_status()
+            .expect("consistency endpoint succeeds")
+            .json()
+            .await
+            .expect("decode consistency result");
+        assert_eq!(
+            consistency,
+            serde_json::Value::String(String::new()),
+            "coordinator state after {sql}"
+        );
+    }
 }
 
 // Test that the since for `mz_cluster_replica_utilization` is held back by at least
@@ -4385,6 +4463,25 @@ async fn test_cancel_linearize_reads() {
     res.unwrap();
 }
 
+/// Counts the COMMIT statements the coordinator has started to execute.
+///
+/// The coordinator queues a counted COMMIT before it receives its next command, so a cancel sent
+/// once the count rises finds the COMMIT queued.
+fn coordinator_commits(registry: &MetricsRegistry) -> f64 {
+    registry
+        .gather()
+        .iter()
+        .filter(|m| m.name() == "mz_query_total")
+        .flat_map(|m| m.get_metric())
+        .filter(|m| {
+            m.get_label()
+                .iter()
+                .any(|l| l.name() == "statement_type" && l.value() == "commit")
+        })
+        .map(|m| m.get_counter().value())
+        .sum()
+}
+
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
@@ -4410,9 +4507,7 @@ async fn test_cancel_linearize_commit_discards_set_local() {
         .await
         .unwrap();
 
-    let (commit_sent_tx, commit_sent_rx) = oneshot::channel();
-    let (tx, rx) = oneshot::channel();
-
+    let commits_before = coordinator_commits(&server.metrics_registry);
     let commit_task = task::spawn(|| "commit task", async move {
         client
             .batch_execute(
@@ -4428,30 +4523,29 @@ async fn test_cancel_linearize_commit_discards_set_local() {
             .query_one("SELECT * FROM const_mv;", &[])
             .await
             .unwrap();
-        commit_sent_tx.send(()).unwrap();
         let err = client.batch_execute("COMMIT;").await.unwrap_err();
         assert_eq!(err.unwrap_db_error().code(), &SqlState::QUERY_CANCELED);
-        tx.send(()).unwrap();
         client
     });
 
-    commit_sent_rx.await.unwrap();
-    let (_, res) = Retry::default()
+    Retry::default()
         .max_duration(Duration::from_secs(30))
-        .retry_async_with_state(
-            (client_cancel, rx),
-            |_, (client_cancel, mut rx)| async move {
-                client_cancel
-                    .batch_execute(&format!("SELECT pg_cancel_backend({pid})"))
-                    .await
-                    .unwrap();
-                let res = rx.try_recv();
-                ((client_cancel, rx), res)
-            },
-        )
-        .await;
-    res.unwrap();
-    let client = commit_task.await;
+        .retry_async(|_| async {
+            if coordinator_commits(&server.metrics_registry) > commits_before {
+                Ok(())
+            } else {
+                Err(())
+            }
+        })
+        .await
+        .expect("COMMIT reached the coordinator");
+    client_cancel
+        .batch_execute(&format!("SELECT pg_cancel_backend({pid})"))
+        .await
+        .unwrap();
+    let client = tokio::time::timeout(Duration::from_secs(30), commit_task)
+        .await
+        .expect("cancelled COMMIT returned");
 
     // NOTE: This must use the simple query protocol. An extended-protocol query first sends Parse
     // and Sync, and that Sync ends an empty transaction, which would discard leaked values before
@@ -4555,19 +4649,26 @@ fn test_cancel_group_commit_discards_set_local() {
     let writer_thread = thread::spawn(move || writer.batch_execute("INSERT INTO t VALUES (2)"));
     parked.wait();
 
+    let commits_before = coordinator_commits(server.metrics_registry());
     let (commit_tx, commit_rx) = std::sync::mpsc::channel();
     let commit_thread = thread::spawn(move || {
         commit_tx.send(client.batch_execute("COMMIT")).unwrap();
         client
     });
-    // A cancel that lands before the COMMIT is queued has no effect, so retry until it returns.
     let commit_res = Retry::default()
         .max_duration(Duration::from_secs(30))
         .retry(|_| {
+            if coordinator_commits(server.metrics_registry()) > commits_before {
+                Ok(())
+            } else {
+                Err(())
+            }
+        })
+        .map(|()| {
             client_cancel
                 .batch_execute(&format!("SELECT pg_cancel_backend({pid})"))
                 .unwrap();
-            commit_rx.try_recv()
+            commit_rx.recv_timeout(Duration::from_secs(30))
         });
     // Resume before asserting. A panic while the group commit is parked hangs the test, because
     // the runtime's shutdown waits for the parked worker.
@@ -4577,6 +4678,7 @@ fn test_cancel_group_commit_discards_set_local() {
     let mut client = commit_thread.join().unwrap();
 
     let err = commit_res
+        .expect("COMMIT reached the coordinator")
         .expect("COMMIT returned while group commit was parked")
         .expect_err("COMMIT was cancelled");
     assert_eq!(err.unwrap_db_error().code(), &SqlState::QUERY_CANCELED);

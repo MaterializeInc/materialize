@@ -23,7 +23,7 @@ of contents) and an intro paragraph above the table. When the filtered metric
 set is empty, the whole section — heading, description, and table — is omitted,
 so empty groupings don't show up.
 */}}
-{{- $metrics := $.Site.Data.metrics.metrics }}
+{{- $metrics := hugo.Data.metrics.metrics }}
 {{- with .Get "visibility" }}
 {{- $metrics = where $metrics "visibility" . }}
 {{- end }}

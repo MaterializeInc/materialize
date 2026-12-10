@@ -510,27 +510,27 @@ mz_cluster_replica_frontiers                 source  <null>   ""
 > SHOW TABLES FROM mz_catalog
 name                           comment
 --------------------------------------
-mz_array_types                 ""
-mz_base_types                  ""
 mz_cluster_replica_sizes       ""
 mz_egress_ips                  ""
-mz_functions                   ""
-mz_list_types                  ""
-mz_map_types                   ""
-mz_operators                   ""
-mz_pseudo_types                ""
 mz_role_auth                   ""
-mz_types                       ""
 
 > SHOW VIEWS FROM mz_catalog
 name                       comment
 -----------------------------------
+mz_array_types             ""
+mz_base_types              ""
+mz_functions               ""
+mz_list_types              ""
+mz_map_types               ""
 mz_objects                 ""
+mz_operators               ""
+mz_pseudo_types            ""
 mz_relations               ""
 mz_recent_storage_usage    ""
 mz_storage_usage           ""
 mz_timezone_abbreviations  ""
 mz_timezone_names          ""
+mz_types                   ""
 
 > SHOW MATERIALIZED VIEWS FROM mz_catalog
 name                  cluster             comment
@@ -602,7 +602,6 @@ mz_wallclock_lag_history                     source  <null>     ""
 > SHOW TABLES FROM mz_internal
 name                                     comment
 ------------------------------------------------
-mz_aggregates                            ""
 mz_cluster_replica_size_internal         ""
 mz_license_keys                          ""
 mz_object_arrangement_size_history       ""
@@ -612,21 +611,23 @@ mz_replica_hydration_history             ""
 mz_sessions                              ""
 mz_storage_usage_by_shard                ""
 mz_subscriptions                         ""
-mz_type_pg_metadata                      ""
-mz_webhook_sources                       ""
 
 > SHOW VIEWS FROM mz_internal
 name                                     comment
 ------------------------------------------------
 mz_activity_log_thinned                  ""
+mz_aggregates                            ""
 mz_builtin_columns                       ""
+mz_builtin_functions                     ""
 mz_builtin_index_columns                 ""
 mz_builtin_indexes                       ""
 mz_builtin_log_indexes                   ""
 mz_builtin_materialized_views            ""
 mz_builtin_object_mappings               ""
+mz_builtin_operators                     ""
 mz_builtin_sources                       ""
 mz_builtin_tables                        ""
+mz_builtin_types                         ""
 mz_builtin_views                         ""
 mz_catalog_item_metadata                 ""
 mz_cluster_deployment_lineage            ""
@@ -646,6 +647,7 @@ mz_index_advice                          ""
 mz_materialization_dependencies          ""
 mz_materialization_lag                   ""
 mz_mcp_data_product_details              ""
+mz_mcp_data_product_reads                ""
 mz_mcp_data_products                     ""
 mz_notices                               ""
 mz_notices_redacted                      ""
@@ -708,10 +710,12 @@ mz_source_statuses                       ""
 mz_sql_text_redacted                     ""
 mz_aws_privatelink_connection_statuses   ""
 mz_statement_execution_history_redacted  ""
+mz_type_pg_metadata                      ""
 mz_wallclock_global_lag                  ""
 mz_wallclock_global_lag_histogram        ""
 mz_wallclock_global_lag_history          ""
 mz_wallclock_global_lag_recent_history   ""
+mz_webhook_sources                       ""
 pg_class_all_databases                   ""
 pg_type_all_databases                    ""
 pg_namespace_all_databases               ""
@@ -850,11 +854,11 @@ test_table ""
 
 # `SHOW TABLES` and `mz_tables` should agree.
 > SELECT COUNT(*) FROM mz_tables WHERE id LIKE 's%'
-23
+12
 
 # There is one entry in mz_indexes for each field_number/expression of the index.
 > SELECT COUNT(id) FROM mz_indexes WHERE id LIKE 's%'
-282
+284
 
 # Create a second schema with the same table name as above
 > CREATE SCHEMA tester2

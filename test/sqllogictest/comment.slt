@@ -788,3 +788,46 @@ SELECT count(*) >= 0 FROM mz_internal.mz_comments
 ----
 t
 COMPLETE 1
+
+# --- Unchanged COMMENT is a no-op ---------------------------------------------
+
+statement ok
+CREATE TABLE noop (x int, y int)
+
+statement ok
+COMMENT ON TABLE noop IS 't'
+
+statement ok
+COMMENT ON COLUMN noop.x IS 'x'
+
+# Re-applying a comment, or removing one that does not exist, writes no audit event.
+statement ok
+COMMENT ON TABLE noop IS 't'
+
+statement ok
+COMMENT ON COLUMN noop.x IS 'x'
+
+statement ok
+COMMENT ON COLUMN noop.y IS NULL
+
+query I
+SELECT count(*) FROM mz_audit_events
+WHERE event_type = 'comment' AND details->>'name' = 'materialize.public.noop'
+----
+2
+
+# A change, a removal, and '' on an uncommented column each write one.
+statement ok
+COMMENT ON TABLE noop IS 't2'
+
+statement ok
+COMMENT ON COLUMN noop.x IS NULL
+
+statement ok
+COMMENT ON COLUMN noop.y IS ''
+
+query I
+SELECT count(*) FROM mz_audit_events
+WHERE event_type = 'comment' AND details->>'name' = 'materialize.public.noop'
+----
+5

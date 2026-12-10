@@ -330,8 +330,8 @@ pub struct Profile {
     /// TLS mode override. `None` means "pick a default based on host":
     /// `Prefer` for loopback, `Require` otherwise.
     pub sslmode: Option<SslMode>,
-    /// Explicit CA bundle path for `verify-ca` / `verify-full`. `None` falls
-    /// through to the platform CA hunt.
+    /// Explicit CA bundle path for `verify-ca` / `verify-full`. `None` means
+    /// the platform roots under `verify-full` and an error under `verify-ca`.
     pub sslrootcert: Option<PathBuf>,
     /// Hostname of the Materialize HTTP API.
     pub http_host: Option<String>,
