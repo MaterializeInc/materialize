@@ -34,7 +34,9 @@ pub static DICTIONARY_COMPRESSION: std::sync::atomic::AtomicBool =
 
 /// Spines specialized to contain `Row` types in keys and values.
 mod spines {
+    use columnar::Columnar;
     use columnation::Columnation;
+    use differential_dataflow::columnar::layout::{Coltainer, OrdContainer};
     use differential_dataflow::trace::implementations::BatchContainer;
     use differential_dataflow::trace::implementations::Layout;
     use differential_dataflow::trace::implementations::Update;
@@ -140,12 +142,12 @@ mod spines {
     impl<U> Layout for RowRowLayout<U>
     where
         U: Update<Key = Row, Val = Row>,
-        U::Time: Columnation,
+        U::Time: Columnar<Container: OrdContainer>,
         U::Diff: Columnation,
     {
         type KeyContainer = DatumContainer;
         type ValContainer = DatumContainer;
-        type TimeContainer = ColumnationStack<U::Time>;
+        type TimeContainer = Coltainer<U::Time>;
         type DiffContainer = ColumnationStack<U::Diff>;
         type OffsetContainer = OffsetOptimized;
     }
@@ -153,24 +155,24 @@ mod spines {
     where
         U: Update<Key = Row>,
         U::Val: Columnation,
-        U::Time: Columnation,
+        U::Time: Columnar<Container: OrdContainer>,
         U::Diff: Columnation,
     {
         type KeyContainer = DatumContainer;
         type ValContainer = ColumnationStack<U::Val>;
-        type TimeContainer = ColumnationStack<U::Time>;
+        type TimeContainer = Coltainer<U::Time>;
         type DiffContainer = ColumnationStack<U::Diff>;
         type OffsetContainer = OffsetOptimized;
     }
     impl<U, DC> Layout for RowLayout<U, DC>
     where
         U: Update<Key = Row, Val = ()>,
-        U::Time: Columnation,
+        U::Time: Columnar<Container: OrdContainer>,
         DC: BatchContainer<Owned = U::Diff>,
     {
         type KeyContainer = DatumContainer;
         type ValContainer = ColumnationStack<()>;
-        type TimeContainer = ColumnationStack<U::Time>;
+        type TimeContainer = Coltainer<U::Time>;
         type DiffContainer = DC;
         type OffsetContainer = OffsetOptimized;
     }
@@ -987,6 +989,7 @@ mod dictionary {
     pub mod builders {
         use columnar::{Columnar, Index};
         use columnation::Columnation;
+        use differential_dataflow::columnar::layout::OrdContainer;
         use differential_dataflow::difference::Semigroup;
         use differential_dataflow::lattice::Lattice;
         use differential_dataflow::trace::Builder;
@@ -1045,7 +1048,7 @@ mod dictionary {
 
         pub struct RowRowBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + 'static,
         {
             inner: OrdValBuilder<RowRowLayout<((Row, Row), T, R)>, TimelyStack<((Row, Row), T, R)>>,
@@ -1053,7 +1056,7 @@ mod dictionary {
 
         impl<T, R> Builder for RowRowBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + 'static,
         {
             type Input = TimelyStack<((Row, Row), T, R)>;
@@ -1080,7 +1083,7 @@ mod dictionary {
 
         impl<T, R> Default for RowRowBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + 'static,
         {
             fn default() -> Self {
@@ -1092,7 +1095,7 @@ mod dictionary {
 
         impl<T, R> Sealer<TimelyStack<((Row, Row), T, R)>> for RowRowBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + 'static,
         {
             type Output = OrdValBatch<RowRowLayout<((Row, Row), T, R)>>;
@@ -1135,7 +1138,7 @@ mod dictionary {
         pub struct RowValBuilder<V, T, R>
         where
             V: Ord + Clone + Columnation + 'static,
-            T: Lattice + Timestamp + Columnation,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + 'static,
         {
             inner: OrdValBuilder<RowValLayout<((Row, V), T, R)>, TimelyStack<((Row, V), T, R)>>,
@@ -1144,7 +1147,7 @@ mod dictionary {
         impl<V, T, R> Builder for RowValBuilder<V, T, R>
         where
             V: Ord + Clone + Columnation,
-            T: Lattice + Timestamp + Columnation,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + 'static,
         {
             type Input = TimelyStack<((Row, V), T, R)>;
@@ -1166,7 +1169,7 @@ mod dictionary {
         impl<V, T, R> Default for RowValBuilder<V, T, R>
         where
             V: Ord + Clone + Columnation,
-            T: Lattice + Timestamp + Columnation,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + 'static,
         {
             fn default() -> Self {
@@ -1179,7 +1182,7 @@ mod dictionary {
         impl<V, T, R> Sealer<TimelyStack<((Row, V), T, R)>> for RowValBuilder<V, T, R>
         where
             V: Ord + Clone + Columnation,
-            T: Lattice + Timestamp + Columnation,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + 'static,
         {
             type Output = OrdValBatch<RowValLayout<((Row, V), T, R)>>;
@@ -1212,7 +1215,7 @@ mod dictionary {
 
         pub struct RowBuilder<T, R, DC = TimelyStack<R>>
         where
-            T: Lattice + Timestamp + Columnation,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + 'static,
             DC: BatchContainer<Owned = R>,
         {
@@ -1221,7 +1224,7 @@ mod dictionary {
 
         impl<T, R, DC> Builder for RowBuilder<T, R, DC>
         where
-            T: Lattice + Timestamp + Columnation,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + 'static,
             DC: BatchContainer<Owned = R>,
         {
@@ -1243,7 +1246,7 @@ mod dictionary {
 
         impl<T, R, DC> Default for RowBuilder<T, R, DC>
         where
-            T: Lattice + Timestamp + Columnation,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + 'static,
             DC: BatchContainer<Owned = R>,
         {
@@ -1256,7 +1259,7 @@ mod dictionary {
 
         impl<T, R, DC> Sealer<TimelyStack<((Row, ()), T, R)>> for RowBuilder<T, R, DC>
         where
-            T: Lattice + Timestamp + Columnation,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + 'static,
             DC: BatchContainer<Owned = R>,
         {
@@ -1295,7 +1298,7 @@ mod dictionary {
         /// installs codecs directly, then drops the per-container stats gatherer.
         pub struct RowRowColPagedBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation + Columnar,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + Columnar + Clone + 'static,
         {
             inner: OrdValBuilder<RowRowLayout<((Row, Row), T, R)>, ColumnBody<((Row, Row), T, R)>>,
@@ -1303,7 +1306,7 @@ mod dictionary {
 
         impl<T, R> Builder for RowRowColPagedBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation + Columnar,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + Columnar + Clone + 'static,
         {
             type Input = ColumnBody<((Row, Row), T, R)>;
@@ -1327,7 +1330,7 @@ mod dictionary {
 
         impl<T, R> Default for RowRowColPagedBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation + Columnar,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + Columnar + Clone + 'static,
         {
             fn default() -> Self {
@@ -1339,7 +1342,7 @@ mod dictionary {
 
         impl<T, R> Sealer<ColumnBody<((Row, Row), T, R)>> for RowRowColPagedBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation + Columnar,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + Columnar + Clone + 'static,
         {
             type Output = OrdValBatch<RowRowLayout<((Row, Row), T, R)>>;
@@ -1396,7 +1399,7 @@ mod dictionary {
 
         impl<T, R> ChainState for RowRowColPagedBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation + Columnar,
+            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
             R: Ord + Semigroup + Columnation + Columnar + Clone + 'static,
         {
             type State = RowRowColPagedState;

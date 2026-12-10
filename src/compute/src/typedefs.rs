@@ -32,7 +32,9 @@ pub use crate::typedefs::spines::ColKeySpine;
 pub use mz_row_spine::{RowRowSpine, RowSpine, RowValSpine};
 
 pub(crate) mod spines {
+    use columnar::Columnar;
     use columnation::Columnation;
+    use differential_dataflow::columnar::layout::{Coltainer, OrdContainer};
     use differential_dataflow::trace::implementations::ord_neu::{OrdKeyBatch, OrdKeyBuilder};
     use differential_dataflow::trace::implementations::spine_fueled::Spine;
     use differential_dataflow::trace::implementations::{Layout, Update};
@@ -57,12 +59,12 @@ pub(crate) mod spines {
     where
         U::Key: Columnation + 'static,
         U::Val: Columnation + 'static,
-        U::Time: Columnation,
+        U::Time: Columnar<Container: OrdContainer>,
         U::Diff: Columnation,
     {
         type KeyContainer = ColumnationStack<U::Key>;
         type ValContainer = ColumnationStack<U::Val>;
-        type TimeContainer = ColumnationStack<U::Time>;
+        type TimeContainer = Coltainer<U::Time>;
         type DiffContainer = ColumnationStack<U::Diff>;
         type OffsetContainer = OffsetOptimized;
     }
