@@ -448,6 +448,7 @@ impl Coordinator {
                 }
                 CatalogImplication::Index(CatalogImplicationKind::Dropped(index, full_name)) => {
                     indexes_to_drop.push((index.cluster_id, index.global_id()));
+                    self.drop_pinned_plan(index.global_id());
                     dropped_item_names.insert(index.global_id(), full_name);
                 }
                 CatalogImplication::MetricSink(CatalogImplicationKind::Added(_metric_sink)) => {
@@ -523,6 +524,7 @@ impl Coordinator {
                     full_name,
                 )) => {
                     compute_sinks_to_drop.push((mv.cluster_id, mv.global_id_writes()));
+                    self.drop_pinned_plan(mv.global_id_writes());
                     for gid in mv.global_ids() {
                         sources_to_drop.push((catalog_id, gid));
                         dropped_item_names.insert(gid, full_name.clone());

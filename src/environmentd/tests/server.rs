@@ -34,6 +34,7 @@ use jsonwebtoken::{DecodingKey, EncodingKey};
 use mz_adapter::session::SessionConfig;
 use mz_auth::password::Password;
 use mz_auth::{Authenticated, AuthenticatorKind};
+use mz_compute_types::plan::pinned::PinnedDataflow;
 use mz_environmentd::test_util::{self, Ca, KAFKA_ADDRS, PostgresErrorExt, make_pg_tls};
 use mz_environmentd::{WebSocketAuth, WebSocketResponse};
 use mz_frontegg_auth::{
@@ -9109,4 +9110,395 @@ fn test_cluster_labeled_metrics_are_removed_at_zero_replicas() {
             "peek after scaling back up recorded no {family} series"
         );
     }
+}
+
+/// With `--unsafe-pinned-plans-dir`, indexes and materialized views run their
+/// pinned plans after a restart, even when the optimizer would now plan them
+/// differently. Here the difference is an index on `t1` created after the
+/// items, which replanning at boot picks up.
+///
+/// Within one build, items are only replanned at boot when the optimizer
+/// features differ from their cached plans', so the restart changes
+/// `persist_fast_path_limit`, which affects no index or materialized view
+/// plan. The `control` view, whose pin is made unreadable, checks that the
+/// restart replanned: otherwise the pinned items would keep their plans
+/// regardless. It is also the only fallback to a fresh plan.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_dir() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let pins_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path())
+        .with_pinned_plans_dir(pins_dir.path());
+    let join = "SELECT t1.a FROM t1 JOIN t2 ON t1.a = t2.a";
+    let global_id = |client: &mut postgres::Client, name: &str| -> String {
+        client
+            .query_one(
+                "SELECT g.global_id
+                 FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
+                 WHERE o.name = $1",
+                &[&name],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let explain = |client: &mut postgres::Client, item: &str| -> String {
+        client
+            .query_one(&format!("EXPLAIN PHYSICAL PLAN FOR {item}"), &[])
+            .unwrap()
+            .get(0)
+    };
+    let pin_file = |id: &str| pins_dir.path().join(format!("{id}.json"));
+    let fallbacks = |server: &test_util::TestServerWithRuntime| {
+        test_util::get_counter_value(
+            server.metrics_registry(),
+            "mz_pinned_plan_fallbacks_total",
+            &[],
+        )
+    };
+
+    let (mv, idx, control) = {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        for statement in [
+            "CREATE TABLE t1 (a int)",
+            "CREATE TABLE t2 (a int)",
+            "INSERT INTO t1 VALUES (1), (2)",
+            "INSERT INTO t2 VALUES (2)",
+            &format!("CREATE MATERIALIZED VIEW mv AS {join}"),
+            &format!("CREATE MATERIALIZED VIEW control AS {join}"),
+            &format!("CREATE VIEW v AS {join}"),
+            "CREATE INDEX idx ON v (a)",
+            "CREATE MATERIALIZED VIEW builtin_mv AS SELECT count(*) FROM mz_tables",
+            "CREATE MATERIALIZED VIEW builtin_relation_mv AS SELECT name FROM mz_timezone_names",
+            "CREATE MATERIALIZED VIEW unstable_mv AS \
+             SELECT mz_catalog.has_role(NULL::oid, 1::oid, 'USAGE')",
+            "CREATE INDEX t1_a ON t1 (a)",
+        ] {
+            client.batch_execute(statement).unwrap();
+        }
+        let mv = global_id(&mut client, "mv");
+        let idx = global_id(&mut client, "idx");
+        let control = global_id(&mut client, "control");
+        assert!(pin_file(&mv).exists(), "creating {mv} pinned it");
+        assert!(pin_file(&idx).exists(), "creating {idx} pinned it");
+        // Refused pins do not count as fallbacks, which the assertion below
+        // checks.
+        for (name, refusal) in [
+            ("builtin_mv", "reads a builtin collection"),
+            ("builtin_relation_mv", "depends on a builtin relation"),
+            ("unstable_mv", "depends on an unstable builtin"),
+        ] {
+            let id = global_id(&mut client, name);
+            assert!(!pin_file(&id).exists(), "{name} ({id}) {refusal}");
+        }
+        for (create, name, drop) in [
+            (
+                "CREATE MATERIALIZED VIEW dropped_mv AS SELECT a FROM t1",
+                "dropped_mv",
+                "DROP MATERIALIZED VIEW dropped_mv",
+            ),
+            (
+                "CREATE INDEX dropped_idx ON t2 (a)",
+                "dropped_idx",
+                "DROP INDEX dropped_idx",
+            ),
+        ] {
+            client.batch_execute(create).unwrap();
+            let id = global_id(&mut client, name);
+            assert!(pin_file(&id).exists(), "creating {name} ({id}) pinned it");
+            client.batch_execute(drop).unwrap();
+            assert!(
+                !pin_file(&id).exists(),
+                "dropping {name} ({id}) removed its pin"
+            );
+        }
+        assert_eq!(fallbacks(&server), 0);
+        std::fs::write(pin_file(&control), "not a pinned plan").unwrap();
+        (mv, idx, control)
+    };
+
+    let server = harness
+        .with_system_parameter_default("persist_fast_path_limit".into(), "26".into())
+        .start_blocking();
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    let plan = explain(&mut client, "MATERIALIZED VIEW control");
+    assert!(
+        plan.contains("t1_a"),
+        "the restart replanned the control, which now uses the newer index:\n{plan}"
+    );
+    assert_eq!(fallbacks(&server), 1, "only the control fell back");
+    let t1_a = global_id(&mut client, "t1_a");
+    let repinned: PinnedDataflow =
+        serde_json::from_slice(&std::fs::read(pin_file(&control)).unwrap())
+            .expect("the control's unreadable pin was replaced by a loadable one");
+    assert!(
+        repinned
+            .sink_exports
+            .contains_key(&control.parse().unwrap())
+            && repinned.index_imports.contains_key(&t1_a.parse().unwrap()),
+        "the control's pin is its fresh plan, which reads t1_a"
+    );
+    for item in ["MATERIALIZED VIEW mv", "INDEX idx"] {
+        let plan = explain(&mut client, item);
+        assert!(
+            !plan.contains("t1_a"),
+            "{item} kept its pinned plan, which predates the index:\n{plan}"
+        );
+    }
+    // The catalog's plans above could disagree with what compute runs, so
+    // check the dependencies compute reports too. A replanned item would
+    // depend on `t1_a`, as the control does.
+    let tables = BTreeSet::from([global_id(&mut client, "t1"), global_id(&mut client, "t2")]);
+    let mut compute_dependencies = |id: &str| -> BTreeSet<String> {
+        Retry::default()
+            .retry(|_state| {
+                let dependencies: BTreeSet<String> = client
+                    .query(
+                        "SELECT dependency_id FROM mz_internal.mz_compute_dependencies \
+                         WHERE object_id = $1",
+                        &[&id],
+                    )
+                    .map_err(|_| ())?
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                if dependencies.is_empty() {
+                    Err(())
+                } else {
+                    Ok(dependencies)
+                }
+            })
+            .expect("compute reports the dependencies")
+    };
+    assert!(
+        compute_dependencies(&control).contains(&t1_a),
+        "the replanned control reads t1_a in compute"
+    );
+    for id in [&mv, &idx] {
+        assert_eq!(
+            compute_dependencies(id),
+            tables,
+            "{id} runs its pinned plan in compute"
+        );
+    }
+    client.batch_execute("INSERT INTO t2 VALUES (1)").unwrap();
+    for (relation, id) in [("mv", &mv), ("v", &idx)] {
+        let rows: Vec<i32> = client
+            .query(&format!("SELECT a FROM {relation} ORDER BY a"), &[])
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(
+            rows,
+            [1, 2],
+            "{relation} ({id}) runs its pinned plan, including on new input"
+        );
+    }
+}
+
+/// A read-only deployment counts a stored plan it cannot load but leaves the
+/// file alone, so the leader it becomes, which restarts with a fresh counter,
+/// counts the failure too.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_read_only() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let pins_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path())
+        .with_pinned_plans_dir(pins_dir.path())
+        .with_deploy_generation(1);
+    let unreadable = "not a pinned plan";
+
+    let leader = harness.clone().start_blocking();
+    let mut client = leader.connect(postgres::NoTls).unwrap();
+    for statement in [
+        "CREATE TABLE t (a int)",
+        "CREATE MATERIALIZED VIEW mv AS SELECT a FROM t",
+    ] {
+        client.batch_execute(statement).unwrap();
+    }
+    let id: String = client
+        .query_one(
+            "SELECT g.global_id
+             FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
+             WHERE o.name = 'mv'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let pin_file = pins_dir.path().join(format!("{id}.json"));
+    std::fs::write(&pin_file, unreadable).unwrap();
+
+    let follower = harness.with_deploy_generation(2).start_blocking();
+    Retry::default()
+        .max_duration(Duration::from_secs(60))
+        .retry(|_state| {
+            let fallbacks = test_util::get_counter_value(
+                follower.metrics_registry(),
+                "mz_pinned_plan_fallbacks_total",
+                &[],
+            );
+            if fallbacks == 1 {
+                Ok(())
+            } else {
+                Err(fallbacks)
+            }
+        })
+        .expect("the read-only deployment counted the unreadable pin");
+    assert_eq!(
+        std::fs::read_to_string(&pin_file).unwrap(),
+        unreadable,
+        "the read-only deployment left the pin for the leader"
+    );
+}
+
+/// After `APPLY REPLACEMENT`, an index on the materialized view keeps its
+/// pinned plan, which reads the view's id from before the apply, and serves the
+/// replacement's output, including on new input.
+///
+/// A freshly planned index reads the replacement's id instead, so the id tells
+/// the two plans apart. A plan cached from before the apply also reads the old
+/// id, so the restart forces a cache miss as `test_pinned_plans_dir` does. The
+/// `control` index, on a second view with its own applied replacement and
+/// with its pin made unreadable, checks both.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_survive_apply_replacement() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let pins_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path())
+        .with_pinned_plans_dir(pins_dir.path())
+        .with_system_parameter_default(
+            "enable_replacement_materialized_views".into(),
+            "true".into(),
+        );
+    // The item's ids, oldest first.
+    let global_ids = |client: &mut postgres::Client, name: &str| -> Vec<String> {
+        let mut ids: Vec<String> = client
+            .query(
+                "SELECT g.global_id
+                 FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
+                 WHERE o.name = $1",
+                &[&name],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        ids.sort_by_key(|id| id[1..].parse::<u64>().unwrap());
+        ids
+    };
+    let pin_file = |id: &str| pins_dir.path().join(format!("{id}.json"));
+    let rows = |client: &mut postgres::Client| -> Vec<(i32, i32)> {
+        client
+            .query("SELECT a, b FROM tgt ORDER BY a", &[])
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    };
+
+    let (old, index, control, control_new) = {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        for statement in [
+            "CREATE TABLE t (a int, b int)",
+            "INSERT INTO t VALUES (1, 1)",
+            "CREATE MATERIALIZED VIEW tgt AS SELECT a, b FROM t",
+            "CREATE INDEX tgt_i ON tgt (a)",
+            "CREATE MATERIALIZED VIEW control_tgt AS SELECT a, b FROM t",
+            "CREATE INDEX control ON control_tgt (a)",
+            "CREATE REPLACEMENT MATERIALIZED VIEW r FOR tgt AS SELECT a, b + 1 AS b FROM t",
+            "CREATE REPLACEMENT MATERIALIZED VIEW control_r FOR control_tgt \
+             AS SELECT a, b + 1 AS b FROM t",
+            "ALTER MATERIALIZED VIEW control_tgt APPLY REPLACEMENT control_r",
+        ] {
+            client.batch_execute(statement).unwrap();
+        }
+        let [old] = <[String; 1]>::try_from(global_ids(&mut client, "tgt")).unwrap();
+        client
+            .batch_execute("ALTER MATERIALIZED VIEW tgt APPLY REPLACEMENT r")
+            .unwrap();
+        assert_eq!(rows(&mut client), [(1, 2)]);
+        let [_, new] = <[String; 2]>::try_from(global_ids(&mut client, "tgt")).unwrap();
+        let [index] = <[String; 1]>::try_from(global_ids(&mut client, "tgt_i")).unwrap();
+        let [control] = <[String; 1]>::try_from(global_ids(&mut client, "control")).unwrap();
+        let [_, control_new] =
+            <[String; 2]>::try_from(global_ids(&mut client, "control_tgt")).unwrap();
+        for (name, id) in [("tgt", &new), ("tgt_i", &index)] {
+            assert!(
+                pin_file(id).exists(),
+                "{name} ({id}) keeps its pin through the apply"
+            );
+        }
+        std::fs::write(pin_file(&control), "not a pinned plan").unwrap();
+        (old, index, control, control_new)
+    };
+
+    let server = harness
+        .with_system_parameter_default("persist_fast_path_limit".into(), "26".into())
+        .start_blocking();
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    assert_eq!(
+        test_util::get_counter_value(
+            server.metrics_registry(),
+            "mz_pinned_plan_fallbacks_total",
+            &[],
+        ),
+        1,
+        "only the control fell back"
+    );
+    let mut compute_dependencies = |id: &str| -> Vec<String> {
+        Retry::default()
+            .retry(|_state| {
+                let dependencies: Vec<String> = client
+                    .query(
+                        "SELECT dependency_id FROM mz_internal.mz_compute_dependencies \
+                         WHERE object_id = $1",
+                        &[&id],
+                    )
+                    .map_err(|_| ())?
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                if dependencies.is_empty() {
+                    Err(())
+                } else {
+                    Ok(dependencies)
+                }
+            })
+            .expect("compute reports the dependencies")
+    };
+    assert_eq!(
+        compute_dependencies(&control),
+        [control_new],
+        "the restart replanned the control, which reads the replacement's id"
+    );
+    assert_eq!(
+        compute_dependencies(&index),
+        [old],
+        "tgt_i runs its pinned plan, which reads the id from before the apply"
+    );
+    let plan: String = client
+        .query_one("EXPLAIN SELECT a, b FROM tgt", &[])
+        .unwrap()
+        .get(0);
+    assert!(plan.contains("tgt_i"), "the index serves the read:\n{plan}");
+    client.batch_execute("INSERT INTO t VALUES (2, 2)").unwrap();
+    assert_eq!(
+        rows(&mut client),
+        [(1, 2), (2, 3)],
+        "the pinned index serves the replacement's output, including on new input"
+    );
 }
