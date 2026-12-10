@@ -23,32 +23,15 @@ machine. Copy this prompt into your agent:
 
 {{< agent-setup-prompt >}}
 
-The agent works through the same steps as [Build it
-yourself](#build-it-yourself), on simulated data that looks like yours:
-
-1. It installs the [Materialize agent
-   skills](/developer-tools/mcp-server/coding-agent-skills/) and starts the
-   [Materialize Emulator](/developer-tools/install-materialize-emulator/) in
-   Docker.
-1. It asks what you want to build. You can pick one of its suggestions or
-   describe your own data in a sentence.
-1. It proposes live, simulated sources in plain language and builds them once
-   you agree.
-1. It creates a materialized view that joins the sources into the metric you
-   care about most.
-1. It subscribes to the view to show you results changing.
-1. It indexes the view and runs a point lookup served from memory.
-1. It builds a second materialized view on top of the first, the way another
-   team would reuse it, and shows a change flowing through both.
-1. It asks whether you want to connect your real data.
-
 ## Build it yourself
 
-In this walkthrough, you build two live data products on simulated data from
+In this walkthrough, you will build a live context layer using simulated data from
 three source systems. A reliability team joins the sources into the health of
 every sensor. An operations team then reuses that view to track each site.
-Specifically, you:
 
+{{< highlight-diagram src="images/quickstart_architecture.svg" >}}
+
+Within Materialize, you will:
 - Simulate live data from three sources that update every second.
 - Create a [materialized view](/fundamentals/concepts/views/#materialized-views)
   that joins the sources. Materialize keeps it up to date incrementally as the
@@ -57,8 +40,6 @@ Specifically, you:
 - Index the view and look up one row, the way an agent or app would.
 - Build a second materialized view on top of the first, the way another team
   reuses a data product, and check that the two views stay consistent.
-
-{{< highlight-diagram src="images/quickstart_architecture.svg" >}}
 
 ### Before you begin
 
@@ -100,8 +81,9 @@ Shell, so that the objects you create in the next steps land in this schema.
 
 In production, your data arrives through
 [sources](/fundamentals/concepts/sources/) that continuously ingest changes
-from your databases and event streams. Each system owns part of the picture.
-For this quickstart, you simulate three of them in SQL:
+from your operational databases and event streams.
+
+For this quickstart, you simulate three sources, using SQL:
 
 | Object | Stands in for | Contents |
 | --- | --- | --- |
