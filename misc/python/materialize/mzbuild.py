@@ -46,7 +46,7 @@ import requests
 import yaml
 from requests.auth import HTTPBasicAuth
 
-from materialize import MZ_ROOT, cargo, git, rustc_flags, spawn, ui, xcompile
+from materialize import MZ_ROOT, buildkite, cargo, git, rustc_flags, spawn, ui, xcompile
 from materialize.docker import check_image_publishing, image_registry, image_suffix
 from materialize.rustc_flags import Sanitizer
 from materialize.xcompile import Arch, target
@@ -699,37 +699,126 @@ class CargoPreImage(PreImage):
         return ",".join(flags)
 
 
-def sccache_env(rd: RepositoryDetails) -> dict[str, str]:
-    """Environment that routes rustc through sccache's S3 cache, if any.
+def sccache_enabled(rd: RepositoryDetails) -> bool:
+    """Whether to compile through sccache's S3 cache.
 
-    Empty outside the ci-builder, without `SCCACHE_BUCKET`, for tag builds and
-    for the release profile, so a release never links objects that another
-    build wrote to the shared cache.
+    False outside the ci-builder, without `SCCACHE_BUCKET` and for tag builds.
+    False for the release profile too, so a release build never links objects
+    that another build wrote to the shared cache.
     """
-    if (
-        "MZ_DEV_CI_BUILDER" not in os.environ
-        or not os.getenv("SCCACHE_BUCKET")
-        or ui.env_is_truthy("BUILDKITE_TAG")
-        or rd.profile == Profile.RELEASE
-    ):
+    return (
+        "MZ_DEV_CI_BUILDER" in os.environ
+        and bool(os.getenv("SCCACHE_BUCKET"))
+        and not ui.env_is_truthy("BUILDKITE_TAG")
+        and rd.profile != Profile.RELEASE
+    )
+
+
+def sccache_recache_key() -> str:
+    return f"sccache-recache-{os.environ['BUILDKITE_STEP_ID']}"
+
+
+def sccache_env(rd: RepositoryDetails) -> dict[str, str]:
+    """Environment that routes compiles through sccache, if enabled."""
+    if not sccache_enabled(rd):
         return {}
     env = {
-        "RUSTC_WRAPPER": "sccache",
+        "RUSTC_WRAPPER": str(MZ_ROOT / "misc" / "sccache" / "sccache"),
         "SCCACHE_ALLOW_INCREMENTAL": "cache",
         # With `--network host` the default TCP port is shared by every
         # container on the agent, so a build could use another checkout's server.
         "SCCACHE_SERVER_UDS": "/tmp/sccache.sock",
-        # Compile locally if the server can't start, e.g. without bucket access.
+        # Compile locally if the server goes away during the build.
+        # `start_sccache` handles a server that can't start at all.
         "SCCACHE_IGNORE_SERVER_IO_ERROR": "1",
         "CMAKE_C_COMPILER_LAUNCHER": "sccache",
         "CMAKE_CXX_COMPILER_LAUNCHER": "sccache",
     }
-    target = xcompile.target(rd.arch).replace("-", "_")
-    env[f"CFLAGS_{target}"] = "-g1"
-    env[f"CXXFLAGS_{target}"] = "-g1"
-    if int(os.getenv("BUILDKITE_RETRY_COUNT") or "0") > 0:
+    # A failed compile may come from a bad cache entry, which a retry must
+    # overwrite, see `request_sccache_recache`. Other retries, such as after a
+    # lost agent or a registry failure, keep using the cache.
+    if (
+        int(os.getenv("BUILDKITE_RETRY_COUNT") or "0") > 0
+        and subprocess.run(
+            ["buildkite-agent", "meta-data", "exists", sccache_recache_key()]
+        ).returncode
+        == 0
+    ):
         env["SCCACHE_RECACHE"] = "1"
     return env
+
+
+def request_sccache_recache() -> None:
+    """Make the retries of this Buildkite step recompile everything and
+    overwrite the cache entries they use.
+
+    Never raises, see `report_sccache_stats`.
+    """
+    if not buildkite.is_in_buildkite():
+        return
+    try:
+        spawn.runv(["buildkite-agent", "meta-data", "set", sccache_recache_key(), "1"])
+    except Exception as e:
+        print(f"Failed to request recaching on retry: {e}")
+
+
+def warn_sccache(message: str) -> None:
+    """Print a warning about the cache and annotate the Buildkite build with it."""
+    print(f"sccache: {message}")
+    if buildkite.is_in_buildkite():
+        buildkite.add_annotation_raw("warning", f"sccache: {message}", "sccache")
+
+
+def start_sccache(env: dict[str, str]) -> bool:
+    """Start the sccache server, returning whether it can read the cache.
+
+    Without this, a bucket that the server can't read costs one failed server
+    start per compiler invocation, in a build that stays green.
+    """
+    env = {**os.environ, **env}
+    try:
+        # A server left by an earlier build in this container makes the start
+        # fail with "Address in use".
+        subprocess.run(["sccache", "--stop-server"], env=env, capture_output=True)
+        subprocess.run(["sccache", "--start-server"], env=env, check=True)
+    except (OSError, subprocess.CalledProcessError) as e:
+        warn_sccache(f"Building without the cache, the server failed to start: {e}")
+        return False
+    return True
+
+
+def report_sccache_stats(env: dict[str, str]) -> None:
+    """Print the sccache stats, and warn if the cache was not fully usable.
+
+    Never raises. It runs while a build failure may be propagating, and an
+    exception from here would replace the one that makes the job retry.
+    """
+    ui.section("sccache stats")
+    env = {**os.environ, **env}
+    try:
+        subprocess.run(["sccache", "--show-stats"], env=env)
+        stats = json.loads(
+            subprocess.run(
+                ["sccache", "--show-stats", "--stats-format=json"],
+                env=env,
+                check=True,
+                capture_output=True,
+            ).stdout
+        )
+        # A server that can write is "ReadWrite". One whose `PutObject` fails
+        # is "ReadOnly", and one that could not start is `None`.
+        mode = stats["effective_cache_mode"]
+        counters = stats["stats"]
+        errors = {
+            "cache_errors": sum(counters["cache_errors"]["counts"].values()),
+            "cache_read_errors": counters["cache_read_errors"],
+            "cache_write_errors": counters["cache_write_errors"],
+            "cache_timeouts": counters["cache_timeouts"],
+        }
+        if mode != "ReadWrite" or any(errors.values()):
+            warn_sccache(f"The cache was not fully usable: mode {mode}, {errors}")
+    except Exception as e:
+        print(f"Failed to report the sccache stats: {e}")
 
 
 def remove_incremental_state(rd: RepositoryDetails) -> None:
@@ -745,11 +834,27 @@ def remove_incremental_state(rd: RepositoryDetails) -> None:
         shutil.rmtree(path)
 
 
+def remove_profile_dirs(rd: RepositoryDetails) -> None:
+    """Delete Cargo's profile directories, so that a retried build recompiles
+    everything and `SCCACHE_RECACHE` overwrites every cache entry it uses.
+
+    Cargo doesn't run rustc for a unit whose fingerprint is fresh. A bad rlib
+    that the previous attempt fetched would be linked again, and never
+    overwritten in the cache.
+    """
+    target = rd.root / "target-xcompile"
+    for path in [*target.glob("*/.fingerprint"), *target.glob("*/*/.fingerprint")]:
+        shutil.rmtree(path.parent)
+
+
 def remove_sccache_cmake_caches(rd: RepositoryDetails) -> None:
     """Delete the CMake caches of build scripts configured with sccache.
 
-    CMake keeps the compiler launcher of its first configure, so a build without
-    sccache would still compile through it and fail on `CARGO_INCREMENTAL`.
+    CMake keeps a compiler launcher once it is in its cache, so a build without
+    sccache would still compile through it. That fails on `CARGO_INCREMENTAL`,
+    or on the missing binary in the builder image of an older revision. A cache
+    without a launcher takes the one from the environment on its next
+    configure, so the switch to sccache needs no cleanup.
     """
     target = rd.root / "target-xcompile"
     for path in [
@@ -788,6 +893,7 @@ class CargoBuild(CargoPreImage):
         bins: list[str],
         examples: list[str],
         features: list[str] | None = None,
+        sccache: dict[str, str] = {},
     ) -> list[str]:
         rustflags = (
             rustc_flags.coverage
@@ -861,7 +967,17 @@ class CargoBuild(CargoPreImage):
             extra_env = {**extra_env, "AWS_LC_SYS_NO_JITTER_ENTROPY": "1"}
             features = [*(features or []), "mz-ore/antithesis"]
 
-        extra_env = {**extra_env, **sccache_env(rd)}
+        if sccache_enabled(rd):
+            # Line tables shrink the cache entries of C and C++ dependencies.
+            # They stay when the server fails to start: the cc crate tracks
+            # these flags, so dropping them would rebuild every such dependency.
+            triple = target(rd.arch).replace("-", "_")
+            extra_env = {
+                **extra_env,
+                f"CFLAGS_{triple}": "-g1",
+                f"CXXFLAGS_{triple}": "-g1",
+            }
+        extra_env = {**extra_env, **sccache}
         cargo_build = rd.build(
             "build", channel=None, rustflags=rustflags, extra_env=extra_env
         )
@@ -917,33 +1033,48 @@ class CargoBuild(CargoPreImage):
 
         ui.section(f"Common build for: {', '.join(bins | examples)}")
 
+        sccache = sccache_env(rd)
+        if sccache and not start_sccache(sccache):
+            sccache = {}
+
         cargo_build = cls.generate_cargo_build_command(
-            rd, list(bins), list(examples), list(features) if features else None
+            rd,
+            list(bins),
+            list(examples),
+            list(features) if features else None,
+            sccache,
         )
 
-        sccache = sccache_env(rd)
-        if sccache:
+        if "SCCACHE_RECACHE" in sccache:
+            remove_profile_dirs(rd)
+        elif sccache:
             remove_incremental_state(rd)
         else:
+            # Left behind by a build with sccache that was killed.
             remove_sccache_cmake_caches(rd)
         try:
             run_and_detect_retryable_build_failure(cargo_build, cwd=rd.root)
+
+            # Re-run with JSON-formatted messages and capture the output so we
+            # can later analyze the build artifacts in `run`. This should be
+            # nearly instantaneous since we just compiled above with the same
+            # crates and features. (We don't want to do the compile above with
+            # JSON-formatted messages because it wouldn't be human readable.)
+            json_output = spawn.capture(
+                cargo_build + ["--message-format=json"],
+                cwd=rd.root,
+            )
+        except CargoRegistryFetchFailure:
+            raise
+        except Exception:
+            if sccache:
+                request_sccache_recache()
+            raise
         finally:
             if sccache:
-                ui.section("sccache stats")
-                subprocess.run(
-                    ["sccache", "--show-stats"], env={**os.environ, **sccache}
-                )
-
-        # Re-run with JSON-formatted messages and capture the output so we can
-        # later analyze the build artifacts in `run`. This should be nearly
-        # instantaneous since we just compiled above with the same crates and
-        # features. (We don't want to do the compile above with JSON-formatted
-        # messages because it wouldn't be human readable.)
-        json_output = spawn.capture(
-            cargo_build + ["--message-format=json"],
-            cwd=rd.root,
-        )
+                report_sccache_stats(sccache)
+                # Builds of older revisions don't run this cleanup themselves.
+                remove_sccache_cmake_caches(rd)
         prep = {"cargo": json_output}
 
         return prep
