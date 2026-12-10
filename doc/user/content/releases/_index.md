@@ -107,7 +107,6 @@ jq programs have no evaluation limit, so test a program with ad hoc `SELECT` que
 - Fixed `mz-deploy stage` pointing at a cluster that was never created when the project's cluster name is not a bare identifier, and fixed an incremental stage failing when it recreated an index belonging to an unchanged object and the index collided with the production index of the same name.
 
 ## v26.52.0
-*Scheduled for release to Materialize Cloud: 2026-12-03* <br>
 *Released to Materialize Self-Managed: 2026-11-24* <br>
 
 ### Almost 10x better query throughput, compared to v26.48 {#v26.52-qps}
