@@ -1,0 +1,58 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+# Part of the LIR corpus. See README.md in this directory.
+
+mode cockroach
+
+statement ok
+CREATE TABLE t (k int, v int, s text)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (1, 20, 'b'), (2, 5, 'c'), (2, 5, 'd'), (3, NULL, NULL)
+
+query I rowsort
+SELECT DISTINCT k FROM t
+----
+1
+2
+3
+
+query III rowsort
+SELECT k, sum(v), count(*) FROM t GROUP BY k
+----
+1  30  2
+2  10  2
+3  NULL  1
+
+query III rowsort
+SELECT k, min(v), max(v) FROM t GROUP BY k
+----
+1  10  20
+2  5  5
+3  NULL  NULL
+
+query IT rowsort
+SELECT k, string_agg(s, ',' ORDER BY s) FROM t GROUP BY k
+----
+1  a,b
+2  c,d
+3  NULL
+
+query ITT rowsort
+SELECT k, string_agg(s, ',' ORDER BY s), array_agg(v ORDER BY v)::text FROM t GROUP BY k
+----
+1  a,b  {10,20}
+2  c,d  {5,5}
+3  NULL  {NULL}
+
+query IIII rowsort
+SELECT count(*), sum(v), min(v), count(DISTINCT v) FROM t
+----
+5  40  5  3
