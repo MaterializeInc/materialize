@@ -267,9 +267,10 @@ fn warm_cap(budget: u64) -> u64 {
 
 const WARM_CAP_MAX: u64 = 1 << 30;
 
-/// The most bytes the pool's slots hold under `budget`: the budget, the
-/// [`insert_slack`] above it, and the warm cap. The RSS target holds all three
-/// ahead of the compressed tier, whose capacity is what remains.
+/// The most bytes the pool's slots hold under `budget`: the budget, the slack
+/// insertions may reserve above it while enforcement catches up, and the warm
+/// cap. The RSS target holds all three ahead of the compressed tier, whose
+/// capacity is what remains.
 pub fn budget_footprint(budget: u64) -> u64 {
     budget + insert_slack(budget) + warm_cap(budget)
 }
