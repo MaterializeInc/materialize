@@ -30,9 +30,8 @@ use std::path::PathBuf;
 use std::{fs, io};
 
 use mz_compute_types::dataflows::LirDataflowDescription;
-use mz_compute_types::plan::pinned::{PinError, PinnedDataflow};
+use mz_compute_types::plan::pinned::{self, PinError, PinnedDataflow};
 use mz_repr::GlobalId;
-use serde::Deserialize;
 use tracing::{debug, warn};
 
 use crate::coord::Coordinator;
@@ -56,17 +55,9 @@ impl PinnedPlanFiles {
     fn load(&self, id: GlobalId) -> Result<Option<PinnedDataflow>, String> {
         let path = self.path(id);
         match fs::read(&path) {
-            Ok(bytes) => {
-                // Plans nest as deeply as the expressions in them, and an index
-                // key alone can chain 1024 terms, two levels each. That passes
-                // `serde_json`'s default limit of 128 levels, so lift it and
-                // grow the stack instead.
-                let mut json = serde_json::Deserializer::from_slice(&bytes);
-                json.disable_recursion_limit();
-                PinnedDataflow::deserialize(serde_stacker::Deserializer::new(&mut json))
-                    .and_then(|pinned| json.end().map(|()| Some(pinned)))
-                    .map_err(|e| format!("parsing {}: {e}", path.display()))
-            }
+            Ok(bytes) => pinned::from_json(&bytes)
+                .map(Some)
+                .map_err(|e| format!("parsing {}: {e}", path.display())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("reading {}: {e}", path.display())),
         }

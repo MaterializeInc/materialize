@@ -6358,7 +6358,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_plain",
- "serde_stacker",
  "sha2 0.11.3",
  "smallvec",
  "static_assertions",
@@ -7068,6 +7067,7 @@ dependencies = [
  "serde",
  "serde-reflection",
  "serde_json",
+ "serde_stacker",
  "timely",
  "tracing",
 ]

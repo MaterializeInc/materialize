@@ -34,7 +34,7 @@ use jsonwebtoken::{DecodingKey, EncodingKey};
 use mz_adapter::session::SessionConfig;
 use mz_auth::password::Password;
 use mz_auth::{Authenticated, AuthenticatorKind};
-use mz_compute_types::plan::pinned::PinnedDataflow;
+use mz_compute_types::plan::pinned::{self, PinnedDataflow};
 use mz_environmentd::test_util::{self, Ca, KAFKA_ADDRS, PostgresErrorExt, make_pg_tls};
 use mz_environmentd::{WebSocketAuth, WebSocketResponse};
 use mz_frontegg_auth::{
@@ -9245,9 +9245,8 @@ fn test_pinned_plans_dir() {
     );
     assert_eq!(fallbacks(&server), 1, "only the control fell back");
     let t1_a = global_id(&mut client, "t1_a");
-    let repinned: PinnedDataflow =
-        serde_json::from_slice(&std::fs::read(pin_file(&control)).unwrap())
-            .expect("the control's unreadable pin was replaced by a loadable one");
+    let repinned: PinnedDataflow = pinned::from_json(&std::fs::read(pin_file(&control)).unwrap())
+        .expect("the control's unreadable pin was replaced by a loadable one");
     assert!(
         repinned
             .sink_exports
