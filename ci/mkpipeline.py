@@ -738,6 +738,8 @@ NEXT_LARGER_AGENT = {
     "linux-x86_64-small": "linux-x86_64-ondemand",
     "linux-x86_64": "linux-x86_64-medium",
     "linux-x86_64-medium": "linux-x86_64-large",
+    "linux-x86_64-medium-spot": "linux-x86_64-large",
+    "linux-x86_64-medium-mem": "builder-linux-x86_64",
     "linux-x86_64-large": "builder-linux-x86_64",
     "linux-aarch64-ondemand": "linux-aarch64-medium-ondemand",
     "linux-aarch64-medium-ondemand": "linux-aarch64-large",
