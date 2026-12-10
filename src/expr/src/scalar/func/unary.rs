@@ -413,6 +413,7 @@ derive_unary!(
     CastUuidToString,
     CastRecordToString,
     CastRecord1ToRecord2(E),
+    CastRecordToJsonb(E),
     CastArrayToArray(E),
     CastArrayToJsonb(E),
     CastArrayToString,

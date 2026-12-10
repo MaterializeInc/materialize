@@ -1262,6 +1262,31 @@ SELECT to_jsonb(row((SELECT row(true) WHERE false), row(NULL::bool)))
 ----
 {"f1":null,"f2":{"f1":null}}
 
+query T rowsort
+SELECT to_jsonb(r) FROM (SELECT (SELECT row(1, row('a', NULL::int)) WHERE b) AS r FROM (VALUES (true), (false)) t(b))
+----
+NULL
+{"f1":1,"f2":{"f1":"a","f2":null}}
+
+# A record that is not a row constructor is evaluated once, not once per field.
+
+query T multiline
+EXPLAIN RAW PLAN FOR SELECT to_jsonb((SELECT row(1, 2)))
+----
+With
+  cte [l1 as subquery-1] =
+    Map (row(1, 2))
+      Constant
+        - ()
+Return
+  Map (recordtojsonb(select(Get l1)))
+    Constant
+      - ()
+
+Target cluster: quickstart
+
+EOF
+
 # The record of a row with only NOT NULL columns converts to a NOT NULL value.
 
 statement ok
@@ -2288,3 +2313,12 @@ SELECT jsonb_build_array(ARRAY[mz_internal.make_mz_aclitem('u1', 'u2', 'USAGE')]
 
 query error to_jsonb does not support casting from regclass to text
 SELECT to_jsonb(ARRAY['mz_databases'::regclass])
+
+query error to_jsonb does not support casting from regclass to text
+SELECT to_jsonb((SELECT row('mz_databases'::regclass)))
+
+# A row constructor converts its fields in the calling context.
+query T
+SELECT to_jsonb(row('mz_databases'::regclass))
+----
+{"f1":"mz_databases"}

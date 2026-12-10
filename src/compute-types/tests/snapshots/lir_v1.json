@@ -1841,6 +1841,13 @@
       }
     }
   },
+  "CastRecordToJsonb": {
+    "STRUCT": {
+      "cast_expr": {
+        "TYPENAME": "LirScalarExpr"
+      }
+    }
+  },
   "CastRecordToString": {
     "STRUCT": {
       "ty": {
@@ -4541,6 +4548,11 @@
       "CastRecord1ToRecord2": {
         "NEWTYPE": {
           "TYPENAME": "CastRecord1ToRecord2"
+        }
+      },
+      "CastRecordToJsonb": {
+        "NEWTYPE": {
+          "TYPENAME": "CastRecordToJsonb"
         }
       },
       "CastRecordToString": {

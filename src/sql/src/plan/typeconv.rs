@@ -18,7 +18,8 @@ use dynfmt::{Format, SimpleCurlyFormat};
 use itertools::Itertools;
 use mz_expr::func;
 use mz_expr::func::variadic::{JsonbBuildObject, RecordCreate};
-use mz_expr::func::{CastArrayToJsonb, CastListToJsonb};
+use mz_expr::func::{CastArrayToJsonb, CastListToJsonb, CastRecordToJsonb};
+use mz_expr::{MirScalarExpr, VariadicFunc};
 use mz_ore::soft_panic_or_log;
 use mz_repr::{
     ColumnName, Datum, Row, SqlColumnType, SqlRelationType, SqlScalarBaseType, SqlScalarType,
@@ -1335,67 +1336,62 @@ pub fn to_jsonb(ecx: &ExprContext, expr: HirScalarExpr) -> Result<HirScalarExpr,
         )
         .expect("cast known to exist")
         .call_unary(UnaryFunc::CastJsonbableToJsonb(func::CastJsonbableToJsonb)),
-        Record { fields, .. } => {
-            let mut exprs = vec![];
-            for (i, (name, _ty)) in fields.iter().enumerate() {
-                exprs.push(HirScalarExpr::literal(
-                    Datum::String(name),
-                    SqlScalarType::String,
-                ));
-                exprs.push(to_jsonb(
-                    ecx,
-                    expr.clone()
-                        .call_unary(UnaryFunc::RecordGet(func::RecordGet(i))),
-                )?);
+        ref ty @ Record { ref fields, .. } => {
+            fn build_object(
+                ecx: &ExprContext,
+                fields: &[(ColumnName, SqlColumnType)],
+                values: Vec<HirScalarExpr>,
+            ) -> Result<HirScalarExpr, PlanError> {
+                let mut exprs = vec![];
+                for ((name, _ty), value) in fields.iter().zip_eq(values) {
+                    exprs.push(HirScalarExpr::literal(
+                        Datum::String(name),
+                        SqlScalarType::String,
+                    ));
+                    exprs.push(to_jsonb(ecx, value)?);
+                }
+                Ok(HirScalarExpr::call_variadic(JsonbBuildObject, exprs))
             }
-            let object = HirScalarExpr::call_variadic(JsonbBuildObject, exprs);
-            // Guarding a non-nullable record would make e.g. `to_jsonb(t)`
-            // nullable even when every column of `t` is NOT NULL.
-            if ecx.column_type(&expr).nullable {
-                HirScalarExpr::if_then_else(
-                    expr.call_is_null(),
-                    HirScalarExpr::literal_null(Jsonb),
-                    object,
-                )
-            } else {
-                object
+            match expr {
+                // A row constructor is never NULL and holds each field as its
+                // own expression.
+                HirScalarExpr::CallVariadic {
+                    func: VariadicFunc::RecordCreate(_),
+                    exprs,
+                    ..
+                } => build_object(ecx, fields, exprs)?,
+                // Any other record is evaluated once, because repeating it for
+                // each field would grow nested conversions exponentially.
+                _ => {
+                    let cast_expr = jsonb_cast_expr(ecx, ty, |ecx| {
+                        let values = (0..fields.len())
+                            .map(|i| {
+                                HirScalarExpr::column(0)
+                                    .call_unary(UnaryFunc::RecordGet(func::RecordGet(i)))
+                            })
+                            .collect();
+                        build_object(ecx, fields, values)
+                    })?;
+                    expr.call_unary(UnaryFunc::CastRecordToJsonb(CastRecordToJsonb {
+                        cast_expr: Box::new(cast_expr),
+                    }))
+                }
             }
         }
         ref ty @ List {
             ref element_type, ..
         }
         | ref ty @ Array(ref element_type) => {
-            // Construct a new expression context with one column whose type
-            // is the container's element type.
-            let qcx = QueryContext::root(ecx.qcx.scx, ecx.qcx.lifetime);
-            let ecx = ExprContext {
-                qcx: &qcx,
-                name: "to_jsonb",
-                scope: &Scope::empty(),
-                relation_type: &SqlRelationType::new(vec![element_type.clone().nullable(true)]),
-                allow_aggregates: false,
-                allow_subqueries: false,
-                allow_parameters: false,
-                allow_windows: false,
-            };
-
-            // Create an element-casting expression by calling `to_jsonb` on
-            // an expression that references the first column in a row.
-            let cast_element = to_jsonb(&ecx, HirScalarExpr::column(0))?;
-            let cast_element = cast_element
-                .lower_uncorrelated(ecx.catalog().system_vars())
-                .expect("to_jsonb does not produce correlated expressions on uncorrelated input");
+            let cast_element = Box::new(jsonb_cast_expr(ecx, element_type, |ecx| {
+                to_jsonb(ecx, HirScalarExpr::column(0))
+            })?);
 
             // The `Cast{Array|List}ToJsonb` functions take the element-casting
             // expression as an argument and evaluate the expression against
             // each element of the container at runtime.
             let func = match ty {
-                List { .. } => UnaryFunc::CastListToJsonb(CastListToJsonb {
-                    cast_element: Box::new(cast_element),
-                }),
-                Array { .. } => UnaryFunc::CastArrayToJsonb(CastArrayToJsonb {
-                    cast_element: Box::new(cast_element),
-                }),
+                List { .. } => UnaryFunc::CastListToJsonb(CastListToJsonb { cast_element }),
+                Array { .. } => UnaryFunc::CastArrayToJsonb(CastArrayToJsonb { cast_element }),
                 _ => unreachable!("validated above"),
             };
 
@@ -1425,6 +1421,30 @@ pub fn to_jsonb(ecx: &ExprContext, expr: HirScalarExpr) -> Result<HirScalarExpr,
         | AclItem => to_string(ecx, expr)?
             .call_unary(UnaryFunc::CastJsonbableToJsonb(func::CastJsonbableToJsonb)),
     })
+}
+
+/// Lowers the expression that `plan` builds over a relation with one column of
+/// type `ty`, for a function that evaluates it against values of that type at
+/// runtime.
+fn jsonb_cast_expr(
+    ecx: &ExprContext,
+    ty: &SqlScalarType,
+    plan: impl FnOnce(&ExprContext) -> Result<HirScalarExpr, PlanError>,
+) -> Result<MirScalarExpr, PlanError> {
+    let qcx = QueryContext::root(ecx.qcx.scx, ecx.qcx.lifetime);
+    let ecx = ExprContext {
+        qcx: &qcx,
+        name: "to_jsonb",
+        scope: &Scope::empty(),
+        relation_type: &SqlRelationType::new(vec![ty.clone().nullable(true)]),
+        allow_aggregates: false,
+        allow_subqueries: false,
+        allow_parameters: false,
+        allow_windows: false,
+    };
+    Ok(plan(&ecx)?
+        .lower_uncorrelated(ecx.catalog().system_vars())
+        .expect("to_jsonb does not produce correlated expressions on uncorrelated input"))
 }
 
 /// Guesses the most-common type among a set of [`SqlScalarType`]s that all members

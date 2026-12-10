@@ -148,6 +148,93 @@ impl<E> fmt::Display for CastRecord1ToRecord2<E> {
     }
 }
 
+/// Converts a record to JSON by evaluating `cast_expr` with the record as its
+/// only column. A NULL record converts to NULL.
+#[derive(
+    Ord,
+    PartialOrd,
+    Clone,
+    Debug,
+    Eq,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    Hash
+)]
+pub struct CastRecordToJsonb<E = MirScalarExpr> {
+    pub cast_expr: Box<E>,
+}
+
+impl<E: Eval> LazyUnaryFunc for CastRecordToJsonb<E> {
+    fn eval<'a>(
+        &'a self,
+        datums: &[Datum<'a>],
+        temp_storage: &'a RowArena,
+        a: &'a impl Eval,
+    ) -> Result<Datum<'a>, EvalError> {
+        let a = a.eval(datums, temp_storage)?;
+        if a.is_null() {
+            return Ok(Datum::Null);
+        }
+        self.cast_expr.eval(&[a], temp_storage)
+    }
+
+    fn output_sql_type(&self, input_type: SqlColumnType) -> SqlColumnType {
+        SqlScalarType::Jsonb.nullable(input_type.nullable)
+    }
+
+    fn propagates_nulls(&self) -> bool {
+        true
+    }
+
+    fn introduces_nulls(&self) -> bool {
+        false
+    }
+
+    fn preserves_uniqueness(&self) -> bool {
+        // NOTE: `to_jsonb` maps distinct fields to the same JSONB value, for
+        // example `time` fields through their text form, which rounds
+        // nanoseconds away.
+        false
+    }
+
+    fn inverse(&self) -> Option<crate::UnaryFunc> {
+        None
+    }
+
+    fn is_monotone(&self) -> bool {
+        false
+    }
+
+    fn is_eliminable_cast(&self) -> bool {
+        false
+    }
+}
+
+impl<E> CastRecordToJsonb<E> {
+    /// Rebuilds this function with the cast expression converted to `E2`.
+    pub fn try_map_expr<'a, E2: TryFrom<&'a E>>(
+        &'a self,
+    ) -> Result<CastRecordToJsonb<E2>, E2::Error> {
+        Ok(CastRecordToJsonb {
+            cast_expr: Box::new(E2::try_from(&*self.cast_expr)?),
+        })
+    }
+
+    /// Rebuilds this function with the cast expression converted to `E2`.
+    pub fn map_expr<'a, E2: From<&'a E>>(&'a self) -> CastRecordToJsonb<E2> {
+        CastRecordToJsonb {
+            cast_expr: Box::new(E2::from(&*self.cast_expr)),
+        }
+    }
+}
+
+impl<E> fmt::Display for CastRecordToJsonb<E> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("recordtojsonb")
+    }
+}
+
 #[derive(
     Ord,
     PartialOrd,
