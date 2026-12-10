@@ -3273,11 +3273,16 @@ impl Coordinator {
         //
         // Across different versions of Materialize the nullability of columns can change based on
         // updates to our optimizer.
+        let evolve_start = Instant::now();
         self.controller
             .storage
             .evolve_nullability_for_bootstrap(storage_metadata, compute_collections)
             .await
             .unwrap_or_terminate("cannot fail to evolve collections");
+        info!(
+            "startup: coordinator init: bootstrap: storage collections init: evolve schemas complete in {:?}",
+            evolve_start.elapsed()
+        );
 
         // New builtin storage collections are by default created with [0] since/upper frontiers.
         // For collections that have dependencies on other collections (MVs, CTs), this can violate
@@ -3313,6 +3318,7 @@ impl Coordinator {
             .collect();
 
         let mut created_gids = Vec::new();
+        let mut layer = 0;
 
         while !pending.is_empty() {
             // Drain collections whose dependencies have all been registered already
@@ -3361,6 +3367,9 @@ impl Coordinator {
 
             created_gids.extend(ready.iter().map(|(gid, _collection)| *gid));
 
+            layer += 1;
+            let layer_len = ready.len();
+            let layer_start = Instant::now();
             self.controller
                 .storage
                 .create_collections_for_bootstrap(
@@ -3371,14 +3380,23 @@ impl Coordinator {
                 )
                 .await
                 .unwrap_or_terminate("cannot fail to create collections");
+            info!(
+                "startup: coordinator init: bootstrap: storage collections init: layer {layer} with {layer_len} collections complete in {:?}",
+                layer_start.elapsed()
+            );
         }
 
         // Register txn-wal tables before the later system-table snapshot.
+        let register_tables_start = Instant::now();
         self.controller
             .storage
             .register_table_collections(register_ts, created_gids)
             .await
             .unwrap_or_terminate("cannot fail to register tables");
+        info!(
+            "startup: coordinator init: bootstrap: storage collections init: register tables complete in {:?}",
+            register_tables_start.elapsed()
+        );
 
         if !self.controller.read_only() {
             self.apply_local_write(register_ts).await;

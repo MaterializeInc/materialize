@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use mz_compute_types::dataflows::DataflowDescription;
@@ -206,14 +207,16 @@ impl ExpressionCache {
         BTreeMap<GlobalId, LocalExpressions>,
         BTreeMap<GlobalId, GlobalExpressions>,
     ) {
+        let load_start = Instant::now();
         let durable_cache = DurableCache::new(&persist, shard_id, "expressions").await;
+        let load_elapsed = load_start.elapsed();
         let mut cache = Self {
             build_version,
             durable_cache,
         };
 
         const RETRIES: usize = 100;
-        for _ in 0..RETRIES {
+        for attempt in 1..=RETRIES {
             match cache
                 .try_open(
                     &current_items,
@@ -224,6 +227,7 @@ impl ExpressionCache {
                 .await
             {
                 Ok((local_expressions, global_expressions)) => {
+                    info!(?load_elapsed, attempt, "opened the expression cache");
                     return (cache, local_expressions, global_expressions);
                 }
                 Err(err) => debug!("failed to open cache: {err} ... retrying"),
@@ -252,6 +256,7 @@ impl ExpressionCache {
         let mut removed = RemovedEntries::default();
         let mut unreadable = 0;
 
+        let decode_start = Instant::now();
         for (key, expressions) in self.durable_cache.entries_local() {
             let build_version = match key.build_version.parse::<Version>() {
                 Ok(build_version) => build_version,
@@ -334,11 +339,14 @@ impl ExpressionCache {
                 keys_to_remove.push((key.clone(), None));
             }
         }
+        let decode_elapsed = decode_start.elapsed();
         let keys_to_remove: Vec<_> = keys_to_remove
             .iter()
             .map(|(key, expressions)| (key, expressions.as_ref()))
             .collect();
+        let remove_start = Instant::now();
         self.durable_cache.try_set_many(&keys_to_remove).await?;
+        let remove_elapsed = remove_start.elapsed();
         let RemovedEntries {
             unparsable_build_version,
             dropped_item,
@@ -357,6 +365,8 @@ impl ExpressionCache {
             removed_item_version_mismatch = item_version_mismatch,
             removed_dropped_index_import = dropped_index_import,
             removed_prior_build_version = prior_build_version,
+            ?decode_elapsed,
+            ?remove_elapsed,
             "reconciled the expression cache"
         );
 
