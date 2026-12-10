@@ -885,6 +885,100 @@ mod tests {
         );
     }
 
+    /// An open whose `current_items` lists every stale entry's id at its old item version returns all
+    /// entries still on disk, so it shows whether an earlier open removed them durably.
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: returning ready events from epoll_wait is not yet implemented
+    async fn read_only_open_leaves_stale_entries_to_the_writable_open() {
+        let build_version = Version::new(0, 1, 0);
+        let persist = PersistClient::new_for_tests().await;
+        let shard_id = ShardId::new();
+        let dyncfgs = mz_persist_client::cfg::all_dyncfgs(ConfigSet::default());
+        let open = |current_items: &BTreeMap<GlobalId, RelationVersion>, read_only| {
+            ExpressionCache::open(ExpressionCacheConfig {
+                build_version: build_version.clone(),
+                persist: persist.clone(),
+                shard_id,
+                current_items: current_items.clone(),
+                read_only,
+                compact_shard: false,
+                dyncfgs: dyncfgs.clone(),
+            })
+        };
+
+        // `kept` stays valid, `dropped` is dropped, `bumped` gets a new item version, and
+        // `orphaned` imports an index that is dropped. Every generated global entry imports the
+        // index `GlobalId::User(2)`, which `orphaned`'s entry imports as `dropped_index` instead.
+        let (kept, dropped, bumped, orphaned, dropped_index) = (
+            GlobalId::User(10),
+            GlobalId::User(11),
+            GlobalId::User(12),
+            GlobalId::User(13),
+            GlobalId::User(50),
+        );
+        let mut orphaned_global = gen_global_expressions();
+        let (_, index_import) = orphaned_global
+            .global_mir
+            .index_imports
+            .pop_first()
+            .expect("generated with one index import");
+        orphaned_global.global_mir.index_imports =
+            BTreeMap::from([(dropped_index, index_import.clone())]);
+        orphaned_global.physical_plan.index_imports =
+            BTreeMap::from([(dropped_index, index_import)]);
+        let locals: BTreeMap<_, _> = [kept, dropped]
+            .into_iter()
+            .map(|id| (id, gen_local_expressions()))
+            .collect();
+        let globals = BTreeMap::from([
+            (kept, gen_global_expressions()),
+            (bumped, gen_global_expressions()),
+            (orphaned, orphaned_global),
+        ]);
+        let all_items: BTreeMap<_, _> = [kept, dropped, bumped, orphaned, dropped_index]
+            .into_iter()
+            .chain([GlobalId::User(2)])
+            .map(|id| (id, RelationVersion::root()))
+            .collect();
+        let mut current_items = all_items.clone();
+        current_items.remove(&dropped);
+        current_items.remove(&dropped_index);
+        current_items.insert(bumped, RelationVersion::root().bump());
+
+        let (mut cache, _, _) = open(&all_items, false).await;
+        cache
+            .update(
+                locals.clone().into_iter().collect(),
+                globals.clone().into_iter().collect(),
+                BTreeSet::new(),
+            )
+            .await;
+        drop(cache);
+
+        let kept_locals = BTreeMap::from([(kept, locals[&kept].clone())]);
+        let kept_globals = BTreeMap::from([(kept, globals[&kept].clone())]);
+        let (_, local_exprs, global_exprs) = open(&current_items, true).await;
+        assert_eq!(
+            (local_exprs, global_exprs),
+            (kept_locals.clone(), kept_globals.clone()),
+            "a read-only open should return only the entries that are still valid"
+        );
+        let (_, local_exprs, global_exprs) = open(&all_items, true).await;
+        assert_eq!(
+            (local_exprs, global_exprs),
+            (locals, globals),
+            "a read-only open should leave the stale entries on disk"
+        );
+
+        let _ = open(&current_items, false).await;
+        let (_, local_exprs, global_exprs) = open(&all_items, true).await;
+        assert_eq!(
+            (local_exprs, global_exprs),
+            (kept_locals, kept_globals),
+            "a writable open should durably remove the stale entries"
+        );
+    }
+
     #[mz_ore::test]
     fn local_expr_cache_roundtrip() {
         let key = CacheKey {
