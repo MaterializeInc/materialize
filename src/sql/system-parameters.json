@@ -3766,6 +3766,15 @@
       "dyncfg": false
     },
     {
+      "name": "pg_source_snapshot_idle_in_transaction_session_timeout",
+      "typeName": "duration",
+      "default": "2 d",
+      "description": "Sets the `idle_in_transaction_session_timeout` value to use during the snapshotting phase of PG sources (Materialize)",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": false
+    },
+    {
       "name": "pg_source_snapshot_statement_timeout",
       "typeName": "duration",
       "default": "0 s",
