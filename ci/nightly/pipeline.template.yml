@@ -213,6 +213,7 @@ steps:
     sanitizer: skip
 
   - id: lir-corpus-coverage
+    topics: [kafka, mysql, postgres]
     label: ":rust: LIR corpus coverage"
     depends_on: []
     timeout_in_minutes: 60
