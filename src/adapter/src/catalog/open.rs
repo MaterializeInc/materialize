@@ -35,7 +35,7 @@ use mz_catalog::durable::objects::{
 };
 use mz_catalog::durable::{
     ClusterReplica, ClusterReplicaSize, ClusterVariant, ClusterVariantManaged, ReplicaConfig,
-    ReplicaLocation, Transaction, managed_cluster_replica_name,
+    ReplicaLocation, Transaction, WEBHOOK_HOST_NAME_KEY, managed_cluster_replica_name,
 };
 use mz_catalog::expr_cache::{
     ExpressionCacheConfig, ExpressionCacheHandle, GlobalExpressions, LocalExpressions,
@@ -242,9 +242,14 @@ impl Catalog {
                 config.boot_ts,
             )?;
             add_new_remove_old_builtin_roles_migration(&mut txn)?;
-            // A read-only catalog can't commit, so it uses the durable sizes.
+            // A read-only catalog can't commit, so it uses what the last
+            // writable boot recorded.
             if !txn.is_read_only() {
-                sync_builtin_cluster_replica_sizes(&mut txn, &config.cluster_replica_sizes)?;
+                sync_settings(
+                    &mut txn,
+                    &config.cluster_replica_sizes,
+                    state.webhook_host_name(),
+                )?;
             }
             remove_invalid_config_param_role_defaults_migration(&mut txn)?;
             remove_pending_cluster_replicas_migration(&mut txn, config.boot_ts)?;
@@ -1147,6 +1152,22 @@ fn add_new_remove_old_builtin_roles_migration(
     let old_roles = durable_roles.values().map(|role| role.id).collect();
     txn.remove_roles(&old_roles)?;
 
+    Ok(())
+}
+
+/// Reconciles the durable catalog with the configuration this process was
+/// started with.
+fn sync_settings(
+    txn: &mut Transaction<'_>,
+    cluster_replica_sizes: &ClusterReplicaSizeMap,
+    webhook_host_name: &str,
+) -> Result<(), AdapterError> {
+    sync_builtin_cluster_replica_sizes(txn, cluster_replica_sizes)?;
+    // `mz_webhook_sources` joins against this setting.
+    txn.set_setting(
+        WEBHOOK_HOST_NAME_KEY.to_string(),
+        Some(webhook_host_name.to_string()),
+    )?;
     Ok(())
 }
 

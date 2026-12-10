@@ -1473,11 +1473,6 @@ impl Catalog {
         self.state.default_privileges.iter()
     }
 
-    pub fn pack_item_update(&self, id: CatalogItemId, diff: Diff) -> Vec<BuiltinTableUpdate> {
-        self.state
-            .resolve_builtin_table_updates(self.state.pack_item_update(id, diff))
-    }
-
     pub fn pack_storage_usage_update(
         &self,
         event: VersionedStorageUsage,

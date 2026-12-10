@@ -39,6 +39,7 @@ use mz_controller::clusters::{
     ManagedReplicaLocation, ReplicaAllocation, ReplicaLocation, UnmanagedReplicaLocation,
 };
 use mz_controller_types::{ClusterId, ReplicaId};
+use mz_expr::func::variadic::webhook_source_url;
 use mz_expr::{CollectionPlan, MirScalarExpr, OptimizedMirRelationExpr};
 use mz_license_keys::ValidatedLicenseKey;
 use mz_ore::collections::CollectionExt;
@@ -1398,6 +1399,15 @@ impl CatalogState {
             .map(|id| self.get_query_policy(&id))
     }
 
+    /// Returns the host of the URLs of webhook sources, a placeholder if no host name is
+    /// configured.
+    pub(super) fn webhook_host_name(&self) -> &str {
+        self.http_host_name
+            .as_ref()
+            .map(|x| x.as_str())
+            .unwrap_or_else(|| "HOST")
+    }
+
     /// Returns the URL for POST-ing data to a webhook source, if `id` corresponds to a webhook
     /// source.
     ///
@@ -1406,24 +1416,16 @@ impl CatalogState {
         let entry = self.try_get_entry(id)?;
         // Note: Webhook sources can never be created in the temporary schema, hence passing None.
         let name = self.resolve_full_name(entry.name(), None);
-        let host_name = self
-            .http_host_name
-            .as_ref()
-            .map(|x| x.as_str())
-            .unwrap_or_else(|| "HOST");
-
         let RawDatabaseSpecifier::Name(database) = name.database else {
             return None;
         };
 
-        let mut url = url::Url::parse(&format!("https://{host_name}/api/webhook")).ok()?;
-        url.path_segments_mut()
-            .ok()?
-            .push(&database)
-            .push(&name.schema)
-            .push(&name.item);
-
-        Some(url)
+        webhook_source_url(
+            self.webhook_host_name(),
+            &database,
+            &name.schema,
+            &name.item,
+        )
     }
 
     /// Parses the given SQL string into a pair of [`Plan`] and a [`ResolvedIds`].
