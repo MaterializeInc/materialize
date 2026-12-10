@@ -34,6 +34,14 @@ use timely::progress::frontier::{Antichain, AntichainRef};
 use crate::columnar::Column;
 use crate::columnar::body::ColumnBody;
 
+/// Sorts updates by `(data, time)`, leaving updates that agree on both in their input order.
+///
+/// The chunkers sum each run of equal `(data, time)`, so the order within a run does not affect
+/// their output and the diffs are never compared.
+fn sort_by_data_time<D: Ord + Copy, T: Ord + Copy, R>(updates: &mut [(D, T, R)]) {
+    updates.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+}
+
 /// A chunker to transform input data into sorted columns.
 #[derive(Default)]
 pub struct Chunker<C> {
@@ -70,7 +78,6 @@ where
     T: Columnar + Columnation,
     for<'b> columnar::Ref<'b, T>: Ord + Copy,
     R: Columnar + Columnation + Semigroup + for<'b> Semigroup<columnar::Ref<'b, R>>,
-    for<'b> columnar::Ref<'b, R>: Ord,
 {
     fn push_into(&mut self, container: &'a mut Column<(D, T, R)>) {
         // Sort input data
@@ -78,7 +85,7 @@ where
         let borrowed = container.borrow();
         let mut permutation = Vec::with_capacity(borrowed.len());
         Extend::extend(&mut permutation, borrowed.into_index_iter());
-        permutation.sort();
+        sort_by_data_time(&mut permutation);
 
         self.target.clear();
         // Iterate over the data, accumulating diffs for like keys.
@@ -176,7 +183,6 @@ where
     T: Columnar,
     for<'b> columnar::Ref<'b, T>: Copy + Ord,
     R: Columnar + Default + Semigroup + for<'b> Semigroup<columnar::Ref<'b, R>>,
-    for<'b> columnar::Ref<'b, R>: Ord,
     for<'b> <D as Columnar>::Container: columnar::Push<columnar::Ref<'b, D>>,
     for<'b> <T as Columnar>::Container: columnar::Push<columnar::Ref<'b, T>>,
     for<'b> <R as Columnar>::Container: columnar::Push<&'b R>,
@@ -190,7 +196,7 @@ where
         let borrowed = container.borrow();
         let mut permutation = Vec::with_capacity(borrowed.len());
         Extend::extend(&mut permutation, borrowed.into_index_iter());
-        permutation.sort();
+        sort_by_data_time(&mut permutation);
 
         // Sweep sorted refs, accumulating diffs over equal `(data, time)`
         // pairs and pushing non-zero results to the target's leaves. Refs
@@ -877,7 +883,6 @@ mod tests {
         T: Columnar + Clone,
         for<'a> columnar::Ref<'a, T>: Copy + Ord,
         R: Columnar + Clone + Default + Semigroup + for<'a> Semigroup<columnar::Ref<'a, R>>,
-        for<'a> columnar::Ref<'a, R>: Ord,
         <(D, T, R) as Columnar>::Container: Clone,
         for<'a> <(D, T, R) as Columnar>::Container: columnar::Push<&'a (D, T, R)>,
         <(D, T, R) as Columnar>::Container: columnar::Push<(D, T, R)>,
@@ -915,6 +920,44 @@ mod tests {
     fn unsorted_input_is_sorted() {
         let out = run_chunker(&[(3u64, 0u64, 1i64), (1u64, 0u64, 1i64), (2u64, 0u64, 1i64)]);
         assert_eq!(out, vec![(1, 0, 1), (2, 0, 1), (3, 0, 1)]);
+    }
+
+    /// A diff whose columnar reference has no `Ord`. It only compiles as a chunker diff while
+    /// the chunker does not compare diffs.
+    #[derive(Columnar, Clone, Debug, Default, PartialEq, Eq)]
+    struct Unordered {
+        sum: i64,
+    }
+
+    impl differential_dataflow::difference::IsZero for Unordered {
+        fn is_zero(&self) -> bool {
+            self.sum == 0
+        }
+    }
+
+    impl Semigroup for Unordered {
+        fn plus_equals(&mut self, rhs: &Self) {
+            self.sum += rhs.sum;
+        }
+    }
+
+    impl<'a> Semigroup<columnar::Ref<'a, Unordered>> for Unordered {
+        fn plus_equals(&mut self, rhs: &columnar::Ref<'a, Unordered>) {
+            self.sum += *rhs.sum;
+        }
+    }
+
+    #[mz_ore::test]
+    fn diffs_are_summed_without_being_compared() {
+        let diff = |sum| Unordered { sum };
+        let out = run_chunker(&[
+            (2u64, 0u64, diff(5)),
+            (1, 0, diff(1)),
+            (2, 0, diff(-2)),
+            (1, 1, diff(7)),
+            (1, 0, diff(-1)),
+        ]);
+        assert_eq!(out, vec![(1, 1, diff(7)), (2, 0, diff(3))]);
     }
 
     #[mz_ore::test]
