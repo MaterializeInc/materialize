@@ -104,7 +104,7 @@ Console
 ├── An environment (same sections in every Console)
 │   ├── Status
 │   │   ├── Now .................. lands here inside an environment
-│   │   │   └── lenses: Freshness, Advice, Critical Path
+│   │   ├── Freshness
 │   │   └── History
 │   ├── Data
 │   │   ├── Sources
@@ -179,7 +179,8 @@ flowchart LR
 
 | Section | Answers | Holds |
 | --- | --- | --- |
-| Status > Now | Is anything wrong right now? | objects ranked by how far behind they are, each with its slowest input; hydration exceptions; Materialize service status; active alerts; resource use across clusters |
+| Status > Now | Is anything wrong right now? | objects ranked by how far behind they are, each with its slowest input; hydration exceptions; Materialize service status; active alerts; resource use across clusters; advice |
+| Status > Freshness | How far behind is it running? | freshness of a chosen cluster or schema, over a chosen time range |
 | Status > History | What happened? | recent changes (DDL, restarts, out-of-memory kills); incident and maintenance history; alert history |
 | Data | What is my data, and is it healthy? | sources and tables, views and materialized views, sinks; each object's columns, definition, upstream path, freshness, errors; adding a source |
 | Compute | What runs, and what does it cost? | clusters with size, replicas, hydration, CPU and memory, largest objects, worker skew, restarts; indexes; cost; create and resize |
@@ -200,7 +201,8 @@ Here is a sample of the proposed navigation, styled in accordance with the exist
 - **Each object has one home, organized by type.** A user who wants to explore a particular Source will find it under Data > Sources. A particular cluster will be found under Compute > Clusters. When an object is referenced elsewhere, for example from the Status > Now page, that reference will link to the object's home.
 - **Data is the section for objects that can be queried.** Data holds things you can query from any cluster: Sources, Tables, Views, and Materialized Views. The one exception to this framing is Sinks. They are included in this section because they complete the logical flow: Sources to Dataflows to Sinks.
 - **Database and schema are a filter, not a navigation structure.** Today's Object Explorer files each object under its database, then its schema, then its type. In this proposal, an object's type decides its home. The database/schema hierarchy will be represented as navigational or filtering elements, for example in menus on list pages.
-- **A particular facet of a selected scope is a Lens.** A lens is a view of a particular facet or property of an object. It can be launched from an object's home. Each lens will also have a standalone page under Status > Now that can be shared via durable URLs. Freshness, for example, is a property of an object or group of objects. A user can access a Freshness view of a Cluster whose page they are looking at. Alternatively, they can go to the standalone Freshness page and select a cluster.
+- **A particular facet of a selected scope is a Lens.** A lens is a view of a particular facet or property of an object. It does not live in a section. It opens on the page whose scope it shows, and that page's URL records which lens is open, its scope and its time range, so a link opens the same view. A user looking at a cluster can open the Freshness lens on it. Critical Path opens only on an object's page. Advice also appears as a panel on Status > Now, across the whole environment.
+- **Freshness also has its own page, Status > Freshness.** A user who wants freshness before choosing an object picks a cluster or schema and a time range there. Freshness is the job interviewees named most, so it earns a place in the navigation. It sits beside Now and History because it covers both: its time range can reach into the past.
 - **URLs are a public interface.** Every destination, including a moment in the past, has a stable, documented address. A colleague, a support reply or an LLM skill can link to any finding.
 
 ### How the scenarios walk
