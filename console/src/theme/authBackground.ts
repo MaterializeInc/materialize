@@ -103,26 +103,40 @@ const SURFACE = AUTH_COLORS.surface;
 const svgBackground = (svg: string) =>
   `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
 
+// Where the page is drawn from: the line of "or use your work email" on the
+// sign-in box. Frontegg centres the logo and the box in the window, which
+// puts that line this far under the middle of the window. In a window too
+// short for the box, the page scrolls and the box starts at the top, which
+// puts the line this far under the top. The top of the globe sits on the
+// line, and the tiles either side of the box are placed around it, so they
+// keep their places beside the box in a window of any height. Measured on
+// the sign-in page.
+const DIVIDER_BELOW_MIDDLE_PX = 34;
+const DIVIDER_FROM_TOP_WHEN_SHORT_PX = 454;
+// Where that line is, as a CSS length from the top of the window. In an SVG
+// used as a background, `vh` is a share of the page's height.
+const dividerTop = (half: string) =>
+  `max(${half} + ${DIVIDER_BELOW_MIDDLE_PX}px, ${DIVIDER_FROM_TOP_WHEN_SHORT_PX}px)`;
+const DIVIDER_TOP_CSS = dividerTop("50%");
+const DIVIDER_TOP_IN_SVG = dividerTop("50vh");
+// A group in an SVG background drawn around that line.
+const onDivider = (content: string) =>
+  `<g style="transform:translateY(${DIVIDER_TOP_IN_SVG})">${content}</g>`;
+
 // The horizon: the lit edge of a large circle whose centre is below the page.
-// It is placed from the bottom of the page, so it always rises the same
-// distance into the window, whatever the window's height.
 type GlobeShape = {
   radius: number;
-  // How far above the bottom of the page the top of the circle is.
-  rise: number;
   // How many rings of dots, counted in from the lit edge.
   rings: number;
 };
-// Everything on the globe is drawn around the bottom of the page, under the
-// top of the circle. This is how far under that point the centre of the
-// circle is.
-const globeCentreDown = ({ radius, rise }: GlobeShape) => radius - rise;
+// Everything on the globe is drawn around the top of the circle. A tall
+// window shows this much of the globe under that point.
+const GLOBE_DEPTH_SHOWN = 1200;
 // The lit edge: a soft glow inside the circle, a bright hairline on it, and a
 // fainter glow outside it, each this many pixels from the edge.
-const horizonEdge = (centre: string, shape: GlobeShape) => {
-  const { radius } = shape;
+const horizonEdge = (centre: string, { radius }: GlobeShape) => {
   const at = (fromEdge: number) => `${+(radius + fromEdge).toFixed(2)}px`;
-  return `radial-gradient(circle ${radius}px at ${centre} calc(100% + ${globeCentreDown(shape)}px), rgba(20, 14, 48, 0) 0, rgba(20, 14, 48, 0) ${at(-36)}, rgba(170, 140, 255, 0.06) ${at(-7.2)}, rgba(214, 198, 255, 0.26) ${at(-1.68)}, rgba(150, 115, 255, 0.06) ${at(0)}, rgba(150, 115, 255, 0.03) ${at(30)}, transparent ${at(120)})`;
+  return `radial-gradient(circle ${radius}px at ${centre} calc(${DIVIDER_TOP_CSS} + ${radius}px), rgba(20, 14, 48, 0) 0, rgba(20, 14, 48, 0) ${at(-36)}, rgba(170, 140, 255, 0.06) ${at(-7.2)}, rgba(214, 198, 255, 0.26) ${at(-1.68)}, rgba(150, 115, 255, 0.06) ${at(0)}, rgba(150, 115, 255, 0.03) ${at(30)}, transparent ${at(120)})`;
 };
 
 // What is drawn inside the horizon, so it reads as a globe with data on it: a
@@ -403,9 +417,8 @@ type GlobeLayout = {
     minWidth?: number;
   }[];
 };
-// The globe rises from the bottom of the window, so it is always at the
-// bottom of the page: in a 900px window its top is behind the lower part of
-// the sign-in box, in a taller one there is room between them.
+// The top of the globe is on the line of "or use your work email" on the
+// sign-in box, in a window of any height.
 //
 // What is on it is spread out across it and kept abstract, as small things
 // lying on the curve, and none of it is under the box: the write as SQL along
@@ -415,7 +428,7 @@ type GlobeLayout = {
 // at the bottom run off the edges of a smaller window, as the globe does.
 const FORM_PANEL_SCALE = 1.3;
 const GLOBE_LAYOUT: GlobeLayout = {
-  shape: { radius: 1900, rise: 368, rings: 24 },
+  shape: { radius: 1900, rings: 24 },
   left: { full: 760, reach: 1060 },
   right: { full: 760, reach: 1060 },
   colours: [
@@ -456,7 +469,7 @@ const globePanelPlace = (
   const onCurve = Math.asin(across / radius);
   return {
     x: radius * Math.sin(onCurve),
-    y: globeCentreDown(shape) - radius * Math.cos(onCurve),
+    y: shape.radius - radius * Math.cos(onCurve),
     angle: onCurve,
     scale,
   };
@@ -473,7 +486,7 @@ const buildGlobeSvg = (
   { liveDot = true }: { liveDot?: boolean } = {},
 ) => {
   const { left, right, shape } = layout;
-  const centreDown = globeCentreDown(shape);
+  const centreDown = shape.radius;
   const ringRadius = (ring: number) =>
     shape.radius - GLOBE_RING_INSET - ring * GLOBE_RING_GAP;
   // Every other ring is shifted by half a dot, so the dots do not line up in
@@ -645,12 +658,12 @@ const buildGlobeSvg = (
     const shift = ringShift(ring);
     // Each ring is an arc drawn as dots. Either side of the top it runs a
     // whole number of dots, so a dot's place does not depend on where the arc
-    // starts, and it stops at the end of the fade or at the bottom of the
-    // page, whichever comes first.
+    // starts, and it stops at the end of the fade or as deep as a tall
+    // window shows the globe, whichever comes first.
     const dotsToOneSide = (side: { reach: number }) => {
       const furthest = Math.min(
         Math.asin(Math.min(1, side.reach / radius)),
-        Math.acos(centreDown / radius),
+        Math.acos(Math.max(-1, (centreDown - GLOBE_DEPTH_SHOWN) / radius)),
       );
       return Math.floor(furthest / dotAngle - shift) + shift;
     };
@@ -738,12 +751,16 @@ const buildGlobeSvg = (
     `<linearGradient id="panelEdge" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fff" stop-opacity=".2"/><stop offset="1" stop-color="#fff" stop-opacity=".06"/></linearGradient>`,
     sqlArcs,
     pulseGradients,
-    `</defs><svg x="${centre}" y="100%" overflow="visible">`,
-    `${globe} fill="url(#band)"/>${globe} fill="url(#cover)"/>${globe} fill="${GLOBE_FILL}"/>`,
-    `<g fill="none" stroke="url(#sides)" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="0.01 ${GLOBE_DOT_SPACING}">${rings}</g>`,
-    `<g fill="none" stroke-width="1" stroke-linecap="round">${pulses}</g>`,
-    marks,
-    `<g class="wide"><g ${CODE_FONT} font-size="${GLOBE_SQL_SIZE}" letter-spacing="${GLOBE_SQL_SPACING}" dominant-baseline="central">${sql}</g>${panels}</g>`,
+    `</defs><svg x="${centre}" overflow="visible">`,
+    onDivider(
+      [
+        `${globe} fill="url(#band)"/>${globe} fill="url(#cover)"/>${globe} fill="${GLOBE_FILL}"/>`,
+        `<g fill="none" stroke="url(#sides)" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="0.01 ${GLOBE_DOT_SPACING}">${rings}</g>`,
+        `<g fill="none" stroke-width="1" stroke-linecap="round">${pulses}</g>`,
+        marks,
+        `<g class="wide"><g ${CODE_FONT} font-size="${GLOBE_SQL_SIZE}" letter-spacing="${GLOBE_SQL_SPACING}" dominant-baseline="central">${sql}</g>${panels}</g>`,
+      ].join(""),
+    ),
     `</svg></svg>`,
   ].join("");
 };
@@ -753,8 +770,8 @@ const buildGlobeSvg = (
  * it and lays the mark over it, breathing slowly. The view is kept up to date
  * all the time, and this is the one thing on the globe that says so.
  *
- * Its band is a whole number of pixels above the bottom of the page, with
- * the mark painted in it as a gradient. So the mark sits exactly
+ * Its band is placed from the same line as the globe, with the mark painted
+ * in its middle as a gradient. So the mark sits exactly
  * where the globe would draw it, and a breath only changes how strong the
  * band is, which a browser does without drawing anything again.
  */
@@ -774,17 +791,25 @@ const globeLiveDot = (
     live.radius * scale,
   ];
   const dotX = x + across * Math.cos(angle) - down * Math.sin(angle);
-  // Pixels under the bottom of the page, so negative.
+  // Pixels under the line the globe is drawn from.
   const dotDown = y + across * Math.sin(angle) + down * Math.cos(angle);
   const bandFrom = Math.floor(dotDown - radius) - MOTION_BAND_MARGIN;
   const bandTo = Math.ceil(dotDown + radius) + MOTION_BAND_MARGIN;
-  const band = `bottom:${-bandTo}px`;
+  // That line is on a half pixel in a window with an odd height, and a box
+  // that starts on a half pixel is moved to a whole one, which would take the
+  // mark half a pixel off its place. So the top of the band is rounded up the
+  // page and its bottom down the page: the band grows by a pixel, and its
+  // middle stays where the mark is. A browser that cannot round skips the
+  // second value of each pair and keeps the first.
+  const top = `calc(${DIVIDER_TOP_CSS} + ${bandFrom}px)`;
+  const bottom = `calc(100% - ${DIVIDER_TOP_CSS} - ${bandTo}px)`;
+  const band = `top:${top};top:round(down,${top},1px);bottom:${bottom};bottom:round(down,${bottom},1px)`;
   // A disc with a soft edge one pixel wide, which is how a browser draws the
-  // edge of a small circle.
-  const disc = `radial-gradient(circle at calc(${centre} + ${dotX.toFixed(1)}px) ${(dotDown - bandFrom).toFixed(1)}px, ${GREEN} ${radius - 0.5}px, transparent ${radius + 0.5}px)`;
+  // edge of a small circle, in the middle of the band.
+  const disc = `radial-gradient(circle at calc(${centre} + ${dotX.toFixed(1)}px) calc(50% + ${(dotDown - (bandFrom + bandTo) / 2).toFixed(1)}px), ${GREEN} ${radius - 0.5}px, transparent ${radius + 0.5}px)`;
   return [
     {
-      css: `left:0;right:0;${band};height:${bandTo - bandFrom}px;background-image:${disc};opacity:${GLOBE_PANEL_CONTENT_OPACITY};animation:mz-auth-live ${LIVE_DOT_SECONDS}s ease-in-out infinite`,
+      css: `left:0;right:0;${band};background-image:${disc};opacity:${GLOBE_PANEL_CONTENT_OPACITY};animation:mz-auth-live ${LIVE_DOT_SECONDS}s ease-in-out infinite`,
       keyframes: `@keyframes mz-auth-live{50%{opacity:${(GLOBE_PANEL_CONTENT_OPACITY * LIVE_DOT_LOW).toFixed(2)}}}`,
       minHeight: panel.minHeight,
       // Like the panel, only in a window wide enough for it.
@@ -802,9 +827,12 @@ const FORM_TOP_LIGHT = `radial-gradient(ellipse 860px 480px at 50% -140px, rgba(
 // hero, and a few of the globe's shapes, left lying about with nothing
 // joining them. They are faint, and some are larger and fainter than others,
 // so they sit at different depths behind the box and do not ask to be read.
-// Each is placed across from the middle of the page and down from the top,
-// in pixels, with its width and how strong it is.
+// Each is placed across from the middle of the page and down from the top of
+// a 900px window, in pixels, with its width and how strong it is. They move
+// with the box in other windows.
 type FieldTile = [number, number, Icon, number, number];
+// The line the page is drawn from, in a 900px window.
+const FIELD_DIVIDER_TOP_PX = 900 / 2 + DIVIDER_BELOW_MIDDLE_PX;
 const FIELD_TILES: FieldTile[] = [
   [-340, 168, "table", 30, 0.32],
   [-500, 286, "database", 46, 0.4],
@@ -869,7 +897,7 @@ const formField = () => {
     // Tiles are lit from the top, like the auth box.
     `<linearGradient id="tileFill" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#1f1f25"/><stop offset="1" stop-color="#131317"/></linearGradient>`,
     `<linearGradient id="tileEdge" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fff" stop-opacity=".28"/><stop offset="1" stop-color="#fff" stop-opacity=".08"/></linearGradient>`,
-    `</defs><svg class="field" x="50%" y="${0}" overflow="visible">${tiles}${marks}</svg></svg>`,
+    `</defs><svg class="field" x="50%" overflow="visible">${onDivider(`<g transform="translate(0 ${-FIELD_DIVIDER_TOP_PX})">${tiles}${marks}</g>`)}</svg></svg>`,
   ].join("");
 };
 const FORM_FIELD = svgBackground(formField());
