@@ -2669,7 +2669,7 @@ where
             ExecuteCount::Count(count) => count,
         };
 
-        let mut rows_buffered = false;
+        let mut unflushed = false;
         // Send rows while the client still wants them and there are still rows to send.
         loop {
             // Fetch next batch of rows, waiting for a possible requested
@@ -2717,9 +2717,9 @@ where
                     _ = time::sleep_until(
                         deadline.unwrap_or_else(tokio::time::Instant::now),
                     ), if deadline.is_some() => FetchResult::Rows(None),
-                    // Flush buffered rows before waiting for the next batch. If EOF is
-                    // ready, the protocol can flush the final rows with the response.
-                    _ = std::future::ready(()), if rows_buffered => FetchResult::FlushRows,
+                    // Flush buffered messages before waiting for the next batch. If EOF is
+                    // ready, the protocol can flush them with the response.
+                    _ = std::future::ready(()), if unflushed => FetchResult::FlushRows,
                 }
             };
 
@@ -2765,7 +2765,7 @@ where
 
                     // An empty batch also needs a flush, for the messages buffered before this
                     // loop, such as `BindComplete`.
-                    rows_buffered = true;
+                    unflushed = true;
                     total_sent_rows += sent_rows;
                     total_sent_bytes += sent_bytes;
                     want_rows -= sent_rows;
@@ -2781,12 +2781,12 @@ where
                 }
                 FetchResult::FlushRows => {
                     self.conn.flush().await?;
-                    rows_buffered = false;
+                    unflushed = false;
                 }
                 FetchResult::Notice(notice) => {
                     self.send(notice.into_response()).await?;
                     self.conn.flush().await?;
-                    rows_buffered = false;
+                    unflushed = false;
                 }
                 FetchResult::Error(err) => {
                     let text = err.message.clone();
