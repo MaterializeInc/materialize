@@ -202,6 +202,11 @@ const GLOBE_MARK_GAP = 62;
 const GLOBE_COLOURED_SHARE = 0.4;
 // This share of the marks is drawn fainter than the rest.
 const GLOBE_FAINT_SHARE = 0.45;
+// How strong the marks are at most, coloured and plain, and how strong the
+// dots of the outer ring are. All are kept faint, so the globe stays in the
+// background.
+const GLOBE_MARK_STRENGTH = { coloured: 0.6, plain: 0.36 };
+const GLOBE_DOT_STRENGTH = 0.27;
 
 // The colours of the code on the globe, by what a word is.
 const SYNTAX = {
@@ -671,7 +676,9 @@ const buildGlobeSvg = (
       const angle = dot * dotAngle;
       const [x, y] = pointAt(radius, angle);
       const opacity =
-        (isColoured ? 0.8 : 0.5) *
+        (isColoured
+          ? GLOBE_MARK_STRENGTH.coloured
+          : GLOBE_MARK_STRENGTH.plain) *
         (0.25 + 0.75 * depthFade(ring)) *
         sideFade(x) *
         // Not all marks are as strong: some are half as strong or less, so
@@ -702,7 +709,7 @@ const buildGlobeSvg = (
       ].join("");
     }
     arcs += arc(arcFrom, dotsRight);
-    rings += `<path d="${arcs}" stroke-opacity="${(0.36 * depthFade(ring)).toFixed(2)}"/>`;
+    rings += `<path d="${arcs}" stroke-opacity="${(GLOBE_DOT_STRENGTH * depthFade(ring)).toFixed(2)}"/>`;
   }
 
   const dotsWidth = left.reach + right.reach;
@@ -819,6 +826,8 @@ const FIELD_TILES: FieldTile[] = [
 // spread out with room around each, at least 90px from each other and from
 // the tiles, and some are much fainter than others.
 type FieldMark = [GlobeMark, number, number, string, number, number];
+// The strengths above are all scaled by this, to keep the marks faint.
+const FIELD_MARK_STRENGTH = 0.75;
 const FIELD_MARKS: FieldMark[] = [
   ["square", -420, 110, GLOBE_DOT_COLOUR, 1.6, 0.16],
   ["sigma", -580, 206, AMBER, 1.5, 0.45],
@@ -852,7 +861,7 @@ const formField = () => {
   }).join("");
   const marks = FIELD_MARKS.map(
     ([mark, x, y, colour, scale, opacity]) =>
-      `<g transform="translate(${x} ${y})${mark in GLOBE_SHAPES ? ` scale(${scale})` : ""}" color="${colour}" opacity="${opacity}">${globeMark(mark, scale)}</g>`,
+      `<g transform="translate(${x} ${y})${mark in GLOBE_SHAPES ? ` scale(${scale})` : ""}" color="${colour}" opacity="${(opacity * FIELD_MARK_STRENGTH).toFixed(2)}">${globeMark(mark, scale)}</g>`,
   ).join("");
   return [
     `<svg xmlns="http://www.w3.org/2000/svg">`,
