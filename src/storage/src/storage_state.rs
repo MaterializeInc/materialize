@@ -83,7 +83,7 @@ use std::time::Duration;
 
 use differential_dataflow::lattice::Lattice;
 use fail::fail_point;
-use mz_ore::now::{NowFn, to_datetime};
+use mz_ore::now::NowFn;
 use mz_ore::soft_assert_or_log;
 use mz_ore::tracing::TracingHandle;
 use mz_persist_client::batch::ProtoBatch;
@@ -92,7 +92,7 @@ use mz_persist_client::operators::shard_source::ErrorHandler;
 use mz_repr::{GlobalId, Timestamp};
 use mz_rocksdb::config::SharedWriteBufferManager;
 use mz_storage_client::client::{
-    RunIngestionCommand, Status, StatusUpdate, StorageCommand, StorageResponse,
+    RunIngestionCommand, StatusUpdate, StorageCommand, StorageResponse,
 };
 use mz_storage_types::AlterCompatible;
 use mz_storage_types::configuration::StorageConfiguration;
@@ -124,8 +124,10 @@ use crate::internal_control::{
 use crate::metrics::StorageMetrics;
 use crate::statistics::{AggregatedStatistics, SinkStatistics, SourceStatistics};
 use crate::storage_state::async_storage_worker::{AsyncStorageWorker, AsyncStorageWorkerResponse};
+use crate::storage_state::restart_backoff::RestartBackoff;
 
 pub mod async_storage_worker;
+mod restart_backoff;
 
 type CommandReceiver = mpsc::UnboundedReceiver<StorageCommand>;
 type ResponseSender = mpsc::UnboundedSender<StorageResponse>;
@@ -434,36 +436,39 @@ impl StorageState {
             tx.send(InternalStorageCommand::SuspendAndRestart {
                 id,
                 reason: format!("{context}: {e:#}"),
-                waited: None,
             })
         })
     }
 
-    /// Restarts the suspended source or sink `id`, later if it keeps halting. `waited` is that of
-    /// [`InternalStorageCommand::SuspendAndRestart`].
-    fn restart_with_backoff(&mut self, id: GlobalId, reason: String, waited: Option<Duration>) {
+    /// The delay before a halted dataflow restarts and, if the restart backoff is on, the cap that
+    /// the delay doubles up to.
+    fn restart_delays(&self) -> (Duration, Option<Duration>) {
         let config = self.storage_configuration.config_set();
         let base = STORAGE_SUSPEND_AND_RESTART_DELAY.get(config);
         let max = STORAGE_SUSPEND_AND_RESTART_MAX_DELAY.get(config);
-        let now = Instant::now();
-        let already_waited = waited.unwrap_or_default();
-        match self
-            .restart_backoff
-            .halt(id, now, base, max, already_waited)
-        {
-            Some(due) => {
-                info!("deferring restart of {id} by {:?}", due - now);
-                if waited.is_none() {
-                    // No dataflow is left to report a status, and the last one may be `running`.
-                    self.shared_status_updates.borrow_mut().push(StatusUpdate {
-                        error: Some(reason),
-                        ..StatusUpdate::new(id, to_datetime((self.now)()), Status::Stalled)
-                    });
-                }
-                self.async_worker.restart_due_at(id, due);
-            }
-            None => self.restart(id),
+        (base, (max > base).then_some(max))
+    }
+
+    /// The wait of a halting dataflow before it requests its restart, zero with the restart
+    /// backoff on because that delay follows the teardown.
+    pub fn halt_delay(&self) -> Duration {
+        match self.restart_delays() {
+            (_, Some(_)) => Duration::ZERO,
+            (base, None) => base,
         }
+    }
+
+    /// Restarts the torn down source or sink `id`, after a delay if the restart backoff is on.
+    fn restart_with_backoff(&mut self, id: GlobalId) {
+        let (base, Some(max)) = self.restart_delays() else {
+            self.restart(id);
+            return;
+        };
+        let now = Instant::now();
+        let delay = self.restart_backoff.halt(id, now, base, max);
+        info!("deferring restart of {id} by {delay:?}");
+        let epoch = self.dataflow_epochs.get(&id).copied();
+        self.async_worker.schedule_restart(id, epoch, now + delay);
     }
 
     /// Requests fresh frontiers for the source or sink `id`, which re-renders its dataflow.
@@ -475,51 +480,6 @@ impl StorageState {
             self.async_worker
                 .update_sink_frontiers(id, description.clone());
         }
-    }
-}
-
-/// Backoff of the restarts of sources and sinks that keep halting.
-#[derive(Debug, Default)]
-struct RestartBackoff {
-    /// Per object, the delay of its latest restart and when that restart is due.
-    restarts: BTreeMap<GlobalId, (Duration, Instant)>,
-}
-
-impl RestartBackoff {
-    /// Records that `id` halted at `now` and returns when to restart it, or `None` for right away.
-    /// `waited` is how much of the delay has passed already.
-    fn halt(
-        &mut self,
-        id: GlobalId,
-        now: Instant,
-        base: Duration,
-        max: Duration,
-        waited: Duration,
-    ) -> Option<Instant> {
-        if max <= base {
-            self.restarts.remove(&id);
-            return None;
-        }
-        let delay = match self.restarts.get(&id) {
-            // A dataflow that halts within `max` of its restart is in a restart loop.
-            Some((delay, due)) if now.saturating_duration_since(*due) < max => {
-                delay.saturating_mul(2).clamp(base, max)
-            }
-            _ => base,
-        };
-        let due = now + delay.saturating_sub(waited);
-        self.restarts.insert(id, (delay, due));
-        (due > now).then_some(due)
-    }
-
-    /// Returns whether the restart of `id` that was deferred until `due` is still wanted.
-    fn is_due(&self, id: GlobalId, due: Instant) -> bool {
-        self.restarts.get(&id).map(|(_, latest)| *latest) == Some(due)
-    }
-
-    /// Forgets `id`, which cancels its deferred restart, for when it is dropped or rendered anew.
-    fn forget(&mut self, id: GlobalId) {
-        self.restarts.remove(&id);
     }
 }
 
@@ -741,13 +701,10 @@ impl<'w> Worker<'w> {
                     .internal_cmd_tx
                     .send(InternalStorageCommand::DropDataflow(vec![id]));
             }
-            AsyncStorageWorkerResponse::RestartDue(id, due) => {
-                let state = &self.storage_state;
-                // A command that raced the halt may have rendered the dataflow already.
-                let rendered =
-                    state.source_tokens.contains_key(&id) || state.sink_tokens.contains_key(&id);
-                if state.restart_backoff.is_due(id, due) && !rendered {
-                    state.restart(id);
+            AsyncStorageWorkerResponse::RestartDue(id, epoch) => {
+                // A different epoch means the dataflow was rendered anew or dropped in between.
+                if self.storage_state.dataflow_epochs.get(&id).copied() == epoch {
+                    self.storage_state.restart(id);
                 }
             }
         }
@@ -756,7 +713,7 @@ impl<'w> Worker<'w> {
     /// Entry point for applying an internal storage command.
     pub fn handle_internal_storage_command(&mut self, internal_cmd: InternalStorageCommand) {
         match internal_cmd {
-            InternalStorageCommand::SuspendAndRestart { id, reason, waited } => {
+            InternalStorageCommand::SuspendAndRestart { id, reason } => {
                 info!(
                     "worker {}/{} initiating suspend-and-restart for {id} because of: {reason}",
                     self.timely_worker.index(),
@@ -792,7 +749,7 @@ impl<'w> Worker<'w> {
                                 .aggregated_statistics
                                 .advance_global_epoch(*id);
                         }
-                        self.storage_state.restart_with_backoff(id, reason, waited);
+                        self.storage_state.restart_with_backoff(id);
                     }
 
                     // Continue with other commands.
@@ -817,7 +774,7 @@ impl<'w> Worker<'w> {
                         self.storage_state
                             .aggregated_statistics
                             .advance_global_epoch(id);
-                        self.storage_state.restart_with_backoff(id, reason, waited);
+                        self.storage_state.restart_with_backoff(id);
                     }
 
                     // Continue with other commands.
@@ -1589,7 +1546,6 @@ impl StorageState {
                 // Remember the ingestion description to facilitate possible
                 // reconciliation later.
                 self.ingestions.insert(id, description.clone());
-                self.restart_backoff.forget(id);
 
                 // Initialize shared frontier reporting.
                 for id in description.collection_ids() {
@@ -1631,7 +1587,6 @@ impl StorageState {
                 // Remember the sink description to facilitate possible
                 // reconciliation later.
                 let prev = self.exports.insert(export.id, export.description.clone());
-                self.restart_backoff.forget(export.id);
 
                 // New sink, add state.
                 if prev.is_none() {
@@ -1672,7 +1627,6 @@ impl StorageState {
 
         self.ingestions.remove(&id);
         self.exports.remove(&id);
-        self.restart_backoff.forget(id);
 
         let _ = self.latest_status_updates.remove(&id);
 
@@ -1710,45 +1664,5 @@ impl StorageState {
     fn drop_oneshot_ingestion(&mut self, ingestion_id: uuid::Uuid) {
         let prev = self.oneshot_ingestions.remove(&ingestion_id);
         info!(%ingestion_id, existed = %prev.is_some(), "dropping oneshot ingestion");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[mz_ore::test]
-    fn test_restart_backoff() {
-        let secs = Duration::from_secs;
-        let (id, base, max) = (GlobalId::User(1), secs(5), secs(30));
-        let mut backoff = RestartBackoff::default();
-
-        // Each restart halts again as soon as it is issued.
-        let mut now = Instant::now();
-        let mut waits = vec![];
-        for _ in 0..5 {
-            let due = backoff.halt(id, now, base, max, base).unwrap_or(now);
-            waits.push(due - now);
-            now = due;
-        }
-        assert_eq!(waits, [0, 5, 15, 25, 25].map(secs), "doubles up to max");
-        assert!(backoff.is_due(id, now), "latest restart");
-        assert!(!backoff.is_due(id, now - secs(25)), "superseded restart");
-
-        let restart = backoff.halt(id, now + max, base, max, base);
-        assert_eq!(restart, None, "starts over");
-        backoff.forget(id);
-        assert!(!backoff.is_due(id, now + max), "forgotten restart");
-
-        let restart = backoff.halt(id, now, base, max, Duration::ZERO);
-        assert_eq!(restart, Some(now + base), "nothing waited yet");
-        backoff.forget(id);
-
-        assert_eq!(backoff.halt(id, now, base, base, base), None, "max at base");
-        let (base, max) = (Duration::from_micros(1), secs(86400));
-        let due = (0..64)
-            .filter_map(|_| backoff.halt(id, now, base, max, base))
-            .last();
-        assert_eq!(due, Some(now + max - base), "reaches a max far above base");
     }
 }

@@ -64,8 +64,8 @@ pub enum AsyncStorageWorkerCommand<T> {
     /// Currently, this is a no-op in AsyncStorageWorker.
     ForwardDropDataflow(GlobalId),
 
-    /// Respond with `RestartDue` once the given time has come.
-    ForwardRestartDue(GlobalId, Instant),
+    /// Respond with `RestartDue` at the given time, echoing the dataflow epoch.
+    ScheduleRestart(GlobalId, Option<u64>, Instant),
 }
 
 /// Responses from [AsyncStorageWorker].
@@ -98,8 +98,8 @@ pub enum AsyncStorageWorkerResponse<T: Timestamp + Lattice + Codec64> {
     /// Indicates data flow can be dropped.
     DropDataflow(GlobalId),
 
-    /// The restart of a source or sink that was deferred until the given time is due.
-    RestartDue(GlobalId, Instant),
+    /// A restart scheduled for the dataflow at the given epoch is due.
+    RestartDue(GlobalId, Option<u64>),
 }
 
 /// Test-only delay of a sink's as-of lookup. Configuring the failpoint as
@@ -466,13 +466,13 @@ impl<T: Timestamp + TimestampManipulation + Lattice + Codec64 + Display + Sync>
                             break;
                         }
                     }
-                    AsyncStorageWorkerCommand::ForwardRestartDue(id, deadline) => {
+                    AsyncStorageWorkerCommand::ScheduleRestart(id, epoch, at) => {
                         let response_tx = Arc::clone(&response_tx);
                         // Waits in its own task, because waiting here would hold up later commands.
-                        mz_ore::task::spawn(|| "deferred_restart", async move {
-                            tokio::time::sleep_until(deadline).await;
-                            let _ = response_tx
-                                .send(AsyncStorageWorkerResponse::RestartDue(id, deadline));
+                        mz_ore::task::spawn(|| "scheduled_restart", async move {
+                            tokio::time::sleep_until(at).await;
+                            let _ =
+                                response_tx.send(AsyncStorageWorkerResponse::RestartDue(id, epoch));
                         });
                     }
                 }
@@ -515,9 +515,9 @@ impl<T: Timestamp + TimestampManipulation + Lattice + Codec64 + Display + Sync>
         self.send(AsyncStorageWorkerCommand::ForwardDropDataflow(id))
     }
 
-    /// Requests a `RestartDue` response for `id` at `deadline`.
-    pub fn restart_due_at(&self, id: GlobalId, deadline: Instant) {
-        self.send(AsyncStorageWorkerCommand::ForwardRestartDue(id, deadline))
+    /// Requests a `RestartDue` response for `id` and `epoch` at the given time.
+    pub fn schedule_restart(&self, id: GlobalId, epoch: Option<u64>, at: Instant) {
+        self.send(AsyncStorageWorkerCommand::ScheduleRestart(id, epoch, at))
     }
 
     fn send(&self, cmd: AsyncStorageWorkerCommand<T>) {

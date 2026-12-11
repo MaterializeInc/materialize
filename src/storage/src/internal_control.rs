@@ -10,7 +10,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::Duration;
 
 use mz_repr::{GlobalId, Row};
 use mz_rocksdb::config::SharedWriteBufferManager;
@@ -73,9 +72,6 @@ pub enum InternalStorageCommand {
         id: GlobalId,
         /// The reason for the restart request.
         reason: String,
-        /// How long the health operator held this request back after it reported the stall, or
-        /// `None` if no status report preceded the request.
-        waited: Option<Duration>,
     },
     /// Suspend the dataflow identified by the `GlobalId` without restarting it. It stays down
     /// until the controller issues its run command again.
