@@ -464,7 +464,8 @@ pub fn build_ingestion_dataflow(
                     .storage_configuration
                     .parameters
                     .record_namespaced_errors,
-                storage_state.halt_delay(),
+                dyncfgs::STORAGE_SUSPEND_AND_RESTART_DELAY
+                    .get(storage_state.storage_configuration.config_set()),
             );
             tokens.push(health_token);
 
@@ -512,7 +513,8 @@ pub fn build_export_dataflow(
                 .storage_configuration
                 .parameters
                 .record_namespaced_errors,
-            storage_state.halt_delay(),
+            dyncfgs::STORAGE_SUSPEND_AND_RESTART_DELAY
+                .get(storage_state.storage_configuration.config_set()),
         );
         tokens.push(health_token);
 

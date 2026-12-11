@@ -440,32 +440,24 @@ impl StorageState {
         })
     }
 
-    /// The delay before a halted dataflow restarts and, if the restart backoff is on, the cap that
-    /// the delay doubles up to.
-    fn restart_delays(&self) -> (Duration, Option<Duration>) {
+    /// Restarts the torn down source or sink `id`, after a delay if the restart backoff is on.
+    fn restart_with_backoff(&mut self, id: GlobalId) {
         let config = self.storage_configuration.config_set();
         let base = STORAGE_SUSPEND_AND_RESTART_DELAY.get(config);
         let max = STORAGE_SUSPEND_AND_RESTART_MAX_DELAY.get(config);
-        (base, (max > base).then_some(max))
-    }
-
-    /// The wait of a halting dataflow before it requests its restart, zero with the restart
-    /// backoff on because that delay follows the teardown.
-    pub fn halt_delay(&self) -> Duration {
-        match self.restart_delays() {
-            (_, Some(_)) => Duration::ZERO,
-            (base, None) => base,
-        }
-    }
-
-    /// Restarts the torn down source or sink `id`, after a delay if the restart backoff is on.
-    fn restart_with_backoff(&mut self, id: GlobalId) {
-        let (base, Some(max)) = self.restart_delays() else {
+        let now = Instant::now();
+        // NOTE: `base` of the delay passed in the health operator, whose wait lets a halting source
+        // commit its definite error before the teardown (`test/pg-cdc/max-slot-wal-keep-size.td`).
+        let delay = if max > base {
+            let total = self.restart_backoff.halt(id, now, base, max);
+            total.saturating_sub(base)
+        } else {
+            Duration::ZERO
+        };
+        if delay.is_zero() {
             self.restart(id);
             return;
-        };
-        let now = Instant::now();
-        let delay = self.restart_backoff.halt(id, now, base, max);
+        }
         info!("deferring restart of {id} by {delay:?}");
         let epoch = self.dataflow_epochs.get(&id).copied();
         self.async_worker.schedule_restart(id, epoch, now + delay);
