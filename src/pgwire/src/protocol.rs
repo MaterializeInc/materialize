@@ -2763,7 +2763,9 @@ where
                         .take(want_rows);
                     self.send_all(messages).await?;
 
-                    rows_buffered |= sent_rows > 0;
+                    // An empty batch also needs a flush, for the messages buffered before this
+                    // loop, such as `BindComplete`.
+                    rows_buffered = true;
                     total_sent_rows += sent_rows;
                     total_sent_bytes += sent_bytes;
                     want_rows -= sent_rows;
