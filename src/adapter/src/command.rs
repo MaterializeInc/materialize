@@ -150,6 +150,8 @@ pub enum Command {
     CancelRequest {
         conn_id: ConnectionIdType,
         secret_key: u32,
+        /// Sent once the coordinator has applied the cancellation.
+        tx: oneshot::Sender<()>,
     },
 
     PrivilegedCancelRequest {
