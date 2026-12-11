@@ -62,11 +62,7 @@ export const svgrTemplate: Template = (variables, context) => {
     t.jsxSpreadAttribute(t.identifier("props")),
   ]);
   const svgClosingTag = t.jsxClosingElement(t.jsxIdentifier("Icon"));
-  const svgElement = t.jsxElement(
-    svgOpeningTag,
-    svgClosingTag,
-    jsx.children,
-  );
+  const svgElement = t.jsxElement(svgOpeningTag, svgClosingTag, jsx.children);
   return context.tpl`
     import { Icon, forwardRef, IconProps } from "@chakra-ui/react";
     ${variables.imports}
