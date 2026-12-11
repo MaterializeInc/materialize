@@ -1234,7 +1234,7 @@ impl KafkaSourceReader {
 }
 
 fn construct_source_message(
-    msg: &BorrowedMessage<'_>,
+    msg: &impl Message,
     metadata_columns: &[KafkaMetadataKind],
 ) -> (
     Result<SourceMessage, KafkaHeaderParseError>,
@@ -1255,19 +1255,17 @@ fn construct_source_message(
             KafkaMetadataKind::Partition => packer.push(Datum::from(pid)),
             KafkaMetadataKind::Offset => packer.push(Datum::UInt64(offset)),
             KafkaMetadataKind::Timestamp => {
-                let ts = msg
+                // NOTE: A record can lack a timestamp, for example one written by a client that
+                // predates message format v1, or carry one that `timestamp` cannot represent.
+                // `render::sources::check_metadata` rejects the NULL only if the record becomes a
+                // row. An error here would also reject deletes, and would bypass the upsert
+                // envelope, so no later record could retract it.
+                let ts: Option<CheckedTimestamp<NaiveDateTime>> = msg
                     .timestamp()
                     .to_millis()
-                    .expect("kafka sources always have upstream_time");
-
-                let d: Datum = DateTime::from_timestamp_millis(ts)
-                    .and_then(|dt| {
-                        let ct: Option<CheckedTimestamp<NaiveDateTime>> =
-                            dt.naive_utc().try_into().ok();
-                        ct
-                    })
-                    .into();
-                packer.push(d)
+                    .and_then(DateTime::from_timestamp_millis)
+                    .and_then(|dt| dt.naive_utc().try_into().ok());
+                packer.push(Datum::from(ts))
             }
             KafkaMetadataKind::Header { key, use_bytes } => {
                 match msg.headers() {
@@ -1759,8 +1757,11 @@ mod tests {
     use std::time::Duration;
 
     use mz_kafka_util::client::create_new_client_config_simple;
+    use mz_repr::{Datum, Row};
+    use mz_storage_types::sources::kafka::KafkaMetadataKind;
     use rdkafka::consumer::{BaseConsumer, Consumer};
-    use rdkafka::{Message, Offset, TopicPartitionList};
+    use rdkafka::message::OwnedMessage;
+    use rdkafka::{Message, Offset, Timestamp, TopicPartitionList};
     use uuid::Uuid;
 
     use mz_dyncfg::{ConfigSet, ConfigUpdates};
@@ -1770,7 +1771,7 @@ mod tests {
 
     use super::{
         FETCH_MAX_BYTES, FETCH_MESSAGE_MAX_BYTES_RANGE, QUEUED_MAX_MESSAGES_KBYTES,
-        RECEIVE_MESSAGE_MAX_BYTES_RANGE, clamp_to_librdkafka_range,
+        RECEIVE_MESSAGE_MAX_BYTES_RANGE, clamp_to_librdkafka_range, construct_source_message,
     };
 
     #[mz_ore::test]
@@ -1899,6 +1900,27 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[mz_ore::test]
+    fn timestamp_metadata_is_null_without_a_representable_timestamp() {
+        let metadata = |timestamp| {
+            let msg = OwnedMessage::new(Some(vec![]), None, "topic".into(), timestamp, 0, 0, None);
+            let (result, _) = construct_source_message(&msg, &[KafkaMetadataKind::Timestamp]);
+            result.expect("only header columns fail").metadata
+        };
+
+        let ts = metadata(Timestamp::CreateTime(1_000));
+        let ts = ts.unpack_first().unwrap_timestamp();
+        assert_eq!(ts.and_utc().timestamp_millis(), 1_000);
+
+        for timestamp in [Timestamp::NotAvailable, Timestamp::CreateTime(i64::MAX)] {
+            assert_eq!(
+                metadata(timestamp),
+                Row::pack([Datum::Null]),
+                "{timestamp:?}"
+            );
+        }
     }
 }
 

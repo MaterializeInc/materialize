@@ -19,13 +19,14 @@ use differential_dataflow::{AsCollection, VecCollection};
 use mz_expr::MfpPlan;
 use mz_ore::cast::CastLossy;
 use mz_persist_client::operators::shard_source::SnapshotMode;
-use mz_repr::{Datum, Diff, GlobalId, Row, RowPacker};
+use mz_repr::{Datum, Diff, GlobalId, RelationDesc, Row, RowPacker};
 use mz_storage_operators::persist_source;
 use mz_storage_operators::persist_source::Subtime;
 use mz_storage_types::controller::CollectionMetadata;
 use mz_storage_types::dyncfgs;
 use mz_storage_types::errors::{
-    DataflowError, DecodeError, EnvelopeError, UpsertError, UpsertNullKeyError, UpsertValueError,
+    DataflowError, DecodeError, DecodeErrorKind, EnvelopeError, UpsertError, UpsertNullKeyError,
+    UpsertValueError,
 };
 use mz_storage_types::parameters::StorageMaxInflightBytesConfig;
 use mz_storage_types::sources::envelope::{KeyEnvelope, NoneEnvelope, UpsertEnvelope, UpsertStyle};
@@ -193,6 +194,11 @@ where
         timestamp_interval: _,
     } = description.desc;
 
+    let relation_desc = description.source_exports[&export_id]
+        .storage_metadata
+        .relation_desc
+        .clone();
+
     let (decoded_stream, decode_health) = match encoding {
         None => (
             ok_source.map(|r| DecodeResult {
@@ -226,7 +232,8 @@ where
     // render envelopes
     let (envelope_ok, envelope_health) = match &envelope {
         SourceEnvelope::Upsert(upsert_envelope) => {
-            let upsert_input = upsert_commands(decoded_stream, upsert_envelope.clone());
+            let upsert_input =
+                upsert_commands(decoded_stream, upsert_envelope.clone(), relation_desc);
 
             let persist_clients = Arc::clone(&storage_state.persist_clients);
             // TODO: Get this to work with the as_of.
@@ -432,7 +439,7 @@ where
             (upsert_ok.as_collection(), Some(health_update))
         }
         SourceEnvelope::None(none_envelope) => {
-            let results = append_metadata_to_value(decoded_stream);
+            let results = append_metadata_to_value(decoded_stream, relation_desc);
 
             let flattened_stream = flatten_results_prepend_keys(none_envelope, results);
 
@@ -506,16 +513,36 @@ struct KV {
     val: Option<Result<Row, DecodeError>>,
 }
 
+/// Rejects `metadata` that holds NULL in a column that `desc`, whose trailing columns the
+/// metadata fills, declares non-nullable. Persist panics on such a row. A source packs NULL for
+/// metadata it cannot provide, such as a Kafka timestamp that is missing or out of range.
+fn check_metadata(desc: &RelationDesc, metadata: &Row) -> Result<(), DecodeError> {
+    let columns = desc.typ().columns();
+    let start = columns.len() - metadata.iter().count();
+    for (i, datum) in metadata.iter().enumerate() {
+        if datum.is_null() && !columns[start + i].nullable {
+            let name = desc.get_name(start + i);
+            return Err(DecodeError {
+                kind: DecodeErrorKind::Text(format!("no value for column \"{name}\"").into()),
+                raw: vec![],
+            });
+        }
+    }
+    Ok(())
+}
+
 fn append_metadata_to_value<'scope, T: Timestamp, FromTime: Timestamp>(
     results: VecCollection<'scope, T, DecodeResult<FromTime>, Diff>,
+    desc: RelationDesc,
 ) -> VecCollection<'scope, T, KV, Diff> {
     results.map(move |res| {
         let val = res.value.map(|val_result| {
-            val_result.map(|mut val| {
+            val_result.and_then(|mut val| {
+                check_metadata(&desc, &res.metadata)?;
                 if !res.metadata.is_empty() {
                     RowPacker::for_existing_row(&mut val).extend_by_row(&res.metadata);
                 }
-                val
+                Ok(val)
             })
         });
 
@@ -527,6 +554,7 @@ fn append_metadata_to_value<'scope, T: Timestamp, FromTime: Timestamp>(
 fn upsert_commands<'scope, T: Timestamp, FromTime: Timestamp>(
     input: VecCollection<'scope, T, DecodeResult<FromTime>, Diff>,
     upsert_envelope: UpsertEnvelope,
+    desc: RelationDesc,
 ) -> VecCollection<'scope, T, (UpsertKey, Option<UpsertValue>, FromTime), Diff> {
     let mut row_buf = Row::default();
     input.map(move |result| {
@@ -639,12 +667,23 @@ fn upsert_commands<'scope, T: Timestamp, FromTime: Timestamp>(
                         Some(Ok(row_buf.clone()))
                     }
                     _ => Some(Err(Box::new(UpsertError::Value(UpsertValueError {
-                        for_key: key_row,
+                        for_key: key_row.clone(),
                         inner,
                     })))),
                 }
             }
             None => None,
+        };
+
+        let value = match value {
+            Some(Ok(row)) => match check_metadata(&desc, &metadata) {
+                Ok(()) => Some(Ok(row)),
+                Err(inner) => Some(Err(Box::new(UpsertError::Value(UpsertValueError {
+                    for_key: key_row,
+                    inner,
+                })))),
+            },
+            value => value,
         };
 
         (key, value, from_time)
@@ -721,7 +760,25 @@ fn raise_key_value_errors(
 
 #[cfg(test)]
 mod test {
+    use mz_repr::SqlScalarType;
+
     use super::*;
+
+    #[mz_ore::test]
+    fn check_metadata_rejects_null_in_non_nullable_column() {
+        let desc = RelationDesc::builder()
+            .with_column("value", SqlScalarType::Bytes.nullable(true))
+            .with_column("partition", SqlScalarType::Int32.nullable(false))
+            .with_column("header", SqlScalarType::String.nullable(true))
+            .finish();
+        assert_eq!(check_metadata(&desc, &Row::default()), Ok(()));
+        let row = Row::pack([Datum::Int32(0), Datum::Null]);
+        assert_eq!(check_metadata(&desc, &row), Ok(()));
+        let row = Row::pack([Datum::Null, Datum::String("h")]);
+        let err = check_metadata(&desc, &row).unwrap_err();
+        let expected = DecodeErrorKind::Text("no value for column \"partition\"".into());
+        assert_eq!(err.kind, expected);
+    }
 
     #[mz_ore::test]
     fn test_no_default() {
