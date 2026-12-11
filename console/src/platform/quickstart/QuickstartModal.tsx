@@ -918,17 +918,15 @@ const Tour = ({
                   doneText={`Cluster ${QUICKSTART_CLUSTER} is running`}
                   isRunning={createCluster.isPending}
                   onRun={() => {
-                    if (state.smallestClusterSize) {
-                      run(
-                        "create_cluster",
-                        createCluster,
-                        state.smallestClusterSize,
-                        () =>
-                          updateProgress({
-                            clusterReady: true,
-                            // Only a cluster the tour made is dropped on cleanup.
-                            createdCluster: !hasCluster,
-                          }),
+                    // Run the statement that is shown: an existing cluster
+                    // keeps its size.
+                    if (clusterSize) {
+                      run("create_cluster", createCluster, clusterSize, () =>
+                        updateProgress({
+                          clusterReady: true,
+                          // Only a cluster the tour made is dropped on cleanup.
+                          createdCluster: !hasCluster,
+                        }),
                       );
                     }
                   }}

@@ -11,8 +11,14 @@ import { QueryKey } from "@tanstack/react-query";
 import { sql } from "kysely";
 
 import { apiClient } from "~/api/apiClient";
+import { extractEnvironmentVersion } from "~/api/buildQueryKeySchema";
 import { queryBuilder } from "~/api/materialize";
+import {
+  buildAllowedClusterReplicaSizesQuery,
+  DISABLED_REPLICA_SIZES_MIN_VERSION,
+} from "~/api/materialize/cluster/availableClusterSizes";
 import { executeSqlV2 } from "~/api/materialize/executeSqlV2";
+import { semverParseGte } from "~/api/materialize/versioning";
 import { getStore } from "~/jotai";
 import { currentEnvironmentState } from "~/store/environments";
 import { assert } from "~/util";
@@ -120,24 +126,49 @@ export async function fetchQuickstartState({
     .select("r.size")
     .limit(1)
     .compile();
+  // The catalog also lists sizes that can't be used: disabled ones, and ones
+  // this environment isn't allowed. Environments from before the `disabled`
+  // column mark neither, so there a size that costs nothing is left out.
+  const environmentVersion = extractEnvironmentVersion(queryKey);
+  const hasDisabledColumn =
+    environmentVersion !== undefined &&
+    semverParseGte(environmentVersion, DISABLED_REPLICA_SIZES_MIN_VERSION);
   const sizesQuery = queryBuilder
     .selectFrom("mz_cluster_replica_sizes")
     .select("size")
+    .where("size", "not like", "mz_%")
+    .$if(hasDisabledColumn, (qb) => qb.where("disabled", "=", false))
+    .$if(!hasDisabledColumn, (qb) => qb.where("credits_per_hour", ">", "0"))
     .orderBy("credits_per_hour")
     .orderBy("size")
-    .limit(1)
     .compile();
+  const allowedSizesQuery =
+    buildAllowedClusterReplicaSizesQuery().compile(queryBuilder);
 
-  const [objects, cluster, sizes] = await executeSqlV2({
-    queries: [objectsQuery, clusterQuery, sizesQuery] as const,
+  const [objects, cluster, sizes, allowed] = await executeSqlV2({
+    queries: [
+      objectsQuery,
+      clusterQuery,
+      sizesQuery,
+      allowedSizesQuery,
+    ] as const,
     queryKey,
     requestOptions,
   });
 
+  // An empty list allows every size, as on self-managed environments.
+  const allowedSizes = (allowed.rows[0]?.allowed_cluster_replica_sizes ?? "")
+    .split(",")
+    .map((size) => size.replaceAll('"', "").trim())
+    .filter((size) => size !== "");
+  const smallestClusterSize = sizes.rows.find(
+    ({ size }) => allowedSizes.length === 0 || allowedSizes.includes(size),
+  )?.size;
+
   const names = new Set(objects.rows.map((o) => `${o.type}:${o.name}`));
   return {
     clusterSize: cluster.rows[0]?.size ?? undefined,
-    smallestClusterSize: sizes.rows[0]?.size,
+    smallestClusterSize,
     hasTables: ["schedules", "flight_status", "bookings"].every((table) =>
       names.has(`table:${table}`),
     ),
