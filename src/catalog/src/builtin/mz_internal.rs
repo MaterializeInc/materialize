@@ -1559,15 +1559,6 @@ WHERE kind = 'ClusterReplicaSize'",
     }
 });
 
-pub const MZ_CLUSTER_REPLICA_SIZE_INTERNAL_IND: BuiltinIndex = BuiltinIndex {
-    name: "mz_cluster_replica_size_internal_ind",
-    schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::INDEX_MZ_CLUSTER_REPLICA_SIZE_INTERNAL_IND_OID,
-    sql: "IN CLUSTER mz_catalog_server
-ON mz_internal.mz_cluster_replica_size_internal (size)",
-    is_retained_metrics_object: true,
-};
-
 pub static MZ_CLUSTER_REPLICA_STATUS_HISTORY: LazyLock<BuiltinSource> = LazyLock::new(|| {
     BuiltinSource {
         name: "mz_cluster_replica_status_history",
