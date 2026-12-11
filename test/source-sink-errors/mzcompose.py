@@ -376,6 +376,26 @@ class KafkaSinkRestartBackoff(KafkaSinkDisruption):
 
 
 @dataclass
+class KafkaSinkReissuedDuringBackoff(KafkaSinkRestartBackoff):
+    """Checks that a sink issued again while its restart waits is not restarted a second time."""
+
+    def assert_recovery(self, c: Composition) -> None:
+        super().assert_recovery(c)
+        c.testdrive(dedent("""
+                # Outlasts the restart that was waiting when the sink was issued again.
+                $ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=35s
+
+                # One restart since the last stall, and sooner than the 30s wait allows.
+                > SELECT count(*), max(occurred_at) < max(stalled_at) + INTERVAL '20s'
+                  FROM mz_internal.mz_sink_status_history,
+                    (SELECT max(occurred_at) AS stalled_at
+                     FROM mz_internal.mz_sink_status_history WHERE status = 'stalled')
+                  WHERE status = 'starting' AND occurred_at > stalled_at
+                1 true
+                """))
+
+
+@dataclass
 class PgDisruption:
     name: str
     breakage: Callable
@@ -510,6 +530,14 @@ disruptions: list[Disruption] = [
         max_delay="0s",
         expect_backoff=False,
     ),
+    KafkaSinkReissuedDuringBackoff(
+        name="delete-sink-topic-reissue-during-backoff",
+        breakage=lambda c, seed: delete_sink_topic(c, seed),
+        expected_error="topic testdrive-sink-topic-\\d+ does not exist",
+        fixage=lambda c, seed: reissue_sink_during_backoff(c, seed),
+        max_delay="30s",
+        expect_backoff=True,
+    ),
     KafkaDisruption(
         name="delete-source-topic",
         breakage=lambda c, seed: c.exec(
@@ -611,6 +639,22 @@ def delete_sink_topic(c: Composition, seed: int) -> None:
 
             > SELECT COUNT(*) FROM source1_tbl;
             2
+            """))
+
+
+def reissue_sink_during_backoff(c: Composition, seed: int) -> None:
+    # A stall this recent leaves most of the 30s wait for the steps below.
+    c.testdrive(dedent("""
+            $ set-sql-timeout duration=120s
+            > SELECT status = 'stalled' AND last_status_change_at > now() - INTERVAL '5s'
+              FROM mz_internal.mz_sink_statuses
+              WHERE name = 'sink1'
+            true
+            """))
+    c.exec("redpanda", "rpk", "topic", "create", f"testdrive-sink-topic-{seed}")
+    # NOTE: The controller issues the sink again only if the connection changes.
+    c.testdrive(dedent("""
+            > ALTER CONNECTION kafka_conn SET (BROKERS ['${testdrive.kafka-addr}'])
             """))
 
 

@@ -15,6 +15,9 @@ use std::time::Duration;
 use mz_repr::GlobalId;
 use tokio::time::Instant;
 
+/// The longest delay the backoff reaches, whatever cap is configured.
+const MAX_DELAY: Duration = Duration::from_secs(10 * 60);
+
 #[derive(Debug, Default)]
 pub(super) struct RestartBackoff {
     /// Per object, the delay of its latest restart and when that restart was due.
@@ -24,6 +27,7 @@ pub(super) struct RestartBackoff {
 impl RestartBackoff {
     /// Returns how long to defer restarting `id`, whose halt arrived at `now`. That is `base` less
     /// than a delay doubling from `base` up to `max` while `id` halts within `max` of a restart.
+    /// `max` counts as at most [`MAX_DELAY`].
     pub(super) fn halt(
         &mut self,
         id: GlobalId,
@@ -31,6 +35,7 @@ impl RestartBackoff {
         base: Duration,
         max: Duration,
     ) -> Duration {
+        let max = max.min(MAX_DELAY);
         if max <= base {
             return Duration::ZERO;
         }
@@ -42,8 +47,9 @@ impl RestartBackoff {
             None => base,
         };
         self.restarts.insert(id, (delay, now + delay));
-        // NOTE: `base` of the delay passed in the health operator, whose wait lets a halting source
-        // commit its definite error before the teardown (`test/pg-cdc/max-slot-wal-keep-size.td`).
+        // NOTE: The health operator already waited `base`, which lets a halting source commit its
+        // definite error before the teardown (`test/pg-cdc/max-slot-wal-keep-size.td`). An
+        // `error_handler` restart skipped that wait, so it waits `base` less in total.
         delay.saturating_sub(base)
     }
 }
@@ -73,5 +79,11 @@ mod tests {
         now += max + base;
         assert_eq!(backoff.halt(id, now, base, max), secs(0), "starts over");
         assert_eq!(backoff.restarts.len(), 1, "forgets idle objects");
+
+        for _ in 0..10 {
+            now += backoff.halt(id, now, base, secs(3600)) + base;
+        }
+        let delay = backoff.halt(id, now, base, secs(3600));
+        assert_eq!(delay, MAX_DELAY - base, "stops at the limit");
     }
 }

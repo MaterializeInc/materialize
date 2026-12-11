@@ -493,7 +493,8 @@ pub const STORAGE_SUSPEND_AND_RESTART_MAX_DELAY: Config<Duration> = Config::new(
     "storage_suspend_and_restart_max_delay",
     Duration::ZERO,
     "Cap that `storage_suspend_and_restart_delay` doubles up to each time a source / sink halts \
-     again within this long of its restart. A value at or below that delay disables the backoff.",
+     again within this long of its restart. A value at or below that delay disables the backoff, \
+     and a value above 10 minutes counts as 10 minutes.",
     ParameterScope::Replica,
 );
 
