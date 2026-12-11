@@ -169,6 +169,11 @@ export default defineConfig({
   server: {
     host: "local.dev.materialize.com",
     port: 3000,
+    // NOTE: Without this, the first page load makes Vite bundle dependencies
+    // again and reload every open page. A page that loads in parallel was
+    // observed to get "504 Outdated Optimize Dep" and never render, which
+    // timed out the E2E tests.
+    warmup: { clientFiles: ["./src/index.tsx"] },
     /**
      * Proxy any requests from :3000 to environmentd/balancerd ports to avoid CORs issues.
      * We assume that any local instance of Materialize is exposed on localhost:6876.
