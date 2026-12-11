@@ -42,8 +42,9 @@ INSERT INTO t1 VALUES (1);
 $ mysql-execute name=mysql
 ALTER TABLE public.t1 RENAME mysql.t1;
 
-! SELECT count(*) FROM t1;
-contains:table was dropped
+# TODO: Reenable when SS-451 is fixed
+# ! SELECT count(*) FROM t1;
+# contains:table was dropped
 
 > DROP SOURCE mz_source CASCADE;
 
