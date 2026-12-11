@@ -132,11 +132,22 @@ type GlobeShape = {
 // Everything on the globe is drawn around the top of the circle. A tall
 // window shows this much of the globe under that point.
 const GLOBE_DEPTH_SHOWN = 1200;
+// The top of the globe is hidden behind the box, and what shows is its lit
+// edge either side of the box, lower than the top as the edge curves away.
+// So the globe is raised by that much: its edge meets the line of "or use
+// your work email" right where it goes behind the box, 234px either side of
+// the middle. The edge's bright hairline is 1.68px inside the circle.
+const AUTH_BOX_HALF_WIDTH_PX = 234;
+const globeLift = ({ radius }: GlobeShape) =>
+  Math.round(
+    radius - Math.sqrt(radius ** 2 - AUTH_BOX_HALF_WIDTH_PX ** 2) + 1.68,
+  );
 // The lit edge: a soft glow inside the circle, a bright hairline on it, and a
 // fainter glow outside it, each this many pixels from the edge.
-const horizonEdge = (centre: string, { radius }: GlobeShape) => {
+const horizonEdge = (centre: string, shape: GlobeShape) => {
+  const { radius } = shape;
   const at = (fromEdge: number) => `${+(radius + fromEdge).toFixed(2)}px`;
-  return `radial-gradient(circle ${radius}px at ${centre} calc(${DIVIDER_TOP_CSS} + ${radius}px), rgba(20, 14, 48, 0) 0, rgba(20, 14, 48, 0) ${at(-36)}, rgba(170, 140, 255, 0.06) ${at(-7.2)}, rgba(214, 198, 255, 0.26) ${at(-1.68)}, rgba(150, 115, 255, 0.06) ${at(0)}, rgba(150, 115, 255, 0.03) ${at(30)}, transparent ${at(120)})`;
+  return `radial-gradient(circle ${radius}px at ${centre} calc(${DIVIDER_TOP_CSS} + ${radius - globeLift(shape)}px), rgba(20, 14, 48, 0) 0, rgba(20, 14, 48, 0) ${at(-36)}, rgba(170, 140, 255, 0.06) ${at(-7.2)}, rgba(214, 198, 255, 0.26) ${at(-1.68)}, rgba(150, 115, 255, 0.06) ${at(0)}, rgba(150, 115, 255, 0.03) ${at(30)}, transparent ${at(120)})`;
 };
 
 // What is drawn inside the horizon, so it reads as a globe with data on it: a
@@ -754,11 +765,13 @@ const buildGlobeSvg = (
     `</defs><svg x="${centre}" overflow="visible">`,
     onDivider(
       [
+        `<g transform="translate(0 ${-globeLift(shape)})">`,
         `${globe} fill="url(#band)"/>${globe} fill="url(#cover)"/>${globe} fill="${GLOBE_FILL}"/>`,
         `<g fill="none" stroke="url(#sides)" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="0.01 ${GLOBE_DOT_SPACING}">${rings}</g>`,
         `<g fill="none" stroke-width="1" stroke-linecap="round">${pulses}</g>`,
         marks,
         `<g class="wide"><g ${CODE_FONT} font-size="${GLOBE_SQL_SIZE}" letter-spacing="${GLOBE_SQL_SPACING}" dominant-baseline="central">${sql}</g>${panels}</g>`,
+        `</g>`,
       ].join(""),
     ),
     `</svg></svg>`,
@@ -792,7 +805,8 @@ const globeLiveDot = (
   ];
   const dotX = x + across * Math.cos(angle) - down * Math.sin(angle);
   // Pixels under the line the globe is drawn from.
-  const dotDown = y + across * Math.sin(angle) + down * Math.cos(angle);
+  const dotDown =
+    y + across * Math.sin(angle) + down * Math.cos(angle) - globeLift(shape);
   const bandFrom = Math.floor(dotDown - radius) - MOTION_BAND_MARGIN;
   const bandTo = Math.ceil(dotDown + radius) + MOTION_BAND_MARGIN;
   // That line is on a half pixel in a window with an odd height, and a box
