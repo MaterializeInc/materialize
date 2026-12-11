@@ -92,6 +92,30 @@ open_self_managed_pr() {
   fi
 }
 
+publish_docs_pr() {
+  local branch=$1 title=$2 pr_url remote_branch
+  local pulls_url=https://api.github.com/repos/MaterializeInc/materialize/pulls
+  local auth=(-H "Authorization: token $GITHUB_TOKEN" -H "Accept: application/vnd.github+json")
+
+  pr_url=$(curl -fsS "${auth[@]}" --get "$pulls_url" \
+    --data-urlencode "head=MaterializeInc:$branch" --data-urlencode "base=main" \
+    --data-urlencode "state=open" | jq -r '.[0].html_url // empty')
+  if [[ -n "$pr_url" ]]; then
+    echo "Already open: $pr_url"
+    return
+  fi
+
+  remote_branch=$(git ls-remote origin "refs/heads/$branch")
+  if [[ -z "$remote_branch" ]]; then
+    git push origin "HEAD:refs/heads/$branch"
+  fi
+
+  pr_url=$(jq -n --arg title "$title" --arg branch "$branch" \
+    '{title: $title, head: $branch, base: "main"}' \
+    | curl -fsS "${auth[@]}" "$pulls_url" -d @- | jq -er .html_url)
+  echo "Opened $pr_url"
+}
+
 echo "--- Publishing Helm Chart $BUILDKITE_TAG"
 rm -rf gh-pages
 # No --depth=1 because we need history for the `created` dates
@@ -235,7 +259,12 @@ elif [[ "$BUILDKITE_TAG" != *"-rc."* ]]; then
   yq -i ".orchestratord_version = \"$ORCHESTRATORD_VERSION\"" $VERSIONS_YAML_PATH
 
   git add $VERSIONS_YAML_PATH
-  git commit -m "docs: Bump self-managed to $BUILDKITE_TAG"
-  git --no-pager diff HEAD~
-  run_if_not_dry git push origin "HEAD:main"
+  if git diff --cached --quiet -- "$VERSIONS_YAML_PATH"; then
+    echo "Self-Managed Materialize documentation is already up to date"
+  else
+    DOCS_TITLE="docs: Bump self-managed to $BUILDKITE_TAG"
+    git commit -m "$DOCS_TITLE"
+    git --no-pager diff HEAD~
+    run_if_not_dry publish_docs_pr "helm-chart-docs/$BUILDKITE_TAG" "$DOCS_TITLE"
+  fi
 fi
