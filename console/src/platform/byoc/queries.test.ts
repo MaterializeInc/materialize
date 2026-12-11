@@ -1,0 +1,162 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { millisecondsInMinute, millisecondsInSecond } from "date-fns/constants";
+
+import { ByocStackGrant, CreateByocStackRequest } from "~/api/cloudGlobalApi";
+import {
+  buildByocStack,
+  buildByocStackResponse,
+  buildByocStacksResponse,
+  buildCreateByocStackResponse,
+  buildGrantByocStackResponse,
+} from "~/api/mocks/cloudGlobalApiHandlers";
+import {
+  buildCreateRegionResponse,
+  buildEnabledRegionReponse,
+  buildPendingRegionResponse,
+} from "~/api/mocks/cloudRegionApiHandlers";
+import server from "~/api/mocks/server";
+import { createProviderWrapper } from "~/test/utils";
+
+import {
+  useByocEnvironment,
+  useByocStack,
+  useByocStacks,
+  useCreateByocEnvironment,
+  useCreateByocStack,
+  useGrantByocStack,
+} from "./queries";
+
+const CREATE_REQUEST: CreateByocStackRequest = {
+  displayName: "Analytics",
+  namePrefix: "analytics",
+  region: "us-central1",
+  cloud: { gcp: { projectId: "analytics-byoc" } },
+};
+
+const GRANT: ByocStackGrant = {
+  deployerServiceAccountEmail:
+    "analytics-deployer@analytics-byoc.iam.gserviceaccount.com",
+  workloadIdentityProvider:
+    "projects/1/locations/global/workloadIdentityPools/analytics-materialize/providers/analytics-deployer",
+};
+
+/** React Query's `refetchInterval` runs on `setInterval`. */
+const usePollingTimers = () =>
+  vi.useFakeTimers({
+    toFake: [
+      "Date",
+      "setTimeout",
+      "clearTimeout",
+      "setInterval",
+      "clearInterval",
+    ],
+  });
+
+describe("BYOC stack queries", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("refreshes the stack list after creating a stack", async () => {
+    server.use(buildByocStacksResponse(), buildCreateByocStackResponse());
+    const { result } = renderHook(
+      () => ({ stacks: useByocStacks(), create: useCreateByocStack() }),
+      { wrapper: await createProviderWrapper() },
+    );
+    await waitFor(() => expect(result.current.stacks.data).toEqual([]));
+
+    server.use(buildByocStacksResponse({ stacks: [buildByocStack()] }));
+    await act(() => result.current.create.mutateAsync(CREATE_REQUEST));
+
+    await waitFor(() =>
+      expect(result.current.stacks.data?.map(({ name }) => name)).toEqual([
+        "byoc-1",
+      ]),
+    );
+  });
+
+  it("updates the cached stack with the grant response", async () => {
+    server.use(buildByocStackResponse(), buildGrantByocStackResponse());
+    const { result } = renderHook(
+      () => ({ stack: useByocStack("byoc-1"), grant: useGrantByocStack() }),
+      { wrapper: await createProviderWrapper() },
+    );
+    await waitFor(() => expect(result.current.stack.data).toBeDefined());
+
+    await act(() =>
+      result.current.grant.mutateAsync({ name: "byoc-1", grant: GRANT }),
+    );
+
+    await waitFor(() =>
+      expect(result.current.stack.data?.cloud).toEqual({
+        gcp: { projectId: "analytics-byoc", awaitingGrant: false },
+      }),
+    );
+  });
+
+  it("polls a stack until it is Ready", async () => {
+    server.use(buildByocStackResponse());
+    usePollingTimers();
+    const { result } = renderHook(() => useByocStack("byoc-1"), {
+      wrapper: await createProviderWrapper(),
+    });
+    await vi.advanceTimersByTimeAsync(millisecondsInSecond);
+    expect(result.current.data?.phase).toBe("Applying");
+
+    server.use(
+      buildByocStackResponse({ payload: buildByocStack({ phase: "Ready" }) }),
+    );
+    await vi.advanceTimersByTimeAsync(15 * millisecondsInSecond);
+    expect(result.current.data?.phase).toBe("Ready");
+
+    server.use(buildByocStackResponse());
+    await vi.advanceTimersByTimeAsync(millisecondsInMinute);
+    expect(result.current.data?.phase).toBe("Ready");
+  });
+
+  it("polls a stack's environment until it is enabled", async () => {
+    server.use(buildPendingRegionResponse("enablement-pending"));
+    usePollingTimers();
+    const { result } = renderHook(() => useByocEnvironment("byoc-1"), {
+      wrapper: await createProviderWrapper(),
+    });
+    await vi.advanceTimersByTimeAsync(millisecondsInSecond);
+    expect(result.current.data?.regionState).toBe("enablement-pending");
+
+    server.use(buildEnabledRegionReponse());
+    await vi.advanceTimersByTimeAsync(15 * millisecondsInSecond);
+    expect(result.current.data?.regionState).toBe("enabled");
+  });
+
+  it("refreshes a stack's environment after creating it", async () => {
+    server.use(buildCreateRegionResponse());
+    const { result } = renderHook(
+      () => ({
+        environment: useByocEnvironment("byoc-1"),
+        create: useCreateByocEnvironment(),
+      }),
+      { wrapper: await createProviderWrapper() },
+    );
+    await waitFor(() =>
+      expect(result.current.environment.data?.regionState).toBe("disabled"),
+    );
+
+    server.use(buildPendingRegionResponse("enablement-pending"));
+    await act(() => result.current.create.mutateAsync("byoc-1"));
+
+    await waitFor(() =>
+      expect(result.current.environment.data?.regionState).toBe(
+        "enablement-pending",
+      ),
+    );
+  });
+});
