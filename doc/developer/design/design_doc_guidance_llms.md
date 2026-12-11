@@ -1,6 +1,6 @@
 # Design Document Guidance: LLMs
 
-Well we made it. A document about writing documents. This document offers some guidelines on writing design documents with LLMs. LLMs make generating text easy. Lots of text. Sometimes amazing text. Text that could be a design document. But people, not LLMs, should write design documents.
+Well, we made it. A document about writing documents. This document offers some guidelines on writing design documents with LLMs. LLMs make generating text easy. Lots of text. Sometimes amazing text. Text that could be a design document. But people, not LLMs, should write design documents.
 
 ## Is a design doc necessary?
 
