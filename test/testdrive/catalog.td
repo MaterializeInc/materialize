@@ -510,7 +510,6 @@ mz_cluster_replica_frontiers                 source  <null>   ""
 > SHOW TABLES FROM mz_catalog
 name                           comment
 --------------------------------------
-mz_egress_ips                  ""
 mz_role_auth                   ""
 
 > SHOW VIEWS FROM mz_catalog
@@ -519,6 +518,7 @@ name                       comment
 mz_array_types             ""
 mz_base_types              ""
 mz_cluster_replica_sizes   ""
+mz_egress_ips              ""
 mz_functions               ""
 mz_list_types              ""
 mz_map_types               ""
@@ -602,7 +602,6 @@ mz_wallclock_lag_history                     source  <null>     ""
 > SHOW TABLES FROM mz_internal
 name                                     comment
 ------------------------------------------------
-mz_license_keys                          ""
 mz_object_arrangement_size_history       ""
 mz_object_hydration_history              ""
 mz_optimizer_notices                     ""
@@ -644,6 +643,7 @@ mz_console_cluster_utilization_overview_3h  ""
 mz_global_frontiers                      ""
 mz_hydration_statuses                    ""
 mz_index_advice                          ""
+mz_license_keys                          ""
 mz_materialization_dependencies          ""
 mz_materialization_lag                   ""
 mz_mcp_data_product_details              ""
@@ -854,7 +854,7 @@ test_table ""
 
 # `SHOW TABLES` and `mz_tables` should agree.
 > SELECT COUNT(*) FROM mz_tables WHERE id LIKE 's%'
-10
+8
 
 # There is one entry in mz_indexes for each field_number/expression of the index.
 > SELECT COUNT(id) FROM mz_indexes WHERE id LIKE 's%'
