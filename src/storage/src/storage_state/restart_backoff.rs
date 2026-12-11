@@ -22,8 +22,8 @@ pub(super) struct RestartBackoff {
 }
 
 impl RestartBackoff {
-    /// Returns the delay before restarting `id`, which halted at `now`. It doubles from `base` up
-    /// to `max` while `id` halts within `max` of its last restart.
+    /// Returns how long to defer restarting `id`, whose halt arrived at `now`. That is `base` less
+    /// than a delay doubling from `base` up to `max` while `id` halts within `max` of a restart.
     pub(super) fn halt(
         &mut self,
         id: GlobalId,
@@ -31,6 +31,9 @@ impl RestartBackoff {
         base: Duration,
         max: Duration,
     ) -> Duration {
+        if max <= base {
+            return Duration::ZERO;
+        }
         // NOTE: This is also what forgets dropped objects.
         self.restarts
             .retain(|_, (_, due)| now.saturating_duration_since(*due) < max);
@@ -39,7 +42,9 @@ impl RestartBackoff {
             None => base,
         };
         self.restarts.insert(id, (delay, now + delay));
-        delay
+        // NOTE: `base` of the delay passed in the health operator, whose wait lets a halting source
+        // commit its definite error before the teardown (`test/pg-cdc/max-slot-wal-keep-size.td`).
+        delay.saturating_sub(base)
     }
 }
 
@@ -53,19 +58,20 @@ mod tests {
         let (id, other, base, max) = (GlobalId::User(1), GlobalId::User(2), secs(5), secs(30));
         let mut backoff = RestartBackoff::default();
 
-        // Each restart halts again as soon as it is issued.
+        // Each restart halts again as soon as it is issued, and that halt arrives `base` later.
         let mut now = Instant::now();
         let mut delays = vec![];
         for _ in 0..5 {
             let delay = backoff.halt(id, now, base, max);
             delays.push(delay);
-            now += delay;
+            now += delay + base;
         }
-        assert_eq!(delays, [5, 10, 20, 30, 30].map(secs), "doubles up to max");
-        assert_eq!(backoff.halt(other, now, base, max), base, "per object");
+        assert_eq!(delays, [0, 5, 15, 25, 25].map(secs), "doubles up to max");
+        assert_eq!(backoff.halt(id, now, base, base), secs(0), "off");
+        assert_eq!(backoff.halt(other, now, base, max), secs(0), "per object");
 
         now += max + base;
-        assert_eq!(backoff.halt(id, now, base, max), base, "starts over");
+        assert_eq!(backoff.halt(id, now, base, max), secs(0), "starts over");
         assert_eq!(backoff.restarts.len(), 1, "forgets idle objects");
     }
 }

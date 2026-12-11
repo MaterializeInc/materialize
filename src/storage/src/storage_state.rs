@@ -446,14 +446,7 @@ impl StorageState {
         let base = STORAGE_SUSPEND_AND_RESTART_DELAY.get(config);
         let max = STORAGE_SUSPEND_AND_RESTART_MAX_DELAY.get(config);
         let now = Instant::now();
-        // NOTE: `base` of the delay passed in the health operator, whose wait lets a halting source
-        // commit its definite error before the teardown (`test/pg-cdc/max-slot-wal-keep-size.td`).
-        let delay = if max > base {
-            let total = self.restart_backoff.halt(id, now, base, max);
-            total.saturating_sub(base)
-        } else {
-            Duration::ZERO
-        };
+        let delay = self.restart_backoff.halt(id, now, base, max);
         if delay.is_zero() {
             self.restart(id);
             return;
