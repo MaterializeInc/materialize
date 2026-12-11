@@ -26,6 +26,7 @@ import {
 } from "~/api/auth";
 import { AppInitializer } from "~/components/AppInitializer";
 import { AppConfigSwitch } from "~/config/AppConfigSwitch";
+import { useAppConfig } from "~/config/useAppConfig";
 import { getIsFronteggRoute } from "~/fronteggRoutes";
 import { useFlags } from "~/hooks/useFlags";
 import { BaseLayout } from "~/layouts/BaseLayout";
@@ -45,6 +46,7 @@ import {
   SHELL_SLUG as HOME_PAGE_SLUG,
   shellPath as homePagePath,
 } from "~/platform/routeHelpers";
+import QuakeConsole from "~/platform/shell/QuakeConsole";
 import ShellRoutes from "~/platform/shell/ShellRoutes";
 import { ShellWebsocketProvider } from "~/platform/shell/ShellWebsocketProvider";
 import SourceRoutes from "~/platform/sources/SourceRoutes";
@@ -248,6 +250,7 @@ const RestrictIfBlocked = ({ children }: React.PropsWithChildren) => {
 
 const EnvironmentRoutes = () => {
   const flags = useFlags();
+  const appConfig = useAppConfig();
   const params = useParams<RegionParams>();
   const maybeOrganizationId = useMaybeCurrentOrganizationId();
 
@@ -293,6 +296,10 @@ const EnvironmentRoutes = () => {
 
   const organizationId =
     maybeOrganizationId !== null ? maybeOrganizationId.data : undefined;
+
+  // The drop-down console is an experiment, so it only ships to cloud staging.
+  const isQuakeConsoleEnabled =
+    appConfig.mode === "cloud" && appConfig.currentStack === "staging";
 
   return (
     <ShellWebsocketProvider regionId={regionId} organizationId={organizationId}>
@@ -396,6 +403,7 @@ const EnvironmentRoutes = () => {
           element={<Navigate to={homePagePath(params.regionSlug)} replace />}
         />
       </SentryRoutes>
+      {isQuakeConsoleEnabled && <QuakeConsole />}
     </ShellWebsocketProvider>
   );
 };
