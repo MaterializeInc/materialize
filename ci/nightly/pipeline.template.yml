@@ -98,7 +98,7 @@ steps:
         depends_on: []
         timeout_in_minutes: 120
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
         branches: "main"
 
       - id: devel-docker-tags
@@ -128,7 +128,7 @@ steps:
         command: bin/ci-builder run stable bin/ci-closed-issues-detect
         depends_on: []
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         branches: "main"
         sanitizer: skip
 
@@ -138,7 +138,7 @@ steps:
         command: bin/ci-builder run stable ci/test/lint-codeowners.sh
         depends_on: []
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         branches: "main"
         sanitizer: skip
 
@@ -153,7 +153,7 @@ steps:
         depends_on: []
         timeout_in_minutes: 45
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         sanitizer: skip
 
       - id: check-package-isolation
@@ -168,7 +168,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 8
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
         sanitizer: skip
 
       - id: cargo-deny-check-advisories
@@ -180,7 +180,7 @@ steps:
         depends_on: []
         timeout_in_minutes: 20
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         sanitizer: skip
 
       - id: sbomgen
@@ -222,7 +222,7 @@ steps:
           composition: cargo-test
           args: [--miri-full]
     agents:
-      queue: hetzner-aarch64-16cpu-32gb
+      queue: linux-aarch64-medium
     skip: "Has been creating more toil than use"
     sanitizer: skip
 
@@ -237,7 +237,7 @@ steps:
         timeout_in_minutes: 120
         parallelism: 12
         agents:
-          queue: hetzner-x86-64-dedi-8cpu-32gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: feature-benchmark
@@ -256,7 +256,7 @@ steps:
           MZ_GHCR: 0
         agents:
           # Larger instance is more stable in performance
-          queue: hetzner-x86-64-dedi-8cpu-32gb
+          queue: linux-x86_64-medium-spot
         parallelism: 4
         plugins:
           - ./ci/plugins/mzcompose:
@@ -283,7 +283,7 @@ steps:
           MZ_GHCR: 0
         agents:
           # Larger instance is more stable in performance
-          queue: hetzner-x86-64-dedi-16cpu-64gb
+          queue: linux-x86_64-medium-mem
         plugins:
           - ./ci/plugins/mzcompose:
               composition: scalability
@@ -314,7 +314,7 @@ steps:
           MZ_GHCR: 0
         agents:
           # Larger instance is more stable in performance
-          queue: hetzner-x86-64-dedi-8cpu-32gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: scalability
@@ -340,7 +340,7 @@ steps:
         parallelism: 5
         agents:
           # Larger instance is more stable in performance
-          queue: hetzner-x86-64-dedi-16cpu-64gb
+          queue: linux-x86_64-medium-mem
         env:
           # TODO(def-) Investigate test failures with GHCR, might just need to wait for more recent tags to be uploaded
           MZ_GHCR: 0
@@ -370,7 +370,7 @@ steps:
               ci-builder: stable
         agents:
           # Dedicated hardware for stable timings.
-          queue: hetzner-x86-64-dedi-8cpu-32gb
+          queue: linux-x86_64-medium-spot
 
       - id: workload-replay
         topics: [iceberg, kafka, mysql, postgres, sql-server, ssh-tunnel]
@@ -389,7 +389,7 @@ steps:
                 - --compare-against
                 - common-ancestor
         agents:
-          queue: hetzner-x86-64-dedi-4cpu-16gb
+          queue: linux-x86_64
 
       - id: console-scalability
         topics: [iceberg, kafka, mysql, postgres, sql-server, ssh-tunnel]
@@ -409,7 +409,7 @@ steps:
               args: [--skip-large]
         agents:
           # Larger instance is more stable in performance
-          queue: hetzner-x86-64-dedi-8cpu-32gb
+          queue: linux-x86_64-medium-spot
 
   - group: Kafka
     key: kafka
@@ -420,7 +420,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 30
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: kafka-multi-broker
@@ -435,7 +435,7 @@ steps:
               composition: kafka-resumption
               args: [--redpanda]
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
 
   - group: Testdrive
@@ -448,7 +448,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: testdrive
@@ -461,7 +461,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: testdrive
@@ -475,7 +475,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
         plugins:
           - ./ci/plugins/mzcompose:
               composition: testdrive
@@ -488,7 +488,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: testdrive
@@ -502,7 +502,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: testdrive
@@ -515,7 +515,7 @@ steps:
         timeout_in_minutes: 30
         parallelism: 2
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: testdrive
@@ -530,7 +530,7 @@ steps:
         parallelism: 2
         agents:
           # Larger agent because Azurite is slow
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: testdrive
@@ -544,7 +544,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: testdrive
@@ -564,7 +564,7 @@ steps:
                 - EXTERNAL_METADATA_STORE: alloydb
         agents:
           # `gosu` doesn't work on Graviton
-          queue: hetzner-x86-64-4cpu-8gb
+          queue: linux-x86_64-small
 
 
   - group: Limits
@@ -575,7 +575,7 @@ steps:
         label: "Product limits"
         depends_on: build-x86_64
         agents:
-          queue: hetzner-x86-64-dedi-16cpu-64gb
+          queue: linux-x86_64-medium-mem
         plugins:
           - ./ci/plugins/mzcompose:
               composition: limits
@@ -588,7 +588,7 @@ steps:
         label: "Instance size limits"
         depends_on: build-x86_64
         agents:
-          queue: hetzner-x86-64-dedi-16cpu-64gb
+          queue: linux-x86_64-medium-mem
         plugins:
           - ./ci/plugins/mzcompose:
               composition: limits
@@ -603,7 +603,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: bounded-memory
@@ -616,7 +616,7 @@ steps:
         parallelism: 8
         skip: "disabled by default"
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: bounded-memory
@@ -641,7 +641,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: upsert
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: upsert-compaction-disabled
         topics: [kafka]
@@ -653,7 +653,7 @@ steps:
               composition: upsert
               args: [--compaction-disabled]
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
   - id: ssh-connection-extended
     topics: [kafka, kafka-sink, mysql, postgres, sql-server, ssh-tunnel]
@@ -666,7 +666,7 @@ steps:
           args: [--extended]
     agents:
       # SQL Server crashes on Graviton
-      queue: hetzner-x86-64-4cpu-8gb
+      queue: linux-x86_64-small
 
   - id: sql-server-cdc
     topics: [sql-server]
@@ -681,7 +681,7 @@ steps:
       # The SQL Server Docker image isn't available on ARM.
       #
       # See: <https://github.com/microsoft/mssql-docker/issues/864>
-      queue: hetzner-x86-64-4cpu-8gb
+      queue: linux-x86_64-small
 
   - id: sql-server-cdc-azure
     topics: [sql-server]
@@ -710,7 +710,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: http-auth
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
 
   - group: Zippy
@@ -722,7 +722,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -735,7 +735,7 @@ steps:
         timeout_in_minutes: 60
         agents:
           # Azurite is rather slow, prevent timeouts by using dedicated CPUs
-          queue: hetzner-x86-64-dedi-16cpu-64gb
+          queue: linux-x86_64-medium-mem
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -747,7 +747,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -759,7 +759,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -771,7 +771,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -784,7 +784,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -796,7 +796,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -809,7 +809,7 @@ steps:
         timeout_in_minutes: 60
         agents:
           # Flaky timeouts with smaller agent, SQL Server seems to use a lot of CPU
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -822,7 +822,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -834,7 +834,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -846,7 +846,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -859,7 +859,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -871,7 +871,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -889,7 +889,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: kafka-resumption
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: mysql-cdc-resumption
         topics: [mysql]
@@ -901,7 +901,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: mysql-cdc-resumption
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: pg-cdc-resumption
         topics: [postgres]
@@ -913,7 +913,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: pg-cdc-resumption
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: sql-server-resumption-old-syntax
         topics: [sql-server]
@@ -928,7 +928,7 @@ steps:
           # The SQL Server Docker image isn't available on ARM.
           #
           # See: <https://github.com/microsoft/mssql-docker/issues/864>
-          queue: hetzner-x86-64-4cpu-8gb
+          queue: linux-x86_64-small
 
   - group: CDC with old source syntax
     key: cdc-old-source-syntax
@@ -942,7 +942,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: mysql-cdc-old-syntax
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: mysql-cdc-migration
         topics: [mysql]
@@ -955,7 +955,7 @@ steps:
               composition: mysql-cdc-old-syntax
               run: migration
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: mysql-cdc-resumption-old-syntax
         topics: [mysql]
@@ -966,7 +966,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: mysql-cdc-resumption-old-syntax
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: mysql-rtr-old-syntax
         topics: [mysql]
@@ -977,7 +977,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: mysql-rtr-old-syntax
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: pg-cdc-old-syntax
         topics: [postgres]
@@ -988,7 +988,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: pg-cdc-old-syntax
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         # the mzbuild postgres version will be used, which depends on the Dockerfile specification
 
       - id: pg-cdc-migration
@@ -1001,7 +1001,7 @@ steps:
               composition: pg-cdc-old-syntax
               run: migration
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: pg-cdc-resumption-old-syntax
         topics: [postgres]
@@ -1012,7 +1012,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: pg-cdc-resumption-old-syntax
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: pg-cdc-old-syntax-multi-version-upgrade-random
         topics: [postgres, upgrade]
@@ -1026,7 +1026,7 @@ steps:
               run: migration-multi-version-upgrade
               args: [--mode=random, --seed=$BUILDKITE_JOB_ID]
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: pg-cdc-old-syntax-multi-version-upgrade-earliest-to-current
         topics: [postgres, upgrade]
@@ -1040,7 +1040,7 @@ steps:
               run: migration-multi-version-upgrade
               args: [--mode=earliest-to-current]
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: pg-rtr-old-syntax
         topics: [postgres]
@@ -1051,7 +1051,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: pg-rtr-old-syntax
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: testdrive-old-kafka-src-syntax
         topics: [azurite, kafka, kafka-sink, mysql, postgres]
@@ -1063,7 +1063,7 @@ steps:
               composition: testdrive-old-kafka-src-syntax
               args: [--azurite]
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: testdrive-kafka-migration
         topics: [kafka, kafka-sink, mysql, postgres]
@@ -1075,7 +1075,7 @@ steps:
               composition: testdrive-old-kafka-src-syntax
               run: migration
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         parallelism: 4
 
       - id: sql-server-cdc-old-syntax
@@ -1091,7 +1091,7 @@ steps:
           # The SQL Server Docker image isn't available on ARM.
           #
           # See: <https://github.com/microsoft/mssql-docker/issues/864>
-          queue: hetzner-x86-64-4cpu-8gb
+          queue: linux-x86_64-small
 
 
   - group: AWS
@@ -1120,7 +1120,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 30
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: aws-localstack
@@ -1148,7 +1148,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 30
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: secrets-local-file
@@ -1179,7 +1179,7 @@ steps:
         timeout_in_minutes: 45
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1192,7 +1192,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1205,7 +1205,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1218,7 +1218,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1231,7 +1231,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1244,7 +1244,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1257,7 +1257,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1270,7 +1270,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1283,7 +1283,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1296,7 +1296,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1309,7 +1309,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1322,7 +1322,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1335,7 +1335,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1348,7 +1348,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1361,7 +1361,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-8cpu-16gb
+          queue: linux-x86_64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1374,7 +1374,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1387,7 +1387,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1400,7 +1400,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1413,7 +1413,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1444,7 +1444,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1458,7 +1458,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1597,7 +1597,7 @@ steps:
               composition: persist
               args: [--consensus=mem, --blob=mem]
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: persist-maelstrom-single-node
         topics: [cockroach]
@@ -1605,7 +1605,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         artifact_paths: [test/persist/maelstrom/**/*.log]
         plugins:
           - ./ci/plugins/mzcompose:
@@ -1618,7 +1618,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         artifact_paths: [test/persist/maelstrom/**/*.log]
         plugins:
           - ./ci/plugins/mzcompose:
@@ -1631,7 +1631,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         artifact_paths: [test/persist/maelstrom/**/*.log]
         plugins:
           - ./ci/plugins/mzcompose:
@@ -1644,7 +1644,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         artifact_paths: [test/persist/maelstrom/**/*.log]
         plugins:
           - ./ci/plugins/mzcompose:
@@ -1657,7 +1657,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         artifact_paths: [test/persist/maelstrom/**/*.log]
         plugins:
           - ./ci/plugins/mzcompose:
@@ -1670,7 +1670,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 30
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: persistence
@@ -1686,7 +1686,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 30
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: sql-feature-flags
@@ -1721,7 +1721,7 @@ steps:
         timeout_in_minutes: 30
         agents:
           # Uses a mock LaunchDarkly server; needs no real credentials.
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: launchdarkly-reconnect
@@ -1861,7 +1861,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 30
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: output-consistency
@@ -1874,7 +1874,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 58
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: postgres-consistency
@@ -1887,7 +1887,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 58
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: version-consistency
@@ -1900,7 +1900,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 58
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: version-consistency
@@ -1913,7 +1913,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 58
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: feature-flag-consistency
@@ -1929,7 +1929,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: sqlsmith
@@ -1940,7 +1940,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: sqlsmith
@@ -1954,7 +1954,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: sqlancer
@@ -1965,7 +1965,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: sqlancer
@@ -1976,7 +1976,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: sqlancer
@@ -1987,7 +1987,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: sqlancer
@@ -1998,7 +1998,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: sqlancer
@@ -2009,7 +2009,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
         plugins:
           - ./ci/plugins/mzcompose:
               composition: sqlancerplusplus
@@ -2020,7 +2020,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
         plugins:
           - ./ci/plugins/mzcompose:
               composition: sqlancerplusplus
@@ -2031,7 +2031,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
         plugins:
           - ./ci/plugins/mzcompose:
               composition: sqlancerplusplus
@@ -2046,7 +2046,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 45
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: rqg
@@ -2060,7 +2060,7 @@ steps:
         timeout_in_minutes: 60
         agents:
           # Runs into timeout/OoM on small agents
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: rqg
@@ -2074,7 +2074,7 @@ steps:
         skip: "flaky until https://linear.app/materializeinc/issue/DB-141 is fixed"
         timeout_in_minutes: 45
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: rqg
@@ -2086,7 +2086,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 45
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: rqg
@@ -2099,7 +2099,7 @@ steps:
         skip: "flaky until https://linear.app/materializeinc/issue/DB-137 is fixed"
         timeout_in_minutes: 45
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: rqg
@@ -2111,7 +2111,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 45
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: rqg
@@ -2125,7 +2125,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: rqg
@@ -2137,7 +2137,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 45
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         plugins:
           - ./ci/plugins/mzcompose:
               composition: rqg
@@ -2149,7 +2149,7 @@ steps:
     depends_on: build-aarch64
     timeout_in_minutes: 30
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
     plugins:
       - ./ci/plugins/mzcompose:
           composition: crdb-restarts
@@ -2160,7 +2160,7 @@ steps:
     depends_on: build-aarch64
     timeout_in_minutes: 60
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
     plugins:
       - ./ci/plugins/mzcompose:
           composition: pubsub-disruption
@@ -2171,7 +2171,7 @@ steps:
     skip: "https://linear.app/materializeinc/issue/DB-144"
     timeout_in_minutes: 30
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
     plugins:
       - ./ci/plugins/mzcompose:
           composition: retain-history
@@ -2186,7 +2186,7 @@ steps:
       timeout_in_minutes: 90
       parallelism: 2
       agents:
-        queue: hetzner-x86-64-4cpu-8gb
+        queue: linux-x86_64-small
       plugins:
         - ./ci/plugins/mzcompose:
             composition: data-ingest
@@ -2200,7 +2200,7 @@ steps:
       timeout_in_minutes: 90
       parallelism: 2
       agents:
-        queue: hetzner-x86-64-4cpu-8gb
+        queue: linux-x86_64-small
       plugins:
         - ./ci/plugins/mzcompose:
             composition: data-ingest
@@ -2214,7 +2214,7 @@ steps:
       timeout_in_minutes: 90
       parallelism: 2
       agents:
-        queue: hetzner-x86-64-8cpu-16gb
+        queue: linux-x86_64
       plugins:
         - ./ci/plugins/mzcompose:
             composition: data-ingest
@@ -2231,7 +2231,7 @@ steps:
         artifact_paths: [parallel-workload-queries.log.zst]
         timeout_in_minutes: 90
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: parallel-workload
@@ -2244,7 +2244,7 @@ steps:
         artifact_paths: [parallel-workload-queries.log.zst]
         timeout_in_minutes: 90
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: parallel-workload
@@ -2257,7 +2257,7 @@ steps:
         artifact_paths: [parallel-workload-queries.log.zst]
         timeout_in_minutes: 90
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: parallel-workload
@@ -2270,7 +2270,7 @@ steps:
         artifact_paths: [parallel-workload-queries.log.zst]
         timeout_in_minutes: 90
         agents:
-          queue: hetzner-x86-64-8cpu-16gb
+          queue: linux-x86_64
         plugins:
           - ./ci/plugins/mzcompose:
               composition: parallel-workload
@@ -2284,7 +2284,7 @@ steps:
         timeout_in_minutes: 90
         agents:
           # Sporadic OoM otherwise
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: parallel-workload
@@ -2298,7 +2298,7 @@ steps:
         artifact_paths: [parallel-workload-queries.log.zst]
         timeout_in_minutes: 90
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: parallel-workload
@@ -2311,7 +2311,7 @@ steps:
         artifact_paths: [parallel-workload-queries.log.zst]
         timeout_in_minutes: 90
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: parallel-workload
@@ -2324,7 +2324,7 @@ steps:
         artifact_paths: [parallel-workload-queries.log.zst]
         timeout_in_minutes: 90
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: parallel-workload
@@ -2337,7 +2337,7 @@ steps:
         artifact_paths: [parallel-workload-queries.log.zst]
         timeout_in_minutes: 90
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: parallel-workload
@@ -2350,7 +2350,7 @@ steps:
         artifact_paths: [parallel-workload-queries.log.zst]
         timeout_in_minutes: 90
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: parallel-workload
@@ -2364,7 +2364,7 @@ steps:
         timeout_in_minutes: 90
         skip: "TODO(def-): Properly stop all db actions during backup & restore"
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: linux-x86_64-medium-spot
         plugins:
           - ./ci/plugins/mzcompose:
               composition: parallel-workload
@@ -2377,7 +2377,7 @@ steps:
         artifact_paths: [parallel-workload-queries.log.zst]
         timeout_in_minutes: 90
         agents:
-          queue: hetzner-x86-64-dedi-16cpu-64gb
+          queue: linux-x86_64-medium-mem
         plugins:
           - ./ci/plugins/mzcompose:
               composition: parallel-workload
@@ -2389,7 +2389,7 @@ steps:
     depends_on: build-aarch64
     timeout_in_minutes: 30
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
     plugins:
       - ./ci/plugins/mzcompose:
           composition: cluster
@@ -2400,7 +2400,7 @@ steps:
     depends_on: build-aarch64
     timeout_in_minutes: 30
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
     plugins:
       - ./ci/plugins/mzcompose:
           composition: balancerd
@@ -2418,7 +2418,7 @@ steps:
               composition: legacy-upgrade
               args: ["--versions-source=git"]
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: legacy-upgrade-docs
         topics: [cockroach, kafka, kafka-sink, mysql, postgres, self-managed, upgrade]
@@ -2430,7 +2430,7 @@ steps:
               composition: legacy-upgrade
               args: ["--versions-source=docs", "--self-managed-upgrade"]
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
       - id: catalog-migration-incident-1007
         topics: [upgrade]
         label: "v80->v81 catalog migration fix (incident-1007)"
@@ -2440,7 +2440,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: incident-1007
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
 
   - group: Cloud
@@ -2501,7 +2501,7 @@ steps:
           composition: txn-wal-fencing
           args: [--azurite]
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
   - id: occ-read-then-write-fencing
     label: "Read-then-write fencing across two environmentd processes"
@@ -2512,7 +2512,7 @@ steps:
           composition: txn-wal-fencing
           run: read-then-write
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
   - group: "Copy"
     key: copy
@@ -2527,7 +2527,7 @@ steps:
             composition: copy
             run: nightly
       agents:
-        queue: hetzner-aarch64-8cpu-16gb
+        queue: linux-aarch64
 
     - id: copy-2-replicas
       topics: [copy-to-s3]
@@ -2540,7 +2540,7 @@ steps:
             run: nightly
             args: [--default-size=2]
       agents:
-        queue: hetzner-aarch64-8cpu-16gb
+        queue: linux-aarch64
 
   - id: backup-restore
     topics: [cockroach]
@@ -2548,7 +2548,7 @@ steps:
     depends_on: build-aarch64
     timeout_in_minutes: 30
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
     plugins:
       - ./ci/plugins/mzcompose:
           composition: backup-restore
@@ -2558,7 +2558,7 @@ steps:
     depends_on: build-aarch64
     timeout_in_minutes: 30
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
     plugins:
       - ./ci/plugins/mzcompose:
           composition: backup-restore-postgres
@@ -2573,7 +2573,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: replica-isolation
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
   - id: 0dt
     topics: [0dt-migration, kafka, kafka-sink, mysql, postgres, sql-server]
@@ -2586,7 +2586,7 @@ steps:
           composition: 0dt
     agents:
       # More consistent results
-      queue: hetzner-x86-64-dedi-16cpu-64gb
+      queue: linux-x86_64-medium-mem
 
   - group: Orchestratord
     key: orchestratord-test
@@ -2604,7 +2604,7 @@ steps:
               run: documentation-defaults
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
 
       - id: orchestratord-rolling-upgrade-downtime
         topics: [0dt-migration, self-managed, upgrade]
@@ -2619,7 +2619,7 @@ steps:
               ci-builder: stable
         agents:
           # More stable results for recording benchmarks
-          queue: hetzner-x86-64-dedi-8cpu-32gb
+          queue: linux-x86_64-medium-spot
 
       - id: orchestratord-default-properties
         topics: [self-managed]
@@ -2633,7 +2633,7 @@ steps:
               args: [--action=noop, --properties=defaults, --recreate-cluster]
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
       - id: orchestratord-individual
         topics: [self-managed]
@@ -2648,7 +2648,7 @@ steps:
               args: [--action=noop, --properties=individual, --recreate-cluster]
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
 
       - id: orchestratord-combine
         topics: [self-managed]
@@ -2662,7 +2662,7 @@ steps:
               args: [--action=noop, --properties=combine, --runtime=1200, --recreate-cluster]
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
 
       - id: orchestratord-upgrade-individual
         topics: [self-managed, upgrade]
@@ -2676,7 +2676,7 @@ steps:
               args: [--action=upgrade, --properties=individual, --runtime=1200, --recreate-cluster]
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
       - id: orchestratord-upgrade-combine
         topics: [self-managed, upgrade]
@@ -2690,7 +2690,7 @@ steps:
               args: [--action=upgrade, --properties=combine, --runtime=1200, --recreate-cluster]
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
       - id: orchestratord-upgrade-chain-individual
         topics: [self-managed, upgrade]
@@ -2704,7 +2704,7 @@ steps:
               args: [--action=upgrade-chain, --properties=individual, --runtime=900, --recreate-cluster]
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
       - id: orchestratord-upgrade-chain-combine
         topics: [self-managed, upgrade]
@@ -2718,7 +2718,7 @@ steps:
               args: [--action=upgrade-chain, --properties=combine, --runtime=900, --recreate-cluster]
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
       - id: orchestratord-balancer
         topics: [self-managed]
@@ -2732,7 +2732,7 @@ steps:
               run: balancer
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
 
       - id: orchestratord-revert-rollout
         topics: [self-managed]
@@ -2746,7 +2746,7 @@ steps:
               run: revert-rollout
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
       - id: orchestratord-rollout-timeout
         topics: [self-managed]
@@ -2760,7 +2760,7 @@ steps:
               run: rollout-timeout
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
 
       - id: orchestratord-force-promote-without-skip
         topics: [self-managed]
@@ -2774,7 +2774,7 @@ steps:
               run: force-promote-without-skip
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
       - id: orchestratord-leader-failover
         topics: [self-managed]
@@ -2788,7 +2788,7 @@ steps:
               run: leader-failover
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
       - id: orchestratord-upgrade-operator
         topics: [self-managed, upgrade]
@@ -2802,7 +2802,7 @@ steps:
               run: orchestratord-upgrade
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
       - id: orchestratord-oidc-auth
         topics: [self-managed]
@@ -2817,7 +2817,7 @@ steps:
               args: [--recreate-cluster]
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
 
       - id: orchestratord-oidc-auth-tls
         topics: [self-managed]
@@ -2832,7 +2832,7 @@ steps:
               args: [--recreate-cluster]
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
       - id: orchestratord-clusterd-generation-scheduling
         topics: [self-managed]
@@ -2847,7 +2847,7 @@ steps:
               args: [--recreate-cluster]
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
       - id: orchestratord-v1-opt-in
         topics: [self-managed]
@@ -2861,7 +2861,7 @@ steps:
               run: v1-opt-in
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
       - id: orchestratord-server-side-apply
         topics: [self-managed]
@@ -2875,7 +2875,7 @@ steps:
               run: server-side-apply
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
 
       - id: orchestratord-failure-events
         topics: [self-managed]
@@ -2889,7 +2889,7 @@ steps:
               run: failure-events
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
 
       - id: orchestratord-recreate-with-last-known-status
         topics: [self-managed]
@@ -2903,7 +2903,7 @@ steps:
               run: recreate-with-last-known-status
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
       - id: orchestratord-manually-promote
         topics: [0dt-migration, self-managed]
@@ -2917,7 +2917,7 @@ steps:
               run: manually-promote
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64-medium
 
   - id: emulator
     topics: [self-managed]
@@ -2928,7 +2928,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: emulator
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
   - id: sqllogictest
     label: ":bulb: SLT (2 replicas)"
@@ -2936,7 +2936,7 @@ steps:
     timeout_in_minutes: 60
     parallelism: 10
     agents:
-      queue: hetzner-aarch64-16cpu-32gb
+      queue: linux-aarch64-medium
     plugins:
       - ./ci/plugins/mzcompose:
           composition: sqllogictest
@@ -2952,7 +2952,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: iceberg
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
   - group: "Race Condition"
     key: race-condition
@@ -2963,7 +2963,7 @@ steps:
          depends_on: build-x86_64
          timeout_in_minutes: 60
          agents:
-           queue: hetzner-x86-64-8cpu-16gb
+           queue: linux-x86_64
          plugins:
            - ./ci/plugins/mzcompose:
                composition: race-condition
@@ -2975,7 +2975,7 @@ steps:
          depends_on: build-x86_64
          timeout_in_minutes: 60
          agents:
-           queue: hetzner-x86-64-8cpu-16gb
+           queue: linux-x86_64
          plugins:
            - ./ci/plugins/mzcompose:
                composition: race-condition
@@ -2990,7 +2990,7 @@ steps:
          depends_on: build-x86_64
          timeout_in_minutes: 60
          agents:
-           queue: hetzner-x86-64-8cpu-16gb
+           queue: linux-x86_64
          plugins:
            - ./ci/plugins/mzcompose:
                composition: race-condition
@@ -3002,7 +3002,7 @@ steps:
          depends_on: build-x86_64
          timeout_in_minutes: 60
          agents:
-           queue: hetzner-x86-64-8cpu-16gb
+           queue: linux-x86_64
          plugins:
            - ./ci/plugins/mzcompose:
                composition: race-condition
@@ -3015,7 +3015,7 @@ steps:
          depends_on: build-x86_64
          timeout_in_minutes: 60
          agents:
-           queue: hetzner-x86-64-8cpu-16gb
+           queue: linux-x86_64
          plugins:
            - ./ci/plugins/mzcompose:
                composition: race-condition
@@ -3028,7 +3028,7 @@ steps:
          depends_on: build-x86_64
          timeout_in_minutes: 15
          agents:
-           queue: hetzner-x86-64-4cpu-8gb
+           queue: linux-x86_64-small
          plugins:
            - ./ci/plugins/mzcompose:
                composition: race-condition
@@ -3045,7 +3045,7 @@ steps:
           composition: mz-deploy
           ci-builder: stable
     agents:
-      queue: hetzner-x86-64-4cpu-8gb
+      queue: linux-x86_64-small
 
   - id: clusterd-test-driver
     label: Clusterd test driver
@@ -3056,7 +3056,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: clusterd-test-driver
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
   - id: dbt-materialize
     topics: [kafka]
@@ -3068,7 +3068,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: dbt-materialize
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
   - id: storage-usage
     topics: [kafka, postgres]
@@ -3076,7 +3076,7 @@ steps:
     depends_on: build-aarch64
     timeout_in_minutes: 30
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
     plugins:
       - ./ci/plugins/mzcompose:
           composition: storage-usage
@@ -3103,7 +3103,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: rtr-combined
     agents:
-      queue: hetzner-aarch64-8cpu-16gb
+      queue: linux-aarch64
 
   - id: dyncfg
     label: "Dyncfg"
@@ -3114,7 +3114,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: dyncfg
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
   - id: secrets-logging
     topics: [kafka, mysql, postgres]
@@ -3125,7 +3125,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: secrets-logging
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
   - id: chbench-demo
     topics: [debezium, kafka, mysql]
@@ -3138,7 +3138,7 @@ steps:
           args: [--run-seconds=10, --wait]
     timeout_in_minutes: 30
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
   - id: metabase-demo
     label: Metabase
@@ -3149,7 +3149,7 @@ steps:
           composition: metabase
     agents:
       # too slow to run emulated on aarch64, Metabase'ss docker image is not yet available for aarch64 natively yet: https://github.com/metabase/metabase/issues/13119
-      queue: hetzner-x86-64-4cpu-8gb
+      queue: linux-x86_64-small
 
 
   - group: Language
@@ -3163,7 +3163,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: adbc
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: lang-csharp
         label: ":csharp:"
@@ -3173,7 +3173,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: csharp
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: lang-js
         label: ":js:"
@@ -3183,7 +3183,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: js
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: lang-java
         label: ":java:"
@@ -3193,7 +3193,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: java
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: lang-python
         label: ":python:"
@@ -3203,7 +3203,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: python
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: lang-ruby
         label: ":ruby:"
@@ -3213,4 +3213,4 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: ruby
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
