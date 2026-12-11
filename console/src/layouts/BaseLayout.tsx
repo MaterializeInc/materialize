@@ -42,9 +42,9 @@ import { AppErrorBoundary } from "~/components/AppErrorBoundary";
 import ImpersonationAlert from "~/components/ImpersonationAlert";
 import { LicenseExpiredBanner } from "~/components/LicenseExpiredBanner";
 import { MfaAlert } from "~/components/MfaAlert";
-import WelcomeDialog from "~/components/WelcomeDialog/WelcomeDialog";
 import { NavBar } from "~/layouts/NavBar";
 import PageFooter from "~/layouts/PageFooter";
+import { Quickstart } from "~/platform/quickstart/Quickstart";
 import { useTrackPageHeaderHeight } from "~/store/stickyHeader";
 import SlashIcon from "~/svg/SlashIcon";
 import { MaterializeTheme } from "~/theme";
@@ -56,11 +56,11 @@ export interface BaseLayoutProps {
   children?: React.ReactNode;
   containerProps?: FlexProps;
   /**
-   * Suppresses the welcome dialog that pops when a region first becomes
-   * healthy. Used by flows with their own region-ready affordances, so the
-   * dialog doesn't cover them.
+   * Leaves out the quickstart, which opens by itself when a region first
+   * becomes healthy. Used by flows with their own region-ready affordances,
+   * so the quickstart doesn't cover them.
    */
-  hideWelcomeDialog?: boolean;
+  hideQuickstart?: boolean;
   /** Renders only account-scoped navigation. See NavBarProps.accountOnly. */
   accountOnlyNav?: boolean;
   navBarOverride?: React.FunctionComponent;
@@ -107,7 +107,7 @@ export const BaseLayout = (props: BaseLayoutProps) => {
       data-testid="page-layout"
       {...props.containerProps}
     >
-      {!props.hideWelcomeDialog && <WelcomeDialog />}
+      {!props.hideQuickstart && <Quickstart />}
       <MfaAlert />
       <LicenseExpiredBanner />
       <ImpersonationAlert />

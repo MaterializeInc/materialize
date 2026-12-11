@@ -7,15 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { CloseIcon } from "@chakra-ui/icons";
-import {
-  Button,
-  GridItem,
-  HStack,
-  Text,
-  useTheme,
-  VStack,
-} from "@chakra-ui/react";
+import { GridItem, HStack, Text, useTheme, VStack } from "@chakra-ui/react";
 import * as Sentry from "@sentry/react";
 import { useAtom } from "jotai";
 import React, { useMemo } from "react";
@@ -29,12 +21,11 @@ import { SUBSCRIBE_ERROR_CODE } from "~/api/materialize/SubscribeManager";
 import SchemaSelect, { SchemaOption } from "~/components/SchemaSelect";
 import { useAllClusters } from "~/store/allClusters";
 import { useAllSchemas } from "~/store/allSchemas";
-import BookOpenIcon from "~/svg/BookOpenIcon";
 import { MaterializeTheme } from "~/theme";
 
 import ClusterDropdown from "./ClusterDropdown";
 import { NAVBAR_HEIGHT_PX } from "./constants";
-import { setStoredSidebarVisibility, shellStateAtom } from "./store/shell";
+import { shellStateAtom } from "./store/shell";
 import { getSelectedSchemaOption } from "./utils";
 
 function createSchemaOptionSelectionCommand(
@@ -61,8 +52,8 @@ const ShellHeader = ({
 }: {
   runCommand: (command: string) => void;
 }) => {
-  const { colors, shadows } = useTheme<MaterializeTheme>();
-  const [shellState, setShellState] = useAtom(shellStateAtom);
+  const { colors } = useTheme<MaterializeTheme>();
+  const [shellState] = useAtom(shellStateAtom);
   const {
     sessionParameters: { database, search_path: searchPath, cluster },
   } = shellState;
@@ -152,11 +143,6 @@ const ShellHeader = ({
     runCommand(command);
   };
 
-  const setTutorialVisibility = (tutorialVisible: boolean) => {
-    setShellState((prevState) => ({ ...prevState, tutorialVisible }));
-    setStoredSidebarVisibility(tutorialVisible);
-  };
-
   return (
     <GridItem area="header" display="flex">
       <VStack spacing="0" width="100%">
@@ -191,32 +177,6 @@ const ShellHeader = ({
               menuWidth="400px"
             />
           </HStack>
-          <Button
-            flexShrink="0"
-            variant="secondary"
-            aria-label="Tutorial button"
-            title={
-              shellState.tutorialVisible
-                ? "Close Quickstart"
-                : "Open Quickstart"
-            }
-            leftIcon={
-              shellState.tutorialVisible ? (
-                <CloseIcon height="3" width="3" />
-              ) : (
-                <BookOpenIcon />
-              )
-            }
-            borderRadius="3xl"
-            size="sm"
-            _focus={{
-              border: `1px solid ${colors.accent.brightPurple}`,
-              boxShadow: shadows.input.focus,
-            }}
-            onClick={() => setTutorialVisibility(!shellState.tutorialVisible)}
-          >
-            {shellState.tutorialVisible ? "Close Quickstart" : "Quickstart"}
-          </Button>
         </HStack>
         {!isClustersError &&
           // Need to make sure the cluster has loaded before checking if it exists
