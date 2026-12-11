@@ -458,6 +458,14 @@ pub(crate) fn extract_dependencies(
                 default_schema,
                 &mut visitor.deps,
             );
+            for option in &s.sdk_values {
+                extract_with_option_value_deps(
+                    &option.value,
+                    default_database,
+                    default_schema,
+                    &mut visitor.deps,
+                );
+            }
         }
         // These don't have dependencies on other database objects
         Statement::CreateTable(_) | Statement::CreateSecret(_) => {}
@@ -483,6 +491,25 @@ fn extract_source_connection_dep(
                 default_database,
                 default_schema,
             ));
+        }
+        CreateSourceConnection::Sdk {
+            connection,
+            options,
+            ..
+        } => {
+            deps.insert(ObjectId::from_raw_item_name(
+                connection,
+                default_database,
+                default_schema,
+            ));
+            for option in options {
+                extract_with_option_value_deps(
+                    &option.value,
+                    default_database,
+                    default_schema,
+                    deps,
+                );
+            }
         }
         CreateSourceConnection::LoadGenerator { .. } => {}
     }

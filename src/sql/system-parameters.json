@@ -1913,6 +1913,15 @@
       "dyncfg": false
     },
     {
+      "name": "enabled_source_connectors",
+      "typeName": "identifier list",
+      "default": "",
+      "description": "Source connectors from the connector registry that users may create connections and sources with, comma-separated (Materialize).",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": false
+    },
+    {
       "name": "force_source_table_syntax",
       "typeName": "boolean",
       "default": "off",
@@ -4264,6 +4273,24 @@
       "default": "100000",
       "description": "The maximum amount of work to do in the persist_source mfp_and_decode operator before yielding.",
       "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "storage_source_sdk_max_offset_bytes",
+      "typeName": "unsigned integer",
+      "default": "1073741824",
+      "description": "The most bytes of changes a Source SDK source buffers for one upstream offset.",
+      "scope": "replica",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "storage_source_sdk_revalidate_interval",
+      "typeName": "duration",
+      "default": "1 min",
+      "description": "How often a Source SDK source revalidates its upstream tables.",
+      "scope": "replica",
       "userVisible": false,
       "dyncfg": true
     },

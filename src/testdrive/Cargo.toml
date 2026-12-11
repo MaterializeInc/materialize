@@ -25,6 +25,8 @@ clap.workspace = true
 duckdb.workspace = true
 futures.workspace = true
 globset.workspace = true
+google-cloud-auth.workspace = true
+google-cloud-spanner.workspace = true
 hex.workspace = true
 humantime.workspace = true
 itertools.workspace = true
@@ -48,6 +50,7 @@ mz-persist-client = { path = "../persist-client" }
 mz-pgrepr = { path = "../pgrepr" }
 mz-postgres-util = { path = "../postgres-util" }
 mz-repr = { path = "../repr" }
+mz-source-connectors = { path = "../source-connectors" }
 mz-sql = { path = "../sql" }
 mz-sql-parser = { path = "../sql-parser" }
 mz-sql-server-util = { path = "../sql-server-util" }

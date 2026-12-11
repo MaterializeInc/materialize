@@ -1,0 +1,26 @@
+[package]
+name = "mz-source-connectors"
+description = "The registry of source connectors built on mz-source-sdk."
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+mz-source-sdk = { path = "../source-sdk" }
+mz-source-spanner = { path = "../source-spanner" }
+mz-sql-parser = { path = "../sql-parser" }
+
+[dev-dependencies]
+async-trait.workspace = true
+mz-ore = { path = "../ore", default-features = false, features = ["test"] }
+# Only for `tests/golden.rs`. `mz-storage-types` depends on this crate, which Cargo allows for
+# dev-dependencies.
+mz-storage-types = { path = "../storage-types" }
+serde_json.workspace = true
+
+[features]
+default = []

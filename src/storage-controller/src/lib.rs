@@ -2649,9 +2649,8 @@ impl StorageController for Controller {
                     GenericSourceConnection::Kafka(_)
                     | GenericSourceConnection::Postgres(_)
                     | GenericSourceConnection::MySql(_)
-                    | GenericSourceConnection::SqlServer(_) => {
-                        (connection.clone(), *remap_collection_id)
-                    }
+                    | GenericSourceConnection::SqlServer(_)
+                    | GenericSourceConnection::Sdk(_) => (connection.clone(), *remap_collection_id),
 
                     // These internal sources do not yet (and might never)
                     // support RTR. However, erroring if they're selected from

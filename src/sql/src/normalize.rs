@@ -490,6 +490,7 @@ pub fn create_statement(
             name,
             connection_type: _,
             values,
+            sdk_values,
             with_options,
             if_not_exists,
         }) => {
@@ -497,6 +498,7 @@ pub fn create_statement(
             *if_not_exists = false;
 
             values.sort();
+            sdk_values.sort();
 
             // Validation only occurs once during planning and should not be
             // considered part of the statement's AST/canonical representation.

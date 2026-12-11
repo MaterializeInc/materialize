@@ -1677,6 +1677,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "borsh"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "553c5d846a6ba5150c65e3b1b8ec073bcf1abc20f9b7220de384a4443ea4e20a"
+dependencies = [
+ "borsh-derive",
+ "bytes",
+ "cfg_aliases",
+]
+
+[[package]]
+name = "borsh-derive"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12cdfe656708a01f89b451a7d36466e6fe6c414de0aa18fc54f864f6f9ca9f56"
+dependencies = [
+ "once_cell",
+ "proc-macro-crate 3.5.0",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "brotli"
 version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4209,6 +4233,80 @@ dependencies = [
 ]
 
 [[package]]
+name = "google-cloud-spanner"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9264a1f78c62a45ae080a585b34346360c6d1bcf0542116f259284ab78b00ae"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "google-cloud-auth",
+ "google-cloud-gax",
+ "google-cloud-gax-internal",
+ "google-cloud-rpc",
+ "google-cloud-spanner-admin-database-v1",
+ "google-cloud-spanner-admin-instance-v1",
+ "google-cloud-type",
+ "google-cloud-wkt",
+ "http 1.5.0",
+ "prost",
+ "prost-types",
+ "rand 0.10.4",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "google-cloud-spanner-admin-database-v1"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c32884dfe358622c9f26f9d08af6725f8bcedc173bad8720eb9052230c67b4bf"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "google-cloud-gax",
+ "google-cloud-gax-internal",
+ "google-cloud-iam-v1",
+ "google-cloud-longrunning",
+ "google-cloud-lro",
+ "google-cloud-rpc",
+ "google-cloud-wkt",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "tracing",
+]
+
+[[package]]
+name = "google-cloud-spanner-admin-instance-v1"
+version = "1.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f043811e30516dba1ce6e1b693a1a49a68e979bf4d3f6fcafd8b7a8a03716d8a"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "google-cloud-gax",
+ "google-cloud-gax-internal",
+ "google-cloud-iam-v1",
+ "google-cloud-longrunning",
+ "google-cloud-lro",
+ "google-cloud-wkt",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "tracing",
+]
+
+[[package]]
 name = "google-cloud-storage"
 version = "1.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6339,6 +6437,7 @@ dependencies = [
  "mz-rocksdb-types",
  "mz-secrets",
  "mz-segment",
+ "mz-source-sdk",
  "mz-sql",
  "mz-sql-parser",
  "mz-sql-server-util",
@@ -6721,6 +6820,7 @@ dependencies = [
  "mz-repr",
  "mz-secrets-cli",
  "mz-secrets-loader",
+ "mz-source-connectors",
  "mz-sql",
  "mz-storage-types",
  "serde",
@@ -6912,6 +7012,7 @@ dependencies = [
  "mz-secrets-cli",
  "mz-secrets-loader",
  "mz-service",
+ "mz-source-connectors",
  "mz-storage",
  "mz-storage-types",
  "mz-timely-util",
@@ -7348,6 +7449,7 @@ dependencies = [
  "mz-segment",
  "mz-server-core",
  "mz-service",
+ "mz-source-connectors",
  "mz-sql",
  "mz-sql-parser",
  "mz-storage-types",
@@ -8633,6 +8735,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mz-source-connectors"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "mz-ore",
+ "mz-source-sdk",
+ "mz-source-spanner",
+ "mz-sql-parser",
+ "mz-storage-types",
+ "serde_json",
+]
+
+[[package]]
 name = "mz-source-schema-change"
 version = "0.0.0"
 dependencies = [
@@ -8643,11 +8758,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "mz-source-sdk"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "tokio",
+]
+
+[[package]]
+name = "mz-source-spanner"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "chrono",
+ "futures",
+ "google-cloud-auth",
+ "google-cloud-gax",
+ "google-cloud-spanner",
+ "mz-source-sdk",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "mz-sql"
 version = "0.0.0"
 dependencies = [
  "anyhow",
  "array-concat",
+ "async-trait",
  "chrono",
  "derivative",
  "dynfmt",
@@ -8686,6 +8833,7 @@ dependencies = [
  "mz-repr",
  "mz-rocksdb-types",
  "mz-secrets",
+ "mz-source-sdk",
  "mz-sql-lexer",
  "mz-sql-parser",
  "mz-sql-pretty",
@@ -8933,6 +9081,7 @@ dependencies = [
  "mz-rocksdb",
  "mz-row-spine",
  "mz-service",
+ "mz-source-sdk",
  "mz-sql-parser",
  "mz-sql-server-util",
  "mz-ssh-util",
@@ -9143,6 +9292,7 @@ dependencies = [
  "mz-repr",
  "mz-rocksdb-types",
  "mz-secrets",
+ "mz-source-sdk",
  "mz-sql-parser",
  "mz-sql-server-util",
  "mz-ssh-util",
@@ -9216,6 +9366,8 @@ dependencies = [
  "duckdb",
  "futures",
  "globset",
+ "google-cloud-auth",
+ "google-cloud-spanner",
  "hex",
  "humantime",
  "itertools 0.15.0",
@@ -9239,6 +9391,7 @@ dependencies = [
  "mz-pgrepr",
  "mz-postgres-util",
  "mz-repr",
+ "mz-source-connectors",
  "mz-sql",
  "mz-sql-parser",
  "mz-sql-server-util",
@@ -12162,6 +12315,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust_decimal"
+version = "1.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7653272e75dcac41dc199fbea6f5797633994fafd339943c06c9af16bf29cd3a"
+dependencies = [
+ "arrayvec 0.7.8",
+ "borsh",
+ "bytes",
+ "num-traits",
+ "rand 0.8.6",
+ "rand 0.9.4",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13431,7 +13601,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.3",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",

@@ -23,6 +23,10 @@
 
 use std::fmt;
 
+use mz_sql_lexer::keywords::{
+    AWS, CONFLUENT, GCP, ICEBERG, KAFKA, Keyword, LOAD, MYSQL, POSTGRES, SQL, SSH, WEBHOOK,
+};
+
 use crate::ast::display::{self, AstDisplay, AstFormatter, WithOptionName};
 use crate::ast::{
     AstInfo, ColumnName, Expr, Ident, OrderByExpr, UnresolvedItemName, Version, WithOptionValue,
@@ -1062,7 +1066,7 @@ pub struct ConnectionOption<T: AstInfo> {
 impl_display_for_with_option!(ConnectionOption);
 impl_display_t!(ConnectionOption);
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CreateConnectionType {
     Aws,
     AwsPrivatelink,
@@ -1075,10 +1079,12 @@ pub enum CreateConnectionType {
     SqlServer,
     MySql,
     IcebergCatalog,
+    /// A source connector from the connector registry, named as in `TO <connector>`.
+    Sdk(Ident),
 }
 
 impl CreateConnectionType {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Kafka => "kafka",
             Self::Csr => "confluent-schema-registry",
@@ -1091,6 +1097,7 @@ impl CreateConnectionType {
             Self::MySql => "mysql",
             Self::SqlServer => "sql-server",
             Self::IcebergCatalog => "iceberg-catalog",
+            Self::Sdk(connector) => connector.as_str(),
         }
     }
 }
@@ -1131,10 +1138,91 @@ impl AstDisplay for CreateConnectionType {
             Self::IcebergCatalog => {
                 f.write_str("ICEBERG CATALOG");
             }
+            Self::Sdk(connector) => fmt_sdk_connector(f, connector),
         }
     }
 }
 impl_display!(CreateConnectionType);
+
+/// The keywords that the parser reads as a built-in connection or source type after `TO` or
+/// `FROM`. A source connector with one of these names would be unreachable from SQL, so the
+/// connector registry rejects them. The `builtin_connection_type_keywords_audit` test keeps the
+/// list in step with the parser.
+pub const BUILTIN_CONNECTION_TYPE_KEYWORDS: &[Keyword] = &[
+    AWS, CONFLUENT, GCP, ICEBERG, KAFKA, LOAD, MYSQL, POSTGRES, SQL, SSH, WEBHOOK,
+];
+
+// A quoted connector name that spells a built-in type keyword must print quoted, or it reparses
+// as the built-in type.
+fn fmt_sdk_connector<W: fmt::Write>(f: &mut AstFormatter<W>, connector: &Ident) {
+    if connector
+        .as_keyword()
+        .is_some_and(|kw| BUILTIN_CONNECTION_TYPE_KEYWORDS.contains(&kw))
+    {
+        f.write_str("\"");
+        f.write_str(connector.as_str());
+        f.write_str("\"");
+    } else {
+        f.write_node(connector);
+    }
+}
+
+/// The name of an option that a source connector declares, as uppercase words separated by
+/// single spaces, for example `EMULATOR HOST`.
+///
+/// The parser only accepts words of ASCII letters, digits and underscores that start with a
+/// letter, which is what makes the displayed name parse back to the same words.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SdkOptionName(pub(crate) String);
+
+impl SdkOptionName {
+    /// Normalizes `name` to uppercase, or returns `None` if it is not a sequence of words the
+    /// parser accepts.
+    pub fn new(name: &str) -> Option<Self> {
+        let words: Vec<_> = name.split_whitespace().collect();
+        if words.is_empty() || !words.iter().all(|word| Self::is_word(word)) {
+            return None;
+        }
+        Some(SdkOptionName(words.join(" ").to_ascii_uppercase()))
+    }
+
+    pub(crate) fn is_word(word: &str) -> bool {
+        let mut chars = word.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AstDisplay for SdkOptionName {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_str(&self.0);
+    }
+}
+impl_display!(SdkOptionName);
+
+/// An option of a source connector's connection or source, as in
+/// `CREATE CONNECTION ... TO <connector> (<name> = <value>, ...)`.
+///
+/// The parser cannot see the connector's option specs, so redacted display hides every literal.
+/// `SECRET` values print the referenced catalog name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SdkOption<T: AstInfo> {
+    pub name: SdkOptionName,
+    pub value: WithOptionValue<T>,
+}
+
+impl<T: AstInfo> AstDisplay for SdkOption<T> {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_node(&self.name);
+        f.write_str(" = ");
+        f.write_node(&self.value);
+    }
+}
+impl_display_t!(SdkOption);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CreateConnectionOptionName {
@@ -1522,6 +1610,13 @@ pub enum CreateSourceConnection<T: AstInfo> {
         generator: LoadGenerator,
         options: Vec<LoadGeneratorOption<T>>,
     },
+    /// A source connector from the connector registry, as in
+    /// `FROM <connector> CONNECTION c (...)`.
+    Sdk {
+        connector: Ident,
+        connection: T::ItemName,
+        options: Vec<SdkOption<T>>,
+    },
 }
 
 impl<T: AstInfo> AstDisplay for CreateSourceConnection<T> {
@@ -1578,6 +1673,20 @@ impl<T: AstInfo> AstDisplay for CreateSourceConnection<T> {
             CreateSourceConnection::LoadGenerator { generator, options } => {
                 f.write_str("LOAD GENERATOR ");
                 f.write_node(generator);
+                if !options.is_empty() {
+                    f.write_str(" (");
+                    f.write_node(&display::comma_separated(options));
+                    f.write_str(")");
+                }
+            }
+            CreateSourceConnection::Sdk {
+                connector,
+                connection,
+                options,
+            } => {
+                fmt_sdk_connector(f, connector);
+                f.write_str(" CONNECTION ");
+                f.write_node(connection);
                 if !options.is_empty() {
                     f.write_str(" (");
                     f.write_node(&display::comma_separated(options));

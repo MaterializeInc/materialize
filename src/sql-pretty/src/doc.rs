@@ -327,7 +327,12 @@ impl Pretty {
             ]),
             bracket(
                 "(",
-                comma_separate(|val| self.doc_display_pass(val), &v.values),
+                comma_separated(
+                    v.values
+                        .iter()
+                        .map(|val| self.doc_display_pass(val))
+                        .chain(v.sdk_values.iter().map(|val| self.doc_display_pass(val))),
+                ),
                 ")",
             ),
         );

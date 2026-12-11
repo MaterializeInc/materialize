@@ -2366,6 +2366,11 @@ impl RowPacker<'_> {
         self.row.data.extend_from_slice(row.data());
     }
 
+    /// Appends the elements of `list`, as `extend(list.iter())` would, by copying their encoding.
+    pub fn extend_by_list<T>(&mut self, list: DatumList<'_, T>) {
+        self.row.data.extend_from_slice(list.data);
+    }
+
     /// Appends the slice of data representing an entire `Row`. The data is not validated.
     ///
     /// # Safety
@@ -4580,6 +4585,39 @@ mod tests {
 
         let e = test_range_errors_inner(vec![vec![Datum::Int32(2)], vec![Datum::Int32(1)]]);
         assert_eq!(e, Err(InvalidRangeError::MisorderedRangeBounds));
+    }
+
+    #[mz_ore::test]
+    fn extend_by_list_matches_extend() {
+        let long = "x".repeat(300);
+        let mut nested = Row::default();
+        nested
+            .packer()
+            .push_list([Datum::Int64(1), Datum::String(&long)]);
+        let mut full = Row::default();
+        full.packer().push_list_with(|packer| {
+            packer.push(Datum::Int32(7));
+            packer.push(Datum::Null);
+            packer.push(Datum::String(&long));
+            packer.extend_by_row(&nested);
+        });
+        let mut empty = Row::default();
+        empty.packer().push_list(Vec::<Datum>::new());
+
+        for list in [full.unpack_first(), empty.unpack_first()] {
+            let list = list.unwrap_list();
+            let mut copied = Row::default();
+            let mut packer = copied.packer();
+            packer.push(Datum::True);
+            packer.extend_by_list(list);
+            packer.push(Datum::False);
+            let mut decoded = Row::default();
+            let mut packer = decoded.packer();
+            packer.push(Datum::True);
+            packer.extend(list.iter());
+            packer.push(Datum::False);
+            assert_eq!(copied, decoded);
+        }
     }
 
     /// Lists have a variable-length encoding for their lengths. We test each case here.

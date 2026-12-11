@@ -27,6 +27,7 @@ mz-persist-types = { path = "../persist-types" }
 mz-repr = { path = "../repr" }
 mz-secrets-cli = { path = "../secrets-cli" }
 mz-secrets-loader = { path = "../secrets-loader" }
+mz-source-connectors = { path = "../source-connectors" }
 mz-sql = { path = "../sql" }
 serde.workspace = true
 serde_json.workspace = true

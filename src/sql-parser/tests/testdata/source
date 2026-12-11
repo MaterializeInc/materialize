@@ -24,7 +24,7 @@ CREATE CONNECTION my_connection TO SQL SERVER (
 ----
 CREATE CONNECTION my_connection TO SQL SERVER (HOST = 'no_such_address.mtrlz.com', PORT = 5433, DATABASE = sql_server, USER = 'sql_server', PASSWORD = SECRET sql_server_pass)
 =>
-CreateConnection(CreateConnectionStatement { name: UnresolvedItemName([Ident("my_connection")]), connection_type: SqlServer, if_not_exists: false, values: [ConnectionOption { name: Host, value: Some(Value(String("no_such_address.mtrlz.com"))) }, ConnectionOption { name: Port, value: Some(Value(Number("5433"))) }, ConnectionOption { name: Database, value: Some(UnresolvedItemName(UnresolvedItemName([Ident("sql_server")]))) }, ConnectionOption { name: User, value: Some(Value(String("sql_server"))) }, ConnectionOption { name: Password, value: Some(Secret(Name(UnresolvedItemName([Ident("sql_server_pass")])))) }], with_options: [] })
+CreateConnection(CreateConnectionStatement { name: UnresolvedItemName([Ident("my_connection")]), connection_type: SqlServer, if_not_exists: false, values: [ConnectionOption { name: Host, value: Some(Value(String("no_such_address.mtrlz.com"))) }, ConnectionOption { name: Port, value: Some(Value(Number("5433"))) }, ConnectionOption { name: Database, value: Some(UnresolvedItemName(UnresolvedItemName([Ident("sql_server")]))) }, ConnectionOption { name: User, value: Some(Value(String("sql_server"))) }, ConnectionOption { name: Password, value: Some(Secret(Name(UnresolvedItemName([Ident("sql_server_pass")])))) }], sdk_values: [], with_options: [] })
 
 parse-statement
 CREATE SOURCE "no_such_table"
@@ -34,3 +34,183 @@ CREATE SOURCE "no_such_table"
 CREATE SOURCE no_such_table IN CLUSTER cdc_cluster FROM SQL SERVER CONNECTION sql_server
 =>
 CreateSource(CreateSourceStatement { name: UnresolvedItemName([Ident("no_such_table")]), in_cluster: Some(Unresolved(Ident("cdc_cluster"))), col_names: [], connection: SqlServer { connection: Name(UnresolvedItemName([Ident("sql_server")])), options: [] }, include_metadata: [], format: None, envelope: None, if_not_exists: false, key_constraint: None, with_options: [], external_references: None, progress_subsource: None })
+
+# Source connectors from the connector registry. The connector name is any identifier that is not
+# a built-in connection type, and option names are the words before a mandatory `=`.
+
+parse-statement
+CREATE CONNECTION spanner_conn TO SPANNER (PROJECT = 'test-project', INSTANCE = 'test-instance', DATABASE = 'test-db', EMULATOR HOST = 'localhost:9010')
+----
+CREATE CONNECTION spanner_conn TO spanner (PROJECT = 'test-project', INSTANCE = 'test-instance', DATABASE = 'test-db', EMULATOR HOST = 'localhost:9010')
+=>
+CreateConnection(CreateConnectionStatement { name: UnresolvedItemName([Ident("spanner_conn")]), connection_type: Sdk(Ident("spanner")), if_not_exists: false, values: [], sdk_values: [SdkOption { name: SdkOptionName("PROJECT"), value: Value(String("test-project")) }, SdkOption { name: SdkOptionName("INSTANCE"), value: Value(String("test-instance")) }, SdkOption { name: SdkOptionName("DATABASE"), value: Value(String("test-db")) }, SdkOption { name: SdkOptionName("EMULATOR HOST"), value: Value(String("localhost:9010")) }], with_options: [] })
+
+parse-statement
+CREATE CONNECTION IF NOT EXISTS c TO spanner (
+    PROJECT = 'p',
+    credentials = SECRET db.s.creds,
+    PORT = 5432,
+    OFFSET = -1,
+    ENABLED = true,
+    NOTHING = NULL,
+    TIMEOUT = INTERVAL '10s',
+    KEY1 = x'00'
+) WITH (VALIDATE = false)
+----
+CREATE CONNECTION IF NOT EXISTS c TO spanner (PROJECT = 'p', CREDENTIALS = SECRET db.s.creds, PORT = 5432, OFFSET = -1, ENABLED = true, NOTHING = NULL, TIMEOUT = INTERVAL '10s', KEY1 = X'00') WITH (VALIDATE = false)
+=>
+CreateConnection(CreateConnectionStatement { name: UnresolvedItemName([Ident("c")]), connection_type: Sdk(Ident("spanner")), if_not_exists: true, values: [], sdk_values: [SdkOption { name: SdkOptionName("PROJECT"), value: Value(String("p")) }, SdkOption { name: SdkOptionName("CREDENTIALS"), value: Secret(Name(UnresolvedItemName([Ident("db"), Ident("s"), Ident("creds")]))) }, SdkOption { name: SdkOptionName("PORT"), value: Value(Number("5432")) }, SdkOption { name: SdkOptionName("OFFSET"), value: Value(Number("-1")) }, SdkOption { name: SdkOptionName("ENABLED"), value: Value(Boolean(true)) }, SdkOption { name: SdkOptionName("NOTHING"), value: Value(Null) }, SdkOption { name: SdkOptionName("TIMEOUT"), value: Value(Interval(IntervalValue { value: "10s", precision_high: Year, precision_low: Second, fsec_max_precision: None })) }, SdkOption { name: SdkOptionName("KEY1"), value: Value(HexString("00")) }], with_options: [CreateConnectionOption { name: Validate, value: Some(Value(Boolean(false))) }] })
+
+parse-statement
+CREATE CONNECTION c TO spanner ()
+----
+CREATE CONNECTION c TO spanner ()
+=>
+CreateConnection(CreateConnectionStatement { name: UnresolvedItemName([Ident("c")]), connection_type: Sdk(Ident("spanner")), if_not_exists: false, values: [], sdk_values: [], with_options: [] })
+
+parse-statement
+CREATE CONNECTION c TO "my connector" (A = 'b')
+----
+CREATE CONNECTION c TO "my connector" (A = 'b')
+=>
+CreateConnection(CreateConnectionStatement { name: UnresolvedItemName([Ident("c")]), connection_type: Sdk(Ident("my connector")), if_not_exists: false, values: [], sdk_values: [SdkOption { name: SdkOptionName("A"), value: Value(String("b")) }], with_options: [] })
+
+parse-statement
+CREATE CONNECTION c TO "kafka" (A = 'b')
+----
+CREATE CONNECTION c TO "kafka" (A = 'b')
+=>
+CreateConnection(CreateConnectionStatement { name: UnresolvedItemName([Ident("c")]), connection_type: Sdk(Ident("kafka")), if_not_exists: false, values: [], sdk_values: [SdkOption { name: SdkOptionName("A"), value: Value(String("b")) }], with_options: [] })
+
+parse-statement
+CREATE SOURCE s FROM "postgres" CONNECTION c
+----
+CREATE SOURCE s FROM "postgres" CONNECTION c
+=>
+CreateSource(CreateSourceStatement { name: UnresolvedItemName([Ident("s")]), in_cluster: None, col_names: [], connection: Sdk { connector: Ident("postgres"), connection: Name(UnresolvedItemName([Ident("c")])), options: [] }, include_metadata: [], format: None, envelope: None, if_not_exists: false, key_constraint: None, with_options: [], external_references: None, progress_subsource: None })
+
+parse-statement
+CREATE CONNECTION c TO spanner (PROJECT 'p')
+----
+error: Expected equals sign, found string literal "p"
+CREATE CONNECTION c TO spanner (PROJECT 'p')
+                                        ^
+
+parse-statement
+CREATE CONNECTION c TO spanner (GCP CONNECTION = CONNECTION g)
+----
+error: Expected literal or SECRET <name>, found CONNECTION
+CREATE CONNECTION c TO spanner (GCP CONNECTION = CONNECTION g)
+                                                 ^
+
+parse-statement
+CREATE CONNECTION c TO spanner (HOSTS = ('a', 'b'))
+----
+error: Expected literal or SECRET <name>, found left parenthesis
+CREATE CONNECTION c TO spanner (HOSTS = ('a', 'b'))
+                                        ^
+
+parse-statement
+CREATE CONNECTION c TO spanner (HOSTS = ['a', 'b'])
+----
+error: Expected literal or SECRET <name>, found left square bracket
+CREATE CONNECTION c TO spanner (HOSTS = ['a', 'b'])
+                                        ^
+
+parse-statement
+CREATE CONNECTION c TO spanner (PROJECT = p)
+----
+error: Expected literal or SECRET <name>, found identifier "p"
+CREATE CONNECTION c TO spanner (PROJECT = p)
+                                          ^
+
+parse-statement
+CREATE CONNECTION c TO spanner (PROJECT = SECRET)
+----
+error: Expected identifier, found right parenthesis
+CREATE CONNECTION c TO spanner (PROJECT = SECRET)
+                                                ^
+
+parse-statement
+CREATE CONNECTION c TO spanner (= 'p')
+----
+error: Expected option name, found equals sign
+CREATE CONNECTION c TO spanner (= 'p')
+                                ^
+
+parse-statement
+CREATE CONNECTION c TO spanner (PROJECT.NAME = 'p')
+----
+error: Expected equals sign, found dot
+CREATE CONNECTION c TO spanner (PROJECT.NAME = 'p')
+                                       ^
+
+parse-statement
+CREATE CONNECTION c TO spanner PROJECT = 'p'
+----
+error: Expected left parenthesis, found identifier "project"
+CREATE CONNECTION c TO spanner PROJECT = 'p'
+                               ^
+
+parse-statement
+CREATE CONNECTION c FOR spanner PROJECT = 'p'
+----
+error: Expected one of AWS or GCP or KAFKA or CONFLUENT or POSTGRES or SSH or SQL or MYSQL or ICEBERG, found identifier "spanner"
+CREATE CONNECTION c FOR spanner PROJECT = 'p'
+                        ^
+
+parse-statement
+CREATE SOURCE spanner_src FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM = 'mz_stream')
+----
+CREATE SOURCE spanner_src FROM spanner CONNECTION spanner_conn (CHANGE STREAM = 'mz_stream')
+=>
+CreateSource(CreateSourceStatement { name: UnresolvedItemName([Ident("spanner_src")]), in_cluster: None, col_names: [], connection: Sdk { connector: Ident("spanner"), connection: Name(UnresolvedItemName([Ident("spanner_conn")])), options: [SdkOption { name: SdkOptionName("CHANGE STREAM"), value: Value(String("mz_stream")) }] }, include_metadata: [], format: None, envelope: None, if_not_exists: false, key_constraint: None, with_options: [], external_references: None, progress_subsource: None })
+
+parse-statement
+CREATE SOURCE IF NOT EXISTS s IN CLUSTER c FROM spanner CONNECTION db.sch.conn (CHANGE STREAM = 'cs', HEARTBEAT INTERVAL = '1s', DETAILS = 'abcd')
+----
+CREATE SOURCE IF NOT EXISTS s IN CLUSTER c FROM spanner CONNECTION db.sch.conn (CHANGE STREAM = 'cs', HEARTBEAT INTERVAL = '1s', DETAILS = 'abcd')
+=>
+CreateSource(CreateSourceStatement { name: UnresolvedItemName([Ident("s")]), in_cluster: Some(Unresolved(Ident("c"))), col_names: [], connection: Sdk { connector: Ident("spanner"), connection: Name(UnresolvedItemName([Ident("db"), Ident("sch"), Ident("conn")])), options: [SdkOption { name: SdkOptionName("CHANGE STREAM"), value: Value(String("cs")) }, SdkOption { name: SdkOptionName("HEARTBEAT INTERVAL"), value: Value(String("1s")) }, SdkOption { name: SdkOptionName("DETAILS"), value: Value(String("abcd")) }] }, include_metadata: [], format: None, envelope: None, if_not_exists: true, key_constraint: None, with_options: [], external_references: None, progress_subsource: None })
+
+parse-statement
+CREATE SOURCE s FROM spanner CONNECTION conn
+----
+CREATE SOURCE s FROM spanner CONNECTION conn
+=>
+CreateSource(CreateSourceStatement { name: UnresolvedItemName([Ident("s")]), in_cluster: None, col_names: [], connection: Sdk { connector: Ident("spanner"), connection: Name(UnresolvedItemName([Ident("conn")])), options: [] }, include_metadata: [], format: None, envelope: None, if_not_exists: false, key_constraint: None, with_options: [], external_references: None, progress_subsource: None })
+
+parse-statement
+CREATE SOURCE s FROM spanner CONNECTION conn ()
+----
+CREATE SOURCE s FROM spanner CONNECTION conn
+=>
+CreateSource(CreateSourceStatement { name: UnresolvedItemName([Ident("s")]), in_cluster: None, col_names: [], connection: Sdk { connector: Ident("spanner"), connection: Name(UnresolvedItemName([Ident("conn")])), options: [] }, include_metadata: [], format: None, envelope: None, if_not_exists: false, key_constraint: None, with_options: [], external_references: None, progress_subsource: None })
+
+parse-statement
+CREATE SOURCE s FROM spanner CONNECTION conn (CHANGE STREAM 'cs')
+----
+error: Expected equals sign, found string literal "cs"
+CREATE SOURCE s FROM spanner CONNECTION conn (CHANGE STREAM 'cs')
+                                                            ^
+
+parse-statement
+CREATE SOURCE s FROM spanner conn
+----
+error: Expected CONNECTION, found identifier "conn"
+CREATE SOURCE s FROM spanner conn
+                             ^
+
+parse-statement
+CREATE TABLE singers FROM SOURCE spanner_src (REFERENCE "Singers")
+----
+CREATE TABLE singers FROM SOURCE spanner_src (REFERENCE = "Singers")
+=>
+CreateTableFromSource(CreateTableFromSourceStatement { name: UnresolvedItemName([Ident("singers")]), columns: NotSpecified, constraints: [], if_not_exists: false, source: Name(UnresolvedItemName([Ident("spanner_src")])), external_reference: Some(UnresolvedItemName([Ident("Singers")])), with_options: [], include_metadata: [], format: None, envelope: None })
+
+parse-statement
+CREATE TABLE t FROM SOURCE spanner_src (REFERENCE sch."Albums") WITH (EXCLUDE COLUMNS (a), TEXT COLUMNS (b))
+----
+CREATE TABLE t FROM SOURCE spanner_src (REFERENCE = sch."Albums") WITH (EXCLUDE COLUMNS = (a), TEXT COLUMNS = (b))
+=>
+CreateTableFromSource(CreateTableFromSourceStatement { name: UnresolvedItemName([Ident("t")]), columns: NotSpecified, constraints: [], if_not_exists: false, source: Name(UnresolvedItemName([Ident("spanner_src")])), external_reference: Some(UnresolvedItemName([Ident("sch"), Ident("Albums")])), with_options: [TableFromSourceOption { name: ExcludeColumns, value: Some(Sequence([Ident(Ident("a"))])) }, TableFromSourceOption { name: TextColumns, value: Some(Sequence([Ident(Ident("b"))])) }], include_metadata: [], format: None, envelope: None })

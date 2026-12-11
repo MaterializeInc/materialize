@@ -25,7 +25,7 @@ use crate::project::ir::object_id::ObjectId;
 use crate::secret_resolver::SecretResolver;
 use mz_sql_parser::ast::{
     AlterConnectionAction, AlterConnectionStatement, ConnectionOption, ConnectionOptionName, Raw,
-    Statement as ParserStatement,
+    SdkOption, Statement as ParserStatement,
 };
 use mz_sql_parser::parser::parse_statements;
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,6 +83,13 @@ impl Connections {
             }
             Some(sql) => {
                 let live_create = parse_create_connection_sql(&sql)?;
+                if !same_sdk_options(&resolved_stmt.sdk_values, &live_create.sdk_values) {
+                    return Err(CliError::Message(format!(
+                        "connection {obj_id} has connector options that differ from the deployed \
+                         connection, and Materialize cannot alter them: drop and recreate the \
+                         connection"
+                    )));
+                }
                 let (to_set, to_drop) =
                     diff_connection_options(&resolved_stmt.values, &live_create.values);
 
@@ -326,6 +333,13 @@ fn diff_connection_options(
     (to_set, to_drop)
 }
 
+/// Whether two connections to a source connector set the same options, in any order.
+fn same_sdk_options(project_opts: &[SdkOption<Raw>], live_opts: &[SdkOption<Raw>]) -> bool {
+    let project: BTreeMap<_, _> = project_opts.iter().map(|o| (&o.name, o)).collect();
+    let live: BTreeMap<_, _> = live_opts.iter().map(|o| (&o.name, o)).collect();
+    project == live
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +352,18 @@ mod tests {
                 value.to_string(),
             ))),
         }
+    }
+
+    #[mz_ore::test]
+    fn test_same_sdk_options_ignores_order_only() {
+        let options = |sql: &str| parse_create_connection_sql(sql).unwrap().sdk_values;
+        let project = options("CREATE CONNECTION c TO x (PROJECT = 'p', DATABASE = 'd')");
+        let reordered = options("CREATE CONNECTION c TO x (DATABASE = 'd', PROJECT = 'p')");
+        let changed = options("CREATE CONNECTION c TO x (PROJECT = 'p', DATABASE = 'other')");
+        let dropped = options("CREATE CONNECTION c TO x (PROJECT = 'p')");
+        assert!(same_sdk_options(&project, &reordered));
+        assert!(!same_sdk_options(&project, &changed));
+        assert!(!same_sdk_options(&project, &dropped));
     }
 
     #[mz_ore::test]

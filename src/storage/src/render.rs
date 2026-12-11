@@ -207,6 +207,7 @@ use mz_storage_types::controller::CollectionMetadata;
 use mz_storage_types::dyncfgs;
 use mz_storage_types::oneshot_sources::{OneshotIngestionDescription, OneshotIngestionRequest};
 use mz_storage_types::sinks::StorageSinkDesc;
+use mz_storage_types::sources::envelope::SourceEnvelope;
 use mz_storage_types::sources::{GenericSourceConnection, IngestionDescription, SourceConnection};
 use mz_timely_util::antichain::AntichainExt;
 use mz_timely_util::scope_label::ScopeExt;
@@ -224,6 +225,26 @@ use crate::storage_state::StorageState;
 mod persist_sink;
 pub mod sinks;
 pub mod sources;
+
+/// The time an export's snapshot lands at, if its persist sink groups the snapshot under a ceiling
+/// past the remap upper. The sink then mints nothing until the export's frontier reaches the
+/// ceiling.
+fn grouped_snapshot_time(
+    oltp_source: bool,
+    envelope: &SourceEnvelope,
+    resume_upper: Option<&Antichain<mz_repr::Timestamp>>,
+    as_of: &Antichain<mz_repr::Timestamp>,
+) -> Option<Antichain<mz_repr::Timestamp>> {
+    // An export snapshots when its resume upper is at or below the as_of. The controller uses the
+    // same test to hand the connector a minimum from-time resume upper.
+    let snapshotting = resume_upper.is_some_and(|upper| PartialOrder::less_equal(upper, as_of));
+    // NOTE: The upsert operator drains a time only once the export's shard upper reaches it, so
+    // its frontier stops at the first update past the snapshot until the sink commits. A ceiling
+    // above that update deadlocks, since the sink waits on the frontier and the frontier on the
+    // sink.
+    let upsert = matches!(envelope, SourceEnvelope::Upsert(_));
+    (oltp_source && snapshotting && !upsert).then(|| as_of.clone())
+}
 
 /// Assemble the "ingestion" side of a dataflow, i.e. the sources.
 ///
@@ -291,7 +312,9 @@ pub fn build_ingestion_dataflow(
             // TODO: include SQL Server once its snapshots run concurrently with CDC.
             let oltp_source = matches!(
                 connection,
-                GenericSourceConnection::Postgres(_) | GenericSourceConnection::MySql(_)
+                GenericSourceConnection::Postgres(_)
+                    | GenericSourceConnection::MySql(_)
+                    | GenericSourceConnection::Sdk(_)
             );
 
             let base_source_config = RawSourceCreationConfig {
@@ -318,6 +341,7 @@ pub fn build_ingestion_dataflow(
                 config: storage_state.storage_configuration.clone(),
                 remap_collection_id: description.remap_collection_id,
                 busy_signal: Arc::clone(&busy_signal),
+                read_only_rx: storage_state.read_only_rx.clone(),
             };
 
             let (outputs, source_health, remap_upper, source_tokens) = match connection {
@@ -371,6 +395,16 @@ pub fn build_ingestion_dataflow(
                     storage_state,
                     base_source_config,
                 ),
+                GenericSourceConnection::Sdk(c) => crate::render::sources::render_source(
+                    mz_scope,
+                    root_scope,
+                    &debug_name,
+                    c,
+                    description.clone(),
+                    export_upper_streams,
+                    storage_state,
+                    base_source_config,
+                ),
             };
             tokens.extend(source_tokens);
 
@@ -394,13 +428,12 @@ pub fn build_ingestion_dataflow(
                     primary_source_id
                 );
 
-                // An export snapshots when its resume upper is at or below the as_of. The
-                // controller uses the same test to hand the connector a minimum from-time resume
-                // upper.
-                let snapshotting = oltp_source
-                    && resume_uppers
-                        .get(&export_id)
-                        .is_some_and(|upper| PartialOrder::less_equal(upper, &as_of));
+                let snapshot_time = grouped_snapshot_time(
+                    oltp_source,
+                    &export.data_config.envelope,
+                    resume_uppers.get(&export_id),
+                    &as_of,
+                );
                 let (upper_stream, errors, sink_tokens) = crate::render::persist_sink::render(
                     mz_scope,
                     export_id,
@@ -409,7 +442,7 @@ pub fn build_ingestion_dataflow(
                     storage_state,
                     metrics,
                     Arc::clone(&busy_signal),
-                    snapshotting.then(|| as_of.clone()),
+                    snapshot_time,
                     description.desc.timestamp_interval,
                     remap_upper.clone(),
                 );
@@ -567,4 +600,40 @@ pub(crate) fn build_oneshot_ingestion_dataflow(
     storage_state
         .oneshot_ingestions
         .insert(ingestion_id, ingestion_description);
+}
+
+#[cfg(test)]
+mod tests {
+    use mz_storage_types::sources::envelope::{
+        KeyEnvelope, NoneEnvelope, SourceEnvelope, UpsertEnvelope, UpsertStyle,
+    };
+    use timely::progress::{Antichain, Timestamp};
+
+    use super::grouped_snapshot_time;
+
+    #[mz_ore::test]
+    fn upsert_exports_never_group_their_snapshot() {
+        let as_of = Antichain::from_elem(mz_repr::Timestamp::from(5));
+        let fresh = Antichain::from_elem(mz_repr::Timestamp::minimum());
+        let none = SourceEnvelope::None(NoneEnvelope {
+            key_envelope: KeyEnvelope::None,
+            key_arity: 0,
+        });
+        let upsert = SourceEnvelope::Upsert(UpsertEnvelope {
+            source_arity: 2,
+            style: UpsertStyle::FullRow,
+            key_indices: vec![0],
+        });
+
+        assert_eq!(
+            grouped_snapshot_time(true, &none, Some(&fresh), &as_of),
+            Some(as_of.clone()),
+            "a snapshotting export of an OLTP source groups its snapshot",
+        );
+        assert_eq!(
+            grouped_snapshot_time(true, &upsert, Some(&fresh), &as_of),
+            None,
+            "an upsert export's frontier waits on the sink, so a ceiling would deadlock",
+        );
+    }
 }

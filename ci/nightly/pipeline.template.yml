@@ -701,6 +701,17 @@ steps:
       queue: linux-aarch64-small-ondemand
     skip: "https://linear.app/materializeinc/issue/SS-552"
 
+  - id: spanner-cdc
+    label: Spanner
+    depends_on: build-aarch64
+    timeout_in_minutes: 60
+    inputs: [test/spanner-cdc]
+    plugins:
+      - ./ci/plugins/mzcompose:
+          composition: spanner-cdc
+    agents:
+      queue: hetzner-aarch64-4cpu-8gb
+
   - id: http-auth
     label: HTTP auth
     depends_on: build-aarch64

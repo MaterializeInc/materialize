@@ -1,0 +1,50 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+# The source for the restart workflows, in the cluster named by --var=cluster.
+# Every transfer moves money between two accounts and appends to the ledger,
+# so the views below must stay empty at every timestamp, whatever restarts in
+# between.
+
+$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
+ALTER SYSTEM SET enable_logical_compaction_window = true
+
+# TODO: upstream, create these tables and rows:
+#   accounts (id integer primary key, balance integer), ids 0 to 9, balance 100
+#   ledger (seq integer primary key, from_id integer, to_id integer, amount integer)
+#   counter (id integer primary key, n integer), one row (0, 0)
+
+> CREATE CONNECTION {{name}}_conn TO {{NAME}} (DATABASE = 'test', EMULATOR HOST = '${arg.{{name}}-host}')
+
+> CREATE SOURCE {{name}}_src IN CLUSTER ${arg.cluster} FROM {{NAME}} CONNECTION {{name}}_conn
+
+> CREATE TABLE accounts FROM SOURCE {{name}}_src (REFERENCE "accounts") WITH (RETAIN HISTORY = FOR '1h')
+> CREATE TABLE ledger FROM SOURCE {{name}}_src (REFERENCE "ledger") WITH (RETAIN HISTORY = FOR '1h')
+> CREATE TABLE counter FROM SOURCE {{name}}_src (REFERENCE "counter") WITH (RETAIN HISTORY = FOR '1h')
+
+> CREATE VIEW ledger_flow AS
+  SELECT id, sum(delta) AS delta FROM (
+    SELECT from_id AS id, -amount AS delta FROM ledger
+    UNION ALL
+    SELECT to_id AS id, amount AS delta FROM ledger
+  ) GROUP BY id
+
+> CREATE VIEW violations AS
+  SELECT 'balance' AS kind, a.id AS detail
+    FROM accounts a LEFT JOIN ledger_flow f ON a.id = f.id
+    WHERE a.balance <> 100 + coalesce(f.delta, 0)
+  UNION ALL
+  SELECT 'counter', c.n FROM counter c, (SELECT count(*) AS n FROM ledger) l WHERE c.n <> l.n
+  UNION ALL
+  SELECT 'gap', max(seq) FROM ledger HAVING max(seq) <> count(*)
+  UNION ALL
+  SELECT 'total', sum(balance) FROM accounts HAVING sum(balance) <> 1000
+
+> SELECT count(*), sum(balance) FROM accounts
+10 1000

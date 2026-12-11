@@ -1,0 +1,188 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+# Planning and catalog tests for connections and sources whose connector comes
+# from the source connector registry (src/source-connectors), using the spanner
+# connector. Sqllogictest reaches no Spanner instance, so every connection skips
+# validation and sources cover only the errors reported before purification
+# contacts the upstream. test/spanner-cdc covers ingestion end to end.
+
+mode cockroach
+
+reset-server
+
+# --- Gate ---------------------------------------------------------------------
+
+statement error the spanner source connector is not available
+CREATE CONNECTION spanner_conn TO SPANNER (PROJECT = 'test-project', INSTANCE = 'test-instance', DATABASE = 'test-db', EMULATOR HOST = 'localhost:9010') WITH (VALIDATE = false)
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enabled_source_connectors = 'spanner'
+----
+COMPLETE 0
+
+statement error unknown source connector nonexistent
+CREATE CONNECTION c TO NONEXISTENT (HOST = 'h')
+
+statement error unknown source connector Spanner
+CREATE CONNECTION c TO "Spanner" (HOST = 'h')
+
+# --- CREATE CONNECTION --------------------------------------------------------
+
+statement ok
+CREATE CONNECTION spanner_conn TO SPANNER (PROJECT = 'test-project', INSTANCE = 'test-instance', DATABASE = 'test-db', EMULATOR HOST = 'localhost:9010') WITH (VALIDATE = false)
+
+statement ok
+CREATE SECRET spanner_key AS '{}'
+
+statement ok
+CREATE CONNECTION spanner_cloud TO SPANNER (PROJECT = 'test-project', INSTANCE = 'test-instance', DATABASE = 'test-db', CREDENTIALS = SECRET spanner_key) WITH (VALIDATE = false)
+
+query TT
+SELECT name, type FROM mz_connections WHERE name LIKE 'spanner%' ORDER BY name
+----
+spanner_cloud  spanner
+spanner_conn  spanner
+
+query T multiline
+SELECT create_sql FROM (SHOW CREATE CONNECTION spanner_cloud)
+----
+CREATE CONNECTION materialize.public.spanner_cloud
+TO spanner
+    (
+        CREDENTIALS = SECRET materialize.public.spanner_key,
+        DATABASE = 'test-db',
+        INSTANCE = 'test-instance',
+        PROJECT = 'test-project'
+    );
+EOF
+
+# The connection depends on its secret.
+statement error cannot drop secret "spanner_key": still depended upon by connection "spanner_cloud"
+DROP SECRET spanner_key
+
+statement error spanner connections do not support option REGION
+CREATE CONNECTION c TO SPANNER (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd', EMULATOR HOST = 'h', REGION = 'r') WITH (VALIDATE = false)
+
+statement error spanner connections require options INSTANCE, DATABASE
+CREATE CONNECTION c TO SPANNER (PROJECT = 'p', EMULATOR HOST = 'h') WITH (VALIDATE = false)
+
+statement error option PROJECT specified more than once
+CREATE CONNECTION c TO SPANNER (PROJECT = 'p', PROJECT = 'q', INSTANCE = 'i', DATABASE = 'd', EMULATOR HOST = 'h') WITH (VALIDATE = false)
+
+statement error invalid PROJECT option value
+CREATE CONNECTION c TO SPANNER (PROJECT = SECRET spanner_key, INSTANCE = 'i', DATABASE = 'd', EMULATOR HOST = 'h') WITH (VALIDATE = false)
+
+statement error invalid CREDENTIALS option value: must provide a secret value
+CREATE CONNECTION c TO SPANNER (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd', CREDENTIALS = 'key') WITH (VALIDATE = false)
+
+statement error spanner: CREDENTIALS and EMULATOR HOST cannot both be set
+CREATE CONNECTION c TO SPANNER (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd', CREDENTIALS = SECRET spanner_key, EMULATOR HOST = 'h') WITH (VALIDATE = false)
+
+statement error spanner: one of CREDENTIALS and EMULATOR HOST must be set
+CREATE CONNECTION c TO SPANNER (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd') WITH (VALIDATE = false)
+
+# --- ALTER CONNECTION ---------------------------------------------------------
+
+statement error ALTER CONNECTION is not supported for spanner connections
+ALTER CONNECTION spanner_conn SET (DATABASE = 'other') WITH (VALIDATE = false)
+
+statement error ALTER CONNECTION is not supported for spanner connections
+ALTER CONNECTION spanner_conn RESET (DATABASE)
+
+# Connector option names are not part of the ALTER CONNECTION grammar.
+statement error Expected one of
+ALTER CONNECTION spanner_conn SET (EMULATOR HOST = 'localhost:9020')
+
+statement error materialize.public.spanner_conn is not an SSH connection
+ALTER CONNECTION spanner_conn ROTATE KEYS
+
+statement ok
+CREATE CONNECTION ssh_conn TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz')
+
+# --- CREATE SOURCE ------------------------------------------------------------
+
+statement error materialize.public.ssh_conn is not a spanner connection
+CREATE SOURCE s FROM SPANNER CONNECTION ssh_conn (CHANGE STREAM = 'mz_stream')
+
+statement error spanner sources do not support option FOO
+CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM = 'mz_stream', FOO = 'x')
+
+statement error spanner sources require option CHANGE STREAM
+CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn
+
+statement error spanner: invalid configuration: invalid change stream name "1stream"
+CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM = '1stream')
+
+statement error spanner sources do not support column lists, key constraints, FORMAT, ENVELOPE, INCLUDE, FOR \.\.\. or EXPOSE PROGRESS
+CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM = 'mz_stream') FOR ALL TABLES
+
+# Disabling the connector blocks new objects but keeps existing ones usable.
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM RESET enabled_source_connectors
+----
+COMPLETE 0
+
+statement error the spanner source connector is not available
+CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM = 'mz_stream')
+
+query T
+SELECT type FROM mz_connections WHERE name = 'spanner_conn'
+----
+spanner
+
+statement ok
+DROP CONNECTION spanner_cloud
+
+# --- Privileges ---------------------------------------------------------------
+
+# Statements on source connectors need the privileges native ones do, including
+# USAGE on every secret and connection they name.
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_rbac_checks TO true
+----
+COMPLETE 0
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enabled_source_connectors = 'spanner'
+----
+COMPLETE 0
+
+simple conn=mz_system,user=mz_system
+CREATE ROLE sdk_user
+----
+COMPLETE 0
+
+simple conn=mz_system,user=mz_system
+GRANT CREATE, USAGE ON SCHEMA materialize.public TO sdk_user
+----
+COMPLETE 0
+
+simple conn=sdk_user,user=sdk_user
+CREATE CONNECTION sdk_user_conn TO SPANNER (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd', CREDENTIALS = SECRET spanner_key) WITH (VALIDATE = false)
+----
+db error: ERROR: permission denied for SECRET "materialize.public.spanner_key"
+DETAIL: The 'sdk_user' role needs USAGE privileges on SECRET "materialize.public.spanner_key"
+
+simple conn=mz_system,user=mz_system
+GRANT USAGE ON SECRET spanner_key TO sdk_user
+----
+COMPLETE 0
+
+simple conn=sdk_user,user=sdk_user
+CREATE CONNECTION sdk_user_conn TO SPANNER (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd', CREDENTIALS = SECRET spanner_key) WITH (VALIDATE = false)
+----
+COMPLETE 0
+
+simple conn=sdk_user,user=sdk_user
+CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM = 'mz_stream')
+----
+db error: ERROR: permission denied for CONNECTION "materialize.public.spanner_conn"
+DETAIL: The 'sdk_user' role needs USAGE privileges on CONNECTION "materialize.public.spanner_conn"

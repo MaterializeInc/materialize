@@ -33,6 +33,7 @@ mz-prof-http = { path = "../prof-http" }
 mz-secrets-cli = { path = "../secrets-cli" }
 mz-secrets-loader = { path = "../secrets-loader" }
 mz-service = { path = "../service" }
+mz-source-connectors = { path = "../source-connectors" }
 mz-storage = { path = "../storage" }
 mz-storage-types = { path = "../storage-types" }
 mz-timely-util = { path = "../timely-util" }

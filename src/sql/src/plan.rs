@@ -121,6 +121,7 @@ pub use query::{
 };
 pub use scope::Scope;
 pub use side_effecting_func::{SideEffectingFunc, is_side_effecting_func_name};
+pub use statement::ddl::sdk::declared_type as source_connector_declared_type;
 pub use statement::ddl::{
     AlterSourceAddSubsourceOptionExtracted, METRIC_SINK_CURATED_PREFIX_MARKER,
     MySqlConfigOptionExtracted, PgConfigOptionExtracted, PlannedAlterRoleOption,
@@ -1782,6 +1783,7 @@ pub enum ConnectionDetails {
     MySql(MySqlConnection<ReferencedConnection>),
     SqlServer(SqlServerConnectionDetails<ReferencedConnection>),
     IcebergCatalog(IcebergCatalogConnection<ReferencedConnection>),
+    Sdk(mz_storage_types::connections::sdk::SdkConnection),
 }
 
 impl ConnectionDetails {
@@ -1814,6 +1816,7 @@ impl ConnectionDetails {
             ConnectionDetails::IcebergCatalog(c) => {
                 mz_storage_types::connections::Connection::IcebergCatalog(c.clone())
             }
+            ConnectionDetails::Sdk(c) => mz_storage_types::connections::Connection::Sdk(c.clone()),
         }
     }
 
@@ -2390,6 +2393,10 @@ impl Params {
 pub struct PlanContext {
     pub wall_time: DateTime<Utc>,
     pub ignore_if_exists_errors: bool,
+    /// Whether the statement is one the catalog already stores, planned again. Source connector
+    /// planning then skips the checks that may tighten after an object exists, as it does for a
+    /// statement planned without a context.
+    pub replanning: bool,
 }
 
 impl PlanContext {
@@ -2397,6 +2404,7 @@ impl PlanContext {
         Self {
             wall_time,
             ignore_if_exists_errors: false,
+            replanning: false,
         }
     }
 
@@ -2407,11 +2415,17 @@ impl PlanContext {
         PlanContext {
             wall_time: now::to_datetime(NOW_ZERO()),
             ignore_if_exists_errors: false,
+            replanning: false,
         }
     }
 
     pub fn with_ignore_if_exists_errors(mut self, value: bool) -> Self {
         self.ignore_if_exists_errors = value;
+        self
+    }
+
+    pub fn with_replanning(mut self, value: bool) -> Self {
+        self.replanning = value;
         self
     }
 }
