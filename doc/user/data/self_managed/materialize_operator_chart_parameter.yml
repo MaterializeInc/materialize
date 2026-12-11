@@ -10,6 +10,7 @@
   linenumber: 406
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: balancerd.defaultResources.limits
   type: object
   notationtype: ""
@@ -22,6 +23,7 @@
   linenumber: 426
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: balancerd.defaultResources.requests
   type: object
   notationtype: ""
@@ -34,6 +36,7 @@
   linenumber: 430
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: balancerd.enabled
   type: bool
   notationtype: ""
@@ -46,6 +49,7 @@
   linenumber: 398
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: balancerd.nodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -58,6 +62,7 @@
   linenumber: 402
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: balancerd.readinessProbePath
   type: string
   notationtype: ""
@@ -70,6 +75,7 @@
   linenumber: 417
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: balancerd.terminationGracePeriodSeconds
   type: int
   notationtype: ""
@@ -82,6 +88,7 @@
   linenumber: 421
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: balancerd.tolerations
   type: k8s/tolerations
   notationtype: k8s/tolerations
@@ -94,6 +101,7 @@
   linenumber: 410
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: clusterd.affinity
   type: k8s/affinity
   notationtype: k8s/affinity
@@ -106,6 +114,7 @@
   linenumber: 386
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: clusterd.nodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -118,6 +127,7 @@
   linenumber: 370
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: clusterd.priorityClassName
   type: string
   notationtype: ""
@@ -130,6 +140,7 @@
   linenumber: 394
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: clusterd.scratchfsNodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -142,6 +153,7 @@
   linenumber: 375
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: clusterd.swapNodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -154,6 +166,7 @@
   linenumber: 381
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: clusterd.tolerations
   type: k8s/tolerations
   notationtype: k8s/tolerations
@@ -166,6 +179,7 @@
   linenumber: 390
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: console.affinity
   type: k8s/affinity
   notationtype: k8s/affinity
@@ -178,6 +192,7 @@
   linenumber: 446
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: console.defaultResources.limits
   type: object
   notationtype: ""
@@ -190,6 +205,7 @@
   linenumber: 455
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: console.defaultResources.requests
   type: object
   notationtype: ""
@@ -202,6 +218,7 @@
   linenumber: 459
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: console.enabled
   type: bool
   notationtype: ""
@@ -214,6 +231,7 @@
   linenumber: 436
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: console.imageTagMapOverride
   type: object
   notationtype: ""
@@ -226,6 +244,7 @@
   linenumber: 438
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: console.nodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -238,6 +257,7 @@
   linenumber: 442
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: console.tolerations
   type: k8s/tolerations
   notationtype: k8s/tolerations
@@ -250,6 +270,7 @@
   linenumber: 450
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: environmentd.affinity
   type: k8s/affinity
   notationtype: k8s/affinity
@@ -262,6 +283,7 @@
   linenumber: 319
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: environmentd.defaultLivenessProbe
   type: k8s/probe
   notationtype: k8s/probe
@@ -274,6 +296,7 @@
   linenumber: 356
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: environmentd.defaultReadinessProbe
   type: k8s/probe
   notationtype: k8s/probe
@@ -286,6 +309,7 @@
   linenumber: 348
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: environmentd.defaultResources.limits
   type: object
   notationtype: ""
@@ -298,6 +322,7 @@
   linenumber: 332
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: environmentd.defaultResources.requests
   type: object
   notationtype: ""
@@ -310,6 +335,7 @@
   linenumber: 336
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: environmentd.defaultStartupProbe
   type: k8s/probe
   notationtype: k8s/probe
@@ -322,6 +348,7 @@
   linenumber: 364
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: environmentd.nodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -334,6 +361,7 @@
   linenumber: 315
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: environmentd.priorityClassName
   type: string
   notationtype: ""
@@ -346,6 +374,7 @@
   linenumber: 327
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: environmentd.tolerations
   type: k8s/tolerations
   notationtype: k8s/tolerations
@@ -358,6 +387,7 @@
   linenumber: 323
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: networkPolicies.egress.cidrs
   type: list
   notationtype: ""
@@ -370,6 +400,7 @@
   linenumber: 521
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: networkPolicies.egress.enabled
   type: bool
   notationtype: ""
@@ -382,6 +413,7 @@
   linenumber: 519
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: networkPolicies.enabled
   type: bool
   notationtype: ""
@@ -394,6 +426,7 @@
   linenumber: 506
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: networkPolicies.ingress.cidrs
   type: list
   notationtype: ""
@@ -406,6 +439,7 @@
   linenumber: 515
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: networkPolicies.ingress.enabled
   type: bool
   notationtype: ""
@@ -418,6 +452,7 @@
   linenumber: 513
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: networkPolicies.internal.enabled
   type: bool
   notationtype: ""
@@ -430,6 +465,7 @@
   linenumber: 509
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: observability.enabled
   type: bool
   notationtype: ""
@@ -442,6 +478,7 @@
   linenumber: 485
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: observability.podMetrics.enabled
   type: bool
   notationtype: ""
@@ -454,6 +491,7 @@
   linenumber: 490
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: observability.prometheus.scrapeAnnotations.enabled
   type: bool
   notationtype: ""
@@ -466,6 +504,7 @@
   linenumber: 494
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.additionalMaterializeCRDColumns
   type: object
   notationtype: ""
@@ -478,6 +517,7 @@
   linenumber: 87
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.affinity
   type: k8s/affinity
   notationtype: k8s/affinity
@@ -490,6 +530,7 @@
   linenumber: 290
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: operator.args.enableDatabaseNetworkPolicies
   type: bool
   notationtype: ""
@@ -502,6 +543,7 @@
   linenumber: 63
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.enableInternalStatementLogging
   type: bool
   notationtype: ""
@@ -514,6 +556,7 @@
   linenumber: 39
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.enableLicenseKeyChecks
   type: bool
   notationtype: ""
@@ -526,6 +569,7 @@
   linenumber: 58
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.enableUserNamespaces
   type: bool
   notationtype: ""
@@ -538,6 +582,7 @@
   linenumber: 73
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.installV1CRD
   type: bool
   notationtype: ""
@@ -550,6 +595,7 @@
   linenumber: 78
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.startupLogFilter
   type: string
   notationtype: ""
@@ -562,6 +608,7 @@
   linenumber: 38
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.statementLoggingMaxSampleRate
   type: float
   notationtype: ""
@@ -574,6 +621,7 @@
   linenumber: 48
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.statementLoggingTargetDataRate
   type: int
   notationtype: ""
@@ -586,6 +634,7 @@
   linenumber: 56
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.webhookCertReloadInterval
   type: string
   notationtype: ""
@@ -598,6 +647,7 @@
   linenumber: 84
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.certificate.caDuration
   type: string
   notationtype: ""
@@ -610,6 +660,7 @@
   linenumber: 106
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.certificate.caRenewBefore
   type: string
   notationtype: ""
@@ -622,6 +673,7 @@
   linenumber: 109
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.certificate.secretName
   type: string
   notationtype: ""
@@ -634,6 +686,7 @@
   linenumber: 101
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.certificate.source
   type: string
   notationtype: ""
@@ -646,6 +699,7 @@
   linenumber: 99
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.aws.accountID
   type: string
   notationtype: ""
@@ -658,6 +712,7 @@
   linenumber: 126
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.aws.enabled
   type: bool
   notationtype: ""
@@ -670,6 +725,7 @@
   linenumber: 124
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.aws.iam.roles.connection
   type: string
   notationtype: ""
@@ -682,6 +738,7 @@
   linenumber: 132
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.aws.iam.roles.environment
   type: string
   notationtype: ""
@@ -694,6 +751,7 @@
   linenumber: 130
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.gcp
   type: object
   notationtype: ""
@@ -706,6 +764,7 @@
   linenumber: 135
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.gcp.nodeUpgradeRolloutTrigger.clusterLocation
   type: string
   notationtype: ""
@@ -718,6 +777,7 @@
   linenumber: 154
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.gcp.nodeUpgradeRolloutTrigger.clusterName
   type: string
   notationtype: ""
@@ -730,6 +790,7 @@
   linenumber: 152
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.gcp.nodeUpgradeRolloutTrigger.notificationSubscription
   type: string
   notationtype: ""
@@ -742,6 +803,7 @@
   linenumber: 150
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.gcp.nodeUpgradeRolloutTrigger.watchedNodePools
   type: list
   notationtype: ""
@@ -754,6 +816,7 @@
   linenumber: 156
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.region
   type: string
   notationtype: ""
@@ -766,6 +829,7 @@
   linenumber: 118
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.type
   type: string
   notationtype: ""
@@ -778,6 +842,7 @@
   linenumber: 115
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultReplicationFactor.analytics
   type: int
   notationtype: ""
@@ -790,6 +855,7 @@
   linenumber: 281
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultReplicationFactor.probe
   type: int
   notationtype: ""
@@ -802,6 +868,7 @@
   linenumber: 279
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultReplicationFactor.support
   type: int
   notationtype: ""
@@ -814,6 +881,7 @@
   linenumber: 280
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultReplicationFactor.system
   type: int
   notationtype: ""
@@ -826,6 +894,7 @@
   linenumber: 278
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultSizes.analytics
   type: string
   notationtype: ""
@@ -838,6 +907,7 @@
   linenumber: 276
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultSizes.catalogServer
   type: string
   notationtype: ""
@@ -850,6 +920,7 @@
   linenumber: 275
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultSizes.default
   type: string
   notationtype: ""
@@ -862,6 +933,7 @@
   linenumber: 271
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultSizes.probe
   type: string
   notationtype: ""
@@ -874,6 +946,7 @@
   linenumber: 273
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultSizes.support
   type: string
   notationtype: ""
@@ -886,6 +959,7 @@
   linenumber: 274
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultSizes.system
   type: string
   notationtype: ""
@@ -898,6 +972,7 @@
   linenumber: 272
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.swap_enabled
   type: bool
   notationtype: ""
@@ -910,6 +985,7 @@
   linenumber: 163
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.image.pullPolicy
   type: string
   notationtype: ""
@@ -922,6 +998,7 @@
   linenumber: 18
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.image.repository
   type: string
   notationtype: ""
@@ -934,11 +1011,12 @@
   linenumber: 14
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.image.tag
   type: string
   notationtype: ""
   autodefault: ""
-  default: '`"v26.53.0"`'
+  default: '`"v26.54.0"`'
   autodescription: The tag/version of the operator image to be used
   description: ""
   section: ""
@@ -946,6 +1024,7 @@
   linenumber: 16
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.nodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -958,6 +1037,7 @@
   linenumber: 286
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: operator.podDisruptionBudget.enabled
   type: bool
   notationtype: ""
@@ -970,6 +1050,7 @@
   linenumber: 30
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.podDisruptionBudget.maxUnavailable
   type: int
   notationtype: ""
@@ -982,6 +1063,7 @@
   linenumber: 34
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.replicas
   type: int
   notationtype: ""
@@ -994,6 +1076,7 @@
   linenumber: 24
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.resources.limits
   type: object
   notationtype: ""
@@ -1006,6 +1089,7 @@
   linenumber: 302
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.resources.requests
   type: object
   notationtype: ""
@@ -1018,6 +1102,7 @@
   linenumber: 298
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.secretsController
   type: string
   notationtype: ""
@@ -1030,6 +1115,7 @@
   linenumber: 309
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.tolerations
   type: k8s/tolerations
   notationtype: k8s/tolerations
@@ -1042,6 +1128,7 @@
   linenumber: 294
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: rbac.create
   type: bool
   notationtype: ""
@@ -1054,6 +1141,7 @@
   linenumber: 466
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: schedulerName
   type: string
   notationtype: ""
@@ -1066,6 +1154,7 @@
   linenumber: 469
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: serviceAccount.annotations
   type: object
   notationtype: ""
@@ -1078,6 +1167,7 @@
   linenumber: 480
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: serviceAccount.create
   type: bool
   notationtype: ""
@@ -1090,6 +1180,7 @@
   linenumber: 474
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: serviceAccount.name
   type: string
   notationtype: ""
@@ -1102,6 +1193,7 @@
   linenumber: 476
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.allowVolumeExpansion
   type: bool
   notationtype: ""
@@ -1114,6 +1206,7 @@
   linenumber: 562
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.create
   type: bool
   notationtype: ""
@@ -1126,6 +1219,7 @@
   linenumber: 548
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.name
   type: string
   notationtype: ""
@@ -1138,6 +1232,7 @@
   linenumber: 551
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.parameters
   type: object
   notationtype: ""
@@ -1150,6 +1245,7 @@
   linenumber: 557
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.provisioner
   type: string
   notationtype: ""
@@ -1162,6 +1258,7 @@
   linenumber: 554
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.reclaimPolicy
   type: string
   notationtype: ""
@@ -1174,6 +1271,7 @@
   linenumber: 563
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.volumeBindingMode
   type: string
   notationtype: ""
@@ -1186,6 +1284,7 @@
   linenumber: 564
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: telemetry.enabled
   type: bool
   notationtype: ""
@@ -1198,6 +1297,7 @@
   linenumber: 497
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: tls.defaultCertificateSpecs
   type: object
   notationtype: ""
@@ -1210,3 +1310,4 @@
   linenumber: 525
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
