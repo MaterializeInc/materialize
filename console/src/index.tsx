@@ -15,6 +15,7 @@
 // We host our own copy of Inter because the fontsource version is very out of date
 import "~/font/Inter.var.woff2";
 import "~/font/inter.css";
+import "~/font/faire-sprig-sans.css";
 import "@fontsource/roboto-mono";
 // Initializes Sentry error reporting and tracing
 import "~/sentry";
