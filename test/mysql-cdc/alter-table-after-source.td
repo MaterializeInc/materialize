@@ -202,7 +202,7 @@ INSERT INTO alter_add_nullability VALUES (1);
 1
 1
 
-# TODO: database-issues#7475 (changes to columns)
+# TODO: SS-648 (changes to columns)
 # ? EXPLAIN SELECT * FROM alter_add_nullability WHERE f1 IS NULL;
 # Explained Query (fast path):
 #   Constant <empty>
