@@ -1,5 +1,11 @@
 # Design Process
 
+For guidance on writing design documents with LLMs, see
+[Design Document Guidance](design_doc_guidance_llms.md).
+
+**tl;dr** People write the design document and must be able to defend it.
+LLMs support the author with research and review.
+
 ## What's the purpose of a design document?
 
 A design document is a tool we use to thoroughly discover problems and
@@ -86,6 +92,9 @@ Definitely write a design document:
    example, the API for implementing new sinks).
 3. If the change is large/cross-cutting, e.g., will be spread over multiple PRs
    and/or multiple teams.
+4. If the change is not easily undone, because user-visible behavior or other
+   components will come to depend on it.
+5. If its tradeoffs constrain future architectural decisions.
 
 Consider writing a design document:
 

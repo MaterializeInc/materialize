@@ -25,6 +25,14 @@ reviewers, or submit a review only when the user explicitly asks. The user
 names the reviewers and chooses the review type. See
 `doc/developer/guide-changes.md#agent-authored-changes`.
 
+## Implementation plans
+
+Write a temporary plan that guides a series of changes to `llm/plan/`, never to
+`doc/developer/design/`. A PR that adds a Markdown file directly in
+`doc/developer/design/` posts to the `#rnd-design-docs` Slack channel once it
+is ready for review. Add the plan in the first PR of a stack and remove it in
+the last.
+
 ## Guidance
 
 * When designing specs or implementing features, preserve the full scope and
