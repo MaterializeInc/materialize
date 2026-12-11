@@ -123,6 +123,38 @@ describe("BYOC stack queries", () => {
     expect(result.current.data?.phase).toBe("Ready");
   });
 
+  it("polls the stack list until every stack is Ready", async () => {
+    const ready = buildByocStack({ name: "byoc-1", phase: "Ready" });
+    server.use(
+      buildByocStacksResponse({
+        stacks: [ready, buildByocStack({ name: "byoc-2" })],
+      }),
+    );
+    usePollingTimers();
+    const { result } = renderHook(() => useByocStacks(), {
+      wrapper: await createProviderWrapper(),
+    });
+    const phases = () => result.current.data?.map(({ phase }) => phase);
+    await vi.advanceTimersByTimeAsync(millisecondsInSecond);
+    expect(phases()).toEqual(["Ready", "Applying"]);
+
+    server.use(
+      buildByocStacksResponse({
+        stacks: [ready, buildByocStack({ name: "byoc-2", phase: "Ready" })],
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(15 * millisecondsInSecond);
+    expect(phases()).toEqual(["Ready", "Ready"]);
+
+    server.use(
+      buildByocStacksResponse({
+        stacks: [ready, buildByocStack({ name: "byoc-2" })],
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(millisecondsInMinute);
+    expect(phases()).toEqual(["Ready", "Ready"]);
+  });
+
   it("polls a stack's environment until it is enabled", async () => {
     server.use(buildPendingRegionResponse("enablement-pending"));
     usePollingTimers();

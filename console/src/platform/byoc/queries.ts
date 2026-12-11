@@ -48,6 +48,7 @@ export const byocQueryKeys = {
     ] as const,
 };
 
+/** The organization's BYOC stacks, polled while any of them isn't Ready. */
 export function useByocStacks() {
   return useQuery({
     queryKey: byocQueryKeys.stacks(),
@@ -55,6 +56,10 @@ export function useByocStacks() {
       const response = await listByocStacks({ signal });
       return response.data.data;
     },
+    refetchInterval: (query) =>
+      query.state.data?.some((stack) => stack.phase !== "Ready")
+        ? SETUP_POLL_INTERVAL_MS
+        : false,
   });
 }
 

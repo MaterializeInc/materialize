@@ -48,7 +48,7 @@ import { useFlags } from "~/hooks/useFlags";
 import { useSelfManagedProfile } from "~/hooks/useSelfManagedProfile";
 import { NAV_HORIZONTAL_SPACING, NAV_HOVER_STYLES } from "~/layouts/constants";
 import docUrls from "~/mz-doc-urls.json";
-import { SUPPORT_PAGE_PATH } from "~/platform/routeHelpers";
+import { BYOC_PATH, SUPPORT_PAGE_PATH } from "~/platform/routeHelpers";
 import { MaterializeTheme } from "~/theme";
 
 const UserInfoHeaderBlock = ({
@@ -466,11 +466,18 @@ const OrganizationMenuGroup = ({
 };
 
 export const ProfileMenuItems = () => {
+  const flags = useFlags();
+
   return (
     <VStack spacing={0} width="100%">
       <MenuItem fontWeight="medium" onClick={() => AdminPortal.show()}>
         Account settings
       </MenuItem>
+      {flags["byoc-setup-cdx-22"] && (
+        <MenuItem as={RouterLink} to={BYOC_PATH} fontWeight="medium">
+          Bring Your Own Cloud
+        </MenuItem>
+      )}
       <PricingMenuItem />
     </VStack>
   );

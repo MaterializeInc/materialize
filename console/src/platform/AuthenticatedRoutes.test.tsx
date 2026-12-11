@@ -44,8 +44,12 @@ vi.mock("~/platform/support/SupportPage", () => ({
 vi.mock("~/platform/billing/UsageRoutes", () => ({
   default: () => <div>Usage page</div>,
 }));
+vi.mock("~/platform/byoc/ByocRoutes", () => ({
+  ByocRoutes: () => <div>BYOC page</div>,
+}));
+const mockFlags = vi.hoisted((): Record<string, boolean> => ({}));
 vi.mock("~/hooks/useFlags", () => ({
-  useFlags: () => ({ "support-page-cns-147": true }),
+  useFlags: () => mockFlags,
 }));
 
 const SELF_MANAGED_REGION_ID = "local/flexible-deployment";
@@ -57,6 +61,13 @@ const BILLING_ADMIN_PERMISSIONS = [
 ];
 
 describe("AuthenticatedRoutes", () => {
+  beforeEach(() => {
+    Object.assign(mockFlags, {
+      "support-page-cns-147": true,
+      "byoc-setup-cdx-22": true,
+    });
+  });
+
   afterEach(() => {
     vi.mocked(useAuthUser).mockReset();
   });
@@ -162,5 +173,37 @@ describe("AuthenticatedRoutes", () => {
     // The page renders synchronously when it's allowed, as the Cloud test
     // above shows, so it's absent from the first render here.
     expect(screen.queryByText("Support page")).not.toBeInTheDocument();
+  });
+
+  const renderCloudRoute = (path: string, appConfig = new CloudAppConfig()) =>
+    renderComponent(<AuthenticatedRoutes />, {
+      initialRouterEntries: [path],
+      initializeState: async ({ set }) => {
+        set(appConfigAtom, appConfig);
+        await setFakeEnvironment(set, "aws/us-east-1", healthyEnvironment);
+      },
+    });
+
+  it("renders the BYOC page in Cloud", async () => {
+    await renderCloudRoute("/byoc");
+
+    expect(await screen.findByText("BYOC page")).toBeVisible();
+  });
+
+  it("keeps the BYOC page off while its flag is off", async () => {
+    mockFlags["byoc-setup-cdx-22"] = false;
+    await renderCloudRoute("/byoc");
+
+    // The page renders synchronously when it's allowed, as the Cloud test
+    // above shows, so it's absent from the first render here.
+    expect(screen.queryByText("BYOC page")).not.toBeInTheDocument();
+  });
+
+  it("keeps impersonation off the BYOC page", async () => {
+    const appConfig = new CloudAppConfig();
+    appConfig.isImpersonating = true;
+    await renderCloudRoute("/byoc", appConfig);
+
+    expect(screen.queryByText("BYOC page")).not.toBeInTheDocument();
   });
 });
