@@ -114,7 +114,7 @@ SOURCE
 materialize
 mz_catalog
 mz_cluster_replica_sizes
-BASE TABLE
+VIEW
 materialize
 mz_catalog
 mz_cluster_replicas
@@ -382,7 +382,7 @@ VIEW
 materialize
 mz_internal
 mz_cluster_replica_size_internal
-BASE TABLE
+VIEW
 materialize
 mz_internal
 mz_cluster_replica_status_history

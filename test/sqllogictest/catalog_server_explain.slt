@@ -99,7 +99,13 @@ mz_catalog.mz_cluster_replica_sizes_ind:
   →Arrange (#0{size})
     →Stream mz_catalog.mz_cluster_replica_sizes
 
-Source mz_catalog.mz_cluster_replica_sizes
+mz_catalog.mz_cluster_replica_sizes:
+  →Read mz_internal.mz_catalog_state
+
+Source mz_internal.mz_catalog_state
+  project=(#3..=#10)
+  filter=((#0{kind} = "ClusterReplicaSize"))
+  map=((#1{data} -> "value"), coalesce((#2 ->> "name"), ""), coalesce(text_to_uint8((#2 ->> "scale")), 0), coalesce(text_to_uint8((#2 ->> "workers")), 0), coalesce(text_to_uint8((#2 ->> "cpu_limit")), 18446744073709000000), coalesce(text_to_uint8((#2 ->> "memory_limit")), 18446744073709551615), coalesce(text_to_uint8((#2 ->> "disk_limit")), 1073741824), coalesce(text_to_numeric((#2 ->> "credits_per_hour")), 0), coalesce(text_to_boolean((#2 ->> "disabled")), false))
 
 Target cluster: mz_catalog_server
 
@@ -1022,19 +1028,6 @@ Source mz_catalog.mz_audit_events
 
 Used Indexes:
   - mz_catalog.mz_cluster_replicas_ind (*** full scan ***)
-
-Target cluster: mz_catalog_server
-
-EOF
-
-query T multiline
-EXPLAIN INDEX "mz_internal"."mz_cluster_replica_size_internal_ind";
-----
-mz_internal.mz_cluster_replica_size_internal_ind:
-  →Arrange (#0{size})
-    →Stream mz_internal.mz_cluster_replica_size_internal
-
-Source mz_internal.mz_cluster_replica_size_internal
 
 Target cluster: mz_catalog_server
 
@@ -5020,9 +5013,10 @@ mz_catalog.mz_cluster_replicas:
           Filter: ((((((#0{data} -> "value") -> "config") -> "location") -> "Managed") ->> "size")) IS NOT NULL
             →Read mz_internal.mz_catalog_raw
     cte l1 =
-      →Differential Join %1:mz_cluster_replica_size_internal[#0{size}] » %0:l0[(((((#0{data} -> "value") -> "config") -> "location") -> "Managed") ->> "size")]
+      →Differential Join %0:l0[(((((#0{data} -> "value") -> "config") -> "location") -> "Managed") ->> "size")] » %1:mz_catalog_state[#0{size}]
         →Arranged l0
-        →Arranged mz_internal.mz_cluster_replica_size_internal
+        →Arrange (#0{size})
+          →Read mz_internal.mz_catalog_state
     cte l2 =
       →Map/Filter/Project
         Project: #0..=#3, #5..=#7
@@ -5103,9 +5097,10 @@ mz_catalog.mz_cluster_replicas:
 
 Source mz_internal.mz_catalog_raw
   filter=(("ClusterReplica" = (#0{data} ->> "kind")))
-
-Used Indexes:
-  - mz_internal.mz_cluster_replica_size_internal_ind (differential join)
+Source mz_internal.mz_catalog_state
+  project=(#3..=#5)
+  filter=((#0{kind} = "ClusterReplicaSize"))
+  map=((#1{data} -> "value"), coalesce((#2 ->> "name"), ""), coalesce(text_to_boolean((#2 ->> "swap_enabled")), false), coalesce(text_to_uint8((#2 ->> "disk_limit")), 1073741824))
 
 Target cluster: mz_catalog_server
 
@@ -5122,9 +5117,10 @@ mz_catalog.mz_clusters:
           Filter: ((((((#0{data} -> "value") -> "config") -> "variant") -> "Managed") ->> "size")) IS NOT NULL
             →Read mz_internal.mz_catalog_raw
     cte l1 =
-      →Differential Join %1:mz_cluster_replica_size_internal[#0{size}] » %0:l0[(((((#0{data} -> "value") -> "config") -> "variant") -> "Managed") ->> "size")]
+      →Differential Join %0:l0[(((((#0{data} -> "value") -> "config") -> "variant") -> "Managed") ->> "size")] » %1:mz_catalog_state[#0{size}]
         →Arranged l0
-        →Arranged mz_internal.mz_cluster_replica_size_internal
+        →Arrange (#0{size})
+          →Read mz_internal.mz_catalog_state
     cte l2 =
       →Map/Filter/Project
         Project: #0, #3, #5..=#7, #9, #11..=#13
@@ -5205,9 +5201,10 @@ mz_catalog.mz_clusters:
 
 Source mz_internal.mz_catalog_raw
   filter=(("Cluster" = (#0{data} ->> "kind")))
-
-Used Indexes:
-  - mz_internal.mz_cluster_replica_size_internal_ind (differential join)
+Source mz_internal.mz_catalog_state
+  project=(#3..=#5)
+  filter=((#0{kind} = "ClusterReplicaSize"))
+  map=((#1{data} -> "value"), coalesce((#2 ->> "name"), ""), coalesce(text_to_boolean((#2 ->> "swap_enabled")), false), coalesce(text_to_uint8((#2 ->> "disk_limit")), 1073741824))
 
 Target cluster: mz_catalog_server
 
@@ -5464,7 +5461,7 @@ mz_catalog.mz_index_columns:
           Project: #3, #0, #1, #4, #2
           Map: null
         →Arrange (#0{name})
-          →Constant (100 rows)
+          →Constant (99 rows)
         →Arrange (#1{name})
           →Fused with Child Map/Filter/Project
             Project: #4, #3
@@ -5534,7 +5531,7 @@ mz_catalog.mz_indexes:
           Project: #2, #0, #1, #3, #4, #7, #5, #6
           Map: "s1"
       →Arrange (#1{name}) (#2{on_schema_name}, #3{on_name})
-        →Constant (86 rows)
+        →Constant (85 rows)
       →Arrange (empty key) (#1{name})
         →Fused with Child Map/Filter/Project
           Project: #4, #3
@@ -6079,7 +6076,7 @@ mz_catalog.mz_tables:
           Project: #3, #0, #4, #1, #5, #2, #6, #6, #6
           Map: "s1", null
       →Arrange (#1{schema_name}, #2{name})
-        →Constant (12 rows)
+        →Constant (10 rows)
       →Arrange (#0{schema_name}) (#0{schema_name}, #1{name})
         →Fused with Child Map/Filter/Project
           Project: #5, #4, #6
@@ -6134,7 +6131,7 @@ mz_catalog.mz_views:
           Project: #5, #0, #6, #1, #2, #8, #3, #4, #7
           Map: "s1"
       →Arrange (#1{schema_name}, #2{name})
-        →Constant (216 rows)
+        →Constant (218 rows)
       →Arrange (#0{schema_name}) (#0{schema_name}, #1{name})
         →Fused with Child Map/Filter/Project
           Project: #5, #4, #6
@@ -6305,7 +6302,7 @@ mz_internal.mz_history_retention_strategies:
           Project: #3, #5
           Map: ("s" || ((#4{data} -> "value") ->> "catalog_id"))
         →Arrange (#2{name}, #0{object_type}, #1{schema_name})
-          →Constant (178 rows)
+          →Constant (175 rows)
         →Arrange (((#0{data} -> "key") ->> "object_name"), ((#0{data} -> "key") ->> "object_type"), ((#0{data} -> "key") ->> "schema_name"))
           →Fused with Child Map/Filter/Project
             Project: #0
@@ -6651,7 +6648,7 @@ mz_internal.mz_object_dependencies:
               Project: #4..=#6, #2
               Filter: case when (#7{ref_kind} = "func") then (#3{object_type} = "8") else case when (#7{ref_kind} = "type") then (#3{object_type} = "7") else ((#3{object_type} != "7") AND (#3{object_type} != "8")) end end
           →Arrange (#0{object_schema}..=#2{object_type}) (#3{ref_schema}, #4{ref_name})
-            →Constant (1189 rows)
+            →Constant (1195 rows)
           →Arrange (#1{schema_name}..=#3{object_type})
             →Fused with Child Map/Filter/Project
               Project: #5, #4, #2, #3
@@ -9150,6 +9147,20 @@ Target cluster: mz_catalog_server
 EOF
 
 query T multiline
+EXPLAIN SELECT * FROM "mz_catalog"."mz_cluster_replica_sizes";
+----
+Explained Query (fast path):
+  →Map/Filter/Project
+    →Indexed mz_catalog.mz_cluster_replica_sizes (using mz_catalog.mz_cluster_replica_sizes_ind)
+
+Used Indexes:
+  - mz_catalog.mz_cluster_replica_sizes_ind (*** full scan ***)
+
+Target cluster: mz_catalog_server
+
+EOF
+
+query T multiline
 EXPLAIN SELECT * FROM "mz_catalog"."mz_functions";
 ----
 Explained Query (fast path):
@@ -9450,7 +9461,7 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_index_columns";
 ----
 Explained Query (fast path):
-  →Constant (183 rows)
+  →Constant (182 rows)
 
 Target cluster: mz_catalog_server
 
@@ -9460,7 +9471,7 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_indexes";
 ----
 Explained Query (fast path):
-  →Constant (86 rows)
+  →Constant (85 rows)
 
 Target cluster: mz_catalog_server
 
@@ -9524,7 +9535,7 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_tables";
 ----
 Explained Query (fast path):
-  →Constant (12 rows)
+  →Constant (10 rows)
 
 Target cluster: mz_catalog_server
 
@@ -9544,7 +9555,7 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_views";
 ----
 Explained Query (fast path):
-  →Constant (216 rows)
+  →Constant (218 rows)
 
 Target cluster: mz_catalog_server
 
@@ -9617,6 +9628,21 @@ Explained Query (fast path):
 
 Used Indexes:
   - mz_internal.mz_cluster_replica_name_history_ind (*** full scan ***)
+
+Target cluster: mz_catalog_server
+
+EOF
+
+query T multiline
+EXPLAIN SELECT * FROM "mz_internal"."mz_cluster_replica_size_internal";
+----
+Explained Query:
+  →Read mz_internal.mz_catalog_state
+
+Source mz_internal.mz_catalog_state
+  project=(#3..=#5)
+  filter=((#0{kind} = "ClusterReplicaSize"))
+  map=((#1{data} -> "value"), coalesce((#2 ->> "name"), ""), coalesce(text_to_boolean((#2 ->> "swap_enabled")), false), coalesce(text_to_uint8((#2 ->> "disk_limit")), 1073741824))
 
 Target cluster: mz_catalog_server
 
@@ -12062,7 +12088,7 @@ Explained Query:
               Project: #3, #4
               Filter: case when (#2{ref_kind} = "func") then (#5{object_type} = "8") else case when (#2{ref_kind} = "type") then (#5{object_type} = "7") else ((#5{object_type} != "7") AND (#5{object_type} != "8")) end end
           →Unarranged Raw Stream
-            →Constant (1189 rows)
+            →Constant (1195 rows)
           →Arrange (#1{schema_name}..=#3{object_type})
             →Fused with Child Map/Filter/Project
               Project: #5, #4, #2, #3

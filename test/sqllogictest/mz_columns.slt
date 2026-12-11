@@ -70,7 +70,7 @@ WHERE columns.id LIKE 's%'
 ----
 true
 
-# `mz_cluster_replica_sizes`'s column information as well as each column's type.
+# The builtin table `mz_sessions`'s column information as well as each column's type.
 # `type` is the pretty-printed version of the type while `type_name` is the name stored in
 # catalog.
 query ITTTTTI
@@ -79,17 +79,14 @@ FROM mz_catalog.mz_columns columns
 JOIN mz_catalog.mz_tables tables ON columns.id = tables.id
 JOIN mz_catalog.mz_schemas schemas ON tables.schema_id = schemas.id
 LEFT JOIN mz_catalog.mz_types types ON types.oid = columns.type_oid
-WHERE tables.name = 'mz_cluster_replica_sizes' AND schemas.name = 'mz_catalog'
+WHERE tables.name = 'mz_sessions' AND schemas.name = 'mz_internal'
 ORDER BY columns.position
 ----
-1  size  text  false  NULL  text  -1
-2  processes  uint8  false  NULL  uint8  -1
-3  workers  uint8  false  NULL  uint8  -1
-4  cpu_nano_cores  uint8  false  NULL  uint8  -1
-5  memory_bytes  uint8  false  NULL  uint8  -1
-6  disk_bytes  uint8  true  NULL  uint8  -1
-7  credits_per_hour  numeric  false  NULL  numeric  -1
-8  disabled  boolean  false  NULL  bool  -1
+1  id  uuid  false  NULL  uuid  -1
+2  connection_id  uint4  false  NULL  uint4  -1
+3  role_id  text  false  NULL  text  -1
+4  client_ip  text  true  NULL  text  -1
+5  connected_at  timestamp␠with␠time␠zone  false  NULL  timestamptz  -1
 
 # A log, a source, a materialized view, a view and the generated views that
 # report the builtins, including the one that reports these columns.
