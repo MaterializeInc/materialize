@@ -159,9 +159,8 @@ const horizonEdge = (centre: string, shape: GlobeShape) => {
 // purpose: few marks, faint dots, three panels to a page.
 //
 // The SQL and the panels tell the story of the walkthrough on materialize.com,
-// with its names and numbers: order 9182 is cancelled upstream, the
+// with its names and numbers: a view counts each customer's open orders, the
 // customer_context view updates for customer 4417, and an agent reads it.
-// of the page.
 // The first ring sits this far inside the lit edge, the rest this far apart.
 const GLOBE_RING_INSET = 14;
 const GLOBE_RING_GAP = 16;
@@ -243,7 +242,7 @@ const SYNTAX = {
   punctuation: "#84848f",
 };
 const SQL_KEYWORDS = new Set(
-  "CREATE FROM INDEX ON SELECT SET SUBSCRIBE TO UPDATE WHERE".split(" "),
+  "CREATE VIEW AS FROM WHERE GROUP BY INDEX ON SELECT SUBSCRIBE TO".split(" "),
 );
 const escapeXml = (text: string) =>
   text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -310,8 +309,9 @@ const liveMarkup = ({ across, down, radius }: LiveMark) =>
 const LIVE_DOT_SECONDS = 2.8;
 const LIVE_DOT_LOW = 0.3;
 // The panels on the globe. They use the names and numbers of the walkthrough
-// on materialize.com: order 9182 is cancelled upstream, the customer_context
-// view updates the row for customer 4417, and an agent reads it.
+// on materialize.com: a view counts each customer's open orders, the
+// customer_context view updates the row for customer 4417, and an agent
+// reads it.
 const GLOBE_PANELS = {
   // A terminal: the agent's read of the view for one customer, and the row
   // that comes back, with the values that just changed in pink.
@@ -432,7 +432,7 @@ type GlobeLayout = {
 // sign-in box, in a window of any height.
 //
 // What is on it is spread out across it and kept abstract, as small things
-// lying on the curve, and none of it is under the box: the write as SQL along
+// lying on the curve, and none of it is under the box: a view as SQL along
 // the rings and a chart on the left, the SUBSCRIBE and the customer as a
 // record on the right, and low down, either side of the box, the agent's read
 // and the view with its breathing LIVE mark. The ones out at the sides and
@@ -451,7 +451,16 @@ const GLOBE_LAYOUT: GlobeLayout = {
     {
       across: -530,
       ring: 1,
-      lines: ["UPDATE orders SET status = 'cancelled'", "WHERE id = 9182;"],
+      // Customers change their data in their own database, not in
+      // Materialize, so this is SQL they run in Materialize: the view over
+      // their orders from the walkthrough on materialize.com.
+      lines: [
+        "CREATE VIEW order_stats AS",
+        "SELECT customer_id,",
+        "  count(*) AS open_orders",
+        "FROM orders WHERE status = 'open'",
+        "GROUP BY customer_id;",
+      ],
     },
     {
       across: 300,
