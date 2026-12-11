@@ -693,7 +693,6 @@ mz_cluster_replica_name_history_ind
 mz_cluster_replicas
 mz_cluster_replicas_ind
 mz_cluster_replica_size_internal
-mz_cluster_replica_size_internal_ind
 mz_cluster_replica_sizes
 mz_cluster_replica_sizes_ind
 mz_cluster_replica_statuses

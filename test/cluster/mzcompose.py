@@ -8275,11 +8275,11 @@ def workflow_test_sql_cluster_disk(c: Composition) -> None:
                 noswap_nonzero true
                 """))
 
-    # Restart with `noswap,nonzero` flipped to `disabled: True`. The catalog
-    # writes every size to `mz_cluster_replica_size_internal`, including
+    # Restart with `noswap,nonzero` flipped to `disabled: True`.
+    # `mz_cluster_replica_size_internal` lists every size, including
     # disabled ones, so `disk` for the existing `noswap_nonzero` cluster and
     # its replica should still resolve to `true`. The public
-    # `mz_cluster_replica_sizes` table lists the disabled row as disabled,
+    # `mz_cluster_replica_sizes` view lists the disabled row as disabled,
     # which the final assertion checks.
     c.kill("materialized")
     sizes_with_disabled = dict(sizes)

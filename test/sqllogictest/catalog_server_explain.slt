@@ -1028,19 +1028,6 @@ Target cluster: mz_catalog_server
 EOF
 
 query T multiline
-EXPLAIN INDEX "mz_internal"."mz_cluster_replica_size_internal_ind";
-----
-mz_internal.mz_cluster_replica_size_internal_ind:
-  →Arrange (#0{size})
-    →Stream mz_internal.mz_cluster_replica_size_internal
-
-Source mz_internal.mz_cluster_replica_size_internal
-
-Target cluster: mz_catalog_server
-
-EOF
-
-query T multiline
 EXPLAIN INDEX "mz_internal"."mz_cluster_replica_status_history_ind";
 ----
 mz_internal.mz_cluster_replica_status_history_ind:
