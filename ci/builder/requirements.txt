@@ -40,7 +40,7 @@ attrs==26.1.0
     #   confluent-kafka
     #   jsonschema
     #   referencing
-authlib==1.9.10
+authlib==1.9.11
     # via confluent-kafka
 babel==2.19.0
     # via jupyterlab-server
@@ -148,11 +148,11 @@ hatchling==1.33.0
     # via -r requirements.in
 httpcore==1.0.9
     # via httpx
-httpcore2==2.17.0 ; sys_platform != 'emscripten'
+httpcore2==2.18.1 ; sys_platform != 'emscripten'
     # via httpx2
 httpx==0.29.0
     # via jupyterlab
-httpx2==2.17.0
+httpx2==2.18.1
     # via confluent-kafka
 httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
     # via httpx2
@@ -160,7 +160,7 @@ humanize==4.17.0
     # via -r requirements.in
 id==1.6.1
     # via twine
-idna==3.20
+idna==3.21
     # via
     #   anyio
     #   httpx
@@ -182,7 +182,7 @@ ipython==9.19.1
     #   ipykernel
     #   ipympl
     #   ipywidgets
-ipython-pygments-lexers==1.1.1
+ipython-pygments-lexers==1.2.0
     # via ipython
 ipywidgets==8.1.9
     # via
@@ -196,7 +196,7 @@ jaraco-context==6.1.2 ; platform_machine != 'ppc64le' and platform_machine != 's
     # via keyring
 jaraco-functools==4.6.0 ; platform_machine != 'ppc64le' and platform_machine != 's390x'
     # via keyring
-jedi==0.20.1
+jedi==0.20.2
     # via ipython
 jeepney==0.9.0 ; platform_machine != 'ppc64le' and platform_machine != 's390x' and sys_platform == 'linux'
     # via
@@ -265,7 +265,7 @@ jupyterlab==4.6.7
     # via -r requirements.in
 jupyterlab-pygments==0.3.0
     # via nbconvert
-jupyterlab-server==2.28.1
+jupyterlab-server==2.29.0
     # via jupyterlab
 jupyterlab-widgets==3.0.17
     # via ipywidgets
@@ -315,19 +315,19 @@ multidict==7.2.1
     #   yarl
 mypy-boto3-ec2==1.44.16
     # via boto3-stubs
-mypy-boto3-iam==1.44.17
+mypy-boto3-iam==1.44.20
     # via boto3-stubs
 mypy-boto3-kinesis==1.44.5
     # via boto3-stubs
 mypy-boto3-s3==1.44.14
     # via boto3-stubs
-mypy-boto3-s3tables==1.44.14
+mypy-boto3-s3tables==1.44.21
     # via boto3-stubs
 mypy-boto3-sqs==1.44.0
     # via boto3-stubs
 mypy-boto3-ssm==1.44.8
     # via boto3-stubs
-mypy-boto3-sts==1.44.17
+mypy-boto3-sts==1.44.20
     # via boto3-stubs
 mypy-extensions==1.2.0
     # via black
@@ -396,7 +396,7 @@ parameterized==0.9.0
     # via -r requirements.in
 paramiko==5.1.0
     # via -r requirements.in
-parso==0.8.7
+parso==0.8.8
     # via jedi
 pathspec==1.1.1
     # via
@@ -413,7 +413,7 @@ pillow==13.0.0
     # via
     #   ipympl
     #   matplotlib
-platformdirs==4.14.9
+platformdirs==4.14.10
     # via
     #   black
     #   jupyter-core
@@ -607,7 +607,7 @@ toml==0.10.2
     # via -r requirements.in
 tomlkit==0.15.3
     # via hatchling
-tornado==6.6.1
+tornado==6.6.2
     # via
     #   ipykernel
     #   jupyter-client
@@ -690,7 +690,7 @@ urllib3==2.8.0
     #   requests
     #   twine
     #   types-requests
-wcwidth==0.9.5
+wcwidth==0.9.6
     # via
     #   prettytable
     #   prompt-toolkit

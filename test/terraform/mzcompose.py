@@ -896,10 +896,13 @@ class AWS(State):
             delete_after = (
                 datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=24)
             ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        owner = os.getenv("BUILDKITE_BUILD_CREATOR_EMAIL") or getpass.getuser()
         tags = {
             "Environment": "dev",
             "Terraform": "true",
-            "owner": os.getenv("BUILDKITE_BUILD_CREATOR_EMAIL") or getpass.getuser(),
+            # AWS rejects tag values outside [\p{L}\p{Z}\p{N}_.:/=+\-@], and
+            # emails of builds a GitHub app creates contain "[bot]".
+            "owner": re.sub(r"[^\w .:/=+\-@]", "", owner),
             "reason": "materialize test/terraform CI run",
             "team": "qa",
             "deleteAfter": delete_after,
