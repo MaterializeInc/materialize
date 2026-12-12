@@ -192,3 +192,36 @@ SELECT j::text, count(*) FROM lb_json GROUP BY j
 ----
 [42]
 2
+
+# The outer GROUP BY key is unique, so `ReduceElision` replaces the Reduce with a Map.
+statement ok
+CREATE TABLE unique_groups (id int, v int);
+
+statement ok
+INSERT INTO unique_groups VALUES (1, -1), (2, 2);
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT jsonb_agg(v) FILTER (WHERE v > 0), jsonb_object_agg('k', v) FILTER (WHERE v > 0)
+FROM (SELECT id, max(v) AS v FROM unique_groups GROUP BY id) GROUP BY id
+----
+Explained Query:
+  Project (#3, #4)
+    Map ((#1{max_v} > 0), case when #2 then jsonb_build_array(coalesce(jsonbable_to_jsonb(integer_to_numeric(#1{max_v})), json_null)) else [] end, case when #2 then jsonb_build_object("k", coalesce(jsonbable_to_jsonb(integer_to_numeric(#1{max_v})), json_null)) else {} end)
+      Reduce group_by=[#0{id}] aggregates=[max(#1{v})]
+        ReadStorage materialize.public.unique_groups
+
+Source materialize.public.unique_groups
+
+Target cluster: quickstart
+
+EOF
+
+query TT rowsort
+SELECT jsonb_agg(v) FILTER (WHERE v > 0), jsonb_object_agg('k', v) FILTER (WHERE v > 0)
+FROM (SELECT id, max(v) AS v FROM unique_groups GROUP BY id) GROUP BY id
+----
+[2]
+{"k":2}
+[]
+{}
