@@ -618,6 +618,19 @@ where
         }
     }
 
+    /// Whether `chunk` may move to an output whose current chunk is `partial`, uncopied.
+    ///
+    /// Flushing `partial` early and emitting `chunk` as it is both put chunks short of the
+    /// target capacity in the output. Requiring each to be at least half full, or `partial`
+    /// to be empty, keeps a pass from leaving chunks that are smaller than that.
+    fn may_pass(
+        chunk: &ColumnationStack<(D, T, R)>,
+        partial: &ColumnationStack<(D, T, R)>,
+    ) -> bool {
+        let half = Self::chunk_capacity() / 2;
+        chunk[..].len() >= half && (partial.is_empty() || partial[..].len() >= half)
+    }
+
     /// Drain remaining items from one side into `result`/`output`.
     ///
     /// Copies the partially-consumed head into `result` (swapping wholesale
@@ -679,6 +692,34 @@ where
 
         // Main merge loop: both sides have data.
         while pos1 < head1[..].len() && pos2 < head2[..].len() {
+            // An untouched head whose last update sorts before the other side's next update
+            // precedes everything that side has left, so the chunk moves to the output whole.
+            // Chains cut from one sorted run, and input that arrives in order, merge without
+            // a copy this way.
+            if pos1 == 0 && Self::may_pass(&head1, &result) {
+                let (d1, t1, _) = &head1[head1[..].len() - 1];
+                let (d2, t2, _) = &head2[pos2];
+                if (d1, t1) < (d2, t2) {
+                    if !result.is_empty() {
+                        output.push(std::mem::replace(&mut result, Self::empty(stash)));
+                    }
+                    let next = list1.next().unwrap_or_default();
+                    output.push(std::mem::replace(&mut head1, next));
+                    continue;
+                }
+            }
+            if pos2 == 0 && Self::may_pass(&head2, &result) {
+                let (d2, t2, _) = &head2[head2[..].len() - 1];
+                let (d1, t1, _) = &head1[pos1];
+                if (d2, t2) < (d1, t1) {
+                    if !result.is_empty() {
+                        output.push(std::mem::replace(&mut result, Self::empty(stash)));
+                    }
+                    let next = list2.next().unwrap_or_default();
+                    output.push(std::mem::replace(&mut head2, next));
+                    continue;
+                }
+            }
             // Tight inner loop bounded by the current heads and result capacity.
             while pos1 < head1[..].len() && pos2 < head2[..].len() && !result.at_capacity() {
                 let (d1, t1, r1) = &head1[pos1];
@@ -780,6 +821,16 @@ where
 
         for chunk in merged {
             let len = chunk[..].len();
+            // A chunk with no time at or beyond `upper` is ready as a whole.
+            if Self::may_pass(&chunk, &ready)
+                && chunk[..].iter().all(|(_, time, _)| !upper.less_equal(time))
+            {
+                if !ready.is_empty() {
+                    readied.push(std::mem::replace(&mut ready, Self::empty(stash)));
+                }
+                readied.push(chunk);
+                continue;
+            }
             for i in 0..len {
                 let (data, time, diff) = &chunk[i];
                 if upper.less_equal(time) {
@@ -810,8 +861,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use differential_dataflow::trace::implementations::merge_batcher::Merger;
+    use differential_dataflow::consolidation::consolidate_updates;
+    use differential_dataflow::trace::implementations::merge_batcher::{Extractor, Merger};
     use timely::container::PushInto;
+    use timely::progress::frontier::Antichain;
 
     use super::{ColInternalMerger, ColumnationStack};
 
@@ -853,5 +906,135 @@ mod tests {
             "stash holds {} chunks",
             stash.len()
         );
+    }
+
+    type M = ColInternalMerger<u64, u64, i64>;
+
+    /// Sorted, consolidated `updates` as a chain of chunks of `chunk_len`.
+    fn chain_of(updates: &[Update], chunk_len: usize) -> Vec<ColumnationStack<Update>> {
+        let mut chain = Vec::new();
+        for updates in updates.chunks(chunk_len) {
+            let mut chunk = ColumnationStack::with_capacity(chunk_len);
+            for update in updates {
+                chunk.push_into(update);
+            }
+            chain.push(chunk);
+        }
+        chain
+    }
+
+    fn contents(chain: &[ColumnationStack<Update>]) -> Vec<Update> {
+        chain.iter().flat_map(|c| c.iter().copied()).collect()
+    }
+
+    /// Where each chunk keeps its updates, which tells a moved chunk from a copied one.
+    fn addresses(chain: &[ColumnationStack<Update>]) -> Vec<*const Update> {
+        chain.iter().map(|c| c[..].as_ptr()).collect()
+    }
+
+    #[mz_ore::test]
+    fn merge_moves_chunks_of_disjoint_chains() {
+        let chunk_len = M::chunk_capacity();
+        let keys = u64::try_from(chunk_len * 4).expect("fits");
+        let low: Vec<Update> = (0..keys).map(|k| (k, 0, 1)).collect();
+        let high: Vec<Update> = (keys..2 * keys).map(|k| (k, 0, 1)).collect();
+        for low_first in [true, false] {
+            let (low_chain, high_chain) = (chain_of(&low, chunk_len), chain_of(&high, chunk_len));
+            let mut expected = addresses(&low_chain);
+            expected.extend(addresses(&high_chain));
+            let (mut output, mut stash) = (Vec::new(), Vec::new());
+            if low_first {
+                M::default().merge(low_chain, high_chain, &mut output, &mut stash);
+            } else {
+                M::default().merge(high_chain, low_chain, &mut output, &mut stash);
+            }
+            assert_eq!(addresses(&output), expected, "every chunk moved, in order");
+            assert_eq!(contents(&output), [&low[..], &high[..]].concat());
+        }
+    }
+
+    #[mz_ore::test]
+    fn merge_with_passes_matches_consolidation() {
+        let chunk_len = M::chunk_capacity();
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut random = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for _ in 0..20 {
+            // Deal ascending keys to the two sides in stretches, from a few updates to a few
+            // chunks, so that heads pass whole, pass after a flush, and merge update by
+            // update. Some keys go to both sides, and some of those cancel.
+            let (mut left, mut right) = (Vec::new(), Vec::new());
+            let mut key = 0;
+            while left.len() + right.len() < chunk_len * 12 {
+                let stretch = match random(3) {
+                    0 => random(8) + 1,
+                    1 => random(u64::try_from(chunk_len).expect("fits")) + 1,
+                    _ => u64::try_from(chunk_len).expect("fits") * (random(3) + 1),
+                };
+                let side = random(8);
+                for _ in 0..stretch {
+                    match side {
+                        0 => {
+                            left.push((key, 0, 1));
+                            right.push((key, 0, if random(2) == 0 { -1 } else { 1 }));
+                        }
+                        1..=4 => left.push((key, 0, 1)),
+                        _ => right.push((key, 0, 1)),
+                    }
+                    key += 1;
+                }
+            }
+            let mut expected = [&left[..], &right[..]].concat();
+            consolidate_updates(&mut expected);
+
+            let (mut output, mut stash) = (Vec::new(), Vec::new());
+            M::default().merge(
+                chain_of(&left, chunk_len),
+                chain_of(&right, chunk_len),
+                &mut output,
+                &mut stash,
+            );
+            assert_eq!(contents(&output), expected);
+            // Only a chunk that ends a side or the merge may be under half full.
+            let short = output.iter().filter(|c| c.len() < chunk_len / 2).count();
+            assert!(short <= 3, "{short} chunks under half full");
+        }
+    }
+
+    #[mz_ore::test]
+    fn extract_moves_ready_chunks() {
+        let chunk_len = M::chunk_capacity();
+        let keys = u64::try_from(chunk_len * 3).expect("fits");
+        // The first two chunks are ready at times below 5. The third alternates between a
+        // ready time and one that is not.
+        let updates: Vec<Update> = (0..keys)
+            .map(|k| {
+                let last = k >= keys - u64::try_from(chunk_len).expect("fits");
+                (k, if last && k % 2 == 1 { 7 } else { k % 5 }, 1)
+            })
+            .collect();
+        let merged = chain_of(&updates, chunk_len);
+        let moved = addresses(&merged[..2]);
+        let upper = Antichain::from_elem(5);
+        let mut frontier = Antichain::new();
+        let (mut readied, mut kept, mut stash) = (Vec::new(), Vec::new(), Vec::new());
+        M::default().extract(
+            merged,
+            upper.borrow(),
+            &mut frontier,
+            &mut readied,
+            &mut kept,
+            &mut stash,
+        );
+        assert_eq!(addresses(&readied[..2]), moved, "ready chunks moved");
+        let (ready, keep): (Vec<Update>, Vec<Update>) =
+            updates.iter().partition(|(_, time, _)| *time < 5);
+        assert_eq!(contents(&readied), ready);
+        assert_eq!(contents(&kept), keep);
+        assert_eq!(frontier, Antichain::from_elem(7));
     }
 }
