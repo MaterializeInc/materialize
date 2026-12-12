@@ -39,7 +39,7 @@ contains:the PUBLIC KEY 2 option cannot be explicitly specified
   );
 
 # mz_ssh_tunnel_connections is properly populated, and SSH public keys look like keys
-> SELECT name, public_key_1 LIKE 'ssh-ed25519%' pkey1, public_key_2 LIKE 'ssh-ed25519%' pkey2
+> SELECT name, public_key_1 LIKE 'ecdsa-sha2-nistp384%' pkey1, public_key_2 LIKE 'ecdsa-sha2-nistp384%' pkey2
   FROM mz_ssh_tunnel_connections
   JOIN mz_connections USING (id);
 name     pkey1 pkey2
@@ -52,7 +52,7 @@ louisoix true  true
     PORT 22
   );
 
-> SELECT name, public_key_1 LIKE 'ssh-ed25519%' pkey1, public_key_2 LIKE 'ssh-ed25519%' pkey2
+> SELECT name, public_key_1 LIKE 'ecdsa-sha2-nistp384%' pkey1, public_key_2 LIKE 'ecdsa-sha2-nistp384%' pkey2
   FROM mz_ssh_tunnel_connections
   JOIN mz_connections USING (id);
 name     pkey1 pkey2
@@ -63,7 +63,7 @@ omega    true  true
 > DROP CONNECTION louisoix;
 
 # SSH connections can be normally dropped
-> SELECT name, public_key_1 LIKE 'ssh-ed25519%' pkey1, public_key_2 LIKE 'ssh-ed25519%' pkey2
+> SELECT name, public_key_1 LIKE 'ecdsa-sha2-nistp384%' pkey1, public_key_2 LIKE 'ecdsa-sha2-nistp384%' pkey2
   FROM mz_ssh_tunnel_connections
   JOIN mz_connections USING (id);
 name     pkey1 pkey2
@@ -73,7 +73,7 @@ omega    true  true
 # Key rotation doesn't fail
 > ALTER CONNECTION omega ROTATE KEYS;
 
-> SELECT name, public_key_1 LIKE 'ssh-ed25519%' pkey1, public_key_2 LIKE 'ssh-ed25519%' pkey2
+> SELECT name, public_key_1 LIKE 'ecdsa-sha2-nistp384%' pkey1, public_key_2 LIKE 'ecdsa-sha2-nistp384%' pkey2
   FROM mz_ssh_tunnel_connections
   JOIN mz_connections USING (id);
 name     pkey1 pkey2
@@ -83,7 +83,7 @@ omega    true  true
 > DROP CONNECTION omega;
 
 # Connections can still be dropped after rotating keys
-> SELECT name, public_key_1 LIKE 'ssh-ed25519%' pkey1, public_key_2 LIKE 'ssh-ed25519%' pkey2
+> SELECT name, public_key_1 LIKE 'ecdsa-sha2-nistp384%' pkey1, public_key_2 LIKE 'ecdsa-sha2-nistp384%' pkey2
   FROM mz_ssh_tunnel_connections
   JOIN mz_connections USING (id);
 name     pkey1 pkey2

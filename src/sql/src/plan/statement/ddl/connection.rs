@@ -25,7 +25,7 @@ use mz_sql_parser::ast::{
     KafkaBroker, KafkaBrokerAwsPrivatelinkOption, KafkaBrokerAwsPrivatelinkOptionName,
     KafkaBrokerTunnel, KafkaMatchingBrokerRule,
 };
-use mz_ssh_util::keys::SshKeyPair;
+use mz_ssh_util::keys::{SshKeyAlgorithm, SshKeyPair};
 use mz_storage_types::connections::aws::{
     AwsAssumeRole, AwsAuth, AwsConnection, AwsConnectionReference, AwsCredentials,
 };
@@ -65,6 +65,7 @@ generate_extracted_config!(
     (Endpoint, String),
     (GcpConnection, with_options::Object),
     (Host, String),
+    (KeyAlgorithm, String),
     (Oauth2ServerUrl, String),
     (Password, with_options::Secret),
     (Port, u16),
@@ -100,8 +101,22 @@ generate_extracted_config!(
     (Port, u16)
 );
 
+/// SSH key algorithms for new connections without `KEY ALGORITHM`, most
+/// preferred first. The first one whose flag is on is the default.
+const SSH_KEY_ALGORITHM_PREFERENCE: [SshKeyAlgorithm; 2] =
+    [SshKeyAlgorithm::EcdsaP384, SshKeyAlgorithm::Ed25519];
+
+/// The feature flag that gates generating new keys with `algorithm`, if any.
+fn ssh_key_algorithm_flag(algorithm: SshKeyAlgorithm) -> Option<&'static vars::FeatureFlag> {
+    match algorithm {
+        SshKeyAlgorithm::Ed25519 => None,
+        SshKeyAlgorithm::EcdsaP384 => Some(&vars::ENABLE_SSH_KEY_ECDSA_P384),
+    }
+}
+
 /// Options which cannot be changed using ALTER CONNECTION.
 pub(crate) const INALTERABLE_OPTIONS: &[ConnectionOptionName] = &[
+    KeyAlgorithm,
     ProgressTopic,
     ProgressTopicReplicationFactor,
     // ROTATE KEYS updates the public keys together with their private keys.
@@ -172,7 +187,7 @@ pub(super) fn validate_options_per_connection_type(
             SslMode,
             User,
         ],
-        CreateConnectionType::Ssh => &[Host, Port, User, PublicKey1, PublicKey2],
+        CreateConnectionType::Ssh => &[Host, KeyAlgorithm, Port, User, PublicKey1, PublicKey2],
         CreateConnectionType::MySql => &[
             AwsPrivatelink,
             Host,
@@ -518,10 +533,31 @@ impl ConnectionOptionExtracted {
                 })
             }
             CreateConnectionType::Ssh => {
+                let key_algorithm = match self.key_algorithm {
+                    Some(algorithm) => algorithm
+                        .parse::<SshKeyAlgorithm>()
+                        .map_err(|e| sql_err!("invalid CONNECTION: {e}"))?,
+                    None => SSH_KEY_ALGORITHM_PREFERENCE
+                        .into_iter()
+                        .find(|a| {
+                            ssh_key_algorithm_flag(*a)
+                                .map_or(true, |f| scx.is_feature_flag_enabled(f))
+                        })
+                        .unwrap_or(SshKeyAlgorithm::Ed25519),
+                };
+                // A stored definition carries its public keys, so replanning it
+                // generates no keys. Checking the flag only for new keys keeps
+                // ALTER CONNECTION working after an algorithm's flag is turned off.
+                let generates_keys = self.public_key1.is_none() || self.public_key2.is_none();
+                if generates_keys {
+                    if let Some(flag) = ssh_key_algorithm_flag(key_algorithm) {
+                        scx.require_feature_flag(flag)?;
+                    }
+                }
                 let ensure_key = |public_key| match public_key {
                     Some(public_key) => Ok::<_, anyhow::Error>(SshKey::PublicOnly(public_key)),
                     None => {
-                        let key = SshKeyPair::new().context("creating SSH key")?;
+                        let key = SshKeyPair::new(key_algorithm).context("creating SSH key")?;
                         Ok(SshKey::Both(key))
                     }
                 };

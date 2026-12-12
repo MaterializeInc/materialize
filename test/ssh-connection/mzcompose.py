@@ -107,6 +107,34 @@ def workflow_validate_connection(c: Composition) -> None:
     c.run_testdrive_files("--no-reset", "validate-success.td")
 
 
+def workflow_ed25519_key(c: Composition) -> None:
+    c.up("materialized", "ssh-bastion-host")
+
+    c.sql("""
+        CREATE CONNECTION ed25519_tunnel TO SSH TUNNEL (
+            HOST 'ssh-bastion-host',
+            USER 'mz',
+            PORT 22,
+            KEY ALGORITHM 'ssh-ed25519'
+        );
+        """)
+    public_key = c.sql_query("""
+        select public_key_1 from mz_ssh_tunnel_connections ssh \
+        join mz_connections c on c.id = ssh.id
+        where c.name = 'ed25519_tunnel';
+        """)[0][0]
+    assert public_key.startswith("ssh-ed25519 "), public_key
+
+    c.exec(
+        "ssh-bastion-host",
+        "bash",
+        "-c",
+        f"echo '{public_key}' > /etc/authorized_keys/mz",
+    )
+    c.sql("VALIDATE CONNECTION ed25519_tunnel;")
+    c.sql("DROP CONNECTION ed25519_tunnel;")
+
+
 def workflow_pg(c: Composition) -> None:
     c.up("materialized", "ssh-bastion-host", "postgres")
 
@@ -799,6 +827,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
         (workflow_hidden_hosts, (False,), True),
         # These tests core functionality related to pg with ssh and error reporting.
         (workflow_basic_ssh_features, (), False),
+        (workflow_ed25519_key, (), False),
         (workflow_pg, (), True),
         # (workflow_kafka_restart_replica, (), True),  # TODO: Reenable when https://linear.app/materializeinc/issue/SS-287 is fixed
         (workflow_kafka_restart_broker, (False,), True),

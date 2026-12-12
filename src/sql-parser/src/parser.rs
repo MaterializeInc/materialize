@@ -3021,6 +3021,7 @@ impl<'a> Parser<'a> {
                 ENDPOINT,
                 GCP,
                 HOST,
+                KEY,
                 OAUTH2,
                 PASSWORD,
                 PORT,
@@ -3084,6 +3085,10 @@ impl<'a> Parser<'a> {
                     ConnectionOptionName::GcpConnection
                 }
                 HOST => ConnectionOptionName::Host,
+                KEY => {
+                    self.expect_keyword(ALGORITHM)?;
+                    ConnectionOptionName::KeyAlgorithm
+                }
                 OAUTH2 => {
                     self.expect_keywords(&[SERVER, URL])?;
                     ConnectionOptionName::Oauth2ServerUrl

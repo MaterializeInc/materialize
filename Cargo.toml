@@ -461,6 +461,7 @@ opentelemetry_sdk = { version = "0.33.0", features = ["experimental_trace_batch_
 ordered-float = { version = "5.1.0", features = ["serde"] }
 os_info = "3.11.0"
 owo-colors = "4.3.0"
+p384 = { version = "0.13.1", default-features = false }
 parquet = { version = "58.4.1", default-features = false, features = ["arrow", "async", "brotli", "flate2", "flate2-zlib-rs", "lz4", "snap", "zstd"] }
 paste = "1.0.15"
 pem = "4.0.0"
@@ -543,7 +544,7 @@ smallvec = "1.15.1"
 snap = "1.1.1"
 socket2 = "0.6.3"
 sqlparser = "0.64.0"
-ssh-key = "0.6.7"
+ssh-key = { version = "0.6.7", features = ["p384"] }
 stacker = "0.1.24"
 static_assertions = "1.1"
 strsim = "0.11.1"
