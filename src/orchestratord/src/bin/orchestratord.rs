@@ -18,7 +18,7 @@ use std::{
 use axum_server::tls_rustls::RustlsConfig;
 use futures::{
     FutureExt,
-    future::{Either, join4, select},
+    future::{Either, join5, select},
 };
 use http::HeaderValue;
 use k8s_controller::{LeaseOutcome, PrometheusMetrics, ReconcileObserver, events::EventRecorder};
@@ -47,7 +47,7 @@ use mz_build_info::{BuildInfo, build_info};
 use mz_orchestrator_kubernetes::{KubernetesImagePullPolicy, util::create_client};
 use mz_orchestrator_tracing::{StaticTracingConfig, TracingCliArgs};
 use mz_orchestratord::{
-    controller, gcp_node_upgrade,
+    controller, gcp_host_maintenance, gcp_node_upgrade,
     k8s::{ConversionWebhookConfig, register_crds},
     metrics::{self, Metrics},
     tls::DefaultCertificateSpecs,
@@ -200,6 +200,20 @@ pub struct Args {
     /// times. When not passed, all node pools are watched.
     #[clap(long = "gcp-node-upgrade-watched-node-pool")]
     gcp_node_upgrade_watched_node_pools: Vec<String>,
+
+    /// Cordon GKE nodes which have Compute Engine host maintenance
+    /// scheduled, and trigger rollouts of the Materialize instances running
+    /// on them. Requires `--install-v1-crd` and `--cloud-provider=gcp`.
+    #[clap(long)]
+    enable_gcp_host_maintenance_rollout_trigger: bool,
+    /// A node pool to watch for host maintenance; may be passed multiple
+    /// times. When not passed, all node pools are watched.
+    #[clap(long = "gcp-host-maintenance-watched-node-pool")]
+    gcp_host_maintenance_watched_node_pools: Vec<String>,
+    /// Ask GKE to start the host maintenance of a node early, once its
+    /// Materialize pods have been moved away.
+    #[clap(long)]
+    gcp_host_maintenance_start_maintenance: bool,
 
     #[clap(long)]
     aws_account_id: Option<String>,
@@ -670,6 +684,23 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
     } else {
         None
     };
+    let gcp_host_maintenance_config = if args.enable_gcp_host_maintenance_rollout_trigger {
+        anyhow::ensure!(
+            args.cloud_provider == CloudProvider::Gcp,
+            "--enable-gcp-host-maintenance-rollout-trigger requires --cloud-provider=gcp"
+        );
+        anyhow::ensure!(
+            args.install_v1_crd,
+            "--enable-gcp-host-maintenance-rollout-trigger requires --install-v1-crd, since \
+             rollouts are triggered through the v1 Materialize CRD"
+        );
+        Some(gcp_host_maintenance::Config::new(
+            args.gcp_host_maintenance_watched_node_pools.clone(),
+            args.gcp_host_maintenance_start_maintenance,
+        ))
+    } else {
+        None
+    };
 
     // Leader election allows running multiple replicas of orchestratord
     // (e.g. to avoid downtime of the conversion webhook during rollouts)
@@ -1022,11 +1053,29 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
             }
         }
     };
+    let make_gcp_host_maintenance_watcher = {
+        let client = client.clone();
+        let shutdown = shutdown.clone();
+        move || {
+            let client = client.clone();
+            let config = gcp_host_maintenance_config.clone();
+            let shutdown = shutdown.clone();
+            async move {
+                let watcher = async {
+                    match config {
+                        Some(config) => gcp_host_maintenance::run(client, config).await,
+                        None => future::pending().await,
+                    }
+                };
+                select(pin!(watcher), shutdown).await;
+            }
+        }
+    };
     mz_ore::task::spawn(|| "controllers", async move {
         loop {
-            // All of the controllers, and the node upgrade watcher, run under
+            // All of the controllers, and the GCP node watchers, run under
             // the single leadership lease, on whichever replica holds it. The
-            // watcher belongs here because it triggers rollouts, which only the
+            // watchers belong here because they trigger rollouts, which only the
             // leader may do. None of these futures complete before shutdown on
             // their own.
             //
@@ -1041,7 +1090,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
             // outlives the lease.
             let controllers = Box::pin(leader_election.with_lease(shutdown.clone(), async {
                 metrics.leadership_acquired();
-                join4(
+                join5(
                     mz_ore::task::spawn(
                         || "materialize controller",
                         make_materialize_controller().run(),
@@ -1054,6 +1103,11 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
                     mz_ore::task::spawn(
                         || "gcp node upgrade watcher",
                         make_gcp_node_upgrade_watcher(),
+                    )
+                    .abort_on_drop(),
+                    mz_ore::task::spawn(
+                        || "gcp host maintenance watcher",
+                        make_gcp_host_maintenance_watcher(),
                     )
                     .abort_on_drop(),
                 )
