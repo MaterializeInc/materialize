@@ -178,7 +178,6 @@ use mz_repr::{Datum, DatumVec, Diff, Row};
 use mz_storage_types::connections::ConnectionContext;
 use mz_storage_types::dyncfgs::{
     PG_FETCH_SLOT_RESUME_LSN_INTERVAL, PG_SOURCE_REPLICATION_SLOT_CREATION_TIMEOUT,
-    STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD,
 };
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::parameters::PgSourceSnapshotConfig;
@@ -206,7 +205,9 @@ use crate::source::postgres::replication::{
 use crate::source::postgres::{
     DefiniteError, ReplicationError, SourceOutputInfo, TransientError, verify_schema,
 };
-use crate::source::types::{SharedFuel, SignaledFuture, SourceMessage, StackedCollection};
+use crate::source::types::{
+    SharedFuel, SignaledFuture, SourceMessage, StackedCollection, snapshot_failpoint_pause,
+};
 use crate::statistics::SourceStatistics;
 
 /// Information broadcasted from the snapshot leader to all workers.
@@ -418,13 +419,7 @@ pub(crate) fn render<'scope>(
         }
     }
 
-    // Read at render time, matching the value the persist sink reads in the same dataflow build.
-    // A read in the async body can observe an `UpdateConfiguration` sequenced after this dataflow's
-    // creation and disagree with the sink because the `ConfigSet` is updated in place.
-    // A nonzero lookahead is the switch, see `STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD`.
-    let concurrent_replication = !STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD
-        .get(config.config.config_set())
-        .is_zero();
+    let concurrent_replication = config.concurrent_replication();
 
     let (button, transient_errors) = builder.build_fallible(move |caps| {
         let busy_signal = Arc::clone(&config.busy_signal);
@@ -920,7 +915,9 @@ async fn snapshot_output(
     let snapshot_lsn = snapshot_info.snapshot_lsn;
     let statistics = &config.statistics[&info.export_id];
 
-    pg_snapshot_failpoint_pause(&info.desc.name).await;
+    // Tables are snapshotted in OID order, so tables ordered before a paused one complete their
+    // snapshots.
+    snapshot_failpoint_pause("pg_snapshot_pause", &info.desc.name).await;
 
     // Calculate this worker's ctid range based on estimated blocks.
     // When estimated_blocks is 0 (PG < 14 or empty table), fall back to
@@ -982,31 +979,6 @@ async fn snapshot_output(
     // values as the total is an estimate
     statistics.set_snapshot_records_staged(snapshot_staged);
     Ok(())
-}
-
-/// Test-only pause point, run before any data of `table` is emitted. Configuring the failpoint as
-/// `pg_snapshot_pause=return(<table name>)` holds the snapshot of that table until the failpoint
-/// is deactivated. `return(<table name>:<millis>)` holds it for that long instead, so the snapshot
-/// completes in the same dataflow incarnation. Tables are snapshotted in OID order, so tables
-/// ordered before the paused one complete their snapshots.
-async fn pg_snapshot_failpoint_pause(table: &str) {
-    let held_since = std::time::Instant::now();
-    loop {
-        let held = fail::eval("pg_snapshot_pause", |payload| {
-            let (paused_table, millis) = payload
-                .as_deref()
-                .map(|p| p.split_once(':').unwrap_or((p, "")))
-                .unwrap_or_default();
-            paused_table == table
-                && millis.parse::<u64>().map_or(true, |millis| {
-                    held_since.elapsed() < Duration::from_millis(millis)
-                })
-        });
-        match held {
-            Some(true) => tokio::time::sleep(Duration::from_millis(100)).await,
-            _ => break,
-        }
-    }
 }
 
 /// Starts a read-only transaction on the SQL session of `client` at a consistent LSN point by

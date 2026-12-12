@@ -17,8 +17,7 @@ use mz_repr::{Datum, ReprColumnType, ReprScalarType, Row, SqlScalarType};
 use mz_sql_parser::ast::display::AstDisplay;
 use mz_sql_parser::ast::{
     ColumnDef, CreateSubsourceOption, CreateSubsourceOptionName, CreateSubsourceStatement,
-    ExternalReferences, Ident, PgConfigOptionName, TableConstraint, UnresolvedItemName, Value,
-    WithOptionValue,
+    ExternalReferences, Ident, PgConfigOptionName, UnresolvedItemName, Value, WithOptionValue,
 };
 use mz_storage_types::sources::casts::{CastFunc, StorageScalarExpr};
 use mz_storage_types::sources::postgres::CastType;
@@ -35,7 +34,7 @@ use super::error::PgSourcePurificationError;
 use super::references::RetrievedSourceReferences;
 use super::{
     FilterConstraints, PartialItemName, PurifiedExportDetails, PurifiedSourceExport,
-    SourceReferencePolicy,
+    SourceExportStatementValues, SourceReferencePolicy,
 };
 
 /// Ensure that we have select permissions on all tables; we have to do this before we
@@ -145,7 +144,7 @@ pub fn generate_create_subsource_statements(
     let mut subsources = Vec::with_capacity(requested_subsources.len());
 
     for (subsource_name, purified_export) in requested_subsources {
-        let PostgresExportStatementValues {
+        let SourceExportStatementValues {
             columns,
             constraints,
             text_columns,
@@ -213,20 +212,11 @@ pub fn generate_create_subsource_statements(
     Ok(subsources)
 }
 
-pub(super) struct PostgresExportStatementValues {
-    pub(super) columns: Vec<ColumnDef<Aug>>,
-    pub(super) constraints: Vec<TableConstraint<Aug>>,
-    pub(super) text_columns: Option<Vec<WithOptionValue<Aug>>>,
-    pub(super) exclude_columns: Option<Vec<WithOptionValue<Aug>>>,
-    pub(super) details: SourceExportStatementDetails,
-    pub(super) external_reference: UnresolvedItemName,
-}
-
 pub(super) fn generate_source_export_statement_values(
     scx: &StatementContext,
     purified_export: PurifiedSourceExport,
     unsupported_cols: &mut Vec<(String, mz_repr::adt::system::Oid)>,
-) -> Result<PostgresExportStatementValues, PlanError> {
+) -> Result<SourceExportStatementValues, PlanError> {
     let PurifiedExportDetails::Postgres {
         table,
         text_columns,
@@ -346,7 +336,7 @@ pub(super) fn generate_source_export_statement_values(
             .collect()
     });
 
-    Ok(PostgresExportStatementValues {
+    Ok(SourceExportStatementValues {
         columns,
         constraints,
         text_columns,

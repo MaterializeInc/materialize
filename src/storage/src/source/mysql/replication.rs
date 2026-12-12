@@ -66,7 +66,6 @@ use mz_mysql_util::{
 };
 use mz_ore::cast::CastFrom;
 use mz_repr::GlobalId;
-use mz_storage_types::dyncfgs::STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD;
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::MySqlSourceConnection;
 use mz_storage_types::sources::mysql::{GtidPartition, GtidState, gtid_set_frontier};
@@ -114,13 +113,7 @@ pub(crate) fn render<'scope>(
     let op_name = format!("MySqlReplicationReader({})", config.id);
     let mut builder = AsyncOperatorBuilder::new(op_name, scope);
 
-    // Read at render time, matching the value the persist sink reads in the same dataflow build.
-    // A read in the async body can observe an `UpdateConfiguration` sequenced after this dataflow's
-    // creation and disagree with the sink because the `ConfigSet` is updated in place.
-    // A nonzero lookahead is the switch, see `STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD`.
-    let concurrent_replication = !STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD
-        .get(config.config.config_set())
-        .is_zero();
+    let concurrent_replication = config.concurrent_replication();
 
     let repl_reader_id = u64::cast_from(config.responsible_worker(REPL_READER));
     // One data output port per source export, in output index order. See

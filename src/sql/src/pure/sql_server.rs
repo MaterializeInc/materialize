@@ -15,8 +15,8 @@ use mz_proto::RustType;
 use mz_sql_parser::ast::display::AstDisplay;
 use mz_sql_parser::ast::{
     ColumnDef, CreateSubsourceOption, CreateSubsourceOptionName, CreateSubsourceStatement,
-    ExternalReferences, Ident, SqlServerConfigOptionName, TableConstraint, UnresolvedItemName,
-    Value, WithOptionValue,
+    ExternalReferences, Ident, SqlServerConfigOptionName, UnresolvedItemName, Value,
+    WithOptionValue,
 };
 use mz_sql_server_util::desc::{
     SqlServerColumnDecodeType, SqlServerColumnDesc, SqlServerQualifiedTableName,
@@ -29,7 +29,7 @@ use crate::names::{Aug, ResolvedItemName};
 use crate::plan::{PlanError, StatementContext};
 use crate::pure::{
     PurifiedExportDetails, PurifiedSourceExport, RequestedSourceExport, RetrievedSourceReferences,
-    SourceReferencePolicy, SqlServerSourcePurificationError,
+    SourceExportStatementValues, SourceReferencePolicy, SqlServerSourcePurificationError,
 };
 
 pub(super) struct PurifiedSourceExports {
@@ -339,11 +339,11 @@ pub fn generate_create_subsource_statements(
     let mut subsources = Vec::with_capacity(requested_subsources.len());
 
     for (subsource_name, purified_export) in requested_subsources {
-        let SqlServerExportStatementValues {
+        let SourceExportStatementValues {
             columns,
             constraints,
             text_columns,
-            excl_columns,
+            exclude_columns: excl_columns,
             details,
             external_reference,
         } = generate_source_export_statement_values(scx, purified_export)?;
@@ -389,19 +389,10 @@ pub fn generate_create_subsource_statements(
     Ok(subsources)
 }
 
-pub(super) struct SqlServerExportStatementValues {
-    pub(super) columns: Vec<ColumnDef<Aug>>,
-    pub(super) constraints: Vec<TableConstraint<Aug>>,
-    pub(super) text_columns: Option<Vec<WithOptionValue<Aug>>>,
-    pub(super) excl_columns: Option<Vec<WithOptionValue<Aug>>>,
-    pub(super) details: SourceExportStatementDetails,
-    pub(super) external_reference: UnresolvedItemName,
-}
-
 pub(super) fn generate_source_export_statement_values(
     scx: &StatementContext,
     purified_export: PurifiedSourceExport,
-) -> Result<SqlServerExportStatementValues, PlanError> {
+) -> Result<SourceExportStatementValues, PlanError> {
     let PurifiedExportDetails::SqlServer {
         table,
         text_columns,
@@ -513,11 +504,11 @@ pub(super) fn generate_source_export_statement_values(
             .collect()
     });
 
-    let values = SqlServerExportStatementValues {
+    let values = SourceExportStatementValues {
         columns: column_defs,
         constraints,
         text_columns,
-        excl_columns,
+        exclude_columns: excl_columns,
         details,
         external_reference: purified_export.external_reference,
     };

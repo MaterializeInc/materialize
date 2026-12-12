@@ -18,7 +18,7 @@ use mz_proto::RustType;
 use mz_sql_parser::ast::display::AstDisplay;
 use mz_sql_parser::ast::{
     ColumnDef, CreateSubsourceOption, CreateSubsourceOptionName, CreateSubsourceStatement,
-    ExternalReferences, Ident, MySqlConfigOptionName, TableConstraint, WithOptionValue,
+    ExternalReferences, Ident, MySqlConfigOptionName, WithOptionValue,
 };
 use mz_sql_parser::ast::{UnresolvedItemName, Value};
 use mz_storage_types::sources::{SourceExportStatementDetails, SourceReferenceResolver};
@@ -31,7 +31,7 @@ use crate::pure::{MySqlSourcePurificationError, ResolvedItemName};
 use super::references::RetrievedSourceReferences;
 use super::{
     FilterConstraints, PurifiedExportDetails, PurifiedSourceExport, RequestedSourceExport,
-    SourceReferencePolicy,
+    SourceExportStatementValues, SourceReferencePolicy,
 };
 
 /// The name of the fake database that we use for MySQL sources
@@ -62,7 +62,7 @@ pub fn generate_create_subsource_statements(
     let mut subsources = Vec::with_capacity(requested_subsources.len());
 
     for (subsource_name, purified_export) in requested_subsources {
-        let MySqlExportStatementValues {
+        let SourceExportStatementValues {
             columns,
             constraints,
             text_columns,
@@ -113,19 +113,10 @@ pub fn generate_create_subsource_statements(
     Ok(subsources)
 }
 
-pub(super) struct MySqlExportStatementValues {
-    pub(super) columns: Vec<ColumnDef<Aug>>,
-    pub(super) constraints: Vec<TableConstraint<Aug>>,
-    pub(super) text_columns: Option<Vec<WithOptionValue<Aug>>>,
-    pub(super) exclude_columns: Option<Vec<WithOptionValue<Aug>>>,
-    pub(super) details: SourceExportStatementDetails,
-    pub(super) external_reference: UnresolvedItemName,
-}
-
 pub(super) fn generate_source_export_statement_values(
     scx: &StatementContext,
     purified_export: PurifiedSourceExport,
-) -> Result<MySqlExportStatementValues, PlanError> {
+) -> Result<SourceExportStatementValues, PlanError> {
     let PurifiedExportDetails::MySql {
         table,
         text_columns,
@@ -208,7 +199,7 @@ pub(super) fn generate_source_export_statement_values(
             .map(WithOptionValue::Ident::<Aug>)
             .collect()
     });
-    Ok(MySqlExportStatementValues {
+    Ok(SourceExportStatementValues {
         columns,
         constraints,
         text_columns,
