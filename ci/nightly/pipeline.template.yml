@@ -370,7 +370,7 @@ steps:
               ci-builder: stable
         agents:
           # Dedicated hardware for stable timings.
-          queue: linux-x86_64-medium-spot
+          queue: hetzner-x86-64-dedi-8cpu-32gb
 
       - id: workload-replay
         topics: [iceberg, kafka, mysql, postgres, sql-server, ssh-tunnel]
