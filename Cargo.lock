@@ -4745,22 +4745,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hyper-tls"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70206fc6890eaca9fde8a0bf71caa2ddfc9fe045ac9e5c70df101a7dbde866e0"
-dependencies = [
- "bytes",
- "http-body-util",
- "hyper",
- "hyper-util",
- "native-tls",
- "tokio",
- "tokio-native-tls",
- "tower-service",
-]
-
-[[package]]
 name = "hyper-util"
 version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4813,7 +4797,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.10.1"
-source = "git+https://github.com/MaterializeInc/iceberg-rust.git?rev=9e252ad09e27950d2f3cbc7e2da0d1f5255731a0#9e252ad09e27950d2f3cbc7e2da0d1f5255731a0"
+source = "git+https://github.com/MaterializeInc/iceberg-rust.git?rev=3989f3e6a55b1a81692b2b5e1e1f71c8c7caf2c1#3989f3e6a55b1a81692b2b5e1e1f71c8c7caf2c1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4870,7 +4854,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.10.1"
-source = "git+https://github.com/MaterializeInc/iceberg-rust.git?rev=9e252ad09e27950d2f3cbc7e2da0d1f5255731a0#9e252ad09e27950d2f3cbc7e2da0d1f5255731a0"
+source = "git+https://github.com/MaterializeInc/iceberg-rust.git?rev=3989f3e6a55b1a81692b2b5e1e1f71c8c7caf2c1#3989f3e6a55b1a81692b2b5e1e1f71c8c7caf2c1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4889,7 +4873,7 @@ dependencies = [
 [[package]]
 name = "iceberg-storage-opendal"
 version = "0.10.1"
-source = "git+https://github.com/MaterializeInc/iceberg-rust.git?rev=9e252ad09e27950d2f3cbc7e2da0d1f5255731a0#9e252ad09e27950d2f3cbc7e2da0d1f5255731a0"
+source = "git+https://github.com/MaterializeInc/iceberg-rust.git?rev=3989f3e6a55b1a81692b2b5e1e1f71c8c7caf2c1#3989f3e6a55b1a81692b2b5e1e1f71c8c7caf2c1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10455,7 +10439,6 @@ dependencies = [
  "num-integer",
  "num-traits",
  "paste",
- "ring",
  "seq-macro",
  "simdutf8",
  "snap",
@@ -11889,21 +11872,21 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-rustls",
- "hyper-tls",
  "hyper-util",
  "js-sys",
  "log",
  "mime",
- "native-tls",
  "percent-encoding",
  "pin-project-lite",
+ "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",
  "serde_urlencoded",
  "sync_wrapper",
  "tokio",
- "tokio-native-tls",
+ "tokio-rustls",
  "tower 0.5.3",
  "tower-http 0.6.11",
  "tower-service",
@@ -13747,16 +13730,6 @@ dependencies = [
  "pin-project-lite",
  "tokio",
  "tokio-stream",
-]
-
-[[package]]
-name = "tokio-native-tls"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbae76ab933c85776efabc971569dd6119c580d8f5d448769dec1764bf796ef2"
-dependencies = [
- "native-tls",
- "tokio",
 ]
 
 [[package]]
