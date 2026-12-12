@@ -23,6 +23,7 @@ explicitly with `$<skill-name>` in Codex and `/<skill-name>` in Claude Code.
 | **mz-release-signoff** | Verifying a release candidate on the Grafana dashboards | Compares metrics across the release boundary per area and region. Metric references with measured baselines for compute, adapter, sources and sinks, persist, and the release-health and networking dashboards |
 | **mz-dependencies** | Adding, updating, or removing Rust dependencies | Workspace dependency rules, Cargo.lock discipline, license policy sync between `deny.toml` and `about.toml` |
 | **mz-feature-flags** | Adding a feature flag or dyncfg, or reviewing one | Production default policy, enabling flags in CI, `bin/lint-test-flags`, LaunchDarkly caveats |
+| **mz-llm-checks** | Running the LLM checks on a change, adding or tuning a check | Runs `bin/llm-check`, and points to the authoring guide in `.agents/checks/README.md` |
 
 ## Performance
 
