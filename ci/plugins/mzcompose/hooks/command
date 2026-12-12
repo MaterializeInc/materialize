@@ -277,7 +277,7 @@ cleanup() {
 
   mv "$cores" .
 
-  if find cores -name 'core.*' | grep -q .; then
+  if grep -q . < <(find cores -name 'core.*'); then
       # Best effort attempt to fetch interesting executables to get backtrace of core files
       mzcompose cp slt_1:/usr/local/bin/sqllogictest cores/
       mzcompose cp slt_1:/usr/local/bin/clusterd cores/

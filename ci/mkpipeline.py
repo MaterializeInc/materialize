@@ -905,7 +905,8 @@ def switch_jobs_to_aws(pipeline: Any, priority: int) -> None:
                     if not runnable or job.get("started_at"):
                         continue
                     job_priority = (job.get("priority") or {}).get("number") or 0
-                    if datetime.now(UTC) - datetime.fromisoformat(runnable) < timedelta(
+                    runnable_since = datetime.fromisoformat(runnable).astimezone(UTC)
+                    if datetime.now(UTC) - runnable_since < timedelta(
                         minutes=140 if job_priority < 0 else 60
                     ):
                         continue

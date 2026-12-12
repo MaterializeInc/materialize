@@ -45,7 +45,7 @@ completions=(
 # On macOS, the default sed is BSD sed, which has incompatible syntax.
 if command_exists gsed; then
     SED="gsed"
-elif sed --version 2>/dev/null | grep -q "GNU sed"; then
+elif grep -q "GNU sed" < <(sed --version 2>/dev/null); then
     SED="sed"
 else
     echo -e "lint: $(red fatal:) GNU sed is required but not found" >&2

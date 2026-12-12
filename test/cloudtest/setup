@@ -27,7 +27,7 @@ create_cluster() {
     run kubectl --context="$K8S_CONTEXT" taint nodes --selector=environmentd=true "environmentd=true:NoSchedule"
 }
 
-if ! kind get clusters | grep -q "$K8S_CLUSTER_NAME"; then
+if ! grep -q "$K8S_CLUSTER_NAME" < <(kind get clusters); then
     create_cluster
 elif ! kind get kubeconfig --name="$K8S_CLUSTER_NAME" > "$KUBECONFIG"; then
     # The cluster is listed but unusable: kind lists a cluster as long as any
