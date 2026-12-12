@@ -57,10 +57,12 @@ Alternatively, configure your deployment with a certificate from a trusted CA
 **Cause:** The MCP endpoint is disabled.
 
 **Fix:** Enable the endpoint. See
+- [`materialize-mcp` MCP server
+  configuration](/developer-tools/mcp-server/materialize-mcp-config/)
 - [Developer endpoint
   configuration](/developer-tools/mcp-server/mcp-developer-config/)
 - [Agents endpoint
-  configuration](/developer-tools/mcp-server/mcp-developer-config/)
+  configuration](/developer-tools/mcp-server/mcp-agent-config/)
 
 ## `HTTP 401 Unauthorized`
 
