@@ -109,6 +109,12 @@ class TableFunctionsOrdinality(Check):
         return Testdrive(dedent("""
             > CREATE TABLE table_fns_ord_table (id INT, arr INT[])
             > INSERT INTO table_fns_ord_table VALUES (1, ARRAY[10, 20])
+
+            > CREATE MATERIALIZED VIEW table_fns_ord_scope AS
+              SELECT (SELECT m FROM (VALUES (5::bigint)) AS i(x),
+                      mod(x, 2) WITH ORDINALITY AS m WHERE ordinality = 1) AS m,
+                     (SELECT p FROM (VALUES (5)) AS i(x), pow(x, 2) AS p) AS p
+              FROM (VALUES (4)) AS o(x)
             """))
 
     def manipulate(self) -> list[Testdrive]:
@@ -133,7 +139,12 @@ class TableFunctionsOrdinality(Check):
         ]
 
     def validate(self) -> Testdrive:
-        return Testdrive(dedent("""
+        # Before v26.55, mod and pow in FROM bound x to the outer row.
+        lateral = self.base_version >= MzVersion.parse_mz("v26.55.0-dev")
+        return Testdrive(dedent(f"""
+            > SELECT m, pg_typeof(m), p FROM table_fns_ord_scope
+            {"1 bigint 25" if lateral else "0 integer 16"}
+
             > SELECT * FROM table_fns_ord_mv1
             1 10 1
             1 20 2
