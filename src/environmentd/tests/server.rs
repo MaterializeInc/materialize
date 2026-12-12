@@ -3682,6 +3682,88 @@ fn test_webhook_source_url_follows_http_host_name() {
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
+fn test_egress_ips_and_license_keys_follow_configuration() {
+    let data_dir = TempDir::new().unwrap();
+    let harness = test_util::TestHarness::default().data_directory(data_dir.path());
+
+    let egress_ips = |server: &test_util::TestServerWithRuntime| -> Vec<(String, i32, String)> {
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        client
+            .query(
+                "SELECT egress_ip, prefix_length, cidr FROM mz_catalog.mz_egress_ips ORDER BY cidr",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect()
+    };
+    let license_keys = |server: &test_util::TestServerWithRuntime| -> Vec<(
+        String,
+        String,
+        String,
+        DateTime<Utc>,
+        DateTime<Utc>,
+    )> {
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        client
+            .query(
+                "SELECT id, organization, environment_id, expiration, not_before
+                 FROM mz_internal.mz_license_keys",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)))
+            .collect()
+    };
+
+    {
+        let license_key = mz_license_keys::ValidatedLicenseKey {
+            id: "license-key-id".into(),
+            organization: "an organization".into(),
+            environment_id: "an-environment".into(),
+            expiration: 4_102_444_800,
+            not_before: 1_577_836_800,
+            ..mz_license_keys::ValidatedLicenseKey::for_tests()
+        };
+        let server = harness
+            .clone()
+            // The first address has host bits set, which the relation drops.
+            .with_egress_addresses(vec![
+                "10.1.2.3/24".parse().unwrap(),
+                "192.168.0.1/32".parse().unwrap(),
+            ])
+            .with_license_key(license_key)
+            .start_blocking();
+        assert_eq!(
+            egress_ips(&server),
+            vec![
+                ("10.1.2.0".to_string(), 24, "10.1.2.0/24".to_string()),
+                ("192.168.0.1".to_string(), 32, "192.168.0.1/32".to_string()),
+            ],
+        );
+        assert_eq!(
+            license_keys(&server),
+            vec![(
+                "license-key-id".to_string(),
+                "an organization".to_string(),
+                "an-environment".to_string(),
+                DateTime::from_timestamp(4_102_444_800, 0).unwrap(),
+                DateTime::from_timestamp(1_577_836_800, 0).unwrap(),
+            )],
+        );
+    }
+
+    // The harness defaults to no egress addresses and no license key.
+    let server = harness.start_blocking();
+    assert_eq!(egress_ips(&server), vec![]);
+    assert_eq!(license_keys(&server), vec![]);
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
 fn test_webhook_duplicate_headers() {
     let server = test_util::TestHarness::default().start_blocking();
 

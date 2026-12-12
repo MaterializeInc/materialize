@@ -24,6 +24,8 @@ use mz_sql::rbac;
 use mz_sql::session::user::{MZ_SYSTEM_ROLE_ID, SUPPORT_USER_NAME, SYSTEM_USER_NAME};
 use mz_storage_client::controller::IntrospectionType;
 
+use crate::durable::EGRESS_ADDRESSES_KEY;
+
 use super::builtin::gid_mapping_object_type;
 use super::{
     BuiltinIndex, BuiltinMaterializedView, BuiltinSource, BuiltinTable, BuiltinType, BuiltinView,
@@ -3516,10 +3518,10 @@ FROM ev",
     }
 });
 
-pub static MZ_EGRESS_IPS: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_EGRESS_IPS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_egress_ips",
     schema: MZ_CATALOG_SCHEMA,
-    oid: oid::TABLE_MZ_EGRESS_IPS_OID,
+    oid: oid::VIEW_MZ_EGRESS_IPS_OID,
     desc: RelationDesc::builder()
         .with_column("egress_ip", SqlScalarType::String.nullable(false))
         .with_column("prefix_length", SqlScalarType::Int32.nullable(false))
@@ -3533,7 +3535,31 @@ pub static MZ_EGRESS_IPS: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable
         ),
         ("cidr", "The CIDR representation."),
     ]),
-    is_retained_metrics_object: false,
+    // A writable boot records the addresses from `--announce-egress-address`
+    // in this setting, as a JSON array with one object per row.
+    //
+    // Only this setting holds JSON, so it is selected in a subquery before its
+    // value is cast.
+    //
+    // The COALESCEs only make the columns non-nullable, see
+    // `MZ_BUILTIN_OBJECT_MAPPINGS`.
+    sql: Box::leak(
+        format!(
+            "
+SELECT
+    COALESCE(ip->>'egress_ip', '') AS egress_ip,
+    COALESCE((ip->>'prefix_length')::int4, 0) AS prefix_length,
+    COALESCE(ip->>'cidr', '') AS cidr
+FROM
+    (
+        SELECT (data->'value'->>'value')::jsonb AS addresses
+        FROM mz_internal.mz_catalog_state
+        WHERE kind = 'Setting' AND data->'key'->>'name' = '{EGRESS_ADDRESSES_KEY}'
+    ) AS setting,
+    jsonb_array_elements(setting.addresses) AS ip"
+        )
+        .into_boxed_str(),
+    ),
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "egress_ip",
