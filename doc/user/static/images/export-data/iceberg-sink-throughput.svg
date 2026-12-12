@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="400" viewBox="0 0 760 400" font-family="Inter, Helvetica, Arial, sans-serif" font-size="13">
+<rect width="760" height="400" fill="#ffffff"/>
+<text x="20" y="30" font-size="15" font-weight="600" fill="#1a1a1a">Iceberg sink throughput vs. cluster size</text>
+<line x1="80" y1="350.0" x2="740" y2="350.0" stroke="#e5e5e5"/>
+<text x="72" y="354.0" text-anchor="end" fill="#555" font-size="11">0</text>
+<line x1="80" y1="277.5" x2="740" y2="277.5" stroke="#e5e5e5"/>
+<text x="72" y="281.5" text-anchor="end" fill="#555" font-size="11">0.5M</text>
+<line x1="80" y1="205.0" x2="740" y2="205.0" stroke="#e5e5e5"/>
+<text x="72" y="209.0" text-anchor="end" fill="#555" font-size="11">1M</text>
+<line x1="80" y1="132.5" x2="740" y2="132.5" stroke="#e5e5e5"/>
+<text x="72" y="136.5" text-anchor="end" fill="#555" font-size="11">1.5M</text>
+<line x1="80" y1="60.0" x2="740" y2="60.0" stroke="#e5e5e5"/>
+<text x="72" y="64.0" text-anchor="end" fill="#555" font-size="11">2M</text>
+<text x="20" y="205.0" transform="rotate(-90 20 205.0)" text-anchor="middle" fill="#555" font-size="12">Rows per second</text>
+<rect x="96.5" y="344.4" width="40.3" height="5.6" fill="#7f56d9"/>
+<text x="116.7" y="338.4" text-anchor="middle" fill="#1a1a1a" font-size="11">38.6K</text>
+<text x="116.7" y="368" text-anchor="middle" fill="#1a1a1a">25cc</text>
+<rect x="169.8" y="345.9" width="40.3" height="4.1" fill="#7f56d9"/>
+<text x="190.0" y="339.9" text-anchor="middle" fill="#1a1a1a" font-size="11">28.2K</text>
+<text x="190.0" y="368" text-anchor="middle" fill="#1a1a1a">50cc</text>
+<rect x="243.2" y="337.8" width="40.3" height="12.2" fill="#7f56d9"/>
+<text x="263.3" y="331.8" text-anchor="middle" fill="#1a1a1a" font-size="11">84.1K</text>
+<text x="263.3" y="368" text-anchor="middle" fill="#1a1a1a">100cc</text>
+<rect x="316.5" y="317.5" width="40.3" height="32.5" fill="#7f56d9"/>
+<text x="336.7" y="311.5" text-anchor="middle" fill="#1a1a1a" font-size="11">224K</text>
+<text x="336.7" y="368" text-anchor="middle" fill="#1a1a1a">200cc</text>
+<rect x="389.8" y="301.6" width="40.3" height="48.4" fill="#7f56d9"/>
+<text x="410.0" y="295.6" text-anchor="middle" fill="#1a1a1a" font-size="11">334K</text>
+<text x="410.0" y="368" text-anchor="middle" fill="#1a1a1a">300cc</text>
+<rect x="463.2" y="285.2" width="40.3" height="64.8" fill="#7f56d9"/>
+<text x="483.3" y="279.2" text-anchor="middle" fill="#1a1a1a" font-size="11">447K</text>
+<text x="483.3" y="368" text-anchor="middle" fill="#1a1a1a">400cc</text>
+<rect x="536.5" y="219.6" width="40.3" height="130.4" fill="#7f56d9"/>
+<text x="556.7" y="213.6" text-anchor="middle" fill="#1a1a1a" font-size="11">899K</text>
+<text x="556.7" y="368" text-anchor="middle" fill="#1a1a1a">600cc</text>
+<rect x="609.8" y="187.6" width="40.3" height="162.4" fill="#7f56d9"/>
+<text x="630.0" y="181.6" text-anchor="middle" fill="#1a1a1a" font-size="11">1.12M</text>
+<text x="630.0" y="368" text-anchor="middle" fill="#1a1a1a">800cc</text>
+<rect x="683.2" y="87.6" width="40.3" height="262.4" fill="#7f56d9"/>
+<text x="703.3" y="81.6" text-anchor="middle" fill="#1a1a1a" font-size="11">1.81M</text>
+<text x="703.3" y="368" text-anchor="middle" fill="#1a1a1a">1600cc</text>
+<line x1="80" y1="350" x2="740" y2="350" stroke="#555"/>
+<text x="410.0" y="388" text-anchor="middle" fill="#555" font-size="12">Sink cluster size</text>
+</svg>
