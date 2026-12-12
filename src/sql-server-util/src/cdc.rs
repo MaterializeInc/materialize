@@ -645,10 +645,6 @@ impl TryFrom<Numeric> for Lsn {
     }
 }
 
-impl columnation::Columnation for Lsn {
-    type InnerRegion = columnation::CopyRegion<Lsn>;
-}
-
 impl timely::progress::Timestamp for Lsn {
     // No need to describe complex summaries.
     type Summary = ();

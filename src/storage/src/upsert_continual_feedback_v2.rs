@@ -167,7 +167,6 @@ pub fn upsert_inner<'scope, T, FromTime>(
 where
     T: Timestamp + TotalOrder + Sync,
     T: Refines<mz_repr::Timestamp> + differential_dataflow::lattice::Lattice,
-    T: columnation::Columnation,
     T: mz_timely_util::columnar::chunk::PoolColumnar + Default,
     for<'a> columnar::Ref<'a, T>: Copy + Ord,
     FromTime: Debug + timely::ExchangeData + Clone + Ord + Sync,
@@ -223,7 +222,6 @@ where
     A: UpsertStashArm<T, FromTime::Order>,
     T: Timestamp + TotalOrder + Sync,
     T: Refines<mz_repr::Timestamp> + differential_dataflow::lattice::Lattice,
-    T: columnation::Columnation,
     T: mz_timely_util::columnar::chunk::PoolColumnar + Default,
     for<'a> columnar::Ref<'a, T>: Copy + Ord,
     FromTime: Debug + timely::ExchangeData + Clone + Ord + Sync,

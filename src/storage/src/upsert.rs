@@ -75,12 +75,7 @@ pub type UpsertValue = Result<Row, Box<UpsertError>>;
 #[repr(transparent)]
 pub struct UpsertKey([u8; 32]);
 
-impl columnation::Columnation for UpsertKey {
-    type InnerRegion = columnation::CopyRegion<UpsertKey>;
-}
-
-/// Columnar (the `columnar` crate, distinct from `columnation`) support for
-/// `UpsertKey`, so the upsert-v2 source stash can use a columnar merge
+/// Columnar support for `UpsertKey`, so the upsert-v2 source stash can use a columnar merge
 /// batcher keyed natively by `UpsertKey` (no `Row` packing). `UpsertKey` is a
 /// POD `[u8; 32]` newtype, so the container is a fixed-stride byte column.
 ///
@@ -644,7 +639,6 @@ pub(crate) fn upsert_v2<'scope, T, FromTime>(
 where
     T: Timestamp + TotalOrder + Sync,
     T: Refines<mz_repr::Timestamp> + differential_dataflow::lattice::Lattice,
-    T: columnation::Columnation,
     T: mz_timely_util::columnar::chunk::PoolColumnar + Default,
     for<'a> columnar::Ref<'a, T>: Copy + Ord,
     FromTime: Timestamp + Clone + Sync,
