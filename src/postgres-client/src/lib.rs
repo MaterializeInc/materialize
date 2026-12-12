@@ -22,24 +22,33 @@ pub mod error;
 pub mod metrics;
 
 use std::fmt::Write;
+use std::future::Future;
 use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use deadpool::managed::{self, Hook, HookError, Metrics, Object, Pool, RecycleResult};
+use anyhow::anyhow;
+use deadpool::managed::{
+    self, Hook, HookError, Metrics, Object, Pool, RecycleError, RecycleResult,
+};
+use deadpool_postgres::tokio_postgres::config::SslMode;
 use deadpool_postgres::tokio_postgres::{self, Config};
 use deadpool_postgres::{
-    ClientWrapper as DeadpoolClient, Manager as PgManager, ManagerConfig, PoolError,
-    RecyclingMethod, Runtime, Status,
+    ClientWrapper as DeadpoolClient, Manager as PgManager, ManagerConfig, RecyclingMethod, Runtime,
+    Status,
 };
+use google_cloud_auth::credentials::Builder as CredentialsBuilder;
+use google_cloud_auth::errors::CredentialsError;
 use mz_ore::cast::{CastFrom, CastLossy};
 use mz_ore::metrics::Counter;
 use mz_ore::now::SYSTEM_TIME;
 use mz_ore::url::SensitiveUrl;
-use tracing::debug;
+use mz_tls_util::MakeRustlsConnect;
+use tracing::{debug, warn};
 
-use crate::error::PostgresError;
+use crate::error::{ConnectionError, PoolError, PostgresError};
 use crate::metrics::PostgresClientMetrics;
 
 /// Configuration knobs for [PostgresClient].
@@ -131,11 +140,98 @@ impl DerefMut for Client {
     }
 }
 
+/// The URL parameter that selects IAM authentication. It is ours, not a PostgreSQL connection
+/// option, so it has to be removed before the URL is parsed as a [`Config`].
+const IAM_AUTH_PARAM: &str = "iam_auth";
+
+/// The scope of the access tokens that Cloud SQL accepts as a database password.
+const GCP_SQL_LOGIN_SCOPE: &str = "https://www.googleapis.com/auth/sqlservice.login";
+
+/// Splits the `iam_auth` parameter off `url`, returning the rest of the URL and the parameter's
+/// value.
+fn split_iam_auth(url: &SensitiveUrl) -> (String, Option<String>) {
+    let mut iam_auth = None;
+    // NOTE: filter the raw query string. Rebuilding it from `query_pairs` would write a space as
+    // `+`, which the PostgreSQL URL parser does not decode.
+    let rest: Vec<_> = url
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|pair| match pair.split_once('=') {
+            Some((IAM_AUTH_PARAM, value)) => {
+                iam_auth = Some(value.to_owned());
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    if iam_auth.is_none() {
+        return (url.to_string_unredacted(), None);
+    }
+    let mut url = url.0.clone();
+    let rest = rest.join("&");
+    url.set_query(Some(rest.as_str()).filter(|query| !query.is_empty()));
+    (url.to_string(), iam_auth)
+}
+
+/// Parses `url` into a [`Config`], ignoring the parameters that only [`PostgresClient`]
+/// understands.
+pub fn parse_config(url: &SensitiveUrl) -> Result<Config, tokio_postgres::Error> {
+    split_iam_auth(url).0.parse()
+}
+
+/// Fetches the access token to use as the password of a new connection.
+type TokenFn = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<String, CredentialsError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Returns a [`TokenFn`] backed by GCP application default credentials.
+///
+/// NOTE: this must be called from within a tokio runtime, because the credentials spawn the task
+/// that refreshes the token.
+fn gcp_token_fn() -> Result<TokenFn, PostgresError> {
+    let credentials = CredentialsBuilder::default()
+        .with_scopes([GCP_SQL_LOGIN_SCOPE])
+        .build_access_token_credentials()
+        .map_err(|e| PostgresError::Determinate(anyhow::Error::new(e)))?;
+    Ok(Arc::new(move || {
+        let credentials = credentials.clone();
+        Box::pin(async move { Ok(credentials.access_token().await?.token) })
+    }))
+}
+
+/// Opens connections that authenticate with a freshly fetched access token as the password.
+struct IamConnect {
+    config: Config,
+    tls: MakeRustlsConnect,
+    token: TokenFn,
+}
+
+impl IamConnect {
+    async fn connect(&self) -> Result<DeadpoolClient, ConnectionError> {
+        let token = (self.token)().await.map_err(ConnectionError::Token)?;
+        let mut config = self.config.clone();
+        config.password(token);
+        let (client, connection) = config.connect(self.tls.clone()).await?;
+        let conn_task = mz_ore::task::spawn(|| "postgres_client_iam_connection", async move {
+            if let Err(e) = connection.await {
+                warn!("postgres connection error: {}", e);
+            }
+        });
+        Ok(DeadpoolClient::new(client, conn_task.into_tokio_handle()))
+    }
+}
+
 /// A deadpool [`managed::Manager`] wrapping [`deadpool_postgres::Manager`]. It applies a
 /// per-connection isolation level at creation and records that level on every [`Client`] it hands
 /// out.
 pub struct Manager {
     inner: PgManager,
+    /// Set under IAM authentication, where `inner` cannot open connections because it holds no
+    /// password. `inner` still recycles and detaches them.
+    iam: Option<IamConnect>,
     /// Resolves the isolation level to apply. Invoked once per connection so a dyncfg-backed
     /// resolver takes effect as the pool cycles connections.
     isolation: IsolationLevelFn,
@@ -153,10 +249,13 @@ impl std::fmt::Debug for Manager {
 
 impl managed::Manager for Manager {
     type Type = Client;
-    type Error = tokio_postgres::Error;
+    type Error = ConnectionError;
 
-    async fn create(&self) -> Result<Client, tokio_postgres::Error> {
-        let inner = self.inner.create().await?;
+    async fn create(&self) -> Result<Client, ConnectionError> {
+        let inner = match &self.iam {
+            None => self.inner.create().await?,
+            Some(iam) => iam.connect().await?,
+        };
         self.connections_created.inc();
 
         // Resolved per connection so a dyncfg-backed isolation level takes effect as the pool
@@ -176,7 +275,7 @@ impl managed::Manager for Manager {
             .expect("writing to a String never fails");
         }
         debug!("opened new postgres connection");
-        // This must surface as `tokio_postgres::Error` (the pool's error type); using
+        // This must surface as `tokio_postgres::Error`, which the pool's error type wraps. Using
         // `mz_postgres_util` wrappers would change the error type.
         #[allow(clippy::disallowed_methods)]
         inner.batch_execute(&setup).await?;
@@ -188,8 +287,14 @@ impl managed::Manager for Manager {
         &self,
         client: &mut Client,
         metrics: &Metrics,
-    ) -> RecycleResult<tokio_postgres::Error> {
-        self.inner.recycle(&mut client.inner, metrics).await
+    ) -> RecycleResult<ConnectionError> {
+        self.inner
+            .recycle(&mut client.inner, metrics)
+            .await
+            .map_err(|e| match e {
+                RecycleError::Message(msg) => RecycleError::Message(msg),
+                RecycleError::Backend(e) => RecycleError::Backend(e.into()),
+            })
     }
 
     fn detach(&self, client: &mut Client) {
@@ -252,8 +357,48 @@ impl std::fmt::Debug for PostgresClient {
 
 impl PostgresClient {
     /// Open a [PostgresClient] using the given `config`.
+    ///
+    /// A URL with the parameter `iam_auth=gcp` logs in to Cloud SQL with an IAM access token
+    /// from the GCP application default credentials in place of a password.
     pub fn open(config: PostgresClientConfig) -> Result<Self, PostgresError> {
-        let mut pg_config: Config = config.url.to_string_unredacted().parse()?;
+        let (url, iam_auth) = split_iam_auth(&config.url);
+        let pg_config: Config = url.parse()?;
+        let token = match iam_auth.as_deref() {
+            None => None,
+            Some("gcp") => {
+                // The token is a bearer credential sent as the password, so it must not go out
+                // in plaintext. The default `prefer` falls back to plaintext if the server
+                // declines TLS.
+                if !matches!(
+                    pg_config.get_ssl_mode(),
+                    SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull
+                ) {
+                    return Err(PostgresError::Determinate(anyhow!(
+                        "{IAM_AUTH_PARAM}=gcp requires sslmode to be require, verify-ca, or \
+                         verify-full"
+                    )));
+                }
+                if pg_config.get_password().is_some() {
+                    return Err(PostgresError::Determinate(anyhow!(
+                        "{IAM_AUTH_PARAM}=gcp cannot be combined with a password"
+                    )));
+                }
+                Some(gcp_token_fn()?)
+            }
+            Some(other) => {
+                return Err(PostgresError::Determinate(anyhow!(
+                    "unsupported {IAM_AUTH_PARAM} value {other:?}, expected \"gcp\""
+                )));
+            }
+        };
+        Self::open_with_token(config, pg_config, token)
+    }
+
+    fn open_with_token(
+        config: PostgresClientConfig,
+        mut pg_config: Config,
+        token: Option<TokenFn>,
+    ) -> Result<Self, PostgresError> {
         pg_config.connect_timeout(config.knobs.connect_timeout());
         pg_config.tcp_user_timeout(config.knobs.tcp_user_timeout());
 
@@ -268,6 +413,11 @@ impl PostgresClient {
         let tls = mz_tls_util::make_tls_rustls(&pg_config)
             .map_err(|tls_err| PostgresError::Indeterminate(tls_err.into()))?;
 
+        let iam = token.map(|token| IamConnect {
+            config: pg_config.clone(),
+            tls: tls.clone(),
+            token,
+        });
         let pg_manager = PgManager::from_config(
             pg_config,
             tls,
@@ -279,6 +429,7 @@ impl PostgresClient {
         // resolved level can be recorded on each connection it hands out.
         let manager = Manager {
             inner: pg_manager,
+            iam,
             isolation: Arc::clone(&config.isolation),
             knobs: Arc::clone(&config.knobs),
             connections_created: config.metrics.connpool_connections_created.clone(),
@@ -462,5 +613,167 @@ mod tests {
         drop(conn2);
         let _conn3 = client.get_connection().await.expect("connection");
         assert_eq!(client.status().max_size, 1);
+    }
+
+    fn test_config(url: &str) -> PostgresClientConfig {
+        PostgresClientConfig::new(
+            SensitiveUrl::from_str(url).expect("valid url"),
+            Arc::new(TestKnobs {
+                max_size: AtomicUsize::new(2),
+            }),
+            PostgresClientMetrics::new(&MetricsRegistry::new(), "mz_postgres_client_test"),
+        )
+    }
+
+    /// Returns a [`TokenFn`] that counts its calls in `calls`, fails the first `failures` of
+    /// them, and then returns `token`.
+    fn fake_token_fn(calls: Arc<AtomicUsize>, failures: usize, token: String) -> TokenFn {
+        Arc::new(move || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let token = token.clone();
+            Box::pin(async move {
+                if call < failures {
+                    Err(CredentialsError::from_msg(false, "no token"))
+                } else {
+                    Ok(token)
+                }
+            })
+        })
+    }
+
+    /// Opens an IAM-mode client against the PostgreSQL at `POSTGRES_URL`, with a fake token
+    /// source that fails its first `failures` calls. Returns `None` if `POSTGRES_URL` is unset.
+    ///
+    /// The URL's password is moved out of the connection config and into the fake. In CI,
+    /// `POSTGRES_URL` reaches a server that checks passwords (`test/postgres/pg_hba.conf`), so the
+    /// login only succeeds if the token is sent as the password.
+    ///
+    /// NOTE: the metadata store URL that the other tests here use logs in as `root`, which CI's
+    /// CockroachDB (`--insecure`) and PostgreSQL (`trust`) accept with any password.
+    fn open_with_fake_token(failures: usize) -> Option<(PostgresClient, Arc<AtomicUsize>)> {
+        let url = std::env::var("POSTGRES_URL").ok()?;
+        let config = test_config(&url);
+        let with_password = parse_config(&config.url).expect("valid config");
+        let token = String::from_utf8(with_password.get_password().unwrap_or(b"token").to_vec())
+            .expect("utf-8 password");
+        let mut url = config.url.clone();
+        url.0.set_password(None).expect("url has a host");
+        let pg_config = parse_config(&url).expect("valid config");
+        assert_eq!(pg_config.get_password(), None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let token = fake_token_fn(Arc::clone(&calls), failures, token);
+        let client =
+            PostgresClient::open_with_token(config, pg_config, Some(token)).expect("open client");
+        Some((client, calls))
+    }
+
+    #[mz_ore::test]
+    fn iam_auth_is_split_off_the_url() {
+        let split = |url: &str| split_iam_auth(&SensitiveUrl::from_str(url).expect("valid url"));
+
+        assert_eq!(
+            split("postgres://u:p@host/db?sslmode=require&iam_auth=gcp&options=-c%20a%3Db"),
+            (
+                "postgres://u:p@host/db?sslmode=require&options=-c%20a%3Db".into(),
+                Some("gcp".into())
+            ),
+        );
+        assert_eq!(
+            split("postgres://u@host/db?iam_auth=gcp"),
+            ("postgres://u@host/db".into(), Some("gcp".into())),
+        );
+        assert_eq!(
+            split("postgres://u:p@host/db?sslmode=require"),
+            ("postgres://u:p@host/db?sslmode=require".into(), None),
+        );
+
+        let url = SensitiveUrl::from_str("postgres://u@host/db?sslmode=require&iam_auth=gcp")
+            .expect("valid url");
+        let pg_config = parse_config(&url).expect("iam_auth is not passed to the parser");
+        assert_eq!(pg_config.get_user(), Some("u"));
+    }
+
+    #[mz_ore::test]
+    fn unknown_iam_auth_value_is_rejected() {
+        let config = test_config("postgres://u@host/db?sslmode=require&iam_auth=aws");
+        let err = PostgresClient::open(config).expect_err("unknown iam_auth value");
+        assert!(err.to_string().contains("unsupported iam_auth"), "{err}");
+    }
+
+    #[mz_ore::test]
+    fn iam_auth_requires_tls() {
+        for params in [
+            "iam_auth=gcp",
+            "sslmode=disable&iam_auth=gcp",
+            "sslmode=prefer&iam_auth=gcp",
+        ] {
+            let config = test_config(&format!("postgres://u@host/db?{params}"));
+            let err = PostgresClient::open(config).expect_err("sslmode without TLS");
+            assert!(
+                err.to_string().contains("requires sslmode"),
+                "{params}: {err}"
+            );
+        }
+    }
+
+    #[mz_ore::test]
+    fn iam_auth_rejects_a_password() {
+        let config = test_config("postgres://u:p@host/db?sslmode=require&iam_auth=gcp");
+        let err = PostgresClient::open(config).expect_err("password with iam_auth");
+        assert!(err.to_string().contains("password"), "{err}");
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn token_failure_is_a_typed_connection_error() {
+        let config = test_config("postgres://u@localhost/db");
+        let metrics = config.metrics.clone();
+        let pg_config = parse_config(&config.url).expect("valid config");
+        let token = fake_token_fn(Arc::new(AtomicUsize::new(0)), usize::MAX, String::new());
+        let client =
+            PostgresClient::open_with_token(config, pg_config, Some(token)).expect("open client");
+
+        let err = client.get_connection().await.expect_err("no token");
+        assert!(
+            matches!(err, PoolError::Backend(ConnectionError::Token(_))),
+            "{err:?}"
+        );
+        assert!(matches!(
+            PostgresError::from(err),
+            PostgresError::Indeterminate(_)
+        ));
+        assert_eq!(metrics.connpool_connection_errors.get(), 1.0);
+    }
+
+    #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+    async fn each_new_connection_fetches_a_token() {
+        let Some((client, calls)) = open_with_fake_token(0) else {
+            return;
+        };
+
+        let conn = client.get_connection().await.expect("connection");
+        let conn2 = client.get_connection().await.expect("connection");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // A pooled connection is reused without another token.
+        drop(conn);
+        drop(conn2);
+        let _conn3 = client.get_connection().await.expect("connection");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+    async fn pool_recovers_after_token_failure() {
+        let Some((client, calls)) = open_with_fake_token(1) else {
+            return;
+        };
+
+        let err = client.get_connection().await.expect_err("no token");
+        assert!(
+            matches!(err, PoolError::Backend(ConnectionError::Token(_))),
+            "{err:?}"
+        );
+        let _conn = client.get_connection().await.expect("connection");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client.status().size, 1);
     }
 }
