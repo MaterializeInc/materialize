@@ -9,18 +9,14 @@
 
 mod notice;
 
-use bytesize::ByteSize;
 use ipnet::IpNet;
 use mz_audit_log::VersionedStorageUsage;
 use mz_catalog::builtin::{
-    BuiltinTable, MZ_CLUSTER_REPLICA_SIZE_INTERNAL, MZ_CLUSTER_REPLICA_SIZES, MZ_EGRESS_IPS,
-    MZ_LICENSE_KEYS, MZ_ROLE_AUTH, MZ_SESSIONS, MZ_STORAGE_USAGE_BY_SHARD, MZ_SUBSCRIPTIONS,
+    BuiltinTable, MZ_EGRESS_IPS, MZ_LICENSE_KEYS, MZ_ROLE_AUTH, MZ_SESSIONS,
+    MZ_STORAGE_USAGE_BY_SHARD, MZ_SUBSCRIPTIONS,
 };
 use mz_catalog::memory::error::Error;
-use mz_controller::clusters::ReplicaAllocation;
 use mz_license_keys::ValidatedLicenseKey;
-use mz_orchestrator::{CpuLimit, DiskLimit, MemoryLimit};
-use mz_ore::cast::CastFrom;
 use mz_persist_client::batch::ProtoBatch;
 use mz_repr::role_id::RoleId;
 use mz_repr::{CatalogItemId, Datum, Diff, GlobalId, Row};
@@ -158,53 +154,6 @@ impl CatalogState {
             ),
         ]);
         Ok(BuiltinTableUpdate::row(id, row, Diff::ONE))
-    }
-
-    pub fn pack_replica_size_update(
-        size: &str,
-        alloc: &ReplicaAllocation,
-        diff: Diff,
-    ) -> Vec<BuiltinTableUpdate<&'static BuiltinTable>> {
-        let mut updates = Vec::new();
-        // Just invent something when the limits are `None`, which only happens in non-prod
-        // environments (tests, process orchestrator, etc.)
-        let DiskLimit(ByteSize(disk_bytes)) = (alloc.disk_limit).unwrap_or(DiskLimit::ARBITRARY);
-
-        // The disk column of mz_clusters / mz_cluster_replicas MVs needs
-        // `swap_enabled` and `disk_bytes`; expose them through a parallel
-        // internal table.
-        let internal_row = Row::pack_slice(&[
-            size.into(),
-            Datum::from(alloc.swap_enabled),
-            disk_bytes.into(),
-        ]);
-        updates.push(BuiltinTableUpdate::row(
-            &*MZ_CLUSTER_REPLICA_SIZE_INTERNAL,
-            internal_row,
-            diff,
-        ));
-
-        let cpu_limit = alloc.cpu_limit.unwrap_or(CpuLimit::MAX);
-        let MemoryLimit(ByteSize(memory_bytes)) = (alloc.memory_limit).unwrap_or(MemoryLimit::MAX);
-
-        let row = Row::pack_slice(&[
-            size.into(),
-            u64::cast_from(alloc.scale).into(),
-            u64::cast_from(alloc.workers).into(),
-            cpu_limit.as_nanocpus().into(),
-            memory_bytes.into(),
-            disk_bytes.into(),
-            (alloc.credits_per_hour).into(),
-            alloc.disabled.into(),
-        ]);
-
-        updates.push(BuiltinTableUpdate::row(
-            &*MZ_CLUSTER_REPLICA_SIZES,
-            row,
-            diff,
-        ));
-
-        updates
     }
 
     pub fn pack_subscribe_update(

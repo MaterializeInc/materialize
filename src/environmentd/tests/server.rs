@@ -3216,10 +3216,6 @@ async fn test_caught_up_reads_do_not_block_coordinator() {
 }
 
 /// The migrated builtin MVs that the 0dt hydration tests read.
-///
-/// `mz_clusters` is the interesting one: it joins the `mz_cluster_replica_size_internal` builtin
-/// table, whose replacement shard is written once at bootstrap and thereafter only kept moving by
-/// `read_only_mode_table_worker`.
 const FORCED_BUILTIN_MIGRATION_MVS: &[&str] =
     &["mz_catalog.mz_databases", "mz_catalog.mz_clusters"];
 
