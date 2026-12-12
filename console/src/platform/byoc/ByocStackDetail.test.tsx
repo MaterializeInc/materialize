@@ -1,0 +1,220 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+import { act, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { millisecondsInHour, millisecondsInMinute } from "date-fns/constants";
+import React from "react";
+import { Route, Routes } from "react-router-dom";
+
+import { ByocStack } from "~/api/cloudGlobalApi";
+import {
+  buildByocStack,
+  buildByocStackResponse,
+} from "~/api/mocks/cloudGlobalApiHandlers";
+import {
+  buildCreateRegionResponse,
+  buildEnabledRegionReponse,
+  buildPendingRegionResponse,
+} from "~/api/mocks/cloudRegionApiHandlers";
+import server from "~/api/mocks/server";
+import { SUPPORT_URL } from "~/externalUrls";
+import { renderComponent } from "~/test/utils";
+
+import { ByocRoutes } from "./ByocRoutes";
+import { STACK_PROVISIONING_EXPECTED_MS } from "./setupStatus";
+
+const FAILURE_MESSAGE =
+  "Error: creating GKE cluster: googleapi: Error 403: permission denied";
+
+const buildStack = (overrides: Partial<ByocStack> = {}) =>
+  buildByocStack({
+    cloud: { gcp: { projectId: "analytics-byoc", awaitingGrant: false } },
+    ...overrides,
+  });
+
+const renderStackPage = async (
+  stack: ByocStack,
+  { environment }: { environment?: "pending" | "enabled" } = {},
+) => {
+  server.use(buildByocStackResponse({ payload: stack }));
+  if (environment === "pending") {
+    server.use(buildPendingRegionResponse("enablement-pending"));
+  }
+  if (environment === "enabled") server.use(buildEnabledRegionReponse());
+  await renderComponent(
+    <Routes>
+      <Route path="byoc/*" element={<ByocRoutes />} />
+    </Routes>,
+    { initialRouterEntries: [`/byoc/${stack.name}`] },
+  );
+};
+
+const card = (name: string) => screen.getByRole("region", { name });
+
+describe("ByocStackDetail", () => {
+  it("shows a provisioning stack with its environment queued behind it", async () => {
+    await renderStackPage(buildStack(), { environment: "pending" });
+
+    expect(await screen.findByText("Deploying your stack")).toBeVisible();
+    expect(within(card("Stack")).getByText("Provisioning")).toBeVisible();
+    expect(within(card("Stack")).getByText("analytics-byoc")).toBeVisible();
+    expect(
+      await within(card("Environment")).findByText("Queued"),
+    ).toBeVisible();
+    expect(screen.getByText("Safe to close this page")).toBeVisible();
+    expect(
+      screen.queryByRole("link", { name: "Contact support" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("explains a retrying stack without showing its failure message", async () => {
+    await renderStackPage(buildStack({ failureMessage: FAILURE_MESSAGE }), {
+      environment: "enabled",
+    });
+
+    expect(await screen.findByText("Deployment is retrying")).toBeVisible();
+    expect(screen.getByText(/access grant is still applied/)).toBeVisible();
+    expect(document.body).not.toHaveTextContent(/googleapi/);
+    // The API calls the environment enabled before the stack ever applied.
+    expect(
+      await within(card("Environment")).findByText("Queued"),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Contact support" }),
+    ).toHaveAttribute("href", SUPPORT_URL);
+  });
+
+  it("offers support once provisioning takes longer than expected", async () => {
+    await renderStackPage(
+      buildStack({
+        createdAt: new Date(
+          Date.now() - STACK_PROVISIONING_EXPECTED_MS - millisecondsInHour,
+        ).toISOString(),
+      }),
+    );
+
+    expect(
+      await screen.findByText("Taking longer than expected"),
+    ).toBeVisible();
+    expect(screen.getByRole("link", { name: "Contact support" })).toBeVisible();
+  });
+
+  it("turns slow while the page stays open", async () => {
+    vi.useFakeTimers({
+      shouldAdvanceTime: true,
+      // The config fakes only Date and timeouts. `useNow` ticks on an interval.
+      toFake: [
+        "Date",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+      ],
+    });
+    try {
+      await renderStackPage(
+        buildStack({
+          createdAt: new Date(
+            Date.now() - STACK_PROVISIONING_EXPECTED_MS + millisecondsInMinute,
+          ).toISOString(),
+        }),
+      );
+      expect(
+        await within(
+          await screen.findByRole("region", { name: "Stack" }),
+        ).findByText("Provisioning"),
+      ).toBeVisible();
+
+      await act(() => vi.advanceTimersByTimeAsync(2 * millisecondsInMinute));
+
+      expect(
+        within(card("Stack")).getByText("Taking longer than expected"),
+      ).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lands on a live stack once its environment is running", async () => {
+    await renderStackPage(buildStack({ phase: "Ready" }), {
+      environment: "enabled",
+    });
+
+    expect(await screen.findByText("Your stack is live")).toBeVisible();
+    expect(
+      await within(card("Environment")).findByText("Running"),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/Connection details appear here once networking/),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("Safe to close this page"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("creates a missing environment", async () => {
+    server.use(buildCreateRegionResponse());
+    await renderStackPage(buildStack());
+    const user = userEvent.setup();
+    const createButton = await screen.findByRole("button", {
+      name: "Create environment",
+    });
+    server.use(buildPendingRegionResponse("enablement-pending"));
+
+    await user.click(createButton);
+
+    expect(
+      await within(card("Environment")).findByText("Queued"),
+    ).toBeVisible();
+  });
+
+  it("sends a stack waiting for its grant back to setup", async () => {
+    await renderStackPage(
+      buildStack({
+        cloud: { gcp: { projectId: "analytics-byoc", awaitingGrant: true } },
+      }),
+    );
+
+    expect(
+      await screen.findByText("Finish setting up your stack"),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Continue setup" }),
+    ).toHaveAttribute("href", "/byoc/new?stack=byoc-1");
+  });
+
+  it("says when the environment couldn't be created", async () => {
+    server.use(buildCreateRegionResponse("enablement-pending", 500));
+    await renderStackPage(buildStack());
+    const user = userEvent.setup();
+
+    await user.click(
+      await screen.findByRole("button", { name: "Create environment" }),
+    );
+
+    expect(
+      await screen.findByText(
+        "The environment couldn't be created. Try again.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("says when the stack doesn't exist", async () => {
+    server.use(buildByocStackResponse({ status: 404 }));
+    await renderComponent(
+      <Routes>
+        <Route path="byoc/*" element={<ByocRoutes />} />
+      </Routes>,
+      { initialRouterEntries: ["/byoc/byoc-404"] },
+    );
+
+    expect(await screen.findByText("This stack doesn't exist.")).toBeVisible();
+  });
+});
