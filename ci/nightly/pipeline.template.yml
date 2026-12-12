@@ -212,6 +212,24 @@ steps:
     coverage: skip
     sanitizer: skip
 
+  - id: lir-corpus-coverage
+    topics: [kafka, mysql, postgres]
+    label: ":rust: LIR corpus coverage"
+    depends_on: []
+    timeout_in_minutes: 60
+    env:
+      # some tests run into stack overflows
+      RUST_MIN_STACK: "4194304"
+    plugins:
+      - ./ci/plugins/mzcompose:
+          composition: cargo-test
+          ci-builder: stable
+          args: ["--", --package=mz-sqllogictest, --test=lir_corpus, --run-ignored=only]
+    agents:
+      queue: builder-linux-x86_64
+    coverage: skip
+    sanitizer: skip
+
   - id: miri-test
     topics: [kafka, mysql, postgres]
     label: ":rust: Miri test (full)"
