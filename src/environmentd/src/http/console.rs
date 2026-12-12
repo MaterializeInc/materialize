@@ -187,7 +187,13 @@ pub(crate) async fn handle_internal_console(
         path_query = stripped_path_query;
     }
 
-    let uri = Uri::try_from(format!("{}{}", upstream_url, path_query)).unwrap();
+    // The upstream URL can be longer than the route prefix it replaces, so a
+    // request URI within the `http` crate's length limit can map to an
+    // upstream URI beyond it.
+    let uri = Uri::try_from(format!("{}{}", upstream_url, path_query)).map_err(|err| {
+        tracing::warn!("Invalid upstream console URI: {err}");
+        StatusCode::URI_TOO_LONG
+    })?;
     let host = uri.host().unwrap().to_string();
     // Preserve the request, but update the URI to point upstream.
     *req.uri_mut() = uri;
@@ -374,4 +380,35 @@ fn preview_build_from_cookie(headers: &HeaderMap) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_upstream_uri_over_length_limit() {
+        // The reserved `.invalid` TLD (RFC 6761) keeps a request that is
+        // forwarded upstream from reaching a real console.
+        let config = Arc::new(ConsoleProxyConfig::new(
+            Some("https://console.materialize.invalid".to_string()),
+            "/internal-console".to_string(),
+        ));
+        // 65529 bytes: within the `http` crate's 65534-byte URI limit, which
+        // the upstream URI then exceeds.
+        let path = format!("/internal-console/{}", "a".repeat(65511));
+        for cookie in [None, Some("mz_console_preview_build=console-git-foo")] {
+            let mut req = Request::builder().uri(path.as_str());
+            if let Some(cookie) = cookie {
+                req = req.header(COOKIE, cookie);
+            }
+            let req = req.body(Body::empty()).unwrap();
+            let res = handle_internal_console(Extension(Arc::clone(&config)), req).await;
+            assert_eq!(
+                res.err(),
+                Some(StatusCode::URI_TOO_LONG),
+                "cookie: {cookie:?}"
+            );
+        }
+    }
 }
