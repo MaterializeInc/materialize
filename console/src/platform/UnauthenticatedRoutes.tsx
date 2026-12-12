@@ -16,12 +16,15 @@ import { LaunchDarklyProvider } from "~/components/LaunchDarkly";
 import LoadingScreen from "~/components/LoadingScreen";
 import { type SelfManagedAppConfig } from "~/config/AppConfig";
 import { useAppConfig } from "~/config/useAppConfig";
-import { useIsAuthenticated } from "~/external-library-wrappers/frontegg";
+import {
+  useAuthRoutes,
+  useIsAuthenticated,
+} from "~/external-library-wrappers/frontegg";
 import {
   hasAuthParams,
   useOidcManagerQuery,
 } from "~/external-library-wrappers/oidc";
-import { AUTH_ROUTES } from "~/fronteggRoutes";
+import { getLoginUrlForSignedOutVisitor } from "~/fronteggRoutes";
 import { AuthenticatedRoutes } from "~/platform/AuthenticatedRoutes";
 import { SentryRoutes } from "~/sentry";
 
@@ -104,12 +107,11 @@ const CloudAuthenticatedRoutes = () => {
 
 const CloudFronteggAuthenticatedRoutes = () => {
   const isAuthenticated = useIsAuthenticated();
+  const fronteggRoutes = useAuthRoutes();
 
   if (!isAuthenticated) {
-    const fullPath = location.pathname + location.search + location.hash;
-    const redirectUrl = encodeURIComponent(fullPath);
     return (
-      <Navigate to={`${AUTH_ROUTES.loginPath}?redirectUrl=${redirectUrl}`} />
+      <Navigate to={getLoginUrlForSignedOutVisitor(location, fronteggRoutes)} />
     );
   }
 
