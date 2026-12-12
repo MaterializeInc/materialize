@@ -448,7 +448,7 @@ def run(
         # Workers are daemon threads, so a wedged one cannot keep the process
         # alive and has to be caught here or it silently costs the run its
         # remaining workload. A worker waiting on the server is a server-side
-        # hang (DB-118) and is tolerated, as is one still in its connect retry
+        # hang (SQL-1023) and is tolerated, as is one still in its connect retry
         # loop (exe is None), which can only be hanging inside a connect call
         # to the server. One that never waits on the server is stuck in the
         # workload's own code, e.g. deadlocked on two object locks taken in
