@@ -1107,9 +1107,6 @@ where
         }
     }
 
-    /// Note that `lifecycle_timestamps` belongs to the whole "Simple Query", because the whole
-    /// Simple Query is received and parsed together. This means that if there are multiple
-    /// statements in a Simple Query, then all of them have the same `lifecycle_timestamps`.
     #[instrument(level = "debug")]
     async fn one_query(
         &mut self,
@@ -1343,6 +1340,10 @@ where
 
         // Compare with postgres' backend/tcop/postgres.c exec_simple_query.
         for (idx, StatementParseResult { ast: stmt, sql }) in stmts.into_iter().enumerate() {
+            // A later statement takes a fresh time, so that its logged duration excludes the
+            // statements before it.
+            let received = if idx == 0 { received } else { SYSTEM_TIME() };
+
             // In an aborted transaction, reject all commands except COMMIT/ROLLBACK.
             if self.is_aborted_txn() && !is_txn_exit_stmt(Some(&stmt)) {
                 self.aborted_txn_error().await?;

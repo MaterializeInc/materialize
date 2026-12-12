@@ -1094,6 +1094,53 @@ fn test_statement_logging_finished_at_excludes_coordinator_queue() {
 }
 
 #[mz_ore::test]
+#[allow(clippy::disallowed_methods)]
+fn test_statement_logging_multi_statement_query_began_at() {
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .with_system_parameter_default(
+            "unsafe_enable_unsafe_functions".to_string(),
+            "true".to_string(),
+        );
+    let (server, mut client) = setup_statement_logging_core(1.0, 1.0, "", harness);
+
+    // Logged timestamps are epoch milliseconds and truncate, so floor the bound.
+    let sent_at = Utc::now().timestamp_millis();
+    // One Simple Query, whose first statement sleeps for 2 s.
+    client
+        .batch_execute("SELECT mz_unsafe.mz_sleep(2); SELECT 1 AS multi_statement_probe")
+        .unwrap();
+    let probe_start_bound = sent_at + 2000;
+
+    let mut internal = server.connect_internal(postgres::NoTls).unwrap();
+    let query = "
+        SELECT mseh.began_at
+        FROM mz_internal.mz_statement_execution_history AS mseh
+        JOIN mz_internal.mz_prepared_statement_history AS mpsh
+            ON mseh.prepared_statement_id = mpsh.id
+        JOIN mz_internal.mz_sql_text AS mst ON mpsh.sql_hash = mst.sql_hash
+        WHERE mst.sql ~~ '%multi_statement_probe%' AND mseh.finished_at IS NOT NULL";
+
+    let mut rows = Vec::new();
+    for _ in 0..30 {
+        rows = internal.query(query, &[]).unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    assert_eq!(rows.len(), 1, "expected exactly one logged probe statement");
+
+    let began_at: DateTime<Utc> = rows[0].get(0);
+    assert!(
+        began_at.timestamp_millis() >= probe_start_bound,
+        "began_at of the probe precedes the end of the sleep before it by at least {} ms, \
+         so the probe is charged for the statement before it",
+        probe_start_bound - began_at.timestamp_millis()
+    );
+}
+
+#[mz_ore::test]
 fn test_statement_logging_constant_insert_sets_cluster() {
     let harness = test_util::TestHarness::default();
     let (server, mut client) = setup_statement_logging_core(1.0, 1.0, "", harness);
