@@ -555,6 +555,17 @@ impl EquivalenceClasses {
             (Column(_, _), _) => Less,
             (_, Column(_, _)) => Greater,
             (x, y) => {
+                // NOTE: An expression containing an unmaterializable call (e.g., `mz_now()`)
+                // must not become the representative while an alternative without one exists.
+                //
+                // If both have MVs, we'll default to a size measure (but rendering will fail if
+                // unmaterializable functions end up in inappropriate places, like a `Map` or
+                // an aggregate).
+                match (x.contains_unmaterializable(), y.contains_unmaterializable()) {
+                    (false, true) => return Less,
+                    (true, false) => return Greater,
+                    _ => {}
+                }
                 // General expressions should be ordered by their size,
                 // to ensure we only simplify expressions by substitution.
                 // If same size, then fall back to the expressions' Ord.
