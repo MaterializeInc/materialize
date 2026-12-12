@@ -40,8 +40,10 @@ deadpool-postgres.workspace = true
 differential-dataflow.workspace = true
 fail.workspace = true
 futures-util.workspace = true
+google-cloud-auth.workspace = true
 google-cloud-gax.workspace = true
 google-cloud-storage.workspace = true
+http.workspace = true
 itertools.workspace = true
 mz-aws-util = { path = "../aws-util", features = ["s3"] }
 mz-dyncfg = { path = "../dyncfg" }
@@ -55,6 +57,7 @@ prometheus.workspace = true
 proptest.workspace = true
 proptest-derive.workspace = true
 prost.workspace = true
+quick-xml.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true

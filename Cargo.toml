@@ -381,6 +381,7 @@ futures-util = "0.3.32"
 gcp_auth = { version = "0.12.6", default-features = false, features = ["aws-lc-rs"] }
 glob = "0.3.3"
 globset = "0.4.18"
+google-cloud-auth = { version = "1.19.0", default-features = false }
 google-cloud-gax = "1.4.0"
 google-cloud-storage = "1.20.0"
 governor = "0.10.1"
@@ -491,6 +492,7 @@ protobuf-native = "0.3.3"
 protobuf-src = "2.1.1"
 proxy-header = "0.1.2"
 qcell = "0.5"
+quick-xml = { version = "0.41.0", features = ["serialize"] }
 quote = "1.0.45"
 rand = "0.10.3"
 rand-8 = { package = "rand", version = "0.8.6", features = ["small_rng"] }
