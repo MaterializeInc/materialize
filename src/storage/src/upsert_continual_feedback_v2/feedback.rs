@@ -142,7 +142,6 @@ pub(super) fn encode_feedback<'scope, T>(
 where
     T: Timestamp + TotalOrder + Sync,
     T: Refines<mz_repr::Timestamp> + differential_dataflow::lattice::Lattice,
-    T: columnation::Columnation,
     T: columnar::Columnar + Default,
     for<'a> columnar::Ref<'a, T>: Copy + Ord,
 {

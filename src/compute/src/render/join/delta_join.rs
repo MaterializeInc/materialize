@@ -622,7 +622,6 @@ fn build_update_stream_trace<'scope, T, Tr>(
 )
 where
     T: RenderTimestamp,
-    for<'a, 'b> &'a T: PartialEq<<BatchCursor<Tr> as Cursor>::TimeGat<'b>>,
     Tr: TraceReader<Batch: Navigable, Time = T> + Clone + 'static,
     for<'a> BatchCursor<Tr>:
         Cursor<Key<'a>: ExtendDatums, Val<'a>: ExtendDatums, Time = T, Diff = Diff>,
@@ -655,12 +654,13 @@ where
                                 while let Some(val) = cursor.get_val(batch) {
                                     // Collect contributing (time, diff) pairs before invoking the closure.
                                     cursor.map_times(batch, |time, diff| {
+                                        let time = <BatchCursor<Tr> as Cursor>::owned_time(time);
                                         if source_relation == 0
-                                            || inner_as_of.elements().iter().all(|e| e != time)
+                                            || inner_as_of.elements().iter().all(|e| e != &time)
                                         {
                                             // TODO: Consolidate as we push, defensively.
                                             times_diffs.push((
-                                                <BatchCursor<Tr> as Cursor>::owned_time(time),
+                                                time,
                                                 <BatchCursor<Tr> as Cursor>::owned_diff(diff),
                                             ));
                                         }

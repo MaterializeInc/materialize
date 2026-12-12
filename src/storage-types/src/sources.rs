@@ -20,7 +20,6 @@ use std::time::Duration;
 use arrow::array::{Array, ArrayRef, BinaryArray, BinaryBuilder, NullArray, StructArray};
 use arrow::datatypes::{Field, Fields};
 use bytes::{BufMut, Bytes};
-use columnation::Columnation;
 use itertools::EitherOrBoth::Both;
 use itertools::Itertools;
 use kafka::KafkaSourceExportDetails;
@@ -254,9 +253,7 @@ pub struct SourceExport<S = (), C: ConnectionAccess = InlinedConnection> {
     pub data_config: SourceExportDataConfig<C>,
 }
 
-pub trait SourceTimestamp:
-    Timestamp + Columnation + Refines<()> + std::fmt::Display + Sync
-{
+pub trait SourceTimestamp: Timestamp + Refines<()> + std::fmt::Display + Sync {
     fn encode_row(&self) -> Row;
     fn decode_row(row: &Row) -> Self;
 }
@@ -321,10 +318,6 @@ impl mz_persist_types::Codec64 for MzOffset {
             offset: mz_persist_types::Codec64::decode(buf),
         }
     }
-}
-
-impl columnation::Columnation for MzOffset {
-    type InnerRegion = columnation::CopyRegion<MzOffset>;
 }
 
 impl MzOffset {
