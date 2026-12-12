@@ -376,6 +376,9 @@ case "$cmd" in
                 --env REDPANDA_CLOUD_CLIENT_ID
                 --env REDPANDA_CLOUD_CLIENT_SECRET
                 --env QA_BENCHMARKING_APP_PASSWORD
+                # Rust compile cache, see `sccache_env` in mzbuild.py
+                --env SCCACHE_BUCKET
+                --env SCCACHE_REGION
                 # For self managed docs
                 --env DOCKERHUB_USERNAME
                 --env DOCKERHUB_ACCESS_TOKEN
