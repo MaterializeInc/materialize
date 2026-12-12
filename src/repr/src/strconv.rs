@@ -634,7 +634,7 @@ enum LeapSecond {
 ///
 /// Returns `None` when the rollover overflows chrono's range (a leap second
 /// on the maximum date), which callers report as out of range.
-fn roll_over_leap_second(dt: NaiveDateTime) -> Option<NaiveDateTime> {
+pub(crate) fn roll_over_leap_second(dt: NaiveDateTime) -> Option<NaiveDateTime> {
     use chrono::Timelike;
     match dt.nanosecond().checked_sub(1_000_000_000) {
         Some(nanos) => dt

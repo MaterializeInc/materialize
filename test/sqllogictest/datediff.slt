@@ -93,6 +93,30 @@ SELECT datediff('days', '2008-06-01 09:59:59 EST', '2008-07-04 09:59:59 EST');
 ----
 33
 
+# Every unit counts the unit boundaries crossed, even when less than one unit elapses. Weeks start
+# on Monday.
+query IIIIIIII
+SELECT
+    datediff('week', TIMESTAMP '2023-01-08 23:59:59', TIMESTAMP '2023-01-09 00:00:00'),
+    datediff('day', TIMESTAMP '2023-01-01 23:59:59', TIMESTAMP '2023-01-02 00:00:00'),
+    datediff('hour', TIMESTAMP '2023-01-01 08:59:59', TIMESTAMP '2023-01-01 09:00:00'),
+    datediff('minute', TIMESTAMP '2023-01-01 08:00:59', TIMESTAMP '2023-01-01 08:01:00'),
+    datediff('second', TIMESTAMP '2023-01-01 08:00:00.999', TIMESTAMP '2023-01-01 08:00:01'),
+    datediff('millisecond', TIMESTAMP '2023-01-01 08:00:00.000999', TIMESTAMP '2023-01-01 08:00:00.001'),
+    datediff('day', TIMESTAMP '2023-01-02 00:00:00', TIMESTAMP '2023-01-01 23:59:59'),
+    datediff('hour', TIME '08:30:00', TIME '10:00:00')
+----
+1 1 1 1 1 1 -1 2
+
+# A `TIME` keeps a `:60` second, which counts as the start of the next second.
+query III
+SELECT
+    datediff('second', TIME '12:34:59', TIME '12:34:60'),
+    datediff('hour', TIME '12:00:00', TIME '12:59:60'),
+    datediff('day', TIME '23:59:59', TIME '23:59:60')
+----
+1 1 1
+
 query T
 SELECT to_timestamp(-210833720368);
 ----
@@ -132,4 +156,4 @@ SELECT
     datediff('century', to_timestamp(-210833720368), to_timestamp(8200000000000)),
     datediff('millennia', to_timestamp(-210833720368), to_timestamp(8200000000000))
 ----
-97347612 3198344 266529 26653 2667 267
+97347613 3198344 266529 26653 2667 267
