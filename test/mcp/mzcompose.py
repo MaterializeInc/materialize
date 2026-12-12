@@ -443,6 +443,7 @@ def workflow_endpoints(c: Composition) -> None:
                 FROM mz_internal.mz_recent_activity_log
                 WHERE application_name = 'mz_mcp_agents'
                   AND sql ILIKE '%dex27_routed_mv%'
+                  AND sql NOT ILIKE '%mz_mcp_data_products%'
                   AND finished_status = 'success'
                 ORDER BY began_at DESC
                 LIMIT 1

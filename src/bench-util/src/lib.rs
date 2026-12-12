@@ -47,11 +47,12 @@ pub struct Measurement(Option<File>);
 
 impl Measurement {
     /// Reads `MZ_BENCH_MEASUREMENT`, panicking unless it is unset, `wall`, or
-    /// `instructions` on a host that can count them.
+    /// `instructions`. Instructions fall back to wall time on a host without a
+    /// PMU, and panic when perf events are not permitted.
     pub fn from_env() -> Self {
         Measurement(match std::env::var("MZ_BENCH_MEASUREMENT").as_deref() {
             Err(_) | Ok("wall") => None,
-            Ok("instructions") => Some(open_instruction_counter()),
+            Ok("instructions") => open_instruction_counter(),
             Ok(other) => panic!("MZ_BENCH_MEASUREMENT must be wall or instructions, not {other}"),
         })
     }
@@ -109,7 +110,7 @@ impl ValueFormatter for Instructions {
 }
 
 #[cfg(target_os = "linux")]
-fn open_instruction_counter() -> File {
+fn open_instruction_counter() -> Option<File> {
     use std::os::fd::FromRawFd;
 
     // `struct perf_event_attr`, which libc lacks: `type` (0, PERF_TYPE_HARDWARE)
@@ -121,17 +122,22 @@ fn open_instruction_counter() -> File {
     // SAFETY: `attr` is a `perf_event_attr` of the size it declares. pid 0 and
     // cpu -1 count the calling thread on any CPU.
     let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, attr.as_ptr(), 0, -1, -1, 0) };
-    assert!(
-        fd >= 0,
-        "perf_event_open: {}. It needs kernel.perf_event_paranoid <= 2, and CAP_PERFMON in Docker.",
-        std::io::Error::last_os_error()
-    );
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            eprintln!("perf_event_open: {error}, measuring wall time");
+            return None;
+        }
+        panic!(
+            "perf_event_open: {error}. It needs kernel.perf_event_paranoid <= 2, and CAP_PERFMON in Docker."
+        );
+    }
     // SAFETY: the kernel just returned `fd`, and nothing else owns it.
-    unsafe { File::from_raw_fd(i32::try_from(fd).unwrap()) }
+    Some(unsafe { File::from_raw_fd(i32::try_from(fd).unwrap()) })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_instruction_counter() -> File {
+fn open_instruction_counter() -> Option<File> {
     panic!("counting instructions needs Linux perf events")
 }
 

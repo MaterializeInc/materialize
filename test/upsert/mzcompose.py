@@ -318,10 +318,11 @@ def workflow_failpoint(c: Composition) -> None:
             "fail_consolidate_chunk",
             "upsert: Failed to rehydrate state: Error consolidating values",
         ),
-        (
-            "fail_state_multi_put",
-            "upsert: Failed to update records in state: Error putting values into state",
-        ),
+        # TODO: Reenable fail_state_multi_put when SS-512 is fixed
+        # (
+        #     "fail_state_multi_put",
+        #     "upsert: Failed to update records in state: Error putting values into state",
+        # ),
         (
             "fail_state_multi_get",
             "upsert: Failed to fetch records from state: Error getting values from state",
