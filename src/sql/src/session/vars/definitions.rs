@@ -2501,6 +2501,18 @@ feature_flags!(
         enable_for_item_parsing: false,
     },
     {
+        name: enable_flat_map_equality_rewrite,
+        desc: "rewriting an equality between an expression and the output of a table function with constant arguments, as in `<expr> = ANY(<constant array>)`, into a filter on the expression or a join with the constant elements",
+        default: true,
+        enable_for_item_parsing: false,
+    },
+    {
+        name: enable_redundant_join_through_filters,
+        desc: "replacing a join with a distinct, filtered projection of another join input by that filter in the RedundantJoin transform when the filter reads only the join key",
+        default: true,
+        enable_for_item_parsing: false,
+    },
+    {
         // An escape hatch: the `CASE` guard defeats the batched lowering that shares one
         // `unnest` across several `ANY`/`ALL` operands, so a query with multiple `ANY`/`ALL`
         // over a non-constant array plans into more arrangements than before. Turning the flag
@@ -2539,6 +2551,8 @@ impl From<&super::SystemVars> for OptimizerFeatures {
             enable_coalesce_case_transform: vars.enable_coalesce_case_transform(),
             enable_will_distinct_propagation: vars.enable_will_distinct_propagation(),
             enable_fixed_correlated_cte_lowering: vars.enable_fixed_correlated_cte_lowering(),
+            enable_flat_map_equality_rewrite: vars.enable_flat_map_equality_rewrite(),
+            enable_redundant_join_through_filters: vars.enable_redundant_join_through_filters(),
         }
     }
 }
@@ -2590,6 +2604,8 @@ mod tests {
             enable_coalesce_case_transform,
             enable_will_distinct_propagation,
             enable_fixed_correlated_cte_lowering,
+            enable_flat_map_equality_rewrite,
+            enable_redundant_join_through_filters,
         } = false_features;
 
         let mut vars = SystemVars::new();
@@ -2623,6 +2639,8 @@ mod tests {
         set_var!(enable_coalesce_case_transform);
         set_var!(enable_will_distinct_propagation);
         set_var!(enable_fixed_correlated_cte_lowering);
+        set_var!(enable_flat_map_equality_rewrite);
+        set_var!(enable_redundant_join_through_filters);
 
         // Enable for item parsing, then ensure we still get the same optimizer features.
         vars.enable_for_item_parsing();

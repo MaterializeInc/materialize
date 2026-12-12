@@ -478,6 +478,8 @@ pub fn fuzz_features() -> OptimizerFeatures {
         enable_coalesce_case_transform: true,
         enable_will_distinct_propagation: true,
         enable_fixed_correlated_cte_lowering: true,
+        enable_flat_map_equality_rewrite: true,
+        enable_redundant_join_through_filters: true,
         persist_fast_path_limit: 25,
         ..Default::default()
     }

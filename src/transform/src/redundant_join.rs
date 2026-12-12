@@ -22,7 +22,7 @@
 // that replace simple and common alternatives frustrate developers.
 #![allow(clippy::comparison_chain, clippy::filter_next)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use mz_expr::visit::Visit;
@@ -67,9 +67,12 @@ impl crate::Transform for RedundantJoin {
     fn actually_perform_transform(
         &self,
         relation: &mut MirRelationExpr,
-        _: &mut TransformCtx,
+        transform_ctx: &mut TransformCtx,
     ) -> Result<(), crate::TransformError> {
-        let mut ctx = ProvInfoCtx::default();
+        let mut ctx = ProvInfoCtx {
+            through_filters: transform_ctx.features.enable_redundant_join_through_filters,
+            ..Default::default()
+        };
         ctx.extend_uses(relation);
         let result = self.action(relation, &mut ctx);
         mz_repr::explain::trace_plan(&*relation);
@@ -196,7 +199,8 @@ impl RedundantJoin {
                     // We only do this once per invocation to keep our sanity, but we could
                     // rewrite it to iterate. We can avoid looking for any relation that
                     // does not have keys, as it cannot be redundant in that case.
-                    if let Some((remove_input_idx, mut bindings)) = (0..input_types.len())
+                    if let Some((remove_input_idx, (mut bindings, mut predicates))) = (0
+                        ..input_types.len())
                         .rev()
                         .filter(|i| !input_types[*i].keys.is_empty())
                         .flat_map(|i| {
@@ -217,9 +221,9 @@ impl RedundantJoin {
                         inputs.remove(remove_input_idx);
                         input_types.remove(remove_input_idx);
 
-                        // Update the column offsets in the binding expressions to catch
-                        // up with the removal of `remove_input_idx`.
-                        for expr in bindings.iter_mut() {
+                        // Update the column offsets in the binding expressions and
+                        // predicates to catch up with the removal of `remove_input_idx`.
+                        for expr in bindings.iter_mut().chain(predicates.iter_mut()) {
                             expr.visit_pre_mut(|e| {
                                 if let MirScalarExpr::Column(c, _) = e {
                                     let (_local_col, input_relation) =
@@ -277,7 +281,11 @@ impl RedundantJoin {
                         // Unset implementation, as irrevocably hosed by this transformation.
                         *implementation = mz_expr::JoinImplementation::Unimplemented;
 
-                        *relation = relation.take_dangerous().map(bindings).project(projection);
+                        *relation = relation
+                            .take_dangerous()
+                            .filter(predicates)
+                            .map(bindings)
+                            .project(projection);
                         // The projection will gum up provenance reasoning anyhow, so don't work hard.
                         // We will return to this expression again with the same analysis.
                         Ok(Vec::new())
@@ -288,7 +296,7 @@ impl RedundantJoin {
                         let mut results = Vec::new();
                         for (input, input_prov) in input_prov.into_iter().enumerate() {
                             for mut prov in input_prov {
-                                prov.exact = false;
+                                prov.set_inexact();
                                 let mut projection = vec![None; old_input_mapper.total_columns()];
                                 for (local_col, global_col) in
                                     old_input_mapper.global_columns(input).enumerate()
@@ -304,11 +312,21 @@ impl RedundantJoin {
                     }
                 }
 
-                MirRelationExpr::Filter { input, .. } => {
-                    // Filter may drop records, and so we unset `exact`.
+                MirRelationExpr::Filter { input, predicates } => {
                     let mut result = self.action(input, ctx)?;
                     for prov in result.iter_mut() {
-                        prov.exact = false;
+                        // The records the filter drops are those of the source that fail its
+                        // predicates, if the predicates can be stated over the source at all.
+                        let over_source = predicates
+                            .iter()
+                            .map(|p| prov.dereference(p))
+                            .collect::<Option<Vec<_>>>();
+                        match over_source {
+                            Some(over_source) if ctx.through_filters && prov.exact => {
+                                prov.predicates.extend(over_source)
+                            }
+                            _ => prov.set_inexact(),
+                        }
                     }
                     Ok(result)
                 }
@@ -371,7 +389,7 @@ impl RedundantJoin {
                     // Threshold may drop records, and so we unset `exact`.
                     let mut result = self.action(input, ctx)?;
                     for prov in result.iter_mut() {
-                        prov.exact = false;
+                        prov.set_inexact();
                     }
                     Ok(result)
                 }
@@ -380,7 +398,7 @@ impl RedundantJoin {
                     // TopK may drop records, and so we unset `exact`.
                     let mut result = self.action(input, ctx)?;
                     for prov in result.iter_mut() {
-                        prov.exact = false;
+                        prov.set_inexact();
                     }
                     Ok(result)
                 }
@@ -407,7 +425,7 @@ impl RedundantJoin {
                     // FlatMap may drop records, and so we unset `exact`.
                     let mut result = self.action(input, ctx)?;
                     for prov in result.iter_mut() {
-                        prov.exact = false;
+                        prov.set_inexact();
                         prov.dereferenced_projection
                             .extend((0..func.output_arity()).map(|_| None));
                     }
@@ -422,7 +440,7 @@ impl RedundantJoin {
                     // "exact": cancellations would make this false.
                     let mut result = self.action(input, ctx)?;
                     for prov in result.iter_mut() {
-                        prov.exact = false;
+                        prov.set_inexact();
                     }
                     Ok(result)
                 }
@@ -451,7 +469,8 @@ impl RedundantJoin {
 ///
 /// The guarantee is that projected on to these columns, the distinct values
 /// of the bearer are contained in the set of distinct values of projected
-/// columns of `id`. In the case that `exact` is set, the two sets are equal.
+/// columns of `id`. In the case that `exact` is set, the bearer's set equals
+/// that of the rows of `id` that satisfy `predicates`.
 #[derive(Clone, Debug, Ord, Eq, PartialOrd, PartialEq)]
 pub struct ProvInfo {
     /// The Id (local or global) of the source.
@@ -461,10 +480,12 @@ pub struct ProvInfo {
     /// be expressed as scalar expression referencing only columns of the
     /// underlying Get operator.
     dereferenced_projection: Vec<Option<MirScalarExpr>>,
-    /// If true, all distinct projected source rows are present in the rows of
-    /// the projection of the current collection. This constraint is lost as soon
-    /// as a transformation may drop records.
+    /// If true, all distinct projected source rows that satisfy `predicates` are
+    /// present in the rows of the projection of the current collection. This
+    /// constraint is lost as soon as a transformation may drop other records.
     exact: bool,
+    /// Predicates over the columns of `id`. Empty unless `exact` is set.
+    predicates: Vec<MirScalarExpr>,
 }
 
 impl ProvInfo {
@@ -475,7 +496,13 @@ impl ProvInfo {
                 .map(|c| Some(MirScalarExpr::column(c)))
                 .collect::<Vec<_>>(),
             exact: true,
+            predicates: Vec::new(),
         }
+    }
+
+    fn set_inexact(&mut self) {
+        self.exact = false;
+        self.predicates.clear();
     }
 
     /// Rewrite `expr` so it refers to the columns of the original source instead
@@ -558,10 +585,18 @@ impl ProvInfo {
                 .map(|(e1, e2)| if e1 == e2 { e1.clone() } else { None })
                 .collect_vec();
             if resulting_projection.iter().any(|e| e.is_some()) {
+                // With different predicates the union holds the rows that satisfy either set,
+                // which one set of predicates cannot state.
+                let exact = self.exact && other.exact && self.predicates == other.predicates;
                 Some(ProvInfo {
                     id: self.id,
                     dereferenced_projection: resulting_projection,
-                    exact: self.exact && other.exact,
+                    exact,
+                    predicates: if exact {
+                        self.predicates.clone()
+                    } else {
+                        Vec::new()
+                    },
                 })
             } else {
                 None
@@ -582,7 +617,8 @@ impl ProvInfo {
     }
 }
 
-/// Attempts to find column bindings that make `input` redundant.
+/// Attempts to find column bindings that make `input` redundant, and the
+/// predicates that must then filter the join in its place.
 ///
 /// This method attempts to determine that `input` may be redundant by searching
 /// the join structure for another relation `other` with provenance that contains some
@@ -593,14 +629,15 @@ impl ProvInfo {
 /// In these circumstances, the claim is that because the key columns are equated and
 /// determine non-key columns, any matches between `input` and
 /// `other` will neither introduce new information to `other`, nor restrict the rows
-/// of `other`, nor alter their multplicity.
+/// of `other` beyond the predicates of the `input` provenance, nor alter their
+/// multplicity.
 fn find_redundancy(
     input: usize,
     keys: &[Vec<usize>],
     input_mapper: &JoinInputMapper,
     equivalences: &[Vec<MirScalarExpr>],
     input_provs: &[Vec<ProvInfo>],
-) -> Option<Vec<MirScalarExpr>> {
+) -> Option<(Vec<MirScalarExpr>, Vec<MirScalarExpr>)> {
     // Whether the `equivalence` contains an expression that only references
     // `input` that leads to the same as `root_expr` once dereferenced.
     let contains_equivalent_expr_from_input = |equivalence: &[MirScalarExpr],
@@ -658,8 +695,27 @@ fn find_redundancy(
                         })
                     };
 
+                    // Whether the predicates read only columns behind `key`. A row of `other`
+                    // then matches a row of `input` exactly if it satisfies them. If they read
+                    // anything else, rows of the source that agree on `key` can differ in
+                    // whether they reached `input`.
+                    let predicates_read_only = |key: &Vec<usize>| {
+                        let key_columns = key
+                            .iter()
+                            .filter_map(|c| input_prov.dereferenced_projection[*c].as_ref())
+                            .filter_map(|e| e.as_column())
+                            .collect::<BTreeSet<_>>();
+                        input_prov
+                            .predicates
+                            .iter()
+                            .all(|p| p.support().is_subset(&key_columns))
+                    };
+
                     // Find an unique key for input that has all columns equated to other.
-                    if keys.iter().any(all_key_columns_equated) {
+                    if keys
+                        .iter()
+                        .any(|key| all_key_columns_equated(key) && predicates_read_only(key))
+                    {
                         // Find out whether we can produce input's projection strictly with
                         // elements in other's projection.
                         let expressions = input_prov
@@ -682,8 +738,17 @@ fn find_redundancy(
                                 )
                             })
                             .collect_vec();
-                        if expressions.len() == input_prov.dereferenced_projection.len() {
-                            return Some(expressions);
+                        let predicates = input_prov
+                            .predicates
+                            .iter()
+                            .flat_map(|p| {
+                                try_build_expression_using_other(p, other, other_prov, input_mapper)
+                            })
+                            .collect_vec();
+                        if expressions.len() == input_prov.dereferenced_projection.len()
+                            && predicates.len() == input_prov.predicates.len()
+                        {
+                            return Some((expressions, predicates));
                         }
                     }
                 }
@@ -791,6 +856,8 @@ pub struct ProvInfoCtx {
     uses: BTreeMap<LocalId, usize>,
     /// [`ProvInfo`] vectors associated with let binding in scope.
     lets: BTreeMap<LocalId, Vec<ProvInfo>>,
+    /// The `enable_redundant_join_through_filters` feature flag.
+    through_filters: bool,
 }
 
 impl ProvInfoCtx {

@@ -418,6 +418,16 @@ def get_variable_system_parameters(
             ["true", "false"],
         ),
         VariableSystemParameter(
+            "enable_flat_map_equality_rewrite",
+            "true",
+            ["true", "false"],
+        ),
+        VariableSystemParameter(
+            "enable_redundant_join_through_filters",
+            "true",
+            ["true", "false"],
+        ),
+        VariableSystemParameter(
             "enable_compute_sync_mv_sink",
             "true",
             ["true", "false"],

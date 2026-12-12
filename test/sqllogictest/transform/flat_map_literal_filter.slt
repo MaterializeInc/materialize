@@ -1,0 +1,445 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+# `<expr> = ANY(<constant array or list>)`, `<expr> IN (VALUES ..)` and other
+# equalities between an expression and a table function with constant
+# arguments. `FlatMapElimination` turns the equality into a filter or into a
+# join with the elements, and `RedundantJoin` removes the semijoin that
+# decorrelation built around it. The plans then match `<expr> IN (<list>)`.
+
+mode cockroach
+
+statement ok
+CREATE TABLE t (a int, b int)
+
+statement ok
+CREATE INDEX t_a ON t (a)
+
+statement ok
+CREATE TABLE u (a int, b int)
+
+statement ok
+CREATE TABLE e (a int)
+
+statement ok
+CREATE TABLE f (x float8)
+
+statement ok
+INSERT INTO t VALUES (1, 1), (2, 0), (2, 2), (3, 1), (NULL, 1)
+
+statement ok
+INSERT INTO u VALUES (1, 1), (2, 0), (2, 2), (3, 1), (NULL, 1)
+
+statement ok
+INSERT INTO f VALUES ('-0'), ('2')
+
+# The plan to match.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT * FROM t WHERE a IN (1, 3)
+----
+Explained Query (fast path):
+  Project (#0{a}, #1{b})
+    ReadIndex on=materialize.public.t t_a=[lookup values=[(1); (3)]]
+
+Used Indexes:
+  - materialize.public.t_a (lookup)
+
+Target cluster: quickstart
+
+EOF
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT * FROM t WHERE a = ANY(ARRAY[1, 3])
+----
+Explained Query (fast path):
+  Project (#0{a}, #1{b})
+    ReadIndex on=materialize.public.t t_a=[lookup values=[(1); (3)]]
+
+Used Indexes:
+  - materialize.public.t_a (lookup)
+
+Target cluster: quickstart
+
+EOF
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT * FROM t WHERE a = ANY(LIST[2, 3])
+----
+Explained Query (fast path):
+  Project (#0{a}, #1{b})
+    ReadIndex on=materialize.public.t t_a=[lookup values=[(2); (3)]]
+
+Used Indexes:
+  - materialize.public.t_a (lookup)
+
+Target cluster: quickstart
+
+EOF
+
+# A bound parameter of a prepared statement plans like this cast.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT * FROM t WHERE a = ANY('{1,3}'::int[])
+----
+Explained Query (fast path):
+  Project (#0{a}, #1{b})
+    ReadIndex on=materialize.public.t t_a=[lookup values=[(1); (3)]]
+
+Used Indexes:
+  - materialize.public.t_a (lookup)
+
+Target cluster: quickstart
+
+EOF
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT * FROM t WHERE a IN (VALUES (3), (NULL), (1))
+----
+Explained Query (fast path):
+  Project (#0{a}, #1{b})
+    ReadIndex on=materialize.public.t t_a=[lookup values=[(1); (3)]]
+
+Used Indexes:
+  - materialize.public.t_a (lookup)
+
+Target cluster: quickstart
+
+EOF
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT * FROM t WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[1, 3]) e WHERE e = t.a)
+----
+Explained Query (fast path):
+  Project (#0{a}, #1{b})
+    ReadIndex on=materialize.public.t t_a=[lookup values=[(1); (3)]]
+
+Used Indexes:
+  - materialize.public.t_a (lookup)
+
+Target cluster: quickstart
+
+EOF
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT * FROM t WHERE a = ANY(ARRAY[1, 2]) AND b = ANY(ARRAY[0, 1])
+----
+Explained Query (fast path):
+  Project (#0{a}, #1{b})
+    Filter ((#1{b} = 0) OR (#1{b} = 1))
+      ReadIndex on=materialize.public.t t_a=[lookup values=[(1); (2)]]
+
+Used Indexes:
+  - materialize.public.t_a (lookup)
+
+Target cluster: quickstart
+
+EOF
+
+# The elements are numeric, so the index on the integer column does not apply.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT * FROM t WHERE a = ANY(ARRAY[1.0, 2.5, 3.0])
+----
+Explained Query (fast path):
+  Project (#0{a}, #1{b})
+    Filter ((#2 = 1) OR (#2 = 3) OR (#2 = 2.5))
+      Map (integer_to_numeric(#0{a}))
+        ReadIndex on=materialize.public.t t_a=[*** full scan ***]
+
+Used Indexes:
+  - materialize.public.t_a (*** full scan ***)
+
+Target cluster: quickstart
+
+EOF
+
+# Without an index the filter needs no arrangement of `u`.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+CREATE MATERIALIZED VIEW mv AS SELECT * FROM u WHERE a = ANY(ARRAY[1, 3])
+----
+materialize.public.mv:
+  Filter ((#0{a} = 1) OR (#0{a} = 3))
+    ReadStorage materialize.public.u
+
+Source materialize.public.u
+  filter=(((#0{a} = 1) OR (#0{a} = 3)))
+
+Target cluster: quickstart
+
+EOF
+
+# A filter cannot repeat a row, so duplicate elements are joined.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT * FROM t WHERE a = ANY(ARRAY[1, 3, 3])
+----
+Explained Query:
+  Project (#0{a}, #1{b})
+    Join on=(#0{a} = #2) type=differential
+      ArrangeBy keys=[[#0{a}]]
+        ReadIndex on=t t_a=[differential join]
+      ArrangeBy keys=[[#0]]
+        Constant
+          - (1)
+          - (3)
+
+Used Indexes:
+  - materialize.public.t_a (differential join)
+
+Target cluster: quickstart
+
+EOF
+
+# Too many elements for a filter are joined, too.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT * FROM t WHERE a IN (SELECT generate_series(1, 5000))
+----
+Explained Query:
+  Project (#0{a}, #1{b})
+    Join on=(#0{a} = #2) type=differential
+      ArrangeBy keys=[[#0{a}]]
+        ReadIndex on=t t_a=[differential join]
+      ArrangeBy keys=[[#0]]
+        Constant
+          total_rows (diffs absed): 5000
+          first_rows:
+            - (1)
+            - (2)
+            - (3)
+            - (4)
+            - (5)
+            - (6)
+            - (7)
+            - (8)
+            - (9)
+            - (10)
+            - (11)
+            - (12)
+            - (13)
+            - (14)
+            - (15)
+            - (16)
+            - (17)
+            - (18)
+            - (19)
+            - (20)
+
+Used Indexes:
+  - materialize.public.t_a (differential join)
+
+Target cluster: quickstart
+
+EOF
+
+# Not rewritten: `-0` equals `0`, but a join does not match them, and a filter
+# would return the element in place of the column.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT x::text FROM f WHERE x = ANY(ARRAY[0::float8, 2::float8])
+----
+Explained Query:
+  Project (#2)
+    Map (double_to_text(#0{x}))
+      Join on=(#0{x} = #1{x}) type=differential
+        ArrangeBy keys=[[#0{x}]]
+          ReadStorage materialize.public.f
+        ArrangeBy keys=[[#0{x}]]
+          Distinct project=[#0{x}]
+            Project (#0{x})
+              Filter (#0{x} = #1{right_col0_0})
+                FlatMap unnest_array({0, 2})
+                  ReadStorage materialize.public.f
+
+Source materialize.public.f
+
+Target cluster: quickstart
+
+EOF
+
+# Not rewritten: without an equality a join would be a cross join.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT * FROM u WHERE a < ANY(ARRAY[1, 3])
+----
+Explained Query:
+  Project (#0{a}, #1{b})
+    Join on=(#0{a} = #2{a}) type=differential
+      ArrangeBy keys=[[#0{a}]]
+        ReadStorage materialize.public.u
+      ArrangeBy keys=[[#0{a}]]
+        Distinct project=[#0{a}]
+          Project (#0{a})
+            Filter (#0{a} < #1{right_col0_0})
+              FlatMap unnest_array({1, 3})
+                Project (#0{a})
+                  ReadStorage materialize.public.u
+
+Source materialize.public.u
+
+Target cluster: quickstart
+
+EOF
+
+query TII rowsort
+SELECT 'null-elem', * FROM t WHERE a = ANY(ARRAY[1, 3, 3, NULL])
+UNION ALL SELECT 'dup', * FROM t WHERE a = ANY('{2,2}'::int[])
+UNION ALL SELECT 'list', * FROM t WHERE a = ANY(LIST[2, 3])
+UNION ALL SELECT 'values', * FROM t WHERE a IN (VALUES (3), (NULL))
+UNION ALL SELECT 'coerce', * FROM t WHERE a = ANY(ARRAY[1.0, 2.5, 3.0])
+UNION ALL SELECT 'two', * FROM t WHERE a = ANY(ARRAY[1, 2]) AND b = ANY(ARRAY[0, 1])
+UNION ALL SELECT 'empty', * FROM t WHERE a = ANY(ARRAY[]::int[])
+UNION ALL SELECT 'null-arr', * FROM t WHERE a = ANY(NULL::int[])
+UNION ALL SELECT 'all-null', * FROM t WHERE a = ANY(ARRAY[NULL, NULL]::int[])
+UNION ALL SELECT 'many', * FROM t WHERE a IN (SELECT generate_series(2, 5000))
+UNION ALL SELECT 'unindexed', * FROM u WHERE a = ANY(ARRAY[1, 3])
+UNION ALL SELECT 'lateral-dup', t.* FROM t, LATERAL (SELECT e FROM unnest(ARRAY[1, 3, 3]) e WHERE e = t.a)
+----
+coerce  1  1
+coerce  3  1
+dup  2  0
+dup  2  2
+lateral-dup  1  1
+lateral-dup  3  1
+lateral-dup  3  1
+list  2  0
+list  2  2
+list  3  1
+many  2  0
+many  2  2
+many  3  1
+null-elem  1  1
+null-elem  3  1
+two  1  1
+two  2  0
+unindexed  1  1
+unindexed  3  1
+values  3  1
+
+query T rowsort
+SELECT x::text FROM f WHERE x = ANY(ARRAY[0::float8, 2::float8])
+----
+-0
+2
+
+statement ok
+CREATE TABLE n (a numeric)
+
+statement ok
+INSERT INTO n VALUES (2), (6)
+
+# The element comes back as written. `a * 0.5` equals it with another scale.
+query T rowsort
+SELECT e::text FROM n, LATERAL (SELECT e FROM unnest(ARRAY[1::numeric, 3]) e WHERE e = n.a * 0.5)
+----
+1
+3
+
+# An element that fails to evaluate does not fail the query over an empty input.
+query I
+SELECT * FROM e WHERE a = ANY(ARRAY[1 / 0])
+----
+
+statement ok
+PREPARE p AS SELECT * FROM t WHERE a = ANY($1::int[])
+
+query II rowsort
+EXECUTE p(ARRAY[1, 3])
+----
+1  1
+3  1
+
+# `b = ANY(..)` does not shield `a / b` from the row with `b = 0`, like
+# `b IN (1, 2)` does not.
+query error division by zero
+SELECT * FROM t WHERE b = ANY(ARRAY[1, 2]) AND a / b = ANY(ARRAY[3])
+
+query error division by zero
+SELECT * FROM t WHERE b IN (1, 2) AND a / b = 3
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_redundant_join_through_filters = false
+----
+COMPLETE 0
+
+# The semijoin that decorrelation builds stays.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT * FROM t WHERE a = ANY(ARRAY[1, 3])
+----
+Explained Query:
+  With
+    cte l0 =
+      ArrangeBy keys=[[#0{a}]]
+        ReadIndex on=t t_a=[differential join, lookup]
+  Return
+    Project (#0{a}, #1{b})
+      Join on=(#0{a} = #2{a}) type=differential
+        Get l0
+        ArrangeBy keys=[[#0{a}]]
+          Distinct project=[#0{a}]
+            Project (#0{a})
+              ReadIndex on=materialize.public.t t_a=[lookup values=[(1); (3)]]
+
+Used Indexes:
+  - materialize.public.t_a (differential join, lookup)
+
+Target cluster: quickstart
+
+EOF
+
+query II rowsort
+SELECT * FROM t WHERE b = ANY(ARRAY[1, 2]) AND a / b = ANY(ARRAY[3])
+----
+3  1
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_flat_map_equality_rewrite = false
+----
+COMPLETE 0
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT * FROM t WHERE a = ANY(ARRAY[1, 3])
+----
+Explained Query:
+  Project (#0{a}, #1{b})
+    Join on=(#0{a} = #2{a}) type=differential
+      ArrangeBy keys=[[#0{a}]]
+        ReadIndex on=t t_a=[differential join]
+      ArrangeBy keys=[[#0{a}]]
+        Distinct project=[#0{a}]
+          Project (#0{a})
+            Filter (#0{a} = #1{right_col0_0})
+              FlatMap unnest_array({1, 3})
+                Project (#0{a})
+                  ReadIndex on=t t_a=[*** full scan ***]
+
+Used Indexes:
+  - materialize.public.t_a (*** full scan ***, differential join)
+
+Target cluster: quickstart
+
+EOF
+
+query TII rowsort
+SELECT 'null-elem', * FROM t WHERE a = ANY(ARRAY[1, 3, 3, NULL])
+UNION ALL SELECT 'two', * FROM t WHERE a = ANY(ARRAY[1, 2]) AND b = ANY(ARRAY[0, 1])
+----
+null-elem  1  1
+null-elem  3  1
+two  1  1
+two  2  0
