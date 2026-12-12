@@ -380,9 +380,9 @@ distro==1.9.0 ; sys_platform == 'linux'
     #   azure-cli-core
 fabric==3.2.3
     # via azure-cli
-humanfriendly==10.0
+humanfriendly==10.1
     # via azure-cli-core
-idna==3.20
+idna==3.21
     # via requests
 invoke==2.2.1
     # via
@@ -530,7 +530,7 @@ pyjwt==2.15.1
     #   azure-cli-core
     #   msal
     #   pygithub
-pymsalruntime==0.20.7 ; sys_platform == 'darwin' or sys_platform == 'win32'
+pymsalruntime==0.20.8 ; sys_platform == 'darwin' or sys_platform == 'win32'
     # via msal
 pynacl==1.6.2
     # via
@@ -566,7 +566,7 @@ requests-oauthlib==2.0.0
     # via msrest
 scp==0.13.6
     # via azure-cli
-semver==3.2.0
+semver==3.2.1
     # via azure-cli
 six==1.17.0
     # via
