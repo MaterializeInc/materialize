@@ -499,6 +499,7 @@ rdkafka = { version = "0.29.0", features = ["cmake-build", "libz-static", "ssl-v
 rdkafka-sys = { version = "4.3.0", features = ["cmake-build", "libz-static", "ssl-vendored", "zstd"] }
 regex = "1.12.3"
 regex-syntax = "0.8.10"
+rcgen = { version = "0.14.5", default-features = false, features = ["aws_lc_rs", "pem"] }
 # reqsign-core 3.3.4 requires jiff 1.x. opendal-core still requires jiff 0.2.
 reqsign-core = "=3.3.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "charset", "cookies", "http2", "json", "query", "rustls", "stream", "system-proxy"] }
@@ -513,6 +514,7 @@ rocksdb = { version = "0.25.0", default-features = false, features = ["bindgen-r
 ropey = "1.6.1"
 rustls = "0.23.46"
 rustls-native-certs = "0.8.3"
+rustls-pki-types = { version = "1", features = ["std"] }
 rustls-platform-verifier = "0.7.0"
 rpassword = "7.5.1"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
