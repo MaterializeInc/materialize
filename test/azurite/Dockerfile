@@ -8,10 +8,10 @@
 # by the Apache License, Version 2.0.
 
 # CA bundle for apt's HTTPS transport, before ca-certificates is installed.
-FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:05f88e288b11f6194f6f962387816daf3e8f7f2436c7a3a405695585fa8d948b AS ca-certs
+FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:c366020d90478ea2a9deee4bc99aac7517a43728d717cf3b5e1c9b61a996b68f AS ca-certs
 
 # TODO: Switch back to released version after https://github.com/Azure/Azurite/pull/2780 is in a release
-FROM node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS azurite-build
+FROM node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS azurite-build
 
 # renovate: datasource=github-digest depName=Azure/Azurite currentValue=main
 ARG AZURITE_REVISION=f277e92f12c2ae8c2e8d8a68b71c969cf657e199
@@ -25,7 +25,7 @@ RUN mkdir /azurite \
     && npm pack --ignore-scripts \
     && mv azurite-*.tgz /azurite.tgz
 
-FROM node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389
+FROM node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818
 
 # Fetch apt sources over HTTPS only.
 COPY --from=ca-certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
