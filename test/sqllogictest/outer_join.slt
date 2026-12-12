@@ -228,3 +228,79 @@ from
   LEFT JOIN right2 ON left.x = right2.x;
 ----
 0  0  NULL  NULL  0  0
+
+# Outer joins whose ON clause has no equality between the inputs. They use the equijoin lowering
+# with only the outer columns as join keys, see outer_join_lowering.slt.
+
+statement ok
+CREATE TABLE oj_l (a int);
+
+statement ok
+INSERT INTO oj_l VALUES (1), (2), (2);
+
+statement ok
+CREATE TABLE oj_r (x int);
+
+statement ok
+INSERT INTO oj_r VALUES (10), (NULL);
+
+statement ok
+CREATE TABLE oj_e (x int);
+
+query II
+SELECT a, x FROM oj_l LEFT JOIN oj_r ON true ORDER BY 1, 2
+----
+1 10
+1 NULL
+2 10
+2 10
+2 NULL
+2 NULL
+
+query II
+SELECT a, x FROM oj_l LEFT JOIN oj_e ON true ORDER BY 1, 2
+----
+1 NULL
+2 NULL
+2 NULL
+
+query II
+SELECT a, x FROM oj_l LEFT JOIN oj_r ON a = 2 ORDER BY 1, 2
+----
+1 NULL
+2 10
+2 10
+2 NULL
+2 NULL
+
+query II
+SELECT a, x FROM oj_l RIGHT JOIN oj_r ON x = 10 ORDER BY 1, 2
+----
+1 10
+2 10
+2 10
+NULL NULL
+
+query II
+SELECT a, x FROM oj_l FULL JOIN oj_r ON a = 1 AND x = 10 ORDER BY 1, 2
+----
+1 10
+2 NULL
+2 NULL
+NULL NULL
+
+query III
+SELECT l.a, count(*), count(s.x)
+FROM oj_l l, LATERAL (SELECT r2.x FROM oj_r r1 LEFT JOIN oj_r r2 ON l.a = 2) s
+GROUP BY l.a ORDER BY 1
+----
+1 2 0
+2 8 4
+
+query III
+SELECT o.a, count(*), count(s.x)
+FROM oj_l o, LATERAL (SELECT r.x FROM oj_l l LEFT JOIN oj_r r ON o.a = l.a) s
+GROUP BY o.a ORDER BY 1
+----
+1 4 1
+2 10 4

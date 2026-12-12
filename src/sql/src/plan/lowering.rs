@@ -738,8 +738,8 @@ impl HirRelationExpr {
 
                             // Attempt an efficient equijoin implementation, in which outer joins are
                             // more efficiently rendered than in general. This can return `None` if
-                            // such a plan is not possible, for example if `on` does not describe an
-                            // equijoin between columns of `left` and `right`.
+                            // such a plan is not possible, for example if `on` contains a theta-join
+                            // predicate.
                             if kind != JoinKind::Inner {
                                 if let Some(joined) = attempt_outer_equijoin(
                                     get_left.clone(),
@@ -2262,8 +2262,8 @@ impl AggregateExpr {
 ///
 /// The first `oa` columns correspond to an outer context: we should do the
 /// outer join independently for each prefix. In the case that `on` contains
-/// just some equality tests between columns of `left` and `right` and some
-/// local predicates, we can employ a relatively simple plan.
+/// just some equality tests between columns of `left` and `right` (possibly
+/// none) and some local predicates, we can employ a relatively simple plan.
 ///
 /// The last `on_subquery_types.len()` columns correspond to results from
 /// subqueries defined in the `on` clause - we treat those as theta-join
@@ -2356,7 +2356,30 @@ fn attempt_outer_equijoin(
                 // A collection of keys present in both left and right collections.
                 let join_keys = on_predicates.join_keys();
                 let both_keys_arity = join_keys.len();
-                let both_keys = get_join.restrict(join_keys).distinct();
+                let both_keys = if both_keys_arity == oa {
+                    // Without `Eq` predicates the keys are the outer columns, and a key is in
+                    // both inputs iff rows of each pass their local predicates. Reading
+                    // `get_join` here would block pushing a `WHERE` on other columns of the
+                    // preserved side into the join, since not every use of `get_join` would
+                    // carry it, and leave a full cross product.
+                    let left_keys = get_left
+                        .clone()
+                        .filter(on_predicates.lhs())
+                        .project((0..oa).collect())
+                        .distinct();
+                    let right_keys = get_right
+                        .clone()
+                        .filter(on_predicates.rhs())
+                        .project((0..oa).collect())
+                        .distinct();
+                    MirRelationExpr::join(
+                        vec![left_keys, right_keys],
+                        (0..oa).map(|i| vec![(0, i), (1, i)]).collect(),
+                    )
+                    .project((0..oa).collect())
+                } else {
+                    get_join.restrict(join_keys).distinct()
+                };
 
                 // The plan is now to determine the left and right rows matched in the
                 // inner join, subtract them from left and right respectively, pad what
@@ -2627,16 +2650,18 @@ impl OnPredicates {
                 },
             );
 
+        // New classifier. It accepts zero `Eq` predicates (e.g. `ON true`), which the general
+        // lowering would handle with a `Distinct` over every left column of the cross product.
+        let new_is_equijoin = theta_cnt == 0;
         let is_equijion = if context.config.enable_new_outer_join_lowering {
-            // New classifier.
-            eq_cnt > 0 && theta_cnt == 0
+            new_is_equijoin
         } else {
             // Old classifier.
             eq_cnt > 0 && eq_cnt == eq_cols && theta_cnt + const_cnt + lhs_cnt + rhs_cnt == 0
         };
 
         // Log an entry only if this is an equijoin according to the new classifier.
-        if eq_cnt > 0 && theta_cnt == 0 {
+        if new_is_equijoin {
             tracing::debug!(
                 const_cnt,
                 lhs_cnt,
