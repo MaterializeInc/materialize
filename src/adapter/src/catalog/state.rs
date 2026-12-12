@@ -84,7 +84,7 @@ use mz_sql::rbac;
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql::session::user::MZ_SYSTEM_ROLE_ID;
 use mz_sql::session::vars::{DEFAULT_DATABASE_NAME, SystemVars, Var, VarInput};
-use mz_sql_parser::ast::QualifiedReplica;
+use mz_sql_parser::ast::{QualifiedReplica, Raw, Statement};
 use mz_storage_client::controller::StorageMetadata;
 use mz_storage_types::connections::ConnectionContext;
 use mz_storage_types::connections::inline::{
@@ -1466,6 +1466,15 @@ impl CatalogState {
         catalog: &ConnCatalog,
     ) -> Result<(Plan, ResolvedIds, ResolvedIds), AdapterError> {
         let stmt = mz_sql::parse::parse(create_sql)?.into_element().ast;
+        Self::plan_parsed(stmt, pcx, catalog)
+    }
+
+    /// Plans a parsed `CREATE` statement into a pair of [`Plan`] and a [`ResolvedIds`].
+    pub(crate) fn plan_parsed(
+        stmt: Statement<Raw>,
+        pcx: Option<&PlanContext>,
+        catalog: &ConnCatalog,
+    ) -> Result<(Plan, ResolvedIds), AdapterError> {
         let (stmt, resolved_ids) = mz_sql::names::resolve(catalog, stmt)?;
         let (plan, function_body_ids) =
             mz_sql::plan::plan(pcx, catalog, stmt, &Params::empty(), &resolved_ids)?;
