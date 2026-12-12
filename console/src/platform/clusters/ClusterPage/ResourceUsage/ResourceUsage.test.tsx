@@ -1645,6 +1645,7 @@ describe("ResourceUsage", () => {
       name: "Show every process",
     });
     expect(showEvery).toBeChecked();
+    expect(showEvery).not.toBePartiallyChecked();
     await userEvent.click(
       within(table).getByRole("checkbox", { name: "Show process 1" }),
     );

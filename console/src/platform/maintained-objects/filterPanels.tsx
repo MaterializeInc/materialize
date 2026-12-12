@@ -20,20 +20,25 @@ import {
   useTheme,
   VStack,
 } from "@chakra-ui/react";
-import { Column } from "@tanstack/react-table";
+import { Column, RowData } from "@tanstack/react-table";
 import React from "react";
 
 import {
   MAINTAINED_OBJECT_LIST_TYPES,
   MaintainedObjectListType,
 } from "~/api/materialize/maintained-objects/constants";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { MaterializeTheme } from "~/theme";
 import { DurationUnit, fromSeconds, toSeconds } from "~/utils/format";
 
 import { STATUS_FILTER_BUCKETS, STATUS_FILTER_LABELS } from "./filters";
 import { MaintainedObjectListItem } from "./queries";
 
-type AnyColumn = Column<MaintainedObjectListItem, unknown>;
+type AnyColumn = Column<
+  UniversalTableFeatures,
+  MaintainedObjectListItem,
+  unknown
+>;
 
 interface FilterCheckboxRowProps {
   isChecked: boolean;
@@ -68,10 +73,10 @@ const FilterCheckboxRow = ({
 
 export interface MultiSelectFilterPanelProps<
   T extends string,
-  TData = MaintainedObjectListItem,
+  TData extends RowData = MaintainedObjectListItem,
 > {
   /** Any table's column. The panel reads and writes only its filter value. */
-  column: Column<TData, unknown>;
+  column: Column<UniversalTableFeatures, TData, unknown>;
   items: readonly T[];
   getLabel?: (item: T) => React.ReactNode;
   /** What the search matches an item by. Defaults to the item itself. */
@@ -87,7 +92,7 @@ export interface MultiSelectFilterPanelProps<
  */
 export const MultiSelectFilterPanel = <
   T extends string,
-  TData = MaintainedObjectListItem,
+  TData extends RowData = MaintainedObjectListItem,
 >({
   column,
   items,
