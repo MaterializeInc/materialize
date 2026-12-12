@@ -98,7 +98,10 @@ use mz_storage_types::AlterCompatible;
 use mz_storage_types::configuration::StorageConfiguration;
 use mz_storage_types::connections::ConnectionContext;
 use mz_storage_types::controller::CollectionMetadata;
-use mz_storage_types::dyncfgs::STORAGE_SERVER_MAINTENANCE_INTERVAL;
+use mz_storage_types::dyncfgs::{
+    STORAGE_SERVER_MAINTENANCE_INTERVAL, STORAGE_SUSPEND_AND_RESTART_DELAY,
+    STORAGE_SUSPEND_AND_RESTART_MAX_DELAY,
+};
 use mz_storage_types::oneshot_sources::OneshotIngestionDescription;
 use mz_storage_types::sinks::StorageSinkDesc;
 use mz_storage_types::sources::IngestionDescription;
@@ -121,8 +124,10 @@ use crate::internal_control::{
 use crate::metrics::StorageMetrics;
 use crate::statistics::{AggregatedStatistics, SinkStatistics, SourceStatistics};
 use crate::storage_state::async_storage_worker::{AsyncStorageWorker, AsyncStorageWorkerResponse};
+use crate::storage_state::restart_backoff::RestartBackoff;
 
 pub mod async_storage_worker;
+mod restart_backoff;
 
 type CommandReceiver = mpsc::UnboundedReceiver<StorageCommand>;
 type ResponseSender = mpsc::UnboundedSender<StorageResponse>;
@@ -286,6 +291,7 @@ impl StorageState {
             read_only_tx,
             read_only_rx,
             async_worker,
+            restart_backoff: Default::default(),
             storage_configuration,
             dataflow_parameters: DataflowParameters::new(
                 shared_rocksdb_write_buffer_manager,
@@ -397,6 +403,9 @@ pub struct StorageState {
     /// the timely main loop cannot do.
     pub async_worker: AsyncStorageWorker<mz_repr::Timestamp>,
 
+    /// Used on worker 0 only, which is the worker that requests restarts.
+    restart_backoff: RestartBackoff,
+
     /// Configuration for source and sink connections.
     pub storage_configuration: StorageConfiguration,
     /// Dynamically configurable parameters that control how dataflows are rendered.
@@ -429,6 +438,33 @@ impl StorageState {
                 reason: format!("{context}: {e:#}"),
             })
         })
+    }
+
+    /// Restarts the torn down source or sink `id`, after a delay if the restart backoff is on.
+    fn restart_with_backoff(&mut self, id: GlobalId) {
+        let config = self.storage_configuration.config_set();
+        let base = STORAGE_SUSPEND_AND_RESTART_DELAY.get(config);
+        let max = STORAGE_SUSPEND_AND_RESTART_MAX_DELAY.get(config);
+        let now = Instant::now();
+        let delay = self.restart_backoff.halt(id, now, base, max);
+        if delay.is_zero() {
+            self.restart(id);
+            return;
+        }
+        info!("deferring restart of {id} by {delay:?}");
+        let epoch = self.dataflow_epochs.get(&id).copied();
+        self.async_worker.schedule_restart(id, epoch, now + delay);
+    }
+
+    /// Requests fresh frontiers for the source or sink `id`, which re-renders its dataflow.
+    fn restart(&self, id: GlobalId) {
+        if let Some(description) = self.ingestions.get(&id) {
+            self.async_worker
+                .update_ingestion_frontiers(id, description.clone());
+        } else if let Some(description) = self.exports.get(&id) {
+            self.async_worker
+                .update_sink_frontiers(id, description.clone());
+        }
     }
 }
 
@@ -650,6 +686,12 @@ impl<'w> Worker<'w> {
                     .internal_cmd_tx
                     .send(InternalStorageCommand::DropDataflow(vec![id]));
             }
+            AsyncStorageWorkerResponse::RestartDue(id, epoch) => {
+                // A different epoch means the dataflow was rendered anew or dropped in between.
+                if self.storage_state.dataflow_epochs.get(&id).copied() == epoch {
+                    self.storage_state.restart(id);
+                }
+            }
         }
     }
 
@@ -692,17 +734,14 @@ impl<'w> Worker<'w> {
                                 .aggregated_statistics
                                 .advance_global_epoch(*id);
                         }
-                        self.storage_state
-                            .async_worker
-                            .update_ingestion_frontiers(id, ingestion_description);
+                        self.storage_state.restart_with_backoff(id);
                     }
 
                     // Continue with other commands.
                     return;
                 }
 
-                let maybe_sink = self.storage_state.exports.get(&id).cloned();
-                if let Some(sink_description) = maybe_sink {
+                if self.storage_state.exports.contains_key(&id) {
                     // Yank the token of the previously existing sink
                     // dataflow.
                     let maybe_token = self.storage_state.sink_tokens.remove(&id);
@@ -720,9 +759,7 @@ impl<'w> Worker<'w> {
                         self.storage_state
                             .aggregated_statistics
                             .advance_global_epoch(id);
-                        self.storage_state
-                            .async_worker
-                            .update_sink_frontiers(id, sink_description);
+                        self.storage_state.restart_with_backoff(id);
                     }
 
                     // Continue with other commands.

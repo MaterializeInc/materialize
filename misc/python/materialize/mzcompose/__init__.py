@@ -708,6 +708,11 @@ def get_variable_system_parameters(
         VariableSystemParameter(
             "storage_statistics_interval", "2000", ["100", "1000", "10000"]
         ),
+        # Enabled so CI exercises the restart backoff, which production leaves off. A longer cap
+        # would delay recoveries past testdrive's default timeout.
+        VariableSystemParameter(
+            "storage_suspend_and_restart_max_delay", "10s", ["0s", "10s"]
+        ),
         VariableSystemParameter(
             "storage_use_continual_feedback_upsert", "true", ["true", "false"]
         ),
