@@ -609,7 +609,7 @@ fn parse_data_type(
                 ),
                 "datetimeoffset" => (
                     SqlScalarType::TimestampTz { precision },
-                    SqlServerColumnDecodeType::DateTime,
+                    SqlServerColumnDecodeType::DateTimeFixedOffset,
                 ),
                 other => unreachable!("'{other}' checked above"),
             }
@@ -698,8 +698,14 @@ pub enum SqlServerColumnDecodeType {
     NaiveDate,
     /// [`chrono::NaiveTime`].
     NaiveTime,
-    /// [`chrono::DateTime`].
+    /// [`chrono::DateTime`] in [`chrono::Utc`]. tiberius builds it by subtracting
+    /// the offset from a `datetimeoffset` value that is already UTC, which shifts
+    /// every value with a nonzero offset. Exports created with this type keep
+    /// it: replication decodes the before-image of a delete or update to build
+    /// the retraction, which must equal the row ingested earlier.
     DateTime,
+    /// [`chrono::DateTime`] in [`chrono::FixedOffset`], converted to UTC.
+    DateTimeFixedOffset,
     /// [`chrono::NaiveDateTime`].
     NaiveDateTime,
     /// Decoding this type isn't supported.
@@ -881,6 +887,23 @@ impl SqlServerColumnDecodeType {
                     Ok::<_, SqlServerDecodeError>(Datum::TimestampTz(rounded))
                 })
                 .transpose()?,
+            (
+                SqlScalarType::TimestampTz { precision },
+                SqlServerColumnDecodeType::DateTimeFixedOffset,
+            ) => data
+                .try_get(name)
+                .map_err(|_| SqlServerDecodeError::invalid_column(name, "timestamptz"))?
+                .map(|val: chrono::DateTime<chrono::FixedOffset>| {
+                    let ts: CheckedTimestamp<chrono::DateTime<chrono::Utc>> = val
+                        .to_utc()
+                        .try_into()
+                        .map_err(|e| SqlServerDecodeError::invalid_timestamp(name, e))?;
+                    let rounded = ts
+                        .round_to_precision(*precision)
+                        .map_err(|e| SqlServerDecodeError::invalid_timestamp(name, e))?;
+                    Ok::<_, SqlServerDecodeError>(Datum::TimestampTz(rounded))
+                })
+                .transpose()?,
             // We support mapping any type to a string.
             (SqlScalarType::String, SqlServerColumnDecodeType::Bool) => data
                 .try_get(name)
@@ -965,6 +988,12 @@ impl SqlServerColumnDecodeType {
                 .map(|val: chrono::DateTime<chrono::Utc>| {
                     arena.make_datum(|packer| packer.push(Datum::String(&val.to_string())))
                 }),
+            (SqlScalarType::String, SqlServerColumnDecodeType::DateTimeFixedOffset) => data
+                .try_get(name)
+                .map_err(|_| SqlServerDecodeError::invalid_column(name, "datetime-text"))?
+                .map(|val: chrono::DateTime<chrono::FixedOffset>| {
+                    arena.make_datum(|packer| packer.push(Datum::String(&val.to_utc().to_string())))
+                }),
             (SqlScalarType::String, SqlServerColumnDecodeType::NaiveDateTime) => data
                 .try_get(name)
                 .map_err(|_| SqlServerDecodeError::invalid_column(name, "naivedatetime-text"))?
@@ -1019,6 +1048,9 @@ impl RustType<proto_sql_server_column_desc::DecodeType> for SqlServerColumnDecod
             SqlServerColumnDecodeType::DateTime => {
                 proto_sql_server_column_desc::DecodeType::DateTime(())
             }
+            SqlServerColumnDecodeType::DateTimeFixedOffset => {
+                proto_sql_server_column_desc::DecodeType::DateTimeFixedOffset(())
+            }
             SqlServerColumnDecodeType::NaiveDateTime => {
                 proto_sql_server_column_desc::DecodeType::NaiveDateTime(())
             }
@@ -1056,6 +1088,9 @@ impl RustType<proto_sql_server_column_desc::DecodeType> for SqlServerColumnDecod
             }
             proto_sql_server_column_desc::DecodeType::DateTime(()) => {
                 SqlServerColumnDecodeType::DateTime
+            }
+            proto_sql_server_column_desc::DecodeType::DateTimeFixedOffset(()) => {
+                SqlServerColumnDecodeType::DateTimeFixedOffset
             }
             proto_sql_server_column_desc::DecodeType::NaiveDateTime(()) => {
                 SqlServerColumnDecodeType::NaiveDateTime

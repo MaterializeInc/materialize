@@ -38,12 +38,15 @@ class SqlServerCdcBase:
                 $ sql-server-connect name=sql-server
                 server=tcp:sql-server,1433;IntegratedSecurity=true;TrustServerCertificate=true;User ID={SqlServer.DEFAULT_USER};Password={SqlServer.DEFAULT_SA_PASSWORD}
 
+                # f5 has a nonzero offset, so the UPDATEs after an upgrade retract
+                # datetimeoffset values that the older release decoded. tableA
+                # decodes it as text.
                 $ sql-server-execute name=sql-server
                 USE test;
                 DROP TABLE IF EXISTS sql_server_source_table{self.suffix};
-                CREATE TABLE sql_server_source_table{self.suffix} (f1 VARCHAR(1700), f2 INTEGER, f3 VARCHAR(1700) UNIQUE NOT NULL, f4 VARCHAR(1700), PRIMARY KEY(f1, f2));
+                CREATE TABLE sql_server_source_table{self.suffix} (f1 VARCHAR(1700), f2 INTEGER, f3 VARCHAR(1700) UNIQUE NOT NULL, f4 VARCHAR(1700), f5 DATETIMEOFFSET, PRIMARY KEY(f1, f2));
                 EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 'sql_server_source_table{self.suffix}', @role_name = 'SA', @supports_net_changes = 0;
-                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4) SELECT 'A', i, REPLICATE('A', {self.repeats} - i), NULL FROM nums OPTION (MAXRECURSION 100);
+                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4, f5) SELECT 'A', i, REPLICATE('A', {self.repeats} - i), NULL, '2000-02-29 12:00:00 -05:00' FROM nums OPTION (MAXRECURSION 100);
 
                 > CREATE SECRET sql_server_password1{self.suffix} AS '{SqlServer.DEFAULT_SA_PASSWORD}';
 
@@ -62,7 +65,7 @@ class SqlServerCdcBase:
                 f"""
                 > CREATE SOURCE sql_server_source1{self.suffix}
                   FROM SQL SERVER CONNECTION sql_server_connection1{self.suffix};
-                > CREATE TABLE sql_server_source_tableA{self.suffix} FROM SOURCE sql_server_source1{self.suffix} (REFERENCE sql_server_source_table{self.suffix});
+                > CREATE TABLE sql_server_source_tableA{self.suffix} FROM SOURCE sql_server_source1{self.suffix} (REFERENCE dbo.sql_server_source_table{self.suffix}) WITH (TEXT COLUMNS = (f5));
 
                 > CREATE DEFAULT INDEX ON sql_server_source_tableA{self.suffix};
 
@@ -71,7 +74,7 @@ class SqlServerCdcBase:
 
                 $ sql-server-execute name=sql-server
                 USE test;
-                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4) SELECT 'B', i, REPLICATE('B', {self.repeats} - i), NULL FROM nums OPTION (MAXRECURSION 100);
+                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4, f5) SELECT 'B', i, REPLICATE('B', {self.repeats} - i), NULL, '2000-02-29 12:00:00 -05:00' FROM nums OPTION (MAXRECURSION 100);
                 UPDATE sql_server_source_table{self.suffix} SET f2 = f2 + 100;
 
                 > CREATE SECRET sql_server_password2{self.suffix} AS '{SqlServer.DEFAULT_SA_PASSWORD}';
@@ -85,12 +88,12 @@ class SqlServerCdcBase:
 
                 $ sql-server-execute name=sql-server
                 USE test;
-                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4) SELECT 'C', i, REPLICATE('C', {self.repeats} - i), NULL FROM nums OPTION (MAXRECURSION 100);
+                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4, f5) SELECT 'C', i, REPLICATE('C', {self.repeats} - i), NULL, '2000-02-29 12:00:00 -05:00' FROM nums OPTION (MAXRECURSION 100);
                 UPDATE sql_server_source_table{self.suffix} SET f2 = f2 + 100;
 
                 $ sql-server-execute name=sql-server
                 USE test;
-                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4) SELECT 'D', i, REPLICATE('D', {self.repeats} - i), NULL FROM nums OPTION (MAXRECURSION 100);
+                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4, f5) SELECT 'D', i, REPLICATE('D', {self.repeats} - i), NULL, '2000-02-29 12:00:00 -05:00' FROM nums OPTION (MAXRECURSION 100);
                 UPDATE sql_server_source_table{self.suffix} SET f2 = f2 + 100;
 
                 > CREATE SOURCE sql_server_source2{self.suffix}
@@ -123,12 +126,12 @@ class SqlServerCdcBase:
 
                 $ sql-server-execute name=sql-server
                 USE test;
-                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4) SELECT 'E', i, REPLICATE('E', {self.repeats} - i), NULL FROM nums OPTION (MAXRECURSION 100);
+                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4, f5) SELECT 'E', i, REPLICATE('E', {self.repeats} - i), NULL, '2000-02-29 12:00:00 -05:00' FROM nums OPTION (MAXRECURSION 100);
                 UPDATE sql_server_source_table{self.suffix} SET f2 = f2 + 100;
 
                 $ sql-server-execute name=sql-server
                 USE test;
-                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4) SELECT 'F', i, REPLICATE('F', {self.repeats} - i), NULL FROM nums OPTION (MAXRECURSION 100);
+                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4, f5) SELECT 'F', i, REPLICATE('F', {self.repeats} - i), NULL, '2000-02-29 12:00:00 -05:00' FROM nums OPTION (MAXRECURSION 100);
                 UPDATE sql_server_source_table{self.suffix} SET f2 = f2 + 100;
 
                 > CREATE SECRET sql_server_password3{self.suffix} AS '{SqlServer.DEFAULT_SA_PASSWORD}';
@@ -146,13 +149,13 @@ class SqlServerCdcBase:
 
                 $ sql-server-execute name=sql-server
                 USE test;
-                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4) SELECT 'G', i, REPLICATE('G', {self.repeats} - i), NULL FROM nums OPTION (MAXRECURSION 100);
+                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4, f5) SELECT 'G', i, REPLICATE('G', {self.repeats} - i), NULL, '2000-02-29 12:00:00 -05:00' FROM nums OPTION (MAXRECURSION 100);
                 UPDATE sql_server_source_table{self.suffix} SET f2 = f2 + 100;
 
 
                 $ sql-server-execute name=sql-server
                 USE test;
-                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4) SELECT 'H', i, REPLICATE('H', {self.repeats} - i), NULL FROM nums OPTION (MAXRECURSION 100);
+                WITH nums AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM nums WHERE i < 100) INSERT INTO sql_server_source_table{self.suffix} (f1, f2, f3, f4, f5) SELECT 'H', i, REPLICATE('H', {self.repeats} - i), NULL, '2000-02-29 12:00:00 -05:00' FROM nums OPTION (MAXRECURSION 100);
                 UPDATE sql_server_source_table{self.suffix} SET f2 = f2 + 100;
                 """
                 + (
