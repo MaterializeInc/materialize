@@ -258,6 +258,26 @@ class SmokeTest(unittest.TestCase):
                 with self.assertRaises(psycopg.errors.QueryCanceled):
                     next(stream)
 
+    def test_cancel_idle_session(self) -> None:
+        """A cancel request for an idle session must not cancel its next statement.
+
+        libpq waits for the server to close the cancel connection before it
+        returns, so the server has received the cancel before the next
+        statement is sent. psycopg's `stream()` sends such a cancel after a
+        failed query, for example right before a transaction's COMMIT.
+        """
+        with psycopg.connect(MATERIALIZED_URL, autocommit=True) as conn:
+            # Each iteration has a small chance to hit the race, ~0.25% when
+            # this test was written, so it needs many iterations.
+            for i in range(10000):
+                conn.cancel()
+                try:
+                    conn.execute("SELECT 1")
+                except psycopg.errors.QueryCanceled:
+                    self.fail(
+                        f"idle cancel canceled the next statement (iteration {i})"
+                    )
+
     def test_psycopg3_subscribe_terminate_connection(self) -> None:
         """Test terminating a bare subscribe with psycopg3.
 
