@@ -5384,6 +5384,106 @@ fn test_replacement_materialized_view_stale_expression_cache_entry_dropped_on_op
     }
 }
 
+// The fixture covers the storage dependencies user collections can have at bootstrap: a chain
+// of materialized views, one over a builtin table, a source with subsources, and a table from a
+// source whose ID is below the source's.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_dependent_user_collections_survive_restart() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default().data_directory(data_dir.path());
+
+    let check = |client: &mut postgres::Client| {
+        let row = client.query_one("SELECT a FROM mv3", &[]).unwrap();
+        assert_eq!(row.get::<_, i32>(0), 4);
+        let row = client.query_one("SELECT n FROM mv_builtin", &[]).unwrap();
+        assert_eq!(row.get::<_, i64>(0), 1);
+        Retry::default()
+            .max_duration(Duration::from_secs(30))
+            .retry(|_| {
+                let bids: i64 = client
+                    .query_one("SELECT count(*) FROM bids", &[])
+                    .unwrap()
+                    .get(0);
+                if bids > 0 { Ok(()) } else { Err("no bids yet") }
+            })
+            .unwrap();
+        Retry::default()
+            .max_duration(Duration::from_secs(30))
+            .retry(|_| {
+                let rows: i64 = client
+                    .query_one("SELECT count(*) FROM replaced.export", &[])
+                    .unwrap()
+                    .get(0);
+                if rows > 0 { Ok(()) } else { Err("no rows yet") }
+            })
+            .unwrap();
+    };
+
+    {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        for stmt in [
+            "CREATE TABLE t (a int)",
+            "INSERT INTO t VALUES (1)",
+            "CREATE MATERIALIZED VIEW mv1 AS SELECT a + 1 AS a FROM t",
+            "CREATE MATERIALIZED VIEW mv2 AS SELECT a + 1 AS a FROM mv1",
+            "CREATE MATERIALIZED VIEW mv3 AS SELECT a + 1 AS a FROM mv2",
+            "CREATE MATERIALIZED VIEW mv_builtin AS \
+             SELECT count(*) AS n FROM mz_tables WHERE name = 't'",
+            "CREATE SOURCE auction FROM LOAD GENERATOR AUCTION FOR ALL TABLES",
+        ] {
+            client.batch_execute(stmt).unwrap();
+        }
+
+        // The table's ID is allocated when the transaction creates it, and the commit binds it
+        // to the source that replaced the original one in the meantime.
+        server.enable_feature_flags(&[
+            "enable_create_table_from_source",
+            "enable_load_generator_counter",
+        ]);
+        let mut other = server.connect(postgres::NoTls).unwrap();
+        other.batch_execute("CREATE SCHEMA replaced").unwrap();
+        other
+            .batch_execute(
+                "CREATE SOURCE replaced.source FROM LOAD GENERATOR COUNTER (AS OF 0, UP TO 1)",
+            )
+            .unwrap();
+        client.batch_execute("BEGIN").unwrap();
+        client
+            .batch_execute("CREATE TABLE replaced.export FROM SOURCE replaced.source")
+            .unwrap();
+        other.batch_execute("DROP SOURCE replaced.source").unwrap();
+        other
+            .batch_execute(
+                "CREATE SOURCE replaced.source FROM LOAD GENERATOR COUNTER (AS OF 0, UP TO 3)",
+            )
+            .unwrap();
+        client.batch_execute("COMMIT").unwrap();
+        let mut id = |name: &str| -> u64 {
+            let id: String = other
+                .query_one(
+                    "SELECT o.id FROM mz_objects o JOIN mz_schemas s ON s.id = o.schema_id \
+                     WHERE s.name = 'replaced' AND o.name = $1",
+                    &[&name],
+                )
+                .unwrap()
+                .get(0);
+            id.strip_prefix('u').unwrap().parse().unwrap()
+        };
+        assert!(id("export") < id("source"));
+
+        check(&mut client);
+    }
+
+    {
+        let server = harness.start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        check(&mut client);
+    }
+}
+
 // A pending replacement whose inputs are not readable at its target's write
 // frontier gets an as-of beyond that frontier. Bootstrapping must accept that
 // as-of instead of panicking in as-of selection, and applying the replacement
