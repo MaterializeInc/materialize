@@ -22,7 +22,7 @@ cd "$(dirname "$0")/../../../.."
 status=0
 while IFS= read -r f; do
     in=$(dirname "$f")/requirements.in
-    if [[ ! -f "$in" ]] || ! sed -n 2p "$f" | grep -qxE '#    uv pip compile .* requirements\.in --output-file=requirements\.txt'; then
+    if [[ ! -f "$in" ]] || ! grep -qxE '#    uv pip compile .* requirements\.in --output-file=requirements\.txt' < <(sed -n 2p "$f"); then
         echo "lint: $f must be compiled from $in with uv pip compile" >&2
         status=1
     fi
