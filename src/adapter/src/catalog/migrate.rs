@@ -132,6 +132,7 @@ pub(crate) async fn migrate(
         ast_rewrite_small_commit_intervals(stmt)?;
         ast_rewrite_strip_builtin_version_pins(stmt)?;
         ast_rewrite_strip_unsupported_column_collations(stmt)?;
+        ast_rewrite_non_lateral_functions(stmt, &catalog_version);
         Ok(())
     })?;
 
@@ -1258,6 +1259,50 @@ fn ast_rewrite_strip_unsupported_column_collations(
             .take_if(|collation| !mz_sql::plan::is_supported_collation(collation));
     }
     Ok(())
+}
+
+// Before v26.55, mod and pow in FROM were non-lateral subqueries. Rebinding
+// an outer column to a preceding FROM item can change a persisted view's type.
+fn ast_rewrite_non_lateral_functions(stmt: &mut Statement<Raw>, version: &Version) {
+    use mz_sql::ast::visit_mut::{self, VisitMut, VisitMutNode};
+    use mz_sql::ast::{Expr, Select, SelectItem, TableFactor, TableWithJoins};
+
+    if (version.major, version.minor) >= (26, 55) {
+        return;
+    }
+
+    struct NonLateralFunctions;
+    impl<'ast> VisitMut<'ast, Raw> for NonLateralFunctions {
+        fn visit_table_with_joins_mut(&mut self, item: &'ast mut TableWithJoins<Raw>) {
+            visit_mut::visit_table_with_joins_mut(self, item);
+            if let TableFactor::Function {
+                function,
+                alias,
+                with_ordinality,
+            } = &mut item.relation
+                && let [schema, name] = function.name.name().0.as_slice()
+                && schema.as_str() == mz_repr::namespaces::PG_CATALOG_SCHEMA
+                && matches!(name.as_str(), "mod" | "pow")
+            {
+                let mut select = Select::default().project(SelectItem::Expr {
+                    expr: Expr::Function(function.clone()),
+                    alias: Some(alias.as_ref().map_or(name, |a| &a.name).clone()),
+                });
+                if *with_ordinality {
+                    select = select.project(SelectItem::Expr {
+                        expr: Expr::number("1"),
+                        alias: Some(mz_sql_parser::ident!(mz_sql::ORDINALITY_COL_NAME)),
+                    });
+                }
+                item.relation = TableFactor::Derived {
+                    lateral: false,
+                    subquery: Box::new(Query::select(select)),
+                    alias: alias.take(),
+                };
+            }
+        }
+    }
+    stmt.visit_mut(&mut NonLateralFunctions);
 }
 
 /// Rewrites an interval option value to `'1s'` if it is below 1 second.
