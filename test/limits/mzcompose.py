@@ -820,6 +820,125 @@ class IcebergSinksSameSource(Generator):
                     """))
 
 
+POSTGRES_SINK_SETUP = dedent("""
+    $ postgres-execute connection=postgres://postgres:postgres@postgres
+    DROP SCHEMA IF EXISTS limits_sinks CASCADE;
+    DROP SCHEMA IF EXISTS materialize CASCADE;
+    CREATE SCHEMA limits_sinks;
+
+    > CREATE SECRET IF NOT EXISTS pgpass AS 'postgres'
+
+    > CREATE CONNECTION IF NOT EXISTS pg_sink_conn TO POSTGRES (
+        HOST postgres,
+        DATABASE postgres,
+        USER postgres,
+        PASSWORD SECRET pgpass
+      )
+    """)
+
+
+class PostgresSinks(Generator):
+    # Each sink holds a connection to PostgreSQL and commits a transaction
+    # there about once a second, whether or not anything changed.
+    COUNT = min(Generator.COUNT, 100)
+
+    @classmethod
+    def body(cls) -> None:
+        print(f"$ set-sql-timeout duration={sql_timeout(300)}s")
+        print("$ postgres-execute connection=mz_system")
+        print(f"ALTER SYSTEM SET max_tables = {cls.COUNT * 10};")
+        print("$ postgres-execute connection=mz_system")
+        print(f"ALTER SYSTEM SET max_sinks = {cls.COUNT * 10};")
+        print("$ postgres-execute connection=mz_system")
+        print(f"ALTER SYSTEM SET max_objects_per_schema = {cls.COUNT * 10};")
+        print(POSTGRES_SINK_SETUP)
+        for i in cls.all():
+            print(f"> CREATE TABLE t{i} (f1 INT NOT NULL)")
+            print(f"> INSERT INTO t{i} VALUES ({i})")
+
+        for i in cls.all():
+            print(dedent(f"""
+                     > CREATE SINK s{i}
+                       IN CLUSTER single_replica_cluster
+                       FROM t{i}
+                       INTO POSTGRES CONNECTION pg_sink_conn (SCHEMA = 'limits_sinks', TABLE = 't{i}')
+                       KEY (f1) NOT ENFORCED
+                     """))
+
+        for i in cls.all():
+            print(dedent(f"""
+                     $ postgres-query connection=postgres://postgres:postgres@postgres
+                     SELECT f1 FROM limits_sinks.t{i}
+                     {i}
+                     """))
+
+
+class PostgresSinksSameSource(Generator):
+    COUNT = min(Generator.COUNT, 100)
+
+    @classmethod
+    def body(cls) -> None:
+        print(f"$ set-sql-timeout duration={sql_timeout(300)}s")
+        print("$ postgres-execute connection=mz_system")
+        print(f"ALTER SYSTEM SET max_sinks = {cls.COUNT * 10};")
+        print("$ postgres-execute connection=mz_system")
+        print(f"ALTER SYSTEM SET max_objects_per_schema = {cls.COUNT * 10};")
+        print(POSTGRES_SINK_SETUP)
+        print("> CREATE TABLE t1 (f1 INT NOT NULL)")
+        print("> INSERT INTO t1 VALUES (1)")
+
+        # Keyed and keyless sinks alternate, since they apply their windows
+        # with different statements.
+        for i in cls.all():
+            key = "KEY (f1) NOT ENFORCED" if i % 2 == 0 else ""
+            print(dedent(f"""
+                     > CREATE SINK s{i}
+                       IN CLUSTER single_replica_cluster
+                       FROM t1
+                       INTO POSTGRES CONNECTION pg_sink_conn (SCHEMA = 'limits_sinks', TABLE = 't{i}')
+                       {key}
+                     """))
+
+        print("> UPDATE t1 SET f1 = 2")
+
+        for i in cls.all():
+            print(dedent(f"""
+                     $ postgres-query connection=postgres://postgres:postgres@postgres
+                     SELECT f1 FROM limits_sinks.t{i}
+                     2
+                     """))
+
+
+class PostgresSinkColumns(Generator):
+    # PostgreSQL allows a table 1,600 columns, and the table a sink stages
+    # its windows in has two more than the relation.
+    MAX_COUNT = 1598
+
+    @classmethod
+    def body(cls) -> None:
+        print(f"$ set-sql-timeout duration={sql_timeout(300)}s")
+        print(POSTGRES_SINK_SETUP)
+        columns = ", ".join(f"f{i} INT" for i in cls.all())
+        values = ", ".join(str(i) for i in cls.all())
+        print(f"> CREATE TABLE t (id INT NOT NULL, {columns})")
+        print(f"> INSERT INTO t VALUES (0, {values})")
+        for name, key in [("keyed", "KEY (id) NOT ENFORCED"), ("keyless", "")]:
+            print(dedent(f"""
+                     > CREATE SINK s_{name}
+                       IN CLUSTER single_replica_cluster
+                       FROM t
+                       INTO POSTGRES CONNECTION pg_sink_conn (SCHEMA = 'limits_sinks', TABLE = '{name}')
+                       {key}
+                     """))
+        print(f"> UPDATE t SET f{cls.COUNT} = -1")
+        for name in ["keyed", "keyless"]:
+            print(dedent(f"""
+                     $ postgres-query connection=postgres://postgres:postgres@postgres
+                     SELECT id, f1, f{cls.COUNT} FROM limits_sinks.{name}
+                     0 1 -1
+                     """))
+
+
 class Columns(Generator):
     @classmethod
     def body(cls) -> None:
