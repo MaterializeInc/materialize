@@ -249,9 +249,7 @@ pub struct Controller {
 /// With better parallelism during startup this would likely be unnecessary, but empirically we see
 /// some nice speedups with this relatively simple function.
 /// What `create_collections_for_bootstrap` opens per collection: a write handle for collections
-/// the controller writes directly, or just a recent, linearized upper for txns-managed tables,
-/// whose writes go through the table-write worker (which opens its own handles per
-/// registration).
+/// the controller writes directly, or just a recent, linearized upper for all others.
 enum WriteHandleOrUpper {
     Handle(WriteHandle<SourceData, (), Timestamp, StorageDiff>),
     Upper(Antichain<Timestamp>),
@@ -265,8 +263,8 @@ impl WriteHandleOrUpper {
         }
     }
 
-    /// Returns the write handle, panicking for the `Upper` variant. Only call for data sources
-    /// that are never tables.
+    /// Returns the write handle, panicking for the `Upper` variant. Only call for introspection
+    /// and webhook collections.
     fn expect_handle(self, context: &str) -> WriteHandle<SourceData, (), Timestamp, StorageDiff> {
         match self {
             Self::Handle(handle) => handle,
@@ -924,33 +922,40 @@ impl StorageController for Controller {
                     // but for now, it's helpful to have this mapping written down somewhere
                     debug!("mapping GlobalId={} to shard ({})", id, metadata.data_shard);
 
-                    // Tables are written through the txns table-write worker, which opens its
-                    // own write handles per registration, so opening one here would be pure
-                    // overhead (an extra persist open per table on the startup path). The
-                    // controller only needs a recent upper for them.
-                    let write = if matches!(description.data_source, DataSource::Table) {
-                        let diagnostics = Diagnostics {
-                            shard_name: id.to_string(),
-                            handle_purpose: format!("controller data for {}", id),
-                        };
-                        let upper = persist_client
-                            .recent_upper::<SourceData, (), Timestamp, StorageDiff>(
-                                metadata.data_shard,
-                                diagnostics,
-                            )
-                            .await
-                            .expect("invalid persist usage");
-                        WriteHandleOrUpper::Upper(upper)
-                    } else {
-                        let write = this
-                            .open_data_handles(
-                                &id,
-                                metadata.data_shard,
-                                metadata.relation_desc.clone(),
-                                persist_client,
-                            )
-                            .await;
-                        WriteHandleOrUpper::Handle(write)
+                    // Only introspection and webhook collections are written through a handle
+                    // opened here. For the rest a recent upper is enough. Dropping an unused
+                    // write handle still commits an `expire_writer` state transition to the shard.
+                    let write = match &description.data_source {
+                        DataSource::Introspection(_) | DataSource::Webhook => {
+                            let write = this
+                                .open_data_handles(
+                                    &id,
+                                    metadata.data_shard,
+                                    metadata.relation_desc.clone(),
+                                    persist_client,
+                                )
+                                .await;
+                            WriteHandleOrUpper::Handle(write)
+                        }
+                        DataSource::Table
+                        | DataSource::Ingestion(_)
+                        | DataSource::IngestionExport { .. }
+                        | DataSource::Progress
+                        | DataSource::Other
+                        | DataSource::Sink { .. } => {
+                            let diagnostics = Diagnostics {
+                                shard_name: id.to_string(),
+                                handle_purpose: format!("controller data for {}", id),
+                            };
+                            let upper = persist_client
+                                .recent_upper::<SourceData, (), Timestamp, StorageDiff>(
+                                    metadata.data_shard,
+                                    diagnostics,
+                                )
+                                .await
+                                .expect("invalid persist usage");
+                            WriteHandleOrUpper::Upper(upper)
+                        }
                     };
 
                     Ok::<_, StorageError>((id, description, write, metadata))
@@ -1128,7 +1133,7 @@ impl StorageController for Controller {
                     self.register_introspection_collection(
                         id,
                         *typ,
-                        write.expect_handle("introspection collections are not tables"),
+                        write.expect_handle("the controller writes introspection collections"),
                         persist_client.clone(),
                     )?;
                 }
@@ -1147,7 +1152,7 @@ impl StorageController for Controller {
                     // built-in introspection collections?
                     self.collection_manager.register_append_only_collection(
                         id,
-                        write.expect_handle("webhook collections are not tables"),
+                        write.expect_handle("the controller writes webhook collections"),
                         false,
                         None,
                     );
@@ -4220,4 +4225,203 @@ fn swap_updates(
         update.extend(replace_with.iter().map(|time| (*time, -1)));
     }
     update
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroI64;
+
+    use mz_build_info::DUMMY_BUILD_INFO;
+    use mz_ore::now::SYSTEM_TIME;
+    use mz_persist_client::cfg::PersistConfig;
+    use mz_persist_client::rpc::PubSubClientConnection;
+    use mz_repr::SqlScalarType;
+    use mz_secrets::InMemorySecretsController;
+    use mz_storage_client::storage_collections::StorageCollectionsImpl;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct TestStorageTxn {
+        collection_metadata: BTreeMap<GlobalId, ShardId>,
+        txn_wal_shard: ShardId,
+    }
+
+    impl StorageTxn for TestStorageTxn {
+        fn get_collection_metadata(&self) -> BTreeMap<GlobalId, ShardId> {
+            self.collection_metadata.clone()
+        }
+
+        fn insert_collection_metadata(
+            &mut self,
+            _: BTreeMap<GlobalId, ShardId>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+
+        fn delete_collection_metadata(
+            &mut self,
+            _: BTreeSet<GlobalId>,
+        ) -> Vec<(GlobalId, ShardId)> {
+            unimplemented!()
+        }
+
+        fn get_unfinalized_shards(&self) -> BTreeSet<ShardId> {
+            BTreeSet::new()
+        }
+
+        fn insert_unfinalized_shards(&mut self, _: BTreeSet<ShardId>) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+
+        fn remove_unfinalized_shards(&mut self, _: BTreeSet<ShardId>) {
+            unimplemented!()
+        }
+
+        fn get_txn_wal_shard(&self) -> Option<ShardId> {
+            Some(self.txn_wal_shard)
+        }
+
+        fn write_txn_wal_shard(&mut self, _: ShardId) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+    }
+
+    /// Returns a controller over in-memory persist that knows a shard for each of `ids`, as the
+    /// catalog's collection metadata would.
+    async fn test_controller(
+        registry: &MetricsRegistry,
+        ids: impl IntoIterator<Item = GlobalId>,
+        read_only: bool,
+    ) -> (Controller, StorageMetadata) {
+        let persist_clients = Arc::new(PersistClientCache::new(
+            PersistConfig::new_for_tests(),
+            registry,
+            |_, _| PubSubClientConnection::noop(),
+        ));
+        let persist_location = PersistLocation::new_in_mem();
+        let txn = TestStorageTxn {
+            collection_metadata: ids.into_iter().map(|id| (id, ShardId::new())).collect(),
+            txn_wal_shard: ShardId::new(),
+        };
+        let connection_context =
+            ConnectionContext::for_tests(Arc::new(InMemorySecretsController::new()));
+        let txns_metrics = Arc::new(TxnMetrics::new(registry));
+
+        let storage_collections = StorageCollectionsImpl::new(
+            persist_location.clone(),
+            Arc::clone(&persist_clients),
+            registry,
+            SYSTEM_TIME.clone(),
+            Arc::clone(&txns_metrics),
+            NonZeroI64::new(1).expect("nonzero"),
+            read_only,
+            connection_context.clone(),
+            &txn,
+        )
+        .await;
+        let controller = Controller::new(
+            &DUMMY_BUILD_INFO,
+            persist_location,
+            persist_clients,
+            SYSTEM_TIME.clone(),
+            WallclockLagFn::new(SYSTEM_TIME.clone()),
+            txns_metrics,
+            read_only,
+            registry,
+            ControllerMetrics::new(registry),
+            connection_context,
+            &txn,
+            Arc::new(storage_collections),
+        )
+        .await;
+        let storage_metadata = StorageMetadata {
+            collection_metadata: txn.collection_metadata,
+            unfinalized_shards: BTreeSet::new(),
+        };
+        (controller, storage_metadata)
+    }
+
+    fn shard_mapping_description() -> CollectionDescription {
+        CollectionDescription {
+            desc: RelationDesc::builder()
+                .with_column("object_id", SqlScalarType::String.nullable(false))
+                .with_column("shard_id", SqlScalarType::String.nullable(true))
+                .finish(),
+            data_source: DataSource::Introspection(IntrospectionType::ShardMapping),
+            since: None,
+            timeline: None,
+            primary: None,
+        }
+    }
+
+    fn persist_cmds_started(registry: &MetricsRegistry, cmd: &str) -> f64 {
+        registry
+            .gather()
+            .iter()
+            .filter(|family| family.name() == "mz_persist_cmd_started_count")
+            .flat_map(|family| family.get_metric())
+            .filter(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.name() == "cmd" && label.value() == cmd)
+            })
+            .map(|metric| metric.get_counter().value())
+            .sum()
+    }
+
+    /// Returns how many `cmd`s have started once the count holds steady for half a second. A
+    /// dropped write handle starts its `expire_writer` in a spawned task, after the drop returns.
+    async fn settled_persist_cmds_started(registry: &MetricsRegistry, cmd: &str) -> f64 {
+        let mut count = persist_cmds_started(registry, cmd);
+        let mut unchanged_polls = 0;
+        while unchanged_polls < 5 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let next = persist_cmds_started(registry, cmd);
+            if next == count {
+                unchanged_polls += 1;
+            } else {
+                count = next;
+                unchanged_polls = 0;
+            }
+        }
+        count
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: integer-to-pointer casts and `ptr::from_exposed_addr`
+    async fn bootstrap_expires_no_unused_writers() {
+        for read_only in [false, true] {
+            let registry = MetricsRegistry::new();
+            let shard_mapping = GlobalId::System(1);
+            let collection = GlobalId::User(1);
+            let (mut controller, storage_metadata) =
+                test_controller(&registry, [shard_mapping, collection], read_only).await;
+            let expirations = settled_persist_cmds_started(&registry, "expire_writer").await;
+
+            let collections = vec![
+                (shard_mapping, shard_mapping_description()),
+                (
+                    collection,
+                    CollectionDescription::for_other(RelationDesc::empty(), None),
+                ),
+            ];
+            controller
+                .create_collections_for_bootstrap(
+                    &storage_metadata,
+                    None,
+                    collections,
+                    &BTreeSet::new(),
+                )
+                .await
+                .expect("collections are valid");
+
+            assert_eq!(
+                settled_persist_cmds_started(&registry, "expire_writer").await,
+                expirations,
+                "bootstrap opened a write handle it did not keep (read_only: {read_only})"
+            );
+        }
+    }
 }
