@@ -232,7 +232,7 @@ pub fn plan_select(
         return Ok(Plan::SideEffectingFunc(f));
     }
 
-    let (plan, _desc) = plan_select_inner(scx, select, params, copy_to)?;
+    let (plan, _desc) = plan_select_inner(scx, select, params, copy_to, QueryLifetime::OneShot)?;
     Ok(Plan::Select(plan))
 }
 
@@ -241,9 +241,9 @@ fn plan_select_inner(
     select: SelectStatement<Aug>,
     params: &Params,
     copy_to: Option<CopyFormat>,
+    lifetime: QueryLifetime,
 ) -> Result<(SelectPlan, RelationDesc), PlanError> {
     let when = query::plan_as_of(scx, select.as_of.clone())?;
-    let lifetime = QueryLifetime::OneShot;
     let query::PlannedRootQuery {
         mut expr,
         desc,
@@ -726,7 +726,8 @@ fn plan_explainee(
             }
         }
         Explainee::Select(select, broken) => {
-            let (plan, desc) = plan_select_inner(scx, *select, params, None)?;
+            let (plan, desc) =
+                plan_select_inner(scx, *select, params, None, QueryLifetime::OneShot)?;
             crate::plan::Explainee::Statement(ExplaineeStatement::Select { broken, plan, desc })
         }
         Explainee::CreateView(mut stmt, broken) => {
@@ -2273,7 +2274,8 @@ pub fn plan_copy(
                 }
             };
 
-            let (plan, desc) = plan_select_inner(scx, stmt, &Params::empty(), None)?;
+            let (plan, desc) =
+                plan_select_inner(scx, stmt, &Params::empty(), None, QueryLifetime::CopyTo)?;
             plan_copy_to_expr(scx, plan, desc, to_expr, format, options)
         }
         _ => sql_bail!("COPY {} {} not supported", direction, target),

@@ -241,6 +241,26 @@ array;int4;jsonb;timestamp
 # Ensure that at least one file is written even when the input is empty.
 $ s3-verify-keys bucket=copytos3 prefix-path=test/5 key-pattern=^test/5/mz.*\.csv$
 
+# LIMIT and OFFSET bound the exported rows. The rows are identical, so the
+# exported set does not depend on which rows are skipped.
+> CREATE TABLE t_limit (a int)
+> INSERT INTO t_limit SELECT 1 FROM generate_series(1, 10)
+
+> COPY (SELECT a FROM t_limit LIMIT 3 OFFSET 2) TO 's3://copytos3/test/limit'
+  WITH (AWS CONNECTION = aws_conn, FORMAT = 'csv');
+
+> COPY (SELECT a FROM t_limit OFFSET 8) TO 's3://copytos3/test/offset'
+  WITH (AWS CONNECTION = aws_conn, FORMAT = 'csv');
+
+$ s3-verify-data bucket=copytos3 key=test/limit sort-rows=true
+1
+1
+1
+
+$ s3-verify-data bucket=copytos3 key=test/offset sort-rows=true
+1
+1
+
 # Copy a large amount of data in the background and check to see that the INCOMPLETE
 # sentinel object is written during the copy
 
