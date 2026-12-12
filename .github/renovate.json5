@@ -198,6 +198,18 @@
       "allowedVersions": "<0.13"
     },
     {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["tikv-jemalloc-ctl", "tikv-jemallocator"],
+      "allowedVersions": "<0.8"
+    },
+    {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["ssh-key"],
+      "allowedVersions": "<0.7"
+    },
+    {
       "matchManagers": ["cargo"],
       "matchPackageNames": ["tungstenite"],
       "allowedVersions": "<0.30"

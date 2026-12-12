@@ -543,7 +543,10 @@ smallvec = "1.15.1"
 snap = "1.1.1"
 socket2 = "0.6.3"
 sqlparser = "0.64.0"
-ssh-key = "0.7.0"
+# Held back: 0.7 moves to `cipher` 0.5 and `signature` 3, duplicating crates
+# that `rsa`, `jsonwebtoken` and iceberg's `aes-gcm` still pull at the
+# previous version.
+ssh-key = "0.6.7"
 stacker = "0.1.24"
 static_assertions = "1.1"
 strsim = "0.11.1"
@@ -558,8 +561,10 @@ tempfile = "3.27.0"
 termcolor = "1.4.1"
 thiserror = "2.0.18"
 tiberius = { version = "0.12", default-features = false, features = ["chrono", "native-tls", "sql-browser-tokio", "tds73"] }
-tikv-jemalloc-ctl = { version = "0.8", features = ["stats", "use_std"] }
-tikv-jemallocator = { version = "0.8", features = ["background_threads", "profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
+# Held back: jemalloc_pprof 0.9.0 requires 0.7. Bump both together once a
+# jemalloc_pprof release on 0.8 is out (polarsignals/rust-jemalloc-pprof#42).
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats", "use_std"] }
+tikv-jemallocator = { version = "0.7", features = ["background_threads", "profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
 time = "0.3.17"
 timely = "0.32.0"
 tokio = { version = "1.52.3", features = ["full", "test-util"] }
