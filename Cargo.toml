@@ -495,6 +495,7 @@ quote = "1.0.45"
 rand = "0.10.3"
 rand-8 = { package = "rand", version = "0.8.6", features = ["small_rng"] }
 rayon = "1.12.0"
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 rdkafka = { version = "0.29.0", features = ["cmake-build", "libz-static", "ssl-vendored", "zstd"] }
 rdkafka-sys = { version = "4.3.0", features = ["cmake-build", "libz-static", "ssl-vendored", "zstd"] }
 regex = "1.12.3"
