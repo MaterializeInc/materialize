@@ -190,6 +190,42 @@ hello world <null>
 hello world <null>
 hello world <null>
 
+# A default is evaluated only for a column that the data does not supply.
+
+> CREATE TABLE t2_failing_default (a text, b int DEFAULT 1/0, c text);
+
+$ s3-file-upload bucket=copytos3 key=failing_default.csv repeat=2
+hello,42,world
+
+$ s3-set-presigned-url bucket=copytos3 key=failing_default.csv var-name=failing_default_csv_url
+
+> COPY INTO t2_failing_default FROM '${failing_default_csv_url}' (FORMAT CSV);
+
+> COPY INTO t2_failing_default (c, b, a) FROM '${failing_default_csv_url}' (FORMAT CSV);
+
+! COPY INTO t2_failing_default (a, c) FROM '${1_csv_url}' (FORMAT CSV);
+contains:division by zero
+
+> SELECT * FROM t2_failing_default;
+hello 42 world
+hello 42 world
+world 42 hello
+world 42 hello
+
+# Two columns with the same type and default must not move the columns that the data supplies.
+
+> CREATE TABLE t2_same_defaults (a char(1) DEFAULT '6', b char(1) DEFAULT '6', c bigint);
+
+$ s3-file-upload bucket=copytos3 key=same_defaults.csv repeat=1
+R,3,7
+
+$ s3-set-presigned-url bucket=copytos3 key=same_defaults.csv var-name=same_defaults_csv_url
+
+> COPY INTO t2_same_defaults FROM '${same_defaults_csv_url}' (FORMAT CSV);
+
+> SELECT * FROM t2_same_defaults;
+R 3 7
+
 # Test the AWS Source.
 
 > CREATE SECRET aws_secret AS '${arg.aws-secret-access-key}'
@@ -201,6 +237,17 @@ hello world <null>
     ENDPOINT = '${arg.aws-endpoint}',
     REGION = 'us-east-1'
   );
+
+# As for `t2_same_defaults` above, but from a Parquet file that COPY TO writes.
+
+> COPY (SELECT * FROM t2_same_defaults) TO 's3://copytos3/parquet_same_defaults'
+  WITH (AWS CONNECTION = aws_conn, FORMAT = 'parquet');
+
+> COPY INTO t2_same_defaults FROM 's3://copytos3/parquet_same_defaults' (FORMAT PARQUET, AWS CONNECTION = aws_conn);
+
+> SELECT * FROM t2_same_defaults;
+R 3 7
+R 3 7
 
 # Test glob patterns.
 
