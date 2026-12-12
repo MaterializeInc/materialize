@@ -16,9 +16,9 @@ azure-appconfiguration==1.10.0b1
     # via azure-cli
 azure-batch==15.0.0b1
     # via azure-cli
-azure-cli==2.94.0
+azure-cli==2.94.1
     # via -r requirements.in
-azure-cli-core==2.94.0
+azure-cli-core==2.94.1
     # via azure-cli
 azure-cli-telemetry==1.1.0
     # via azure-cli-core

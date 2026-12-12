@@ -85,7 +85,7 @@ RUN TRUFFLEHOG_VERSION=${TRUFFLEHOG_AMD64%@*} \
 # Install Python dependencies. These are necessary to run some of our base tooling.
 COPY requirements.txt /workdir/
 # renovate: datasource=github-releases depName=astral-sh/uv
-ARG UV_VERSION=0.13.12
+ARG UV_VERSION=0.13.13
 RUN curl -LsSf https://astral.sh/uv/$UV_VERSION/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_UNMANAGED_INSTALL=1 sh \
     && uv pip install --system --break-system-packages -r /workdir/requirements.txt && rm /workdir/requirements*.txt \
     && rm -rf /root/.cache/uv
@@ -224,9 +224,9 @@ RUN ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack 
     && corepack enable
 
 # renovate: datasource=github-releases depName=koalaman/shellcheck
-ARG SHELLCHECK_VERSION=v0.11.0
+ARG SHELLCHECK_VERSION=v0.12.0
 # renovate: datasource=github-releases depName=bufbuild/buf
-ARG BUF_VERSION=v1.75.0
+ARG BUF_VERSION=v1.76.0
 # renovate: datasource=github-releases depName=boz/kail
 ARG KAIL_VERSION=v0.17.4
 # renovate: datasource=github-releases depName=parca-dev/parca-debuginfo
@@ -291,10 +291,10 @@ RUN mkdir rust \
     && rm -rf rust.asc rust.tar.gz rust \
     && cargo install --root /usr/local --version "=0.9.3" --locked --features=cli cargo-about \
     && cargo install --root /usr/local --version "=3.8.0" --locked cargo-deb \
-    && cargo install --root /usr/local --version "=0.22.2" --locked cargo-deny \
+    && cargo install --root /usr/local --version "=0.22.3" --locked cargo-deny \
     && cargo install --root /usr/local --version "=0.1.0" --locked cargo-deplint \
     && cargo install --root /usr/local --version "=0.9.152" --locked cargo-nextest \
-    && cargo install --root /usr/local --version "=0.9.2" --locked cargo-llvm-cov \
+    && cargo install --root /usr/local --version "=0.9.4" --locked cargo-llvm-cov \
     && cargo install --root /usr/local --version "=0.1.61" --locked --features=vendored-openssl cargo-udeps \
     && cargo install --root /usr/local --version "=0.4.0" --locked cargo-binutils \
     && cargo install --root /usr/local --version "=0.15.1" --locked wasm-pack \
@@ -356,9 +356,9 @@ RUN arch_gcloud=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm/" -e "s/amd64/x86_64/
 # renovate: datasource=github-release-attachments depName=wjdp/htmltest
 ARG HTMLTEST_AMD64=v0.17.0@775c597ee74899d6002cd2d93076f897f4ba68686bceabe2e5d72e84c57bc0fb
 # renovate: datasource=github-release-attachments depName=gohugoio/hugo
-ARG HUGO_AMD64=v0.171.0@9496cf422f39c8911fc983857f3b98f643e6e21c29f4d89cde2fbe53cf96c821
+ARG HUGO_AMD64=v0.172.0@6a59cf999f3494fbe2c642c4463232ca4ca6ed8f9d80b1c0898014a777a56728
 # renovate: datasource=github-release-attachments depName=sass/dart-sass
-ARG DART_SASS_AMD64=1.108.2@32d2eb5b83cbc180fce9657ff3c57401a9006c59eccfe0bfdde0aa755a66d42f
+ARG DART_SASS_AMD64=1.109.0@0dfa237edc701f59aaaf2799a649ae7cf8f216b05b15fd52dc980fd2ab2910e8
 
 RUN if [ $ARCH_GCC = x86_64 ]; then \
     HTMLTEST_VERSION=${HTMLTEST_AMD64%@*} \
