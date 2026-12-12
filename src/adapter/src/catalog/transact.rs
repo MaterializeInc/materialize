@@ -45,6 +45,7 @@ use mz_cluster_controller::ctx::RefreshWindowDecision;
 use mz_controller::clusters::{ManagedReplicaLocation, ReplicaConfig, ReplicaLocation};
 use mz_controller_types::{ClusterId, ReplicaId};
 use mz_ore::collections::HashSet;
+use mz_ore::secure::SecureString;
 use mz_ore::{instrument, soft_assert_or_log};
 use mz_persist_types::ShardId;
 use mz_repr::adt::interval::Interval;
@@ -123,6 +124,14 @@ pub enum Op {
         attributes: RoleAttributesRaw,
         nopassword: bool,
         vars: RoleVars,
+    },
+    /// Replaces a role's stored password hash with `new_hash`, a hash of the same password
+    /// under different parameters. Fails with [`AdapterError::RolePasswordHashChanged`] if
+    /// the stored hash is no longer `expected_hash`.
+    RehashRolePassword {
+        id: RoleId,
+        expected_hash: SecureString,
+        new_hash: SecureString,
     },
     AlterNetworkPolicy {
         id: NetworkPolicyId,
@@ -1506,6 +1515,20 @@ impl Catalog {
                 )?;
 
                 info!("update role {name} ({id})");
+            }
+            Op::RehashRolePassword {
+                id,
+                expected_hash,
+                new_hash,
+            } => {
+                // Returning `Err` here aborts `transact_inner` before `tx.commit`, so the
+                // comparison against `expected_hash` holds atomically with the write.
+                if !tx.replace_role_password_hash(id, &expected_hash, &new_hash)? {
+                    return Err(AdapterError::RolePasswordHashChanged { role_id: id });
+                }
+                // No audit event. The role's password and attributes are unchanged, and no
+                // user asked for this write.
+                info!("rehash password for role {id}");
             }
             Op::AlterQueryPolicy { id, mode, rules } => {
                 let mut policy = state.get_query_policy(&id).clone();
@@ -3965,21 +3988,26 @@ impl ObjectsToDrop {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
     use std::sync::{Arc, Mutex};
 
+    use mz_auth::hash::scram256_hash;
+    use mz_auth::password::Password;
     use mz_catalog::SYSTEM_CONN_ID;
     use mz_catalog::memory::objects::{CatalogItem, Table, TableDataSource};
+    use mz_ore::secure::SecureString;
     use mz_repr::adt::mz_acl_item::{AclMode, MzAclItem, PrivilegeMap};
     use mz_repr::role_id::RoleId;
     use mz_repr::{RelationDesc, RelationVersion, VersionedRelationDesc};
     use mz_sql::DEFAULT_SCHEMA;
-    use mz_sql::catalog::CatalogDatabase;
+    use mz_sql::catalog::{CatalogDatabase, RoleAttributesRaw};
     use mz_sql::names::{
         ItemQualifiers, QualifiedItemName, ResolvedDatabaseSpecifier, ResolvedIds,
     };
     use mz_sql::session::user::MZ_SYSTEM_ROLE_ID;
     use mz_sql::session::vars::{MAX_CONNECTIONS, OwnedVarInput, SystemVars};
 
+    use crate::AdapterError;
     use crate::catalog::{Catalog, Op};
     use crate::session::DEFAULT_DATABASE_NAME;
 
@@ -5035,6 +5063,92 @@ mod tests {
             assert!(
                 observed.lock().expect("recorder lock").is_empty(),
                 "an aborted transaction must not notify callbacks"
+            );
+
+            catalog.expire().await;
+        })
+        .await
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method`
+    async fn test_rehash_role_password() {
+        Catalog::with_debug(|mut catalog| async move {
+            let password: Password = "hunter2".into();
+            let iterations = |n| NonZeroU32::new(n).expect("non-zero");
+
+            let mut attributes = RoleAttributesRaw::new();
+            attributes.password = Some(password.clone());
+            attributes.scram_iterations = Some(iterations(10));
+            let ts = catalog.current_upper().await;
+            catalog
+                .transact(
+                    None,
+                    ts,
+                    None,
+                    vec![Op::CreateRole {
+                        name: "rehash_role".to_string(),
+                        attributes,
+                    }],
+                )
+                .await
+                .expect("create role");
+            let role_id = catalog
+                .try_get_role_by_name("rehash_role")
+                .expect("role exists")
+                .id;
+            let before = catalog.state().get_role_auth(&role_id).clone();
+            let old_hash =
+                SecureString::from(before.password_hash.clone().expect("role has a password"));
+            let new_hash =
+                SecureString::from(scram256_hash(&password, &iterations(20)).expect("hash password"));
+
+            let ts = catalog.current_upper().await;
+            let result = catalog
+                .transact(
+                    None,
+                    ts,
+                    None,
+                    vec![Op::RehashRolePassword {
+                        id: role_id,
+                        expected_hash: new_hash.clone(),
+                        new_hash: new_hash.clone(),
+                    }],
+                )
+                .await;
+            assert!(
+                matches!(result, Err(AdapterError::RolePasswordHashChanged { role_id: id }) if id == role_id),
+                "a stale expected hash must abort the transaction"
+            );
+            // NOTE: `assert!` over `assert_eq!` here and below, so that a failure does not print
+            // the hashes.
+            assert!(
+                catalog.state().get_role_auth(&role_id) == &before,
+                "an aborted rehash must leave the stored hash unchanged"
+            );
+
+            let ts = catalog.current_upper().await;
+            let result = catalog
+                .transact(
+                    None,
+                    ts,
+                    None,
+                    vec![Op::RehashRolePassword {
+                        id: role_id,
+                        expected_hash: old_hash,
+                        new_hash: new_hash.clone(),
+                    }],
+                )
+                .await;
+            assert!(result.is_ok(), "a matching expected hash must commit");
+            let after = catalog.state().get_role_auth(&role_id);
+            assert!(
+                after.password_hash.as_deref() == Some(new_hash.unsecure()),
+                "a committed rehash must store the new hash"
+            );
+            assert_eq!(
+                after.updated_at, before.updated_at,
+                "a rehash must not change when the password was last updated"
             );
 
             catalog.expire().await;
