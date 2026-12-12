@@ -155,16 +155,15 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
         failures: list[TestFailureDetails] = []
         connection_failures: list[tuple[str, str]] = []
         recovery_deadline: float | None = None
+        missed_recovery = TestFailureDetails(
+            message="No successful validation after connection errors",
+            details=f"Recovery must complete within {args.recovery_timeout}s and before the run ends.",
+        )
         boot: tuple[str, datetime.datetime] | None = None
 
         try:
             count_chunk = 0
             while time.time() - start_time < args.runtime:
-                if (
-                    recovery_deadline is not None
-                    and time.monotonic() >= recovery_deadline
-                ):
-                    break
                 count_chunk = count_chunk + 1
                 try:
                     c.testdrive(dedent("""
@@ -215,7 +214,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
                             recovery_deadline is not None
                             and time.monotonic() >= recovery_deadline
                         ):
-                            break
+                            failures.append(missed_recovery)
                         recovery_deadline = None
                         i += 1
 
@@ -283,12 +282,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
             webhook_sender.stop()
 
         if recovery_deadline is not None:
-            failures.append(
-                TestFailureDetails(
-                    message="No successful validation after connection errors",
-                    details=f"Recovery must complete within {args.recovery_timeout}s and before the run ends.",
-                )
-            )
+            failures.append(missed_recovery)
 
         if connection_failures:
             print("\n--- Connection failure summary ---")
