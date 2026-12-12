@@ -20,6 +20,7 @@ use std::time::Duration;
 use std::{env, fs, iter};
 
 use anyhow::anyhow;
+use bytes::BytesMut;
 use futures::Future;
 use futures::future::{BoxFuture, LocalBoxFuture};
 use headers::{Header, HeaderMapExt};
@@ -55,6 +56,7 @@ use mz_persist_client::cfg::{
     CONSENSUS_CONNECTION_POOL_MAX_SIZE, PersistConfig, SHARD_METRICS, ShardMetricsExport,
 };
 use mz_persist_client::rpc::PersistGrpcPubSubServer;
+use mz_pgwire_common::{ACCEPT_SSL_ENCRYPTION, FrontendStartupMessage};
 use mz_postgres_util::{
     Sql, batch_execute as pg_batch_execute, execute as pg_execute, query_one as pg_query_one, sql,
 };
@@ -73,7 +75,9 @@ use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
 use openssl::rsa::Rsa;
-use openssl::ssl::{SslConnector, SslConnectorBuilder, SslMethod, SslOptions};
+use openssl::ssl::{
+    ShutdownState, SslConnector, SslConnectorBuilder, SslMethod, SslOptions, SslVerifyMode,
+};
 use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
 use openssl::x509::{X509, X509Name, X509NameBuilder};
 use postgres::error::DbError;
@@ -1891,6 +1895,50 @@ where
     connector_builder.set_options(options);
     configure(&mut connector_builder).unwrap();
     MakeTlsConnector::new(connector_builder.build())
+}
+
+/// Sends a cancel request with a made-up key over TLS to the pgwire server at `addr`, and reads
+/// until the server closes the connection. Returns whether the server sent a TLS close_notify
+/// before closing. Blocks the calling thread.
+pub fn encrypted_cancel_ends_with_close_notify(addr: SocketAddr) -> bool {
+    use std::io::{Read, Write};
+
+    let mut tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut buf = BytesMut::new();
+    FrontendStartupMessage::SslRequest.encode(&mut buf).unwrap();
+    tcp.write_all(&buf).unwrap();
+    let mut answer = [0u8; 1];
+    tcp.read_exact(&mut answer).unwrap();
+    assert_eq!(
+        answer,
+        [ACCEPT_SSL_ENCRYPTION],
+        "the server should accept TLS"
+    );
+    let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+    connector.set_verify(SslVerifyMode::NONE);
+    let mut config = connector.build().configure().unwrap();
+    config.set_verify_hostname(false);
+    let mut stream = config.connect("localhost", tcp).unwrap();
+
+    buf.clear();
+    FrontendStartupMessage::CancelRequest {
+        conn_id: 1,
+        secret_key: 2,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    stream.write_all(&buf).unwrap();
+    let mut received = Vec::new();
+    let read = stream.read_to_end(&mut received);
+    assert!(
+        matches!(read, Ok(0)),
+        "the server should close the cancel connection without sending data, got {read:?}",
+    );
+    // NOTE: The read returns `Ok(0)` whether or not a close_notify arrived. The `openssl`
+    // crate's stream BIO does not answer `BIO_CTRL_EOF`, so OpenSSL does not report a close
+    // without close_notify as an error.
+    stream.get_shutdown().contains(ShutdownState::RECEIVED)
 }
 
 /// A certificate authority for use in tests.
