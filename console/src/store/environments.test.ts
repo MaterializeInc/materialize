@@ -403,6 +403,51 @@ describe("store/environments", () => {
       });
     });
 
+    it.each([
+      ["being created", buildPendingRegionResponse("enablement-pending")],
+      [
+        "booting",
+        buildEnabledRegionReponse({
+          resolvable: false,
+          enabledAt: new Date().toISOString(),
+        }),
+      ],
+    ])(
+      "picks up a healthy environment within seconds of it %s",
+      async (_name, spinningUpResponse) => {
+        server.use(spinningUpResponse);
+        const store = getStore();
+        renderHook(
+          () =>
+            usePollEnvironmentHealth({
+              intervalMs: 30_000,
+              canAccessDatabase: true,
+            }),
+          { wrapper: Wrapper },
+        );
+        // set focused, otherwise we won't poll
+        act(() => store.set(isFocusedState, true));
+        await waitFor(() => {
+          expect(store.get(environmentsWithHealth)).toBeTruthy();
+        });
+        server.use(buildEnabledRegionReponse(), successfulHealthCheckResponse);
+        // Shorter than the 5 second bootstrap interval.
+        await waitFor(
+          () => {
+            expect(
+              store.get(environmentsWithHealth)?.get("aws/us-east-1"),
+            ).toEqual(
+              expect.objectContaining({
+                state: "enabled",
+                status: expect.objectContaining({ health: "healthy" }),
+              }),
+            );
+          },
+          { timeout: 3_000 },
+        );
+      },
+    );
+
     it("correctly reports environments that are pending deletion as disabled", async () => {
       server.use(buildPendingRegionResponse("deletion-pending"));
       const store = getStore();
