@@ -5508,7 +5508,7 @@ dependencies = [
  "rustls-platform-verifier",
  "secrecy",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 2.2.0",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -7132,7 +7132,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rustls",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.0.0",
  "tokio",
  "tokio-postgres",
  "tokio-util",
@@ -7736,7 +7736,7 @@ dependencies = [
  "prometheus",
  "quote",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.0.0",
  "syn 3.0.10",
  "walkdir",
 ]
@@ -12680,6 +12680,19 @@ dependencies = [
  "num-traits",
  "serde_core",
  "smallvec",
+ "zmij",
+]
+
+[[package]]
+name = "serde-saphyr"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc57e92db721674b093ae5f4381b58270e51703cb03c967c9b9cbb3a3195fe58"
+dependencies = [
+ "base64 0.23.1",
+ "nohash-hasher",
+ "num-traits",
+ "serde_core",
  "zmij",
 ]
 
