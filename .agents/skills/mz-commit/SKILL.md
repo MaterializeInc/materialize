@@ -190,7 +190,9 @@ GitHub is public. Linear is not.
 ## Git conventions
 
 * Work against the `main` branch of `MaterializeInc/materialize`.
-* Push branches to your fork.
+* Push branches to your fork. Exception: a PR stack needs its branches
+  in `MaterializeInc/materialize`, since each stacked PR targets the
+  branch below it. Delete the branches once the stack merges.
 * Pull requests target `main` on `MaterializeInc/materialize`.
 * The QA LLM review skips draft PRs unless they carry the `llm-review` label. For drafts aimed at being reviewed by humans and eventually merged use the label.
 * Each PR should contain one semantic change.
