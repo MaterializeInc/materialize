@@ -37,7 +37,7 @@ use mz_storage_types::sources::SourceExportStatementDetails;
 use mz_storage_types::sources::load_generator::LoadGeneratorOutput;
 use prost::Message;
 use semver::Version;
-use tracing::info;
+use tracing::{error, info};
 use uuid::Uuid;
 
 // DO NOT add any more imports from `crate` outside of `crate::catalog`.
@@ -115,7 +115,7 @@ pub(crate) async fn migrate(
         catalog_version
     );
 
-    rewrite_ast_items(tx, |tx, _id, stmt| {
+    rewrite_ast_items(tx, |tx, id, stmt| {
         // Add per-item AST migrations below.
         //
         // Each migration should be a function that takes `stmt` (the AST
@@ -132,7 +132,10 @@ pub(crate) async fn migrate(
         ast_rewrite_small_commit_intervals(stmt)?;
         ast_rewrite_strip_builtin_version_pins(stmt)?;
         ast_rewrite_strip_unsupported_column_collations(stmt)?;
-        ast_rewrite_non_lateral_functions(stmt, &catalog_version);
+        if ast_rewrite_non_lateral_functions(stmt, &catalog_version) {
+            // `error!` so that Sentry counts the items that keep the old binding.
+            error!(%id, "kept the pre-v26.55 binding of mod or pow in FROM");
+        }
         Ok(())
     })?;
 
@@ -1261,17 +1264,26 @@ fn ast_rewrite_strip_unsupported_column_collations(
     Ok(())
 }
 
-// Before v26.55, mod and pow in FROM were non-lateral subqueries. Rebinding
-// an outer column to a preceding FROM item can change a persisted view's type.
-fn ast_rewrite_non_lateral_functions(stmt: &mut Statement<Raw>, version: &Version) {
+/// For catalogs last migrated before v26.55, writes the non-lateral subquery
+/// that planning (mis-)generated for `mod` and `pow` in `FROM` into the stored SQL,
+/// so that existing views and materialized views keep their results and types
+/// and still plan after an upgrade. That subquery binds a column in the
+/// arguments to the outer query even when a preceding `FROM` item has a column
+/// of the same name. Returns whether it rewrote anything.
+///
+/// For why existing views and materialized views keep the old binding, see
+/// <https://github.com/MaterializeInc/materialize/pull/41618>.
+fn ast_rewrite_non_lateral_functions(stmt: &mut Statement<Raw>, version: &Version) -> bool {
     use mz_sql::ast::visit_mut::{self, VisitMut, VisitMutNode};
     use mz_sql::ast::{Expr, Select, SelectItem, TableFactor, TableWithJoins};
 
     if (version.major, version.minor) >= (26, 55) {
-        return;
+        return false;
     }
 
-    struct NonLateralFunctions;
+    struct NonLateralFunctions {
+        rewrote: bool,
+    }
     impl<'ast> VisitMut<'ast, Raw> for NonLateralFunctions {
         fn visit_table_with_joins_mut(&mut self, item: &'ast mut TableWithJoins<Raw>) {
             visit_mut::visit_table_with_joins_mut(self, item);
@@ -1299,10 +1311,13 @@ fn ast_rewrite_non_lateral_functions(stmt: &mut Statement<Raw>, version: &Versio
                     subquery: Box::new(Query::select(select)),
                     alias: alias.take(),
                 };
+                self.rewrote = true;
             }
         }
     }
-    stmt.visit_mut(&mut NonLateralFunctions);
+    let mut visitor = NonLateralFunctions { rewrote: false };
+    stmt.visit_mut(&mut visitor);
+    visitor.rewrote
 }
 
 /// Rewrites an interval option value to `'1s'` if it is below 1 second.
