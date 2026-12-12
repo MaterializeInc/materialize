@@ -245,7 +245,7 @@ p+p {
     }
 
     .multilinkbox {
-        margin: var(--small) 0;
+        margin: var(--milli) 0;
         display: flex;
         gap: var(--milli);
 
@@ -1332,5 +1332,22 @@ div.footnotes  {
 sup {
     a {
         color: var(--link);
+    }
+}
+
+// See layouts/shortcodes/highlight-diagram.html.
+figure.highlight-diagram {
+    margin: var(--milli) 0;
+
+    svg {
+        display: block;
+        width: 100%;
+        height: auto;
+        border-radius: 8px;
+    }
+
+    figcaption {
+        font-size: var(--sm);
+        margin-top: var(--micro);
     }
 }

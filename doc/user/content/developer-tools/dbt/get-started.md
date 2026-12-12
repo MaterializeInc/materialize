@@ -68,7 +68,8 @@ dbt init <project_name>
 
 This command will bootstrap a starter project with default configurations and
 create a `profiles.yml` file, if it doesn't exist. To help you get started, the
-`dbt init` project includes sample models to run the [Materialize quickstart](/get-started/quickstart/).
+`dbt init` project includes sample models built on the [auction load
+generator](/sql/create-source/load-generator/#auction).
 
 ### Connect to Materialize
 
