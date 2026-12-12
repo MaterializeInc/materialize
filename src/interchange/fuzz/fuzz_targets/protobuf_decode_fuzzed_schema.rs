@@ -50,7 +50,7 @@
 
 use libfuzzer_sys::arbitrary::{self, Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use mz_interchange::protobuf::{DecodedDescriptors, Decoder};
+use mz_interchange::protobuf::{DecodedDescriptors, Decoder, validate_descriptor_depth};
 use prost::Message;
 use prost_types::field_descriptor_proto::{Label, Type};
 use prost_types::{
@@ -603,6 +603,10 @@ fn run(mut u: Unstructured) -> arbitrary::Result<()> {
         b
     };
 
+    // Purification rejects these before a source stores them.
+    if validate_descriptor_depth(&fds).is_err() {
+        return Ok(());
+    }
     let Ok(descriptors) = DecodedDescriptors::from_bytes(&fds, root_name) else {
         return Ok(());
     };
