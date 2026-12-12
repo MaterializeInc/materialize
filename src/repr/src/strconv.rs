@@ -124,7 +124,7 @@ pub fn format_int16<F>(buf: &mut F, i: i16) -> Nestable
 where
     F: FormatBuffer,
 {
-    write!(buf, "{}", i);
+    buf.write_str(itoa::Buffer::new().format(i));
     Nestable::Yes
 }
 
@@ -143,7 +143,7 @@ pub fn format_int32<F>(buf: &mut F, i: i32) -> Nestable
 where
     F: FormatBuffer,
 {
-    write!(buf, "{}", i);
+    buf.write_str(itoa::Buffer::new().format(i));
     Nestable::Yes
 }
 
@@ -159,7 +159,7 @@ pub fn format_int64<F>(buf: &mut F, i: i64) -> Nestable
 where
     F: FormatBuffer,
 {
-    write!(buf, "{}", i);
+    buf.write_str(itoa::Buffer::new().format(i));
     Nestable::Yes
 }
 
@@ -178,7 +178,7 @@ pub fn format_uint16<F>(buf: &mut F, u: u16) -> Nestable
 where
     F: FormatBuffer,
 {
-    write!(buf, "{}", u);
+    buf.write_str(itoa::Buffer::new().format(u));
     Nestable::Yes
 }
 
@@ -197,7 +197,7 @@ pub fn format_uint32<F>(buf: &mut F, u: u32) -> Nestable
 where
     F: FormatBuffer,
 {
-    write!(buf, "{}", u);
+    buf.write_str(itoa::Buffer::new().format(u));
     Nestable::Yes
 }
 
@@ -213,7 +213,7 @@ pub fn format_uint64<F>(buf: &mut F, u: u64) -> Nestable
 where
     F: FormatBuffer,
 {
-    write!(buf, "{}", u);
+    buf.write_str(itoa::Buffer::new().format(u));
     Nestable::Yes
 }
 
