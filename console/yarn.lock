@@ -6375,8 +6375,8 @@ __metadata:
   linkType: hard
 
 "downshift@npm:^9.0.8":
-  version: 9.5.0
-  resolution: "downshift@npm:9.5.0"
+  version: 9.5.2
+  resolution: "downshift@npm:9.5.2"
   dependencies:
     "@babel/runtime": "npm:^7.28.6"
     compute-scroll-into-view: "npm:^3.1.1"
@@ -6385,7 +6385,7 @@ __metadata:
     tslib: "npm:^2.8.1"
   peerDependencies:
     react: ">=16.12.0"
-  checksum: 10c0/156178d142a0bb9ac7cea3d9b5066e8a0140457b02f52625e3c2fcf70f3b0a3cae866fad5e613aebd44f6bba358d8df689945e5cf0b48660dbe1080fab0e7756
+  checksum: 10c0/cdb94935d52246e1fa6e52ad3f5e358c0189e510ca18765d6f28eabd776e214eeeec5815b2b89aafc9438ff41d995f501d0d7e3bc128b3f00a51b6527e4d0cb9
   languageName: node
   linkType: hard
 
