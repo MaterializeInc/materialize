@@ -339,13 +339,37 @@ fn parse_sql(line_reader: &mut LineReader) -> Result<SqlCommand, PosError> {
     let (_, line1) = line_reader.next().unwrap();
     let query = line1[1..].trim().to_owned();
     let expected_start = line_reader.consumed_raw_pos;
-    let line2 = slurp_one(line_reader);
-    let line3 = slurp_one(line_reader);
-    let mut column_names = None;
-    let mut expected_rows = Vec::new();
+    let mut lines = Vec::new();
+    while let Some(line) = slurp_one(line_reader) {
+        lines.push(line);
+    }
+    let expected_end = line_reader.consumed_raw_pos;
+    let expected_output = parse_expected_output(lines)?;
+    // A hash stands in for output too large to keep in the file, so it is
+    // never rewritten.
+    let (expected_start, expected_end) = match expected_output {
+        SqlOutput::Full { .. } => (expected_start, expected_end),
+        SqlOutput::Hashed { .. } => (0, 0),
+    };
+    Ok(SqlCommand {
+        query,
+        expected_output,
+        expected_start,
+        expected_end,
+        raw_output: false,
+    })
+}
+
+/// Parses the lines following a query as its expected output: an optional
+/// header of column names over a line of dashes, then one row per line, or a
+/// single `N values hashing to MD5` line.
+fn parse_expected_output(lines: Vec<(usize, String)>) -> Result<SqlOutput, PosError> {
     static HASH_REGEX: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(\S+) values hashing to (\S+)$").unwrap());
-    match (line2, line3) {
+    let mut column_names = None;
+    let mut expected_rows = Vec::new();
+    let mut lines = lines.into_iter();
+    match (lines.next(), lines.next()) {
         (Some((pos2, line2)), Some((pos3, line3))) => {
             if line3.len() >= 3 && line3.chars().all(|c| c == '-') {
                 column_names = Some(split_line(pos2, &line2)?);
@@ -357,15 +381,9 @@ fn parse_sql(line_reader: &mut LineReader) -> Result<SqlCommand, PosError> {
         (Some((pos2, line2)), None) => match HASH_REGEX.captures(&line2) {
             Some(captures) => match captures[1].parse::<usize>() {
                 Ok(num_values) => {
-                    return Ok(SqlCommand {
-                        query,
-                        expected_output: SqlOutput::Hashed {
-                            num_values,
-                            md5: captures[2].to_owned(),
-                        },
-                        expected_start: 0,
-                        expected_end: 0,
-                        raw_output: false,
+                    return Ok(SqlOutput::Hashed {
+                        num_values,
+                        md5: captures[2].to_owned(),
                     });
                 }
                 Err(err) => {
@@ -379,20 +397,35 @@ fn parse_sql(line_reader: &mut LineReader) -> Result<SqlCommand, PosError> {
         },
         _ => (),
     }
-    while let Some((pos, line)) = slurp_one(line_reader) {
+    for (pos, line) in lines {
         expected_rows.push(split_line(pos, &line)?)
     }
-    let expected_end = line_reader.consumed_raw_pos;
-    Ok(SqlCommand {
-        query,
-        expected_output: SqlOutput::Full {
-            column_names,
-            expected_rows,
-        },
-        expected_start,
-        expected_end,
-        raw_output: false,
+    Ok(SqlOutput::Full {
+        column_names,
+        expected_rows,
     })
+}
+
+/// Reads the input of a builtin command as a `>` command reads the lines it
+/// spans: a query, then its expected output.
+pub fn parse_query_input(input: Vec<String>) -> Result<(String, SqlOutput), anyhow::Error> {
+    let mut lines = input.into_iter().peekable();
+    let mut query = lines
+        .next()
+        .ok_or_else(|| anyhow!("expected a query on the first input line"))?;
+    // A `>` query continues over the lines that start with two spaces, which
+    // the line reader folds into the command's first line. It does not fold
+    // the input of a builtin, so the same is done here.
+    while let Some(line) = lines.next_if(|line| line.starts_with("  ")) {
+        query.push('\n');
+        query.push_str(&line[2..]);
+    }
+    let query = query.trim().to_owned();
+    // The input lines carry no source positions. The caller reports the
+    // position of the command instead.
+    let expected_output =
+        parse_expected_output(lines.map(|line| (0, line)).collect()).map_err(|e| e.source)?;
+    Ok((query, expected_output))
 }
 
 fn parse_explain_sql(line_reader: &mut LineReader) -> Result<SqlCommand, PosError> {
@@ -890,5 +923,58 @@ impl IntoIterator for ArgMap {
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[mz_ore::test]
+    fn query_input_parses_as_a_sql_command_does() {
+        let cases: &[&[&str]] = &[
+            &[],
+            &["1 one"],
+            &["1 one", "2 \"two words\" <null> \"\""],
+            &["3 \"tab\\tnl\\nquote\\\"bs\\\\\"", "# a comment", "4 x"],
+            &["a \"b c\"", "-----", "1 2"],
+            &["a b", "--", "1 2"],
+            &["7 values hashing to abc123"],
+            &["7 values hashing to abc123", "1 2"],
+            &["\\> escaped sigil"],
+            &["  FROM t", "  WHERE a = 1", "1 one"],
+            &["  FROM t"],
+        ];
+        for expected in cases {
+            // Blank lines end a command, so the two commands share the lines
+            // after the query verbatim, continuation lines included.
+            let expected: String = expected.iter().map(|line| format!("{line}\n")).collect();
+            let file = format!(
+                "> SELECT 1\n{expected}\n$ postgres-query connection=c\nSELECT 1\n{expected}"
+            );
+            let commands = parse(&mut LineReader::new(&file))
+                .unwrap_or_else(|e| panic!("{file}: {}", e.source));
+            let [sql, builtin] = &commands[..] else {
+                panic!("expected two commands in {file}");
+            };
+            let Command::Sql(sql, _) = &sql.command else {
+                panic!("expected a SQL command in {file}");
+            };
+            let Command::Builtin(builtin, _) = &builtin.command else {
+                panic!("expected a builtin command in {file}");
+            };
+            let (query, expected_output) = parse_query_input(builtin.input.clone()).unwrap();
+            assert_eq!(query, sql.query, "{file}");
+            assert_eq!(
+                format!("{expected_output:?}"),
+                format!("{:?}", sql.expected_output),
+                "{file}"
+            );
+        }
+    }
+
+    #[mz_ore::test]
+    fn query_input_requires_a_query() {
+        assert!(parse_query_input(Vec::new()).is_err());
     }
 }

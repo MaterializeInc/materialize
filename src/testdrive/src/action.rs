@@ -60,7 +60,8 @@ use url::Url;
 
 use crate::error::PosError;
 use crate::parser::{
-    Command, PosCommand, SqlExpectedError, SqlOutput, VersionConstraint, validate_ident,
+    Command, PosCommand, SqlExpectedError, SqlOutput, VersionConstraint, parse_query_input,
+    validate_ident,
 };
 use crate::util;
 use crate::util::postgres::postgres_client;
@@ -995,9 +996,24 @@ impl Run for PosCommand {
                 for val in builtin.args.values_mut() {
                     *val = subst(val, &state.cmd_vars)?;
                 }
-                for line in &mut builtin.input {
-                    *line = subst(line, &state.cmd_vars)?;
-                }
+                // `postgres-query` reads its input as a `>` command reads its
+                // lines, where variables are substituted into each expected
+                // field after the row is split. Substituting into the raw
+                // lines first would let a value containing whitespace or
+                // quotes change how its row splits.
+                let query = if builtin.name == "postgres-query" {
+                    let input = std::mem::take(&mut builtin.input);
+                    let (query, mut expected_output) =
+                        parse_query_input(input).map_err(wrap_err)?;
+                    let query = subst(&query, &state.cmd_vars)?;
+                    substitute_output(&mut expected_output, |s| subst(s, &state.cmd_vars))?;
+                    Some((query, expected_output))
+                } else {
+                    for line in &mut builtin.input {
+                        *line = subst(line, &state.cmd_vars)?;
+                    }
+                    None
+                };
                 match builtin.name.as_ref() {
                     "check-consistency" => consistency::run_consistency_checks(state).await,
                     "skip-consistency-checks" => {
@@ -1032,6 +1048,10 @@ impl Run for PosCommand {
                     "nop" => nop::run_nop(),
                     "postgres-connect" => postgres::run_connect(builtin, state).await,
                     "postgres-execute" => postgres::run_execute(builtin, state).await,
+                    "postgres-query" => {
+                        let (query, expected_output) = query.expect("parsed above");
+                        postgres::run_query(builtin, query, expected_output, state).await
+                    }
                     "postgres-verify-slot" => postgres::run_verify_slot(builtin, state).await,
                     "protobuf-compile-descriptors" => {
                         protobuf::run_compile_descriptors(builtin, state).await
@@ -1080,13 +1100,7 @@ impl Run for PosCommand {
             Command::Sql(mut sql, version_constraint) => {
                 handle_version!(version_constraint);
                 sql.query = subst(&sql.query, &state.cmd_vars)?;
-                if let SqlOutput::Full { expected_rows, .. } = &mut sql.expected_output {
-                    for row in expected_rows {
-                        for col in row {
-                            *col = subst(col, &state.cmd_vars)?;
-                        }
-                    }
-                }
+                substitute_output(&mut sql.expected_output, |s| subst(s, &state.cmd_vars))?;
                 sql::run_sql(sql, state).await
             }
             Command::FailSql(mut sql, version_constraint) => {
@@ -1118,6 +1132,21 @@ impl Run for PosCommand {
 
         r.map_err(wrap_err)
     }
+}
+
+/// Applies `subst` to every field of the expected rows of a query.
+fn substitute_output(
+    output: &mut SqlOutput,
+    subst: impl Fn(&str) -> Result<String, PosError>,
+) -> Result<(), PosError> {
+    if let SqlOutput::Full { expected_rows, .. } = output {
+        for row in expected_rows {
+            for col in row {
+                *col = subst(col)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Substituted `${}`-delimited variables from `vars` into `msg`
