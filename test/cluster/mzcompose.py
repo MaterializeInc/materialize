@@ -3606,6 +3606,28 @@ def workflow_test_read_then_write_through_view_serializable(c: Composition) -> N
         );
         """)
 
+    cluster_id = c.sql_query("SELECT id FROM mz_clusters WHERE name = 'stalled'")[0][0]
+
+    # The reads that the coordinator waits for on `stalled`: a pending peek on
+    # the coordinator's path, a subscribe on the OCC path.
+    def pending_reads() -> set[str]:
+        dump = json.loads(
+            c.exec(
+                "materialized",
+                "curl",
+                "-s",
+                "localhost:6878/api/coordinator/dump",
+                capture=True,
+            ).stdout
+        )
+        reads = {
+            peek
+            for peek, state in dump.get("pending_peeks", {}).items()
+            if f"cluster_id: User({cluster_id[1:]})," in state
+        }
+        instance = dump["controller"]["compute"]["instances"][cluster_id]
+        return reads | set(instance["instance"]["subscribes"])
+
     # The read waits until the cluster gets a real replica.
     def insert_from_view() -> None:
         with c.sql_connection() as conn:
@@ -3613,9 +3635,13 @@ def workflow_test_read_then_write_through_view_serializable(c: Composition) -> N
             conn.execute("SET cluster = stalled")
             conn.execute("INSERT INTO t SELECT * FROM v")
 
+    reads_before = pending_reads()
     thread = PropagatingThread(target=insert_from_view)
     thread.start()
-    time.sleep(4)
+    deadline = time.time() + 60
+    while not pending_reads() - reads_before:
+        assert time.time() < deadline, "the INSERT ... SELECT never started its read"
+        time.sleep(0.5)
     c.sql("INSERT INTO u VALUES (2)")
     assert thread.is_alive(), "the INSERT ... SELECT finished without a replica"
 
