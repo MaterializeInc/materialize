@@ -3584,6 +3584,50 @@ def workflow_test_dropped_role_begin(c: Composition) -> None:
             raise AssertionError("query succeeded after its role was dropped")
 
 
+def workflow_test_read_then_write_through_view_serializable(c: Composition) -> None:
+    """A read-then-write that reads a table through a view must see a write to
+    that table that commits while the read-then-write waits for its read."""
+    c.down(destroy_volumes=True)
+    c.up("materialized")
+
+    c.sql("""
+        CREATE TABLE t (id int);
+        CREATE TABLE u (id int);
+        INSERT INTO u VALUES (1);
+        CREATE VIEW v AS SELECT * FROM u;
+        CREATE CLUSTER stalled REPLICAS (
+            dummy (
+                STORAGECTL ADDRESSES ['nowhere:2100'],
+                STORAGE ADDRESSES ['nowhere:2103'],
+                COMPUTECTL ADDRESSES ['nowhere:2101'],
+                COMPUTE ADDRESSES ['nowhere:2102'],
+                WORKERS 1
+            )
+        );
+        """)
+
+    # The read waits until the cluster gets a real replica.
+    def insert_from_view() -> None:
+        with c.sql_connection() as conn:
+            conn.autocommit = True
+            conn.execute("SET cluster = stalled")
+            conn.execute("INSERT INTO t SELECT * FROM v")
+
+    thread = PropagatingThread(target=insert_from_view)
+    thread.start()
+    time.sleep(4)
+    c.sql("INSERT INTO u VALUES (2)")
+    assert thread.is_alive(), "the INSERT ... SELECT finished without a replica"
+
+    c.sql("CREATE CLUSTER REPLICA stalled.running SIZE 'scale=1,workers=1'")
+    thread.join(timeout=60)
+    assert not thread.is_alive(), "the INSERT ... SELECT did not finish"
+
+    # It commits after the write to u, so it must have copied both rows.
+    result = c.sql_query("SELECT id FROM t ORDER BY id")
+    assert result == [(1,), (2,)], result
+
+
 def workflow_test_pgwire_metrics(c: Composition) -> None:
     """Test metrics collected in the Adapter frontend, i.e., `pgwire.rs`"""
 
