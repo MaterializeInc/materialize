@@ -21,13 +21,13 @@ from materialize.mzcompose import Override, VariableSystemParameter
         ("60s", ("duration", "1 min"), None),
         ("1000", ("duration", "1 s"), None),
         ("1.0", ("numeric", "1"), None),
-        (Override("", compiled="10"), ("optional unsigned integer", "10"), None),
-        (Override("1s", compiled="60s"), ("duration", "1 min"), None),
-        (Override("verify", compiled=None), None, None),
+        (Override("", code_default="10"), ("optional unsigned integer", "10"), None),
+        (Override("1s", code_default="60s"), ("duration", "1 min"), None),
+        (Override("verify", code_default=None), None, None),
         ("1", None, "missing"),
         ("on", ("string", "true"), "'on' in mzcompose and 'true' in code"),
-        (Override("2", compiled="4"), ("unsigned integer", "8"), "expects '4'"),
-        (Override("true", compiled="off"), ("boolean", "on"), "stale Override"),
+        (Override("2", code_default="4"), ("unsigned integer", "8"), "expects '4'"),
+        (Override("true", code_default="off"), ("boolean", "on"), "stale Override"),
     ],
 )
 def test_defaults(setting, parameter, error):
@@ -45,8 +45,10 @@ def test_defaults(setting, parameter, error):
 )
 def test_override_values_in_mzcompose(monkeypatch, mode, expected):
     monkeypatch.setenv("CI_SYSTEM_PARAMETERS", mode)
-    minimal = {"limit": Override("1", compiled="4")}
-    variable = [VariableSystemParameter("limit", Override("2", compiled="4"), ["3"])]
+    minimal = {"limit": Override("1", code_default="4")}
+    variable = [
+        VariableSystemParameter("limit", Override("2", code_default="4"), ["3"])
+    ]
     monkeypatch.setattr(
         mzcompose, "get_minimal_system_parameters", lambda version: minimal
     )
