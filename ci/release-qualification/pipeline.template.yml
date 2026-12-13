@@ -531,6 +531,71 @@ steps:
               args: [ "--pg-version=13.18" ]
         agents:
           queue: hetzner-aarch64-4cpu-8gb
+      - id: pg-sink-17
+        topics: [postgres]
+        label: "Postgres sink w/ 17"
+        depends_on: build-aarch64
+        timeout_in_minutes: 60
+        inputs: [test/pg-sink]
+        plugins:
+          - ./ci/plugins/mzcompose:
+              composition: pg-sink
+              run: testdrive
+              args: [ "--pg-version=17.10" ]
+        agents:
+          queue: hetzner-aarch64-8cpu-16gb
+      - id: pg-sink-16
+        topics: [postgres]
+        label: "Postgres sink w/ 16"
+        depends_on: build-aarch64
+        timeout_in_minutes: 60
+        inputs: [test/pg-sink]
+        plugins:
+          - ./ci/plugins/mzcompose:
+              composition: pg-sink
+              run: testdrive
+              args: [ "--pg-version=16.14" ]
+        agents:
+          queue: hetzner-aarch64-8cpu-16gb
+      - id: pg-sink-15
+        topics: [postgres]
+        label: "Postgres sink w/ 15"
+        depends_on: build-aarch64
+        timeout_in_minutes: 60
+        inputs: [test/pg-sink]
+        plugins:
+          - ./ci/plugins/mzcompose:
+              composition: pg-sink
+              run: testdrive
+              args: [ "--pg-version=15.18" ]
+        agents:
+          queue: hetzner-aarch64-8cpu-16gb
+      - id: pg-sink-14
+        topics: [postgres]
+        label: "Postgres sink w/ 14"
+        depends_on: build-aarch64
+        timeout_in_minutes: 60
+        inputs: [test/pg-sink]
+        plugins:
+          - ./ci/plugins/mzcompose:
+              composition: pg-sink
+              run: testdrive
+              args: [ "--pg-version=14.23" ]
+        agents:
+          queue: hetzner-aarch64-8cpu-16gb
+      - id: pg-sink-13
+        topics: [postgres]
+        label: "Postgres sink w/ 13"
+        depends_on: build-aarch64
+        timeout_in_minutes: 60
+        inputs: [test/pg-sink]
+        plugins:
+          - ./ci/plugins/mzcompose:
+              composition: pg-sink
+              run: testdrive
+              args: [ "--pg-version=13.18" ]
+        agents:
+          queue: hetzner-aarch64-8cpu-16gb
 
   - group: "SQL Server: other versions"
     key: sql-server-versions
