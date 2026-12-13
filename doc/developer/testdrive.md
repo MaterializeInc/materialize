@@ -582,6 +582,24 @@ ALTER SYSTEM SET max_tables = 1000;
 
 With `background=true` (only valid for URL connections), the statements execute in the background while the test continues. The task is joined at the end of the file, and a failure or a task that does not complete within the default timeout fails the test.
 
+#### `$ postgres-query connection=...`
+
+Runs a query over the specified connection and verifies its result. This is the `>` command for a server other than the Materialize instance under test, for example a PostgreSQL database that a sink writes to. The `connection` is specified as for `$ postgres-execute`.
+
+The first line of the command body is the query, which continues over any following lines that start with two spaces. The remaining lines are the expected output, in exactly the format a `>` command takes: one row per line, columns separated by whitespace, values quoted with `"` where they are empty or contain whitespace, `<null>` for NULL, an optional header of column names over a line of dashes, or a single `N values hashing to MD5` line.
+
+```
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a, b FROM public.target
+1 one
+2 "two words"
+3 <null>
+```
+
+The command shares its implementation with `>`. Rows are sorted before they are compared, values are rendered the same way, variables are substituted into each expected field, `$ set-regex` applies, and the query is retried until it matches or the timeout set by `$ set-sql-timeout` expires. As with `>`, a column of a type testdrive cannot render has to be cast to `text`.
+
+`--rewrite-results` does not rewrite the expected output of this command.
+
 #### `$ postgres-connect name=.... url=...`
 
 Creates a named psql connection that can be used by multiple `$ postgres-execute` statements

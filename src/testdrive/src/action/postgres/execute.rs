@@ -19,7 +19,7 @@ use crate::util::postgres::postgres_client;
 /// `postgres-connect` registration. An explicit `postgres-connect` with the
 /// same name takes precedence, since `state.postgres_clients` is consulted
 /// first.
-fn builtin_connection_url(state: &State, name: &str) -> Option<String> {
+pub(super) fn builtin_connection_url(state: &State, name: &str) -> Option<String> {
     match name {
         "mz_system" => Some(format!(
             "postgres://mz_system:materialize@{}",

@@ -18,15 +18,11 @@
 # window again changes nothing or fails the sink, and the checks for a stalled
 # sink cover the second case. The replicas have different worker counts so
 # that the active worker for setup and apply differs between them.
-#
-# See postgres-sink.td for why `wait_for` is a procedure and has to be called
-# on its own line.
 
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 DROP SCHEMA IF EXISTS pgsink_mr CASCADE;
 DROP SCHEMA IF EXISTS materialize CASCADE;
 CREATE SCHEMA pgsink_mr;
-CREATE PROCEDURE pgsink_mr.wait_for(query text, expected text) LANGUAGE plpgsql AS $$ DECLARE actual text; BEGIN FOR i IN 1..600 LOOP EXECUTE query INTO actual; IF actual IS NOT DISTINCT FROM expected THEN RETURN; END IF; COMMIT; PERFORM pg_sleep(0.1); END LOOP; RAISE EXCEPTION 'query % returned % but expected %', query, actual, expected; END $$;
 
 > DROP CLUSTER IF EXISTS pgsink_mr_cluster CASCADE
 
@@ -67,11 +63,27 @@ SELECT id FROM mz_sinks WHERE name = 'pgsink_mr_keyless'
 
 # The snapshot lands once, not once per replica.
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink_mr.wait_for('SELECT string_agg(a || ''|'' || b, '' ; '' ORDER BY a) FROM pgsink_mr.keyed', '1|one ; 2|two ; 3|three');
-CALL pgsink_mr.wait_for('SELECT string_agg(a || ''|'' || b, '' ; '' ORDER BY a) FROM pgsink_mr.keyless', '1|one ; 2|two ; 3|three');
-CALL pgsink_mr.wait_for('SELECT string_agg(sink_id || '' '' || sink_schema || '' '' || sink_table, '', '' ORDER BY sink_table) FROM materialize.sink_progress', '${keyed-id} pgsink_mr keyed, ${keyless-id} pgsink_mr keyless');
-CALL pgsink_mr.wait_for('SELECT string_agg(tablename, '', '' ORDER BY tablename) FROM pg_tables WHERE schemaname = ''pgsink_mr''', 'keyed, keyless');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a, b FROM pgsink_mr.keyed
+1 one
+2 two
+3 three
+
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a, b FROM pgsink_mr.keyless
+1 one
+2 two
+3 three
+
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT sink_schema, sink_table, sink_id FROM materialize.sink_progress
+pgsink_mr keyed ${keyed-id}
+pgsink_mr keyless ${keyless-id}
+
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT tablename::text FROM pg_tables WHERE schemaname = 'pgsink_mr'
+keyed
+keyless
 
 > SELECT name, status FROM mz_internal.mz_sink_statuses WHERE name LIKE 'pgsink_mr_%'
 pgsink_mr_keyed running
@@ -88,11 +100,29 @@ pgsink_mr_keyless running
 > INSERT INTO pgsink_mr_t VALUES (6, 'six')
 > DELETE FROM pgsink_mr_t WHERE a BETWEEN 150 AND 159
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink_mr.wait_for('SELECT string_agg(a || ''|'' || b, '' ; '' ORDER BY a) FROM pgsink_mr.keyed WHERE a < 100', '1|uno ; 3|three ; 4|four ; 5|five ; 6|six');
-CALL pgsink_mr.wait_for('SELECT string_agg(a || ''|'' || b, '' ; '' ORDER BY a) FROM pgsink_mr.keyless WHERE a < 100', '1|uno ; 3|three ; 4|four ; 5|five ; 6|six');
-CALL pgsink_mr.wait_for('SELECT count(*) || '' '' || count(DISTINCT a) FROM pgsink_mr.keyed WHERE a >= 100', '90 90');
-CALL pgsink_mr.wait_for('SELECT count(*) || '' '' || count(DISTINCT a) FROM pgsink_mr.keyless WHERE a >= 100', '90 90');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a, b FROM pgsink_mr.keyed WHERE a < 100
+1 uno
+3 three
+4 four
+5 five
+6 six
+
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a, b FROM pgsink_mr.keyless WHERE a < 100
+1 uno
+3 three
+4 four
+5 five
+6 six
+
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT count(*), count(DISTINCT a) FROM pgsink_mr.keyed WHERE a >= 100
+90 90
+
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT count(*), count(DISTINCT a) FROM pgsink_mr.keyless WHERE a >= 100
+90 90
 
 # Replicas fighting over a sink fence each other off through the epoch in its
 # progress row, which shows up as a halt on some replica even when the target
@@ -107,8 +137,9 @@ CALL pgsink_mr.wait_for('SELECT count(*) || '' '' || count(DISTINCT a) FROM pgsi
 
 > INSERT INTO pgsink_mr_t VALUES (7, 'after drop')
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink_mr.wait_for('SELECT string_agg(a || ''|'' || b, '' ; '' ORDER BY a) FROM pgsink_mr.keyless WHERE a = 7', '7|after drop');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a, b FROM pgsink_mr.keyless WHERE a = 7
+7 "after drop"
 
 # A replica joining a running sink must not re-apply windows the other replica
 # already committed, nor fence it off.
@@ -121,10 +152,31 @@ CALL pgsink_mr.wait_for('SELECT string_agg(a || ''|'' || b, '' ; '' ORDER BY a) 
 > INSERT INTO pgsink_mr_t VALUES (8, 'after add')
 > INSERT INTO pgsink_mr_t VALUES (9, 'after add 2')
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink_mr.wait_for('SELECT string_agg(a || ''|'' || b, '' ; '' ORDER BY a) FROM pgsink_mr.keyless WHERE a < 100', '1|uno ; 3|three ; 4|four ; 5|five ; 6|six ; 7|after drop ; 8|after add ; 9|after add 2');
-CALL pgsink_mr.wait_for('SELECT count(*) || '' '' || count(DISTINCT a) FROM pgsink_mr.keyless WHERE a >= 100', '90 90');
-CALL pgsink_mr.wait_for('SELECT string_agg(a || ''|'' || b, '' ; '' ORDER BY a) FROM pgsink_mr.keyed WHERE a < 100', '1|uno ; 3|three ; 4|four ; 5|five ; 6|six ; 7|after drop ; 8|after add ; 9|after add 2');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a, b FROM pgsink_mr.keyless WHERE a < 100
+1 uno
+3 three
+4 four
+5 five
+6 six
+7 "after drop"
+8 "after add"
+9 "after add 2"
+
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT count(*), count(DISTINCT a) FROM pgsink_mr.keyless WHERE a >= 100
+90 90
+
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a, b FROM pgsink_mr.keyed WHERE a < 100
+1 uno
+3 three
+4 four
+5 five
+6 six
+7 "after drop"
+8 "after add"
+9 "after add 2"
 
 > SELECT name, status FROM mz_internal.mz_sink_statuses WHERE name LIKE 'pgsink_mr_%'
 pgsink_mr_keyed running
