@@ -3627,6 +3627,9 @@ def workflow_test_read_then_write_through_view_serializable(c: Composition) -> N
     result = c.sql_query("SELECT id FROM t ORDER BY id")
     assert result == [(1,), (2,)], result
 
+    # Leave no replica that points nowhere for the workflows that follow.
+    c.sql("DROP CLUSTER stalled CASCADE")
+
 
 def workflow_test_pgwire_metrics(c: Composition) -> None:
     """Test metrics collected in the Adapter frontend, i.e., `pgwire.rs`"""
