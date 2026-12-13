@@ -32,7 +32,6 @@ use mz_adapter_types::bootstrap_builtin_cluster_config::{
     CATALOG_SERVER_CLUSTER_DEFAULT_REPLICATION_FACTOR, PROBE_CLUSTER_DEFAULT_REPLICATION_FACTOR,
     SUPPORT_CLUSTER_DEFAULT_REPLICATION_FACTOR, SYSTEM_CLUSTER_DEFAULT_REPLICATION_FACTOR,
 };
-use mz_adapter_types::dyncfgs::ENABLE_CLUSTER_RECONFIGURATION_LAG_GATE;
 
 use mz_auth::password::Password;
 use mz_catalog::config::ClusterReplicaSizeMap;
@@ -51,9 +50,7 @@ use mz_ore::tracing::{
 };
 use mz_persist_client::PersistLocation;
 use mz_persist_client::cache::PersistClientCache;
-use mz_persist_client::cfg::{
-    CONSENSUS_CONNECTION_POOL_MAX_SIZE, PersistConfig, SHARD_METRICS, ShardMetricsExport,
-};
+use mz_persist_client::cfg::{CONSENSUS_CONNECTION_POOL_MAX_SIZE, PersistConfig};
 use mz_persist_client::rpc::PersistGrpcPubSubServer;
 use mz_postgres_util::{
     Sql, batch_execute as pg_batch_execute, execute as pg_execute, query_one as pg_query_one, sql,
@@ -239,21 +236,7 @@ impl Default for TestHarness {
             deploy_generation: 0,
             // This and startup_log_filter below are both (?) needed to suppress clusterd messages.
             // If we need those in the future, we might need to change both.
-            system_parameter_defaults: BTreeMap::from([
-                (
-                    "enable_frontend_transaction_completion".to_string(),
-                    "true".to_string(),
-                ),
-                ("log_filter".to_string(), "error".to_string()),
-                (
-                    ENABLE_CLUSTER_RECONFIGURATION_LAG_GATE.name().to_string(),
-                    "true".to_string(),
-                ),
-                (
-                    SHARD_METRICS.name().to_string(),
-                    ShardMetricsExport::Summary.as_str().to_string(),
-                ),
-            ]),
+            system_parameter_defaults: BTreeMap::from([("log_filter".into(), "error".into())]),
             internal_console_redirect_url: None,
             cors_allowed_origins: Vec::new(),
             metrics_registry: None,
