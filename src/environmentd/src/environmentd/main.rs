@@ -1155,6 +1155,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
             persist_clients,
             metrics: Arc::new(mz_catalog::durable::Metrics::new(&metrics_registry)),
             skip_audit_log_parts: !args.catalog_disable_audit_log_skip,
+            test_builtin_cache: None,
         };
         let server = listeners
             .serve(crate::Config {

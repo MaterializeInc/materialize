@@ -36,6 +36,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+mod test_builtin_cache;
+pub use test_builtin_cache::TestBuiltinCache;
+
 #[derive(
     Debug,
     Clone,
@@ -159,12 +162,14 @@ pub struct ExpressionCacheConfig {
     pub read_only: bool,
     pub compact_shard: bool,
     pub dyncfgs: ConfigSet,
+    pub test_builtin_cache: Option<TestBuiltinCache>,
 }
 
 /// A durable cache of optimized expressions.
 pub struct ExpressionCache {
     build_version: Version,
     durable_cache: DurableCache<ExpressionCodec>,
+    test_builtin_cache: Option<TestBuiltinCache>,
 }
 
 impl ExpressionCache {
@@ -202,6 +207,7 @@ impl ExpressionCache {
             read_only,
             compact_shard,
             dyncfgs,
+            test_builtin_cache,
         }: ExpressionCacheConfig,
     ) -> (
         Self,
@@ -212,7 +218,20 @@ impl ExpressionCache {
         let mut cache = Self {
             build_version,
             durable_cache,
+            test_builtin_cache: None,
         };
+        if let Some(seed) = test_builtin_cache
+            && !read_only
+            && cache.durable_cache.entries_local().next().is_none()
+            && current_items.keys().all(GlobalId::is_system)
+        {
+            if let Some(entries) = seed.load(&cache.build_version.to_string()) {
+                let entries: Vec<_> = entries.iter().map(|(key, val)| (key, Some(val))).collect();
+                cache.durable_cache.set_many(&entries).await;
+            } else {
+                cache.test_builtin_cache = Some(seed);
+            }
+        }
 
         const RETRIES: usize = 100;
         for _ in 0..RETRIES {
@@ -378,6 +397,13 @@ impl ExpressionCache {
         Ok((local_expressions, global_expressions))
     }
 
+    /// Prevent plans specific to one test environment from being shared with others.
+    pub fn exclude_from_test_cache(&mut self, ids: impl FnOnce() -> BTreeSet<GlobalId>) {
+        if let Some(seed) = &mut self.test_builtin_cache {
+            seed.excluded = ids();
+        }
+    }
+
     /// Durably removes all entries given by `invalidate_ids` and inserts `new_local_expressions`
     /// and `new_global_expressions` into current build version.
     ///
@@ -449,6 +475,11 @@ impl ExpressionCache {
                 Some(expressions),
             );
         }
+        if let Some(seed) = self.test_builtin_cache.take()
+            && let Err(err) = seed.save(&entries)
+        {
+            warn!("failed to save builtin plans for tests: {err}");
+        }
         let entries: Vec<_> = entries
             .iter()
             .map(|(key, expressions)| (key, expressions.as_ref()))
@@ -474,18 +505,8 @@ pub struct ExpressionCacheHandle {
 }
 
 impl ExpressionCacheHandle {
-    /// Spawns a task responsible for managing the expression cache. See [`ExpressionCache::open`].
-    ///
-    /// Returns a handle to interact with the cache and the initial contents of the cache.
-    pub async fn spawn_expression_cache(
-        config: ExpressionCacheConfig,
-    ) -> (
-        Self,
-        BTreeMap<GlobalId, LocalExpressions>,
-        BTreeMap<GlobalId, GlobalExpressions>,
-    ) {
-        let (mut cache, local_expressions, global_expressions) =
-            ExpressionCache::open(config).await;
+    /// Spawns a task responsible for managing the opened expression cache.
+    pub fn spawn_expression_cache(mut cache: ExpressionCache) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
         spawn(|| "expression-cache-task", async move {
             while let Some(op) = rx.recv().await {
@@ -508,7 +529,7 @@ impl ExpressionCacheHandle {
             }
         });
 
-        (Self { tx }, local_expressions, global_expressions)
+        Self { tx }
     }
 
     pub fn update(
@@ -564,7 +585,7 @@ mod tests {
         let spawn = |build_version: &Version,
                      current_items: &BTreeMap<GlobalId, RelationVersion>,
                      read_only: bool| {
-            ExpressionCacheHandle::spawn_expression_cache(ExpressionCacheConfig {
+            let open = ExpressionCache::open(ExpressionCacheConfig {
                 build_version: build_version.clone(),
                 persist: persist.clone(),
                 shard_id,
@@ -572,7 +593,16 @@ mod tests {
                 read_only,
                 compact_shard,
                 dyncfgs: dyncfgs.clone(),
-            })
+                test_builtin_cache: None,
+            });
+            async move {
+                let (cache, local, global) = open.await;
+                (
+                    ExpressionCacheHandle::spawn_expression_cache(cache),
+                    local,
+                    global,
+                )
+            }
         };
 
         let mut next_id = 0;
@@ -827,6 +857,7 @@ mod tests {
             read_only,
             compact_shard: false,
             dyncfgs: dyncfgs.clone(),
+            test_builtin_cache: None,
         };
 
         let (mut leader, _, _) =
@@ -903,6 +934,7 @@ mod tests {
                 read_only,
                 compact_shard: false,
                 dyncfgs: dyncfgs.clone(),
+                test_builtin_cache: None,
             })
         };
 
@@ -977,6 +1009,77 @@ mod tests {
             (kept_locals, kept_globals),
             "a writable open should durably remove the stale entries"
         );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // Persist uses epoll.
+    async fn test_builtin_cache_seeds_only_fresh_catalogs_in_the_same_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = TestBuiltinCache::new(dir.path().join("builtins"), "first".into());
+        let persist = PersistClient::new_for_tests().await;
+        let id = GlobalId::System(1);
+        let excluded = GlobalId::System(2);
+        let config = || ExpressionCacheConfig {
+            build_version: Version::new(0, 1, 0),
+            persist: persist.clone(),
+            shard_id: ShardId::new(),
+            current_items: BTreeMap::from([
+                (id, RelationVersion::root()),
+                (excluded, RelationVersion::root()),
+            ]),
+            read_only: false,
+            compact_shard: false,
+            dyncfgs: mz_persist_client::cfg::all_dyncfgs(ConfigSet::default()),
+            test_builtin_cache: Some(seed.clone()),
+        };
+
+        let (mut first, locals, globals) = ExpressionCache::open(config()).await;
+        assert!(locals.is_empty() && globals.is_empty());
+        first.exclude_from_test_cache(|| BTreeSet::from([excluded]));
+        let local = gen_local_expressions();
+        let mut global = gen_global_expressions();
+        global.global_mir.index_imports.clear();
+        global.physical_plan.index_imports.clear();
+        first
+            .update(
+                vec![(id, local.clone()), (excluded, gen_local_expressions())],
+                vec![(id, global.clone()), (excluded, gen_global_expressions())],
+                BTreeSet::new(),
+            )
+            .await;
+        first
+            .update(vec![(id, gen_local_expressions())], vec![], BTreeSet::new())
+            .await;
+
+        let mut read_only = config();
+        read_only.read_only = true;
+        let (_, locals, globals) = ExpressionCache::open(read_only).await;
+        assert!(locals.is_empty() && globals.is_empty());
+
+        let (mut second, locals, globals) = ExpressionCache::open(config()).await;
+        assert_eq!(locals, BTreeMap::from([(id, local)]));
+        assert_eq!(globals, BTreeMap::from([(id, global)]));
+        second.update(vec![], vec![], BTreeSet::from([id])).await;
+        assert!(ExpressionCache::open(config()).await.1.contains_key(&id));
+
+        let mut stale = config();
+        stale
+            .current_items
+            .insert(id, RelationVersion::root().bump());
+        let (_, locals, globals) = ExpressionCache::open(stale).await;
+        assert!(locals.is_empty() && globals.is_empty());
+
+        let mut other_run = config();
+        other_run.test_builtin_cache = Some(TestBuiltinCache::new(
+            dir.path().join("builtins"),
+            "second".into(),
+        ));
+        let (_, locals, globals) = ExpressionCache::open(other_run).await;
+        assert!(locals.is_empty() && globals.is_empty());
+
+        std::fs::write(dir.path().join("builtins"), b"truncated").unwrap();
+        let (_, locals, globals) = ExpressionCache::open(config()).await;
+        assert!(locals.is_empty() && globals.is_empty());
     }
 
     #[mz_ore::test]

@@ -1102,6 +1102,7 @@ pub struct Config {
     /// A directory of pinned plans keyed by `GlobalId`, for tests that run
     /// stored plans across restarts and upgrades. See `coord::pinned_plans`.
     pub pinned_plans_dir: Option<PathBuf>,
+    pub test_builtin_cache: Option<mz_catalog::expr_cache::TestBuiltinCache>,
 }
 
 /// Metadata about an active connection.
@@ -4716,6 +4717,7 @@ pub fn serve(
         external_login_password_mz_system,
         force_builtin_schema_migration,
         pinned_plans_dir,
+        test_builtin_cache,
     }: Config,
 ) -> BoxFuture<'static, Result<(Handle, Client), AdapterError>> {
     async move {
@@ -4878,6 +4880,7 @@ pub fn serve(
                 builtin_item_migration_config,
                 persist_client: persist_client.clone(),
                 enable_expression_cache_override: None,
+                test_builtin_cache,
                 helm_chart_version,
                 external_login_password_mz_system,
                 license_key: license_key.clone(),

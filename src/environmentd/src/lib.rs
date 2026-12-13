@@ -247,6 +247,7 @@ pub struct CatalogConfig {
     pub metrics: Arc<mz_catalog::durable::Metrics>,
     /// Whether catalog init skips persist parts that hold only audit log entries.
     pub skip_audit_log_parts: bool,
+    pub test_builtin_cache: Option<mz_catalog::expr_cache::TestBuiltinCache>,
 }
 
 pub struct Listener<C> {
@@ -845,6 +846,7 @@ impl Listeners {
             external_login_password_mz_system: config.external_login_password_mz_system,
             force_builtin_schema_migration: config.force_builtin_schema_migration,
             pinned_plans_dir: config.pinned_plans_dir,
+            test_builtin_cache: config.catalog_config.test_builtin_cache,
         })
         .instrument(info_span!("adapter::serve"))
         .await?;

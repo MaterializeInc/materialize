@@ -6684,6 +6684,7 @@ dependencies = [
  "serde_plain",
  "sha2 0.11.3",
  "static_assertions",
+ "tempfile",
  "thiserror 2.0.21",
  "timely",
  "tokio",

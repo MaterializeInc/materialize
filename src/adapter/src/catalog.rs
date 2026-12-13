@@ -715,6 +715,7 @@ impl Catalog {
                 },
                 persist_client,
                 enable_expression_cache_override,
+                test_builtin_cache: None,
                 helm_chart_version: None,
                 external_login_password_mz_system: None,
                 license_key: ValidatedLicenseKey::for_tests(),

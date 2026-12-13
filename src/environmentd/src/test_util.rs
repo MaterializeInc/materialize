@@ -817,13 +817,24 @@ impl Listeners {
             )
         };
         let metrics_registry = config.metrics_registry.unwrap_or_else(MetricsRegistry::new);
+        let exe = env::current_exe()?;
+        let image_dir = exe.parent().unwrap().parent().unwrap();
+        let test_builtin_cache = (temp_dir.is_some()
+            && config.force_builtin_schema_migration.is_none()
+            && config.pinned_plans_dir.is_none()
+            && config.code_version == crate::BUILD_INFO.semver_version())
+        .then(|| {
+            // Nextest runs each test in a separate process. Libtest shares a process.
+            static RUN_ID: LazyLock<String> = LazyLock::new(|| {
+                env::var("NEXTEST_RUN_ID").unwrap_or_else(|_| rand::random::<u128>().to_string())
+            });
+            mz_catalog::expr_cache::TestBuiltinCache::new(
+                image_dir.join("environmentd-test-builtins"),
+                RUN_ID.clone(),
+            )
+        });
         let orchestrator = ProcessOrchestrator::new(ProcessOrchestratorConfig {
-            image_dir: env::current_exe()?
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .to_path_buf(),
+            image_dir: image_dir.to_path_buf(),
             suppress_output: false,
             environment_id: config.environment_id.to_string(),
             secrets_dir: data_directory.join("secrets"),
@@ -922,6 +933,7 @@ impl Listeners {
             persist_clients: Arc::clone(&persist_clients),
             metrics: Arc::new(mz_catalog::durable::Metrics::new(&MetricsRegistry::new())),
             skip_audit_log_parts: true,
+            test_builtin_cache,
         };
 
         let inner = self

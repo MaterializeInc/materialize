@@ -1301,6 +1301,7 @@ impl<'a> RunnerInner<'a> {
             persist_clients: Arc::clone(&persist_clients),
             metrics: Arc::new(mz_catalog::durable::Metrics::new(&MetricsRegistry::new())),
             skip_audit_log_parts: true,
+            test_builtin_cache: None,
         };
         let system_dyncfgs = Arc::clone(&persist_clients.cfg().configs);
         let server_config = mz_environmentd::Config {

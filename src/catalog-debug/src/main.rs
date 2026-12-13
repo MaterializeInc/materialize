@@ -731,6 +731,7 @@ async fn upgrade_check(
             },
             persist_client: persist_client.clone(),
             enable_expression_cache_override: None,
+            test_builtin_cache: None,
             helm_chart_version: None,
             external_login_password_mz_system: None,
             license_key: ValidatedLicenseKey::for_tests(),

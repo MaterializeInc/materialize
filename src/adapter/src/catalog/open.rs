@@ -38,8 +38,8 @@ use mz_catalog::durable::{
     ReplicaLocation, Transaction, WEBHOOK_HOST_NAME_KEY, managed_cluster_replica_name,
 };
 use mz_catalog::expr_cache::{
-    ExpressionCacheConfig, ExpressionCacheHandle, GlobalExpressions, LocalExpressions,
-    latest_item_version,
+    ExpressionCache, ExpressionCacheConfig, ExpressionCacheHandle, GlobalExpressions,
+    LocalExpressions, latest_item_version,
 };
 use mz_catalog::memory::error::{Error, ErrorKind};
 use mz_catalog::memory::objects::{
@@ -55,7 +55,7 @@ use mz_repr::adt::mz_acl_item::PrivilegeMap;
 use mz_repr::namespaces::is_unstable_schema;
 use mz_repr::{CatalogItemId, Diff, GlobalId, RelationVersion, Timestamp};
 use mz_sql::catalog::{CatalogError as SqlCatalogError, CatalogItemType, RoleMembership, RoleVars};
-use mz_sql::names::CommentObjectId;
+use mz_sql::names::{CommentObjectId, ObjectId};
 use mz_sql::rbac;
 use mz_sql::session::user::{MZ_SYSTEM_ROLE_ID, SYSTEM_USER};
 use mz_sql::session::vars::{SessionVars, SystemVars, VarError, VarInput};
@@ -394,7 +394,8 @@ impl Catalog {
         let expr_cache_enabled = config
             .enable_expression_cache_override
             .unwrap_or(enable_expr_cache_dyncfg);
-        let (expr_cache_handle, cached_local_exprs, cached_global_exprs) = if expr_cache_enabled {
+        let last_seen_version = get_migration_version(&txn);
+        let (expr_cache, cached_local_exprs, cached_global_exprs) = if expr_cache_enabled {
             info!(
                 ?config.enable_expression_cache_override,
                 ?enable_expr_cache_dyncfg,
@@ -433,15 +434,14 @@ impl Catalog {
                 current_items,
                 read_only: config.read_only,
                 compact_shard: config.read_only,
+                test_builtin_cache: config
+                    .test_builtin_cache
+                    .filter(|_| last_seen_version.is_none())
+                    .map(|cache| cache.for_catalog(&txn)),
                 dyncfgs,
             };
-            let (expr_cache_handle, cached_local_exprs, cached_global_exprs) =
-                ExpressionCacheHandle::spawn_expression_cache(expr_cache_config).await;
-            (
-                Some(expr_cache_handle),
-                cached_local_exprs,
-                cached_global_exprs,
-            )
+            let (cache, local, global) = ExpressionCache::open(expr_cache_config).await;
+            (Some(cache), local, global)
         } else {
             (None, BTreeMap::new(), BTreeMap::new())
         };
@@ -460,8 +460,6 @@ impl Catalog {
             .apply_updates(system_item_updates, &mut local_expr_cache)
             .await;
         builtin_table_updates.extend(builtin_table_update);
-
-        let last_seen_version = get_migration_version(&txn);
 
         let mz_authentication_mock_nonce =
             txn.get_authentication_mock_nonce().ok_or_else(|| {
@@ -573,6 +571,11 @@ impl Catalog {
 
         // Now that the migration is durable, run any requested deferred cleanup.
         schema_migration_result.cleanup_action.await;
+
+        let expr_cache_handle = expr_cache.map(|mut cache| {
+            cache.exclude_from_test_cache(|| state.environment_dependent_builtins());
+            ExpressionCacheHandle::spawn_expression_cache(cache)
+        });
 
         Ok(InitializeStateResult {
             state,
@@ -775,6 +778,31 @@ impl Catalog {
 }
 
 impl CatalogState {
+    // These functions fold to literals during planning. A plan that inlines a
+    // dependent view can contain the same literals without calling the function.
+    fn environment_dependent_builtins(&self) -> BTreeSet<GlobalId> {
+        let mut seen = BTreeSet::new();
+        for entry in self.entries() {
+            if matches!(
+                entry.name().item.as_str(),
+                "mz_environment_id"
+                    | "mz_aws_account_id"
+                    | "mz_aws_external_id_prefix"
+                    | "mz_aws_connection_role_arn"
+            ) && entry.func().is_ok()
+            {
+                self.item_dependents(entry.id(), &mut seen);
+            }
+        }
+        seen.into_iter()
+            .filter_map(|id| match id {
+                ObjectId::Item(id) => Some(self.get_entry(&id)),
+                _ => None,
+            })
+            .flat_map(|entry| entry.global_ids())
+            .collect()
+    }
+
     /// Set the default value for `name`, which is the value it will be reset to.
     fn set_system_configuration_default(
         &mut self,
