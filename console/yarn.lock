@@ -4743,8 +4743,8 @@ __metadata:
   linkType: hard
 
 "array-includes@npm:^3.1.6, array-includes@npm:^3.1.8":
-  version: 3.2.0
-  resolution: "array-includes@npm:3.2.0"
+  version: 3.2.1
+  resolution: "array-includes@npm:3.2.1"
   dependencies:
     call-bind: "npm:^1.0.9"
     call-bound: "npm:^1.0.4"
@@ -4754,7 +4754,7 @@ __metadata:
     es-shim-unscopables: "npm:^1.1.0"
     is-string: "npm:^1.1.1"
     math-intrinsics: "npm:^1.1.0"
-  checksum: 10c0/0a19b5152dfd53abfa45dd95f7f4911102c509add728581c1b3d5f5864fdcdc671aa9079b26581cb13c033081f989350777856965051eb0dca7f11e1951df74f
+  checksum: 10c0/496f0bf9e8e66693a0307969c7127f1a6c95368c043ebcd9db3abb037cccf30eaaf0e95589e0247ca39b26ab9d436b7ccc518372fee01aa7bebb56eddc75e0dd
   languageName: node
   linkType: hard
 
@@ -6428,9 +6428,9 @@ __metadata:
   linkType: hard
 
 "electron-to-chromium@npm:^1.5.486":
-  version: 1.5.503
-  resolution: "electron-to-chromium@npm:1.5.503"
-  checksum: 10c0/f943e954438f7be0f775ccc581fac95e9fded07161fd6674f8a690fb3fa19a6585be61e885f117f04b6e7ad27be6812f37ed2301fcf3c832c100396f4136bfee
+  version: 1.5.504
+  resolution: "electron-to-chromium@npm:1.5.504"
+  checksum: 10c0/9c76923ac1abda681c557ebafc9b1a73970ada906fd2416946831c8852931554b3456bb7ccc7e5a926c5786b905f5b693de6797f45554790ce2856930d21b924
   languageName: node
   linkType: hard
 
@@ -9658,8 +9658,8 @@ __metadata:
   linkType: hard
 
 "node-gyp@npm:latest":
-  version: 13.1.0
-  resolution: "node-gyp@npm:13.1.0"
+  version: 13.2.0
+  resolution: "node-gyp@npm:13.2.0"
   dependencies:
     env-paths: "npm:^2.2.0"
     exponential-backoff: "npm:^3.1.1"
@@ -9667,13 +9667,13 @@ __metadata:
     nopt: "npm:^10.0.0"
     proc-log: "npm:^7.0.0"
     semver: "npm:^7.3.5"
-    tar: "npm:^7.5.7"
+    tar: "npm:^8.0.2"
     tinyglobby: "npm:^0.2.12"
     undici: "npm:^8.4.1"
     which: "npm:^7.0.0"
   bin:
     node-gyp: bin/node-gyp.js
-  checksum: 10c0/c6693e52e0e111b21f5cd8ff303b41b51f40338adcc79ac5c6a02399eba7039d50dc816dcafcc485870291a641f7cb75db8887a9bdd0de537fe635a3a81cba5b
+  checksum: 10c0/b5fdf5faab02d40a058ebbcf42e50bb11f51a82353ac23d13c4ad80d188f003988d05887816043c2b1d269d67ab78c2ce772cd716a20bf64eebc04e9bb51176d
   languageName: node
   linkType: hard
 
