@@ -1209,6 +1209,62 @@ CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (BLAH = 'boo!');
                                                       ^
 
 parse-statement
+CREATE SINK IF NOT EXISTS bar IN CLUSTER c FROM foo INTO POSTGRES CONNECTION pg (SCHEMA 'analytics', TABLE 'daily_sales') KEY (a, b) WITH (SNAPSHOT = false);
+----
+CREATE SINK IF NOT EXISTS bar IN CLUSTER c FROM foo INTO POSTGRES CONNECTION pg (SCHEMA = 'analytics', TABLE = 'daily_sales') KEY (a, b) WITH (SNAPSHOT = false)
+=>
+CreateSink(CreateSinkStatement { name: Some(UnresolvedItemName([Ident("bar")])), in_cluster: Some(Unresolved(Ident("c"))), if_not_exists: true, from: Name(UnresolvedItemName([Ident("foo")])), connection: Postgres { connection: Name(UnresolvedItemName([Ident("pg")])), key: Some(SinkKey { key_columns: [Ident("a"), Ident("b")], not_enforced: false }), options: [PostgresSinkConfigOption { name: Schema, value: Some(Value(String("analytics"))) }, PostgresSinkConfigOption { name: Table, value: Some(Value(String("daily_sales"))) }] }, format: None, envelope: None, mode: None, with_options: [CreateSinkOption { name: Snapshot, value: Some(Value(Boolean(false))) }] })
+
+parse-statement
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg;
+----
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg
+=>
+CreateSink(CreateSinkStatement { name: Some(UnresolvedItemName([Ident("bar")])), in_cluster: None, if_not_exists: false, from: Name(UnresolvedItemName([Ident("foo")])), connection: Postgres { connection: Name(UnresolvedItemName([Ident("pg")])), key: None, options: [] }, format: None, envelope: None, mode: None, with_options: [] })
+
+parse-statement
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (TABLE = 'daily_sales') ENVELOPE UPSERT;
+----
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (TABLE = 'daily_sales') ENVELOPE UPSERT
+=>
+CreateSink(CreateSinkStatement { name: Some(UnresolvedItemName([Ident("bar")])), in_cluster: None, if_not_exists: false, from: Name(UnresolvedItemName([Ident("foo")])), connection: Postgres { connection: Name(UnresolvedItemName([Ident("pg")])), key: None, options: [PostgresSinkConfigOption { name: Table, value: Some(Value(String("daily_sales"))) }] }, format: None, envelope: Some(Upsert), mode: None, with_options: [] })
+
+parse-statement
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (TABLE = 'daily_sales') KEY (a) ENVELOPE DEBEZIUM;
+----
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (TABLE = 'daily_sales') KEY (a) ENVELOPE DEBEZIUM
+=>
+CreateSink(CreateSinkStatement { name: Some(UnresolvedItemName([Ident("bar")])), in_cluster: None, if_not_exists: false, from: Name(UnresolvedItemName([Ident("foo")])), connection: Postgres { connection: Name(UnresolvedItemName([Ident("pg")])), key: Some(SinkKey { key_columns: [Ident("a")], not_enforced: false }), options: [PostgresSinkConfigOption { name: Table, value: Some(Value(String("daily_sales"))) }] }, format: None, envelope: Some(Debezium), mode: None, with_options: [] })
+
+parse-statement
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (TABLE = 'daily_sales') FORMAT JSON;
+----
+error: Expected end of statement, found FORMAT
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (TABLE = 'daily_sales') FORMAT JSON;
+                                                                             ^
+
+parse-statement
+CREATE SINK bar FROM foo INTO POSTGRES pg (TABLE = 'daily_sales');
+----
+error: Expected CONNECTION, found identifier "pg"
+CREATE SINK bar FROM foo INTO POSTGRES pg (TABLE = 'daily_sales');
+                                       ^
+
+parse-statement
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg KEY (a) (TABLE = 'daily_sales');
+----
+error: Expected end of statement, found left parenthesis
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg KEY (a) (TABLE = 'daily_sales');
+                                                             ^
+
+parse-statement
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (TABLE = 'daily_sales') KEY ();
+----
+error: Expected identifier, found right parenthesis
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (TABLE = 'daily_sales') KEY ();
+                                                                                  ^
+
+parse-statement
 CREATE METRIC SINK m IN CLUSTER c FROM v
 ----
 CREATE METRIC SINK m IN CLUSTER c FROM v
