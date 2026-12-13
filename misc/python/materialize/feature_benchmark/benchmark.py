@@ -10,7 +10,11 @@
 import copy
 import time
 
-from materialize.feature_benchmark.aggregation import Aggregation
+from materialize.feature_benchmark.aggregation import (
+    Aggregation,
+    MedianAggregation,
+    MinAggregation,
+)
 from materialize.feature_benchmark.executor import Executor
 from materialize.feature_benchmark.filter import Filter
 from materialize.feature_benchmark.measurement import (
@@ -34,7 +38,6 @@ class Benchmark:
         executor: Executor,
         filter: Filter,
         termination_conditions: list[TerminationCondition],
-        aggregation_class: type[Aggregation],
         default_size: int,
         seed: int,
         scale: str | None = None,
@@ -45,26 +48,19 @@ class Benchmark:
         self._mz_version = mz_version
         self._scenario_cls = scenario_cls
         self._executor = executor
-        self._filter = filter
         self._termination_conditions = termination_conditions
-        self._performance_aggregation = aggregation_class()
         self._default_size = default_size
         self._seed = seed
         self._measure_memory = measure_memory
 
-        # Always create the memory aggregations so run() can return them and
-        # run_measurement can reference them unconditionally; whether they are
-        # populated is gated by self._measure_memory.
-        self._memory_mz_aggregation = aggregation_class()
-        self._memory_clusterd_aggregation = aggregation_class()
+        self._aggregations: dict[MeasurementType, Aggregation] = {
+            MeasurementType.WALLCLOCK: MinAggregation(),
+            MeasurementType.MEMORY_MZ: MedianAggregation(),
+            MeasurementType.MEMORY_CLUSTERD: MedianAggregation(),
+        }
 
-        # Each measurement stream gets its own filter so the warmup discard
-        # counter is not shared. self._filter is the performance stream; a
-        # single shared FilterFirst(3) would spend all three discards on the
-        # first iteration (wallclock + both memory measurements), dropping only
-        # one warmup iteration instead of three.
-        self._memory_mz_filter = copy.deepcopy(filter)
-        self._memory_clusterd_filter = copy.deepcopy(filter)
+        # Each metric needs its own warmup counter.
+        self._filters = {kind: copy.deepcopy(filter) for kind in self._aggregations}
 
     def create_scenario_instance(self) -> Scenario:
         scale = self._scenario_cls.SCALE
@@ -88,7 +84,7 @@ class Benchmark:
             seed=self._seed,
         )
 
-    def run(self) -> list[Aggregation]:
+    def run(self) -> dict[MeasurementType, Aggregation]:
         scenario = self.create_scenario_instance()
 
         print(
@@ -115,11 +111,7 @@ class Benchmark:
                     f"Scenario {scenario.name()}, scale = {scenario.scale()}, N = {scenario.n()} took {duration:.0f}s to run"
                 )
 
-                return [
-                    self._performance_aggregation,
-                    self._memory_mz_aggregation,
-                    self._memory_clusterd_aggregation,
-                ]
+                return self._aggregations
 
             i = i + 1
 
@@ -186,23 +178,23 @@ class Benchmark:
             notes=f"Unit: {timestamps[0].unit}",
         )
 
-        self._collect_performance_measurement(i, performance_measurement)
-
+        self._record(i, performance_measurement)
         if self._measure_memory:
-            self._collect_memory_measurement(
-                i,
-                MeasurementType.MEMORY_MZ,
-                self._memory_mz_aggregation,
-                self._memory_mz_filter,
-            )
-            self._collect_memory_measurement(
-                i,
-                MeasurementType.MEMORY_CLUSTERD,
-                self._memory_clusterd_aggregation,
-                self._memory_clusterd_filter,
-            )
+            for kind, size in (
+                (MeasurementType.MEMORY_MZ, self._executor.DockerMemMz()),
+                (MeasurementType.MEMORY_CLUSTERD, self._executor.DockerMemClusterd()),
+            ):
+                if size > 0:
+                    self._record(
+                        i, Measurement(kind, size / 2**20, MeasurementUnit.MEGABYTE)
+                    )
 
         return performance_measurement
+
+    def _record(self, i: int, measurement: Measurement) -> None:
+        if not self._filters[measurement.type].filter(measurement):
+            print(f"{i} {measurement}")
+            self._aggregations[measurement.type].append_measurement(measurement)
 
     def _validate_measurement_timestamps(
         self, scenario_name: str, timestamps: list[WallclockDuration]
@@ -216,34 +208,3 @@ class Benchmark:
         assert timestamps[1].is_equal_or_after(
             timestamps[0]
         ), f"Second timestamp reported not greater than first: scenario: {scenario_name}, timestamps: {timestamps}"
-
-    def _collect_performance_measurement(
-        self, i: int, performance_measurement: Measurement
-    ) -> None:
-        if not self._filter or not self._filter.filter(performance_measurement):
-            print(f"{i} {performance_measurement}")
-            self._performance_aggregation.append_measurement(performance_measurement)
-
-    def _collect_memory_measurement(
-        self,
-        i: int,
-        memory_measurement_type: MeasurementType,
-        aggregation: Aggregation,
-        filter: Filter,
-    ) -> None:
-        if memory_measurement_type == MeasurementType.MEMORY_MZ:
-            value = self._executor.DockerMemMz()
-        elif memory_measurement_type == MeasurementType.MEMORY_CLUSTERD:
-            value = self._executor.DockerMemClusterd()
-        else:
-            raise ValueError(f"Unknown measurement type {memory_measurement_type}")
-        memory_measurement = Measurement(
-            type=memory_measurement_type,
-            value=value / 2**20,  # Convert to Mb
-            unit=MeasurementUnit.MEGABYTE,
-        )
-
-        if memory_measurement.value > 0:
-            if not filter or not filter.filter(memory_measurement):
-                print(f"{i} {memory_measurement}")
-                aggregation.append_measurement(memory_measurement)

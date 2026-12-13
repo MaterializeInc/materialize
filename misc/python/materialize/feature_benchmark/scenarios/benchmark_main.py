@@ -1800,8 +1800,7 @@ class ManyKafkaSourcesOnSameCluster(Scenario):
     FIXED_SCALE = True
     # clusterd memory keeps growing and is only lazily collected, so not useful
     RELATIVE_THRESHOLD: dict[MeasurementType, float] = {
-        MeasurementType.WALLCLOCK: 0.10,
-        MeasurementType.MEMORY_MZ: 0.20,
+        **Scenario.RELATIVE_THRESHOLD,
         MeasurementType.MEMORY_CLUSTERD: 100.0,
     }
 
@@ -2281,8 +2280,7 @@ class SqlServerInitialLoad(SqlServerCdc):
     FIXED_SCALE = True  # TODO: Remove when database-issues#7556 is fixed
     # clusterd memory keeps growing and is only lazily collected, so not useful
     RELATIVE_THRESHOLD: dict[MeasurementType, float] = {
-        MeasurementType.WALLCLOCK: 0.10,
-        MeasurementType.MEMORY_MZ: 0.20,
+        **Scenario.RELATIVE_THRESHOLD,
         MeasurementType.MEMORY_CLUSTERD: 100.0,
     }
 
@@ -2489,9 +2487,8 @@ class StartupLoaded(Scenario):
     # minimum swing by 30%+ for identical binaries, so a 10% wallclock
     # threshold mostly detects noise (nightly 17404).
     RELATIVE_THRESHOLD: dict[MeasurementType, float] = {
+        **Scenario.RELATIVE_THRESHOLD,
         MeasurementType.WALLCLOCK: 0.30,
-        MeasurementType.MEMORY_MZ: 0.20,
-        MeasurementType.MEMORY_CLUSTERD: 0.50,
     }
 
     def shared(self) -> Action:

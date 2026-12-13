@@ -1634,33 +1634,36 @@ class Composition:
         return str(output_list[0])
 
     def mem(self, service: str) -> int:
-        """Return memory usage in bytes for the given service's container.
+        """Return resident anonymous memory in bytes for all processes in the container.
 
-        Uses ``docker exec`` to read the cgroup memory file from inside the
-        container, where the path is always predictable regardless of the
-        host's cgroup driver or directory layout.
+        This excludes file cache and kernel memory, which can vary between
+        benchmark runs even when the processes allocate the same amount.
         """
         container_id = self.container_id(service)
         assert container_id is not None
 
-        # Inside the container the cgroup root is always at /sys/fs/cgroup.
-        # Try v2 first, then v1.
-        for path in (
-            "/sys/fs/cgroup/memory.current",
-            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+        # On cgroup v1, prefer total_rss to include child cgroups as v2 does.
+        for path, keys in (
+            ("/sys/fs/cgroup/memory.stat", ("anon",)),
+            ("/sys/fs/cgroup/memory/memory.stat", ("total_rss", "rss")),
         ):
             try:
                 out = subprocess.check_output(
                     ["docker", "exec", container_id, "cat", path],
                     text=True,
                     stderr=subprocess.DEVNULL,
-                ).strip()
-                return int(out)
-            except (subprocess.CalledProcessError, ValueError):
+                )
+            except subprocess.CalledProcessError:
                 continue
 
+            stats = dict(line.split() for line in out.splitlines())
+            for key in keys:
+                if key in stats:
+                    return int(stats[key])
+            raise ValueError(f"Missing anonymous memory in {path} for {service}")
+
         raise FileNotFoundError(
-            f"Could not read cgroup memory usage from container {container_id}"
+            f"Could not read cgroup memory.stat from container {container_id}"
         )
 
     def testdrive(

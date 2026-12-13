@@ -131,9 +131,10 @@ To limit the maximum number of measurements at the expense of accuracy, use the 
 
 ## Aggregation policy
 
-The aggregation policy decides how to compute the definitive performance value out of the measurements.
-
-Currently, the `Min` strategy is used, that is, the minimum value measured is used. This means that the benchmark will de-facto measure the performance of the critical path of the feature under test.
+The benchmark discards the first three iterations as warmup unless `--max-measurements` is five or less.
+It reports the minimum wallclock duration and the median memory usage of each container.
+If the two instances run for different numbers of iterations, the memory comparison uses only the iterations
+both completed. This keeps memory growth across iterations from skewing the comparison.
 
 ## Failure criteria
 
@@ -150,9 +151,14 @@ output until reliably reproduced locally.
 
 # Measuring memory consumption
 
-If started with `--measure-memory`, the feature benchmark will measure memory consumption and report any regressions.
+After each iteration the benchmark samples resident anonymous memory in the `materialized` and `clusterd`
+containers. Each sample covers all processes in that container, including any replicas started inside it.
+The benchmark reads `anon` from cgroup v2's `memory.stat` or RSS from cgroup v1. This excludes file cache
+and kernel memory. The default regression threshold for `memory_mz` is 10%.
 
-`docker stats` is used to measure the memory consumption of the entire Materialize container, which includes CRDB.
+With memory sampling enabled, both instances disable transparent huge pages in jemalloc and set a
+one-second decay time for dirty pages. This limits how much freed memory affects the next sample.
+Use `--no-measure-memory` to time the workload with the default allocator settings.
 
 # Troubleshooting
 

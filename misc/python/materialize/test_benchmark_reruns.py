@@ -81,7 +81,7 @@ def test_feature_retry_runs_shared_setup_on_baseline(monkeypatch, load_benchmark
         result = Mock(measurement_type=MeasurementType.WALLCLOCK)
         result.aggregate.return_value = size
         result.unit.return_value = MeasurementUnit.SECONDS
-        return [result]
+        return {result.measurement_type: result}
 
     monkeypatch.setattr(runner, "start_overridden_mz_clusterd_and_cockroach", Mock())
     monkeypatch.setattr(runner.Benchmark, "run", measure)
