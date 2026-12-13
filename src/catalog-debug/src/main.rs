@@ -676,6 +676,7 @@ async fn upgrade_check(
         expr_cache_handle: _,
         cached_global_exprs: _,
         uncached_local_exprs: _,
+        test_builtin_cache: _,
     } = Catalog::initialize_state(
         StateConfig {
             unsafe_mode: true,

@@ -823,16 +823,7 @@ impl Listeners {
             && config.force_builtin_schema_migration.is_none()
             && config.pinned_plans_dir.is_none()
             && config.code_version == crate::BUILD_INFO.semver_version())
-        .then(|| {
-            // Nextest runs each test in a separate process. Libtest shares a process.
-            static RUN_ID: LazyLock<String> = LazyLock::new(|| {
-                env::var("NEXTEST_RUN_ID").unwrap_or_else(|_| rand::random::<u128>().to_string())
-            });
-            mz_catalog::expr_cache::TestBuiltinCache::new(
-                image_dir.join("environmentd-test-builtins"),
-                RUN_ID.clone(),
-            )
-        });
+        .then(|| image_dir.join("environmentd-test-builtins"));
         let orchestrator = ProcessOrchestrator::new(ProcessOrchestratorConfig {
             image_dir: image_dir.to_path_buf(),
             suppress_output: false,

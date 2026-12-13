@@ -7,112 +7,87 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Reuse a fresh test catalog's first expression cache write across test processes.
+//! Share builtin plans between fresh test servers in the same run.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
-use bytes::Bytes;
 use mz_repr::GlobalId;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use super::{CacheKey, ExpressionType};
+use super::{GlobalExpressions, LocalExpressions};
 use crate::durable::Transaction;
 
-/// A single run's builtin plans for tests that each start with an empty catalog.
-#[derive(Clone, Debug)]
+type Plans = (
+    BTreeMap<GlobalId, LocalExpressions>,
+    BTreeMap<GlobalId, GlobalExpressions>,
+);
+
+#[derive(Debug)]
 pub struct TestBuiltinCache {
     path: PathBuf,
-    key: String,
-    pub(super) excluded: BTreeSet<GlobalId>,
+    key: u64,
 }
 
 impl TestBuiltinCache {
-    pub fn new(path: PathBuf, run_id: String) -> Self {
-        Self {
-            path,
-            key: run_id,
-            excluded: BTreeSet::new(),
-        }
-    }
-
-    /// Bind the plans to the exact objects and IDs they can reference.
-    pub fn for_catalog(mut self, txn: &Transaction<'_>) -> Self {
+    pub fn new(path: PathBuf, txn: &Transaction<'_>) -> Self {
+        // Nextest runs each test in a separate process. Libtest shares a process.
+        static RUN_ID: LazyLock<String> = LazyLock::new(|| {
+            std::env::var("NEXTEST_RUN_ID").unwrap_or_else(|_| rand::random::<u128>().to_string())
+        });
         let mut hash = DefaultHasher::new();
+        RUN_ID.hash(&mut hash);
         for mapping in txn.get_system_object_mappings() {
             mapping.description.hash(&mut hash);
             let id = mapping.unique_identifier;
             (id.catalog_id, id.global_id, id.fingerprint).hash(&mut hash);
         }
         for cluster in txn.get_clusters() {
-            (
-                cluster.id,
-                cluster.name,
-                txn.get_introspection_source_indexes(cluster.id),
-            )
-                .hash(&mut hash);
+            let indexes = txn.get_introspection_source_indexes(cluster.id);
+            (cluster.id, cluster.name, indexes).hash(&mut hash);
         }
-        self.key = format!("{}-{}", self.key, hash.finish());
-        self
+        Self {
+            path,
+            key: hash.finish(),
+        }
     }
 
-    pub(super) fn load(&self, build_version: &str) -> Option<Vec<(CacheKey, Bytes)>> {
+    fn checksum(&self, data: &[u8]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(self.key.to_le_bytes())
+            .chain_update(data)
+            .finalize()
+            .into()
+    }
+
+    pub fn load(&self) -> Option<Plans> {
         let file = std::fs::read(&self.path).ok()?;
         let (checksum, data) = file.split_at_checked(32)?;
-        let digest = Sha256::new()
-            .chain_update(&self.key)
-            .chain_update(data)
-            .finalize();
-        if checksum != &digest[..] {
+        if checksum != self.checksum(data) {
             return None;
         }
-        let entries: Vec<(GlobalId, ExpressionType, Bytes)> = bincode::deserialize(data).ok()?;
-        // Each test binary has its own build ID. Only the run ID spans binaries.
-        Some(
-            entries
-                .into_iter()
-                .map(|(id, expr_type, bytes)| {
-                    (
-                        CacheKey {
-                            build_version: build_version.to_owned(),
-                            id,
-                            expr_type,
-                        },
-                        bytes,
-                    )
-                })
-                .collect(),
-        )
+        bincode::deserialize(data).ok()
     }
 
-    pub(super) fn save(&self, entries: &BTreeMap<CacheKey, Option<Bytes>>) -> anyhow::Result<()> {
-        let builtins: Vec<_> = entries
-            .iter()
-            .filter_map(|(key, value)| {
-                let bytes = value.as_ref()?;
-                (key.id.is_system() && !self.excluded.contains(&key.id)).then_some((
-                    key.id,
-                    &key.expr_type,
-                    bytes,
-                ))
-            })
-            .collect();
-        if builtins.is_empty() {
-            return Ok(());
-        }
-        let data = bincode::serialize(&builtins)?;
-        let digest = Sha256::new()
-            .chain_update(&self.key)
-            .chain_update(&data)
-            .finalize();
+    pub fn save(
+        self,
+        local: &BTreeMap<GlobalId, LocalExpressions>,
+        global: &BTreeMap<GlobalId, GlobalExpressions>,
+        excluded: &BTreeSet<GlobalId>,
+    ) -> anyhow::Result<()> {
+        let keep = |id: &GlobalId| id.is_system() && !excluded.contains(id);
+        let local: BTreeMap<_, _> = local.iter().filter(|(id, _)| keep(id)).collect();
+        let global: BTreeMap<_, _> = global.iter().filter(|(id, _)| keep(id)).collect();
+        let data = bincode::serialize(&(local, global))?;
         // Concurrent cold boots may race. Publish a complete file in one rename.
         let mut file = NamedTempFile::new_in(self.path.parent().expect("cache file has a parent"))?;
-        file.write_all(&digest)?;
+        file.write_all(&self.checksum(&data))?;
         file.write_all(&data)?;
-        file.persist(&self.path)?;
+        file.persist(self.path)?;
         Ok(())
     }
 }

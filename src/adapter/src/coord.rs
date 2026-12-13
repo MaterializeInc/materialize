@@ -101,7 +101,9 @@ use mz_catalog::builtin::{
 };
 use mz_catalog::config::{AwsPrincipalContext, BuiltinItemMigrationConfig, ClusterReplicaSizeMap};
 use mz_catalog::durable::OpenableDurableCatalogState;
-use mz_catalog::expr_cache::{GlobalExpressions, LocalExpressions, latest_item_version};
+use mz_catalog::expr_cache::{
+    GlobalExpressions, LocalExpressions, TestBuiltinCache, latest_item_version,
+};
 use mz_catalog::memory::objects::{
     CatalogEntry, CatalogItem, ClusterReplicaProcessStatus, DataSourceDesc, ReconfigurationTarget,
     Table, TableDataSource,
@@ -1102,7 +1104,7 @@ pub struct Config {
     /// A directory of pinned plans keyed by `GlobalId`, for tests that run
     /// stored plans across restarts and upgrades. See `coord::pinned_plans`.
     pub pinned_plans_dir: Option<PathBuf>,
-    pub test_builtin_cache: Option<mz_catalog::expr_cache::TestBuiltinCache>,
+    pub test_builtin_cache: Option<PathBuf>,
 }
 
 /// Metadata about an active connection.
@@ -2276,6 +2278,7 @@ impl Coordinator {
         mut builtin_table_updates: Vec<BuiltinTableUpdate>,
         cached_global_exprs: BTreeMap<GlobalId, GlobalExpressions>,
         uncached_local_exprs: BTreeMap<GlobalId, LocalExpressions>,
+        test_builtin_cache: Option<TestBuiltinCache>,
     ) -> Result<(), AdapterError> {
         let bootstrap_start = Instant::now();
         info!("startup: coordinator init: bootstrap beginning");
@@ -2442,6 +2445,15 @@ impl Coordinator {
             missed_global = uncached_global_exps.len(),
             "optimized expressions without an expression cache hit at startup"
         );
+        if let Some(cache) = test_builtin_cache
+            && let Err(err) = cache.save(
+                &uncached_local_exprs,
+                &uncached_global_exps,
+                &self.catalog().state().environment_dependent_builtins(),
+            )
+        {
+            warn!("failed to save builtin plans for tests: {err}");
+        }
         // We don't need to wait for the cache to update.
         let _fut = self.catalog().update_expression_cache(
             uncached_local_exprs.into_iter().collect(),
@@ -4851,6 +4863,7 @@ pub fn serve(
             builtin_table_updates,
             cached_global_exprs,
             uncached_local_exprs,
+            test_builtin_cache,
         } = Catalog::open(mz_catalog::config::Config {
             storage,
             metrics_registry: &metrics_registry,
@@ -5146,6 +5159,7 @@ pub fn serve(
                             builtin_table_updates,
                             cached_global_exprs,
                             uncached_local_exprs,
+                            test_builtin_cache,
                         )
                         .await?;
                     coord

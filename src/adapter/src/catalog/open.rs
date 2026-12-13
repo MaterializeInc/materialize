@@ -38,8 +38,8 @@ use mz_catalog::durable::{
     ReplicaLocation, Transaction, WEBHOOK_HOST_NAME_KEY, managed_cluster_replica_name,
 };
 use mz_catalog::expr_cache::{
-    ExpressionCache, ExpressionCacheConfig, ExpressionCacheHandle, GlobalExpressions,
-    LocalExpressions, latest_item_version,
+    ExpressionCacheConfig, ExpressionCacheHandle, GlobalExpressions, LocalExpressions,
+    TestBuiltinCache, latest_item_version,
 };
 use mz_catalog::memory::error::{Error, ErrorKind};
 use mz_catalog::memory::objects::{
@@ -101,6 +101,7 @@ pub struct InitializeStateResult {
     pub cached_global_exprs: BTreeMap<GlobalId, GlobalExpressions>,
     /// The local expressions that were NOT cached in `expr_cache_handle`.
     pub uncached_local_exprs: BTreeMap<GlobalId, LocalExpressions>,
+    pub test_builtin_cache: Option<TestBuiltinCache>,
 }
 
 pub struct OpenCatalogResult {
@@ -118,6 +119,7 @@ pub struct OpenCatalogResult {
     pub cached_global_exprs: BTreeMap<GlobalId, GlobalExpressions>,
     /// The local expressions that were NOT cached in the expression cache.
     pub uncached_local_exprs: BTreeMap<GlobalId, LocalExpressions>,
+    pub test_builtin_cache: Option<TestBuiltinCache>,
 }
 
 impl Catalog {
@@ -395,7 +397,8 @@ impl Catalog {
             .enable_expression_cache_override
             .unwrap_or(enable_expr_cache_dyncfg);
         let last_seen_version = get_migration_version(&txn);
-        let (expr_cache, cached_local_exprs, cached_global_exprs) = if expr_cache_enabled {
+        let mut test_builtin_cache = None;
+        let (expr_cache_handle, cached_local_exprs, cached_global_exprs) = if expr_cache_enabled {
             info!(
                 ?config.enable_expression_cache_override,
                 ?enable_expr_cache_dyncfg,
@@ -434,14 +437,31 @@ impl Catalog {
                 current_items,
                 read_only: config.read_only,
                 compact_shard: config.read_only,
-                test_builtin_cache: config
-                    .test_builtin_cache
-                    .filter(|_| last_seen_version.is_none())
-                    .map(|cache| cache.for_catalog(&txn)),
                 dyncfgs,
             };
-            let (cache, local, global) = ExpressionCache::open(expr_cache_config).await;
-            (Some(cache), local, global)
+            let (handle, mut local, mut global) =
+                ExpressionCacheHandle::spawn_expression_cache(expr_cache_config).await;
+            if let Some(path) = config.test_builtin_cache
+                && last_seen_version.is_none()
+                && !config.read_only
+                && txn.get_items().all(|item| item.global_id.is_system())
+                && local.is_empty()
+                && global.is_empty()
+            {
+                let cache = TestBuiltinCache::new(path, &txn);
+                if let Some(plans) = cache.load() {
+                    (local, global) = plans;
+                    // Populate this server's durable cache just as a cold boot would.
+                    let _fut = handle.update(
+                        local.clone().into_iter().collect(),
+                        global.clone().into_iter().collect(),
+                        BTreeSet::new(),
+                    );
+                } else {
+                    test_builtin_cache = Some(cache);
+                }
+            }
+            (Some(handle), local, global)
         } else {
             (None, BTreeMap::new(), BTreeMap::new())
         };
@@ -572,11 +592,6 @@ impl Catalog {
         // Now that the migration is durable, run any requested deferred cleanup.
         schema_migration_result.cleanup_action.await;
 
-        let expr_cache_handle = expr_cache.map(|mut cache| {
-            cache.exclude_from_test_cache(|| state.environment_dependent_builtins());
-            ExpressionCacheHandle::spawn_expression_cache(cache)
-        });
-
         Ok(InitializeStateResult {
             state,
             migrated_storage_collections_0dt: schema_migration_result.replaced_items,
@@ -586,6 +601,7 @@ impl Catalog {
             expr_cache_handle,
             cached_global_exprs,
             uncached_local_exprs: local_expr_cache.into_uncached_exprs(),
+            test_builtin_cache,
         })
     }
 
@@ -613,6 +629,7 @@ impl Catalog {
                 expr_cache_handle,
                 cached_global_exprs,
                 uncached_local_exprs,
+                test_builtin_cache,
             } =
                 // BOXED FUTURE: As of Nov 2023 the returned Future from this function was 7.5KB. This would
                 // get stored on the stack which is bad for runtime performance, and blow up our stack usage.
@@ -658,6 +675,7 @@ impl Catalog {
                 builtin_table_updates,
                 cached_global_exprs,
                 uncached_local_exprs,
+                test_builtin_cache,
             })
         }
         .instrument(tracing::info_span!("catalog::open"))
@@ -780,7 +798,7 @@ impl Catalog {
 impl CatalogState {
     // These functions fold to literals during planning. A plan that inlines a
     // dependent view can contain the same literals without calling the function.
-    fn environment_dependent_builtins(&self) -> BTreeSet<GlobalId> {
+    pub(crate) fn environment_dependent_builtins(&self) -> BTreeSet<GlobalId> {
         let mut seen = BTreeSet::new();
         for entry in self.entries() {
             if matches!(
@@ -794,11 +812,8 @@ impl CatalogState {
                 self.item_dependents(entry.id(), &mut seen);
             }
         }
-        seen.into_iter()
-            .filter_map(|id| match id {
-                ObjectId::Item(id) => Some(self.get_entry(&id)),
-                _ => None,
-            })
+        self.entries()
+            .filter(|entry| seen.contains(&ObjectId::Item(entry.id())))
             .flat_map(|entry| entry.global_ids())
             .collect()
     }

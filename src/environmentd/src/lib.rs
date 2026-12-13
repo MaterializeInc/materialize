@@ -247,7 +247,7 @@ pub struct CatalogConfig {
     pub metrics: Arc<mz_catalog::durable::Metrics>,
     /// Whether catalog init skips persist parts that hold only audit log entries.
     pub skip_audit_log_parts: bool,
-    pub test_builtin_cache: Option<mz_catalog::expr_cache::TestBuiltinCache>,
+    pub test_builtin_cache: Option<PathBuf>,
 }
 
 pub struct Listener<C> {
