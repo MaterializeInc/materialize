@@ -28,7 +28,7 @@ use tokio_postgres::error::DbError;
 use tokio_postgres::row::Row;
 use tokio_postgres::types::{FromSql, Type};
 
-use crate::action::{ControlFlow, Rewrite, State};
+use crate::action::{ControlFlow, Rewrite, State, cancel_query};
 use crate::parser::{FailSqlCommand, SqlCommand, SqlExpectedError, SqlOutput};
 
 pub async fn run_sql(mut cmd: SqlCommand, state: &mut State) -> Result<ControlFlow, anyhow::Error> {
@@ -55,6 +55,9 @@ pub async fn run_sql(mut cmd: SqlCommand, state: &mut State) -> Result<ControlFl
         // EXPLAIN ... PLAN statements should always provide the expected result
         // on the first try
         ExplainPlan(_) => false,
+        // A retried COMMIT runs outside the transaction and succeeds, even if
+        // the first attempt rolled it back, e.g. when canceled after a timeout.
+        Commit(_) => false,
         // DDL statements should always provide the expected result on the first try
         CreateConnection(_)
         | CreateCluster(_)
@@ -259,6 +262,7 @@ async fn try_run_sql(
     .await;
 
     if query_with_timeout.is_err() {
+        cancel_main_query(state).await;
         bail!("query timed out\n")
     }
 
@@ -489,7 +493,7 @@ pub async fn run_fail_sql(
             .max_tries(state.max_tries),
         false => Retry::default().max_duration(state.timeout).max_tries(1),
     }
-    .retry_async_with_state_canceling(state, |retry_state, state| {
+    .retry_async_with_state_canceling(&mut *state, |retry_state, state| {
         let expected_error = expected_error.clone();
         let expected_detail = expected_detail.clone();
         let expected_hint = expected_hint.clone();
@@ -539,6 +543,12 @@ pub async fn run_fail_sql(
             }
         }})
     .await;
+
+    if let Err(e) = &res
+        && e.is::<tokio::time::error::Elapsed>()
+    {
+        cancel_main_query(state).await;
+    }
 
     // If a timeout was expected, check whether the retry operation timed
     // out, which indicates that the test passed.
@@ -611,6 +621,19 @@ async fn try_run_fail_sql(
             None => Err(err.into()),
         },
     }
+}
+
+/// Cancels the query in progress on the main connection.
+///
+/// A query that testdrive gave up on keeps running on the server, and until it
+/// completes the connection serves no other statement and cannot close, so a
+/// hung query would block testdrive forever.
+async fn cancel_main_query(state: &State) {
+    // The cancel token carries the connection's address and TLS mode, the URL
+    // only how to verify the server.
+    let url = format!("postgres://{}", state.materialize.sql_addr);
+    let cancel_token = state.materialize.pgclient.cancel_token();
+    cancel_query(&cancel_token, &url, state.default_timeout).await;
 }
 
 pub fn print_query(query: &str, stmt: Option<&Statement<Raw>>) {
