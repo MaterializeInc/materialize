@@ -192,8 +192,15 @@ pub(crate) async fn run_line_reader(
 
     if config.reset {
         drop(state);
-        if let Err(e) = state_cleanup.await {
-            errors.push(anyhow!("cleanup failed: error: {}", e.to_string_with_causes()).into());
+        // The connection closes only once its statements complete. A canceled
+        // statement can keep running, e.g. if the cancel arrived before it
+        // started executing, so abort the connection after a while.
+        match tokio::time::timeout(config.default_timeout, state_cleanup).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                errors.push(anyhow!("cleanup failed: error: {}", e.to_string_with_causes()).into())
+            }
+            Err(_) => errors.push(anyhow!("cleanup failed: SQL connection did not close").into()),
         }
     }
 
