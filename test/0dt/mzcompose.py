@@ -3092,6 +3092,7 @@ def workflow_ddl(c: Composition) -> None:
         > CREATE TABLE t4 (a INT);
         """))
 
+    c.await_mz_deployment_status(DeploymentStatus.READY_TO_PROMOTE, "mz_new")
     with c.override(
         Testdrive(
             materialize_url="postgres://materialize@mz_new:6875",
@@ -3156,7 +3157,6 @@ def workflow_ddl(c: Composition) -> None:
             <TIMESTAMP> 1 2 a
             """))
 
-        c.await_mz_deployment_status(DeploymentStatus.READY_TO_PROMOTE, "mz_new")
         # mz_old runs without a restart policy, so its container exits once
         # the fence stops environmentd. The loop below asserts exactly that.
         c.promote_mz("mz_new", retire_mz_service=None)
