@@ -2017,6 +2017,9 @@ SELECT make_timestamp(2020, 13, 1, 0, 0, 0)
 query error timestamp out of range
 SELECT make_timestamp(2020, 1, 1, 12, 60, 0)
 
+query error timestamp out of range
+SELECT make_timestamp(2000, 1, 1, 0, 0, -0.5)
+
 # Ambiguous all-numeric dates follow the pinned DateStyle 'ISO, MDY': a one- or
 # two-digit leading field starts a month-day-year date, and a two-digit year is
 # windowed into 1970..=2069 (SQL-461).
