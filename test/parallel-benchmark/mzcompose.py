@@ -122,6 +122,11 @@ class Statistics:
             durations: list[float] = [x.duration * 1000 for x in m.data[action]]
             self.queries: int = len(times)
             self.qps: float = len(times) / max(times)
+            # Exclude setup and count the last iteration even when it finishes
+            # after the deadline. QPS includes setup and ends at the last start.
+            self.window = max(x.timestamp + x.duration for x in m.data[action]) - min(
+                x.timestamp for x in m.data[action]
+            )
             self.max: float = max(durations)
             self.min: float = min(durations)
             self.avg: float = float(numpy.mean(durations))
@@ -187,6 +192,7 @@ class Statistics:
             SELECT
                 count(*),
                 count(*) / (max(timestamp) - ?),
+                max(timestamp + duration / 1000) - min(timestamp),
                 max(duration),
                 min(duration),
                 avg(duration),
@@ -225,6 +231,7 @@ class Statistics:
             (
                 self.queries,
                 self.qps,
+                self.window,
                 self.max,
                 self.min,
                 self.avg,
@@ -291,6 +298,15 @@ def upload_plots(
         print(f"Saving plots to {plot_paths}")
 
 
+def load_actions(scenario: Scenario) -> dict[str, tuple[int, bool]]:
+    return {
+        str(action.action): (phase.run_duration, action.report_regressions)
+        for phase in scenario.phases
+        if isinstance(phase, LoadPhase)
+        for action in phase.phase_actions
+    }
+
+
 def report(
     mz_string: str,
     scenario: Scenario,
@@ -304,7 +320,18 @@ def report(
     failures: list[TestFailureDetails] = []
     end_time = time.time()
 
-    for action in measurements.actions():
+    actions = measurements.actions()
+    missing = load_actions(scenario).keys() - actions
+    if missing:
+        failures.append(
+            TestFailureDetails(
+                message=f"Scenario {scenario_name} had no measurements for {', '.join(sorted(missing))}",
+                details=None,
+                test_class_name_override=scenario_name,
+            )
+        )
+
+    for action in actions:
         stats[action] = Statistics(action, measurements, start_time)
         print(f"Statistics for {action}:\n{stats[action]}")
         if action in scenario.guarantees and guarantees:
@@ -330,7 +357,7 @@ def report(
     num_plots = 1 if isinstance(measurements, MemoryStore) else 24
     for i in range(num_plots):
         plt.figure(figsize=(10, 6))
-        for action in measurements.actions():
+        for action in actions:
             interval = (end_time - start_time) / num_plots
             times, durations = measurements.get_data(
                 action, start_time + interval * i, start_time + interval * (i + 1)
@@ -606,19 +633,21 @@ def check_regressions(
             "-" * 118,
         ]
 
-        ignored_queries = set()
-        for phase in scenario.phases:
-            # We only care about LoadPhases, and only they have report_regressions
-            if not isinstance(phase, LoadPhase):
+        for query, (duration, enabled) in load_actions(scenario).items():
+            this = this_stats[scenario].get(query)
+            other = other_stats[other_scenario].get(query)
+            if this is None or other is None:
                 continue
-            for phase_action in phase.phase_actions:
-                if not phase_action.report_regressions:
-                    ignored_queries.add(str(phase_action.action))
-
-        for query in this_stats[scenario].keys():
-            for stat in dir(this_stats[scenario][query]):
-                this_value = getattr(this_stats[scenario][query], stat)
-                other_value = getattr(other_stats[other_scenario][query], stat)
+            # Allow at most 10% missing coverage on either side. An iteration
+            # that overruns the phase still counts as a full window.
+            if min(this.window, other.window) < 0.9 * duration:
+                output_lines.append(
+                    f"Skipping {query}: measured {this.window:.1f}s vs {other.window:.1f}s for a {duration}s load phase"
+                )
+                continue
+            for stat in dir(this):
+                this_value = getattr(this, stat)
+                other_value = getattr(other, stat)
                 less_than = less_than_is_regression(stat)
                 try:
                     percentage = f"{(this_value / other_value - 1) * 100:.2f}%"
@@ -626,7 +655,7 @@ def check_regressions(
                     percentage = ""
                 threshold = (
                     None
-                    if query in ignored_queries
+                    if not enabled
                     else (
                         scenario.regression_thresholds.get(query, {}).get(stat)
                         or REGRESSION_THRESHOLDS[stat]

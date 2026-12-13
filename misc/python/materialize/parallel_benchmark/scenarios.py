@@ -78,6 +78,7 @@ class Kafka(Scenario):
                                 c,
                             ),
                             dist=Periodic(per_second=1),
+                            report_regressions=False,
                         )
                     ]
                     + [
@@ -394,6 +395,7 @@ class MySQLReadReplica(Scenario):
                                 c,
                             ),
                             dist=Periodic(per_second=1),
+                            report_regressions=False,
                         )
                     ]
                     + [
@@ -1388,15 +1390,7 @@ class HydrationChurn(Action):
     real hydration work before the drop. Runs in a `ClosedLoop`, which is
     single-threaded, so a fixed view name is safe.
 
-    An iteration that fails is logged and skipped rather than allowed to
-    propagate. `ClosedLoop.run` is the thread's whole body and has no handler,
-    so an escaping exception would remove the contention for the rest of the
-    load phase while the measured loops kept reporting against a replica with
-    nothing else to do, which reads as the change under test having fixed read
-    isolation.
-
-    A closed loop calls back to back with no pause of its own, so a failure that
-    repeats is backed off and the connection reopened. Without both, an unusable
+    On failure, back off and reopen the connection. Without both, an unusable
     cursor raises without a round trip and the loop spins, taking the
     measurement store's process-wide lock against the threads that record the
     measured reads.

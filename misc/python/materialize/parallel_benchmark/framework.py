@@ -248,6 +248,8 @@ class ReuseConnQuery(Action):
 
     def _run(self, conns: queue.Queue):
         with self.lock:
+            if self.conn.closed:
+                self._reconnect()
             execute_query(self.cur, self.query)
 
     def __str__(self) -> str:
@@ -425,7 +427,12 @@ class ClosedLoop(PhaseAction):
     ) -> None:
         end_time = time.time() + duration
         while time.time() < end_time:
-            self.action.run(time.time(), conns, state)
+            try:
+                self.action.run(time.time(), conns, state)
+            except Exception as e:
+                # Losing a worker changes the load for every other action.
+                print(f"Action {self.action} failed, continuing: {e}")
+                time.sleep(0.1)
 
 
 class Phase:
@@ -459,6 +466,7 @@ class LoadPhase(Phase):
 
     def __init__(self, duration: int, actions: Sequence[PhaseAction]):
         self.duration = duration
+        self.run_duration = duration
         self.phase_actions = actions
 
     def run(
@@ -468,12 +476,12 @@ class LoadPhase(Phase):
         conns: queue.Queue,
         state: State,
     ) -> None:
-        duration = state.load_phase_duration or self.duration
-        print(f"Load phase for {duration}s")
+        self.run_duration = state.load_phase_duration or self.duration
+        print(f"Load phase for {self.run_duration}s")
         threads = [
             threading.Thread(
                 target=phase_action.run,
-                args=(duration, jobs, conns, state),
+                args=(self.run_duration, jobs, conns, state),
             )
             for phase_action in self.phase_actions
         ]
