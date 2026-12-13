@@ -64,22 +64,25 @@ def check_defaults(
 ) -> Iterator[str]:
     for name, setting in defaults.items():
         if name not in parameters:
-            if not isinstance(setting, Override) or setting.compiled is not None:
+            if not isinstance(setting, Override) or setting.code_default is not None:
                 yield f"{name} is set in mzcompose but missing from src/sql/system-parameters.json."
             continue
-        kind, compiled = parameters[name]
-        code = normalize(kind, compiled)
+        kind, code_default = parameters[name]
+        normalized = normalize(kind, code_default)
         if isinstance(setting, Override):
-            if normalize(kind, setting.value) == code:
-                yield f"Remove the stale Override for {name}. Both defaults are {compiled!r}."
-            elif setting.compiled is None or normalize(kind, setting.compiled) != code:
+            if normalize(kind, setting.value) == normalized:
+                yield f"Remove the stale Override for {name}. Both defaults are {code_default!r}."
+            elif (
+                setting.code_default is None
+                or normalize(kind, setting.code_default) != normalized
+            ):
                 yield (
-                    f"{name} defaults to {compiled!r} in code. "
-                    f"The mzcompose override expects {setting.compiled!r}."
+                    f"{name} defaults to {code_default!r} in code. "
+                    f"The mzcompose override expects {setting.code_default!r}."
                 )
-        elif normalize(kind, setting) != code:
+        elif normalize(kind, setting) != normalized:
             yield (
-                f"{name} defaults to {setting!r} in mzcompose and {compiled!r} in code. "
+                f"{name} defaults to {setting!r} in mzcompose and {code_default!r} in code. "
                 "Align the defaults or mark the CI value with Override."
             )
 
