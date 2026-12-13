@@ -466,7 +466,6 @@ class LoadPhase(Phase):
 
     def __init__(self, duration: int, actions: Sequence[PhaseAction]):
         self.duration = duration
-        self.run_duration = duration
         self.phase_actions = actions
 
     def run(
@@ -476,12 +475,12 @@ class LoadPhase(Phase):
         conns: queue.Queue,
         state: State,
     ) -> None:
-        self.run_duration = state.load_phase_duration or self.duration
-        print(f"Load phase for {self.run_duration}s")
+        duration = state.load_phase_duration or self.duration
+        print(f"Load phase for {duration}s")
         threads = [
             threading.Thread(
                 target=phase_action.run,
-                args=(self.run_duration, jobs, conns, state),
+                args=(duration, jobs, conns, state),
             )
             for phase_action in self.phase_actions
         ]

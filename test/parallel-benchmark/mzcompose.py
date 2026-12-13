@@ -14,15 +14,17 @@ actions concurrently, measures various kinds of statistics.
 
 import argparse
 import gc
+import json
 import os
 import time
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy
+import psutil
 from matplotlib.markers import MarkerStyle
 
-from materialize import MZ_ROOT, buildkite
+from materialize import MZ_ROOT, buildkite, spawn
 from materialize.docker import mz_image
 from materialize.mz_env_util import (
     connect_and_print_environment_id,
@@ -122,11 +124,6 @@ class Statistics:
             durations: list[float] = [x.duration * 1000 for x in m.data[action]]
             self.queries: int = len(times)
             self.qps: float = len(times) / max(times)
-            # Exclude setup and count the last iteration even when it finishes
-            # after the deadline. QPS includes setup and ends at the last start.
-            self.window = max(x.timestamp + x.duration for x in m.data[action]) - min(
-                x.timestamp for x in m.data[action]
-            )
             self.max: float = max(durations)
             self.min: float = min(durations)
             self.avg: float = float(numpy.mean(durations))
@@ -192,7 +189,6 @@ class Statistics:
             SELECT
                 count(*),
                 count(*) / (max(timestamp) - ?),
-                max(timestamp + duration / 1000) - min(timestamp),
                 max(duration),
                 min(duration),
                 avg(duration),
@@ -231,7 +227,6 @@ class Statistics:
             (
                 self.queries,
                 self.qps,
-                self.window,
                 self.max,
                 self.min,
                 self.avg,
@@ -298,9 +293,9 @@ def upload_plots(
         print(f"Saving plots to {plot_paths}")
 
 
-def load_actions(scenario: Scenario) -> dict[str, tuple[int, bool]]:
+def load_actions(scenario: Scenario) -> dict[str, bool]:
     return {
-        str(action.action): (phase.run_duration, action.report_regressions)
+        str(action.action): action.report_regressions
         for phase in scenario.phases
         if isinstance(phase, LoadPhase)
         for action in phase.phase_actions
@@ -403,6 +398,31 @@ def report(
         plt.close()
 
     return stats, failures
+
+
+def local_container_ip(c: Composition, service: str) -> str | None:
+    # Docker's port proxy opens a second connection without PgConnInfo's
+    # SO_LINGER setting. Under rapid reconnects those sockets exhaust the
+    # ephemeral ports in TIME_WAIT. Use the bridge when its gateway is local.
+    container_id = c.container_id(service)
+    assert container_id is not None
+    networks = json.loads(
+        spawn.capture(
+            [
+                "docker",
+                "inspect",
+                "--format={{json .NetworkSettings.Networks}}",
+                container_id,
+            ]
+        )
+    )
+    local_ips = {
+        addr.address for addrs in psutil.net_if_addrs().values() for addr in addrs
+    }
+    for network in networks.values():
+        if network["Gateway"] in local_ips:
+            return network["IPAddress"]
+    return None
 
 
 def run_once(
@@ -524,25 +544,27 @@ def run_once(
 
                 mz_version = c.query_mz_version()
                 mz_string = f"{mz_version} (docker)"
+                mz_ip = local_container_ip(c, "materialized")
+                pg_ip = local_container_ip(c, "postgres")
                 conn_infos = {
                     "materialized": PgConnInfo(
                         user="materialize",
                         database="materialize",
-                        host="127.0.0.1",
-                        port=c.default_port("materialized"),
+                        host=mz_ip or "127.0.0.1",
+                        port=6875 if mz_ip else c.default_port("materialized"),
                     ),
                     "mz_system": PgConnInfo(
                         user="mz_system",
                         database="materialize",
-                        host="127.0.0.1",
-                        port=c.port("materialized", 6877),
+                        host=mz_ip or "127.0.0.1",
+                        port=6877 if mz_ip else c.port("materialized", 6877),
                     ),
                     "postgres": PgConnInfo(
                         user="postgres",
                         password="postgres",
                         database="postgres",
-                        host="127.0.0.1",
-                        port=c.default_port("postgres"),
+                        host=pg_ip or "127.0.0.1",
+                        port=5432 if pg_ip else c.default_port("postgres"),
                     ),
                 }
 
@@ -633,17 +655,10 @@ def check_regressions(
             "-" * 118,
         ]
 
-        for query, (duration, enabled) in load_actions(scenario).items():
+        for query, enabled in load_actions(scenario).items():
             this = this_stats[scenario].get(query)
             other = other_stats[other_scenario].get(query)
             if this is None or other is None:
-                continue
-            # Allow at most 10% missing coverage on either side. An iteration
-            # that overruns the phase still counts as a full window.
-            if min(this.window, other.window) < 0.9 * duration:
-                output_lines.append(
-                    f"Skipping {query}: measured {this.window:.1f}s vs {other.window:.1f}s for a {duration}s load phase"
-                )
                 continue
             for stat in dir(this):
                 this_value = getattr(this, stat)
