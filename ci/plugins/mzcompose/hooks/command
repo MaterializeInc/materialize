@@ -75,7 +75,7 @@ cores="$HOME"/cores
 rm -rf "$cores" parallel-workload-queries.log parallel-workload-queries.log.zst
 mkdir -m 777 "$cores"
 # Max 128 characters, so don't use $PWD which will make it too long
-# Ignore SIGABRT
+# The agent filters SIGABRT by executable to keep panic loops from filling the disk.
 sudo sysctl -w kernel.core_pattern="|/usr/bin/ci-filter-core.sh %s $cores/core.%E.%t"
 
 # Start dependencies under a different heading so that the main heading is less
