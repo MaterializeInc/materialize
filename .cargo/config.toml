@@ -50,6 +50,8 @@ rustflags = ["--cfg=tokio_unstable"]
 
 [env]
 DUCKDB_DOWNLOAD_LIB = "1"
+# some tests run into stack overflows
+RUST_MIN_STACK = "8388608"
 # jemalloc 5.3.1 defaults to a 64 KiB allocator page on aarch64 Linux. The
 # nodes we run on use 4 KiB kernel pages, and a 64 KiB allocator page makes
 # every slab at least 64 KiB, which leaves hundreds of MiB of active but unused
