@@ -56,7 +56,6 @@ from materialize.mzcompose.test_result import (
 from materialize.parallel_benchmark.framework import (
     DB_FILE,
     LoadPhase,
-    MeasurementsStore,
     MemoryStore,
     Scenario,
     SQLiteStore,
@@ -73,7 +72,7 @@ from materialize.test_analytics.test_analytics_db import TestAnalyticsDb
 from materialize.util import PgConnInfo, all_subclasses, parse_pg_conn_string
 from materialize.version_list import resolve_ancestor_image_tag
 
-PARALLEL_BENCHMARK_FRAMEWORK_VERSION = "1.2.0"
+PARALLEL_BENCHMARK_FRAMEWORK_VERSION = "1.3.0"
 
 
 def known_regression(scenario: str, other_tag: str | None) -> bool:
@@ -118,12 +117,15 @@ SERVICES = [
 
 
 class Statistics:
-    def __init__(self, action: str, m: MeasurementsStore, start_time: float):
+    def __init__(self, action: str, state: State):
+        m = state.measurements
+        start_time = state.load_start
+        assert start_time is not None
         if isinstance(m, MemoryStore):
             times: list[float] = [x.timestamp - start_time for x in m.data[action]]
             durations: list[float] = [x.duration * 1000 for x in m.data[action]]
             self.queries: int = len(times)
-            self.qps: float = len(times) / max(times)
+            last_completion = max(x.timestamp + x.duration for x in m.data[action])
             self.max: float = max(durations)
             self.min: float = min(durations)
             self.avg: float = float(numpy.mean(durations))
@@ -188,7 +190,7 @@ class Statistics:
             )
             SELECT
                 count(*),
-                count(*) / (max(timestamp) - ?),
+                max(timestamp + duration / 1000.0),
                 max(duration),
                 min(duration),
                 avg(duration),
@@ -219,14 +221,13 @@ class Statistics:
                     action,
                     m.scenario,
                     action,
-                    start_time,
                     m.scenario,
                     action,
                 ),
             )
             (
                 self.queries,
-                self.qps,
+                last_completion,
                 self.max,
                 self.min,
                 self.avg,
@@ -246,6 +247,10 @@ class Statistics:
             raise ValueError(
                 f"Unknown measurements store (for action {action}): {type(m)}"
             )
+        # Count idle time if dispatch stalls, and drain time if queries finish late.
+        self.qps = self.queries / (
+            max(state.load_deadline, last_completion) - start_time
+        )
 
     def __str__(self) -> str:
         return f"""  queries: {self.queries:>5}
@@ -305,54 +310,56 @@ def load_actions(scenario: Scenario) -> dict[str, bool]:
 def report(
     mz_string: str,
     scenario: Scenario,
-    measurements: MeasurementsStore,
-    start_time: float,
+    state: State,
     guarantees: bool,
     suffix: str,
 ) -> tuple[dict[str, Statistics], list[TestFailureDetails]]:
     scenario_name = type(scenario).name()
-    stats: dict[str, Statistics] = {}
+    measurements = state.measurements
+    start_time = state.load_start
+    if start_time is None:
+        return {}, []
+    end_time = time.monotonic()
+    stats = {action: Statistics(action, state) for action in measurements.actions()}
     failures: list[TestFailureDetails] = []
-    end_time = time.time()
 
-    actions = measurements.actions()
-    missing = load_actions(scenario).keys() - actions
-    if missing:
+    def fail(action: str, reason: str, details: str | None = None) -> None:
+        message = f"Scenario {scenario_name} failed: {action}: {reason}"
+        print(message)
         failures.append(
             TestFailureDetails(
-                message=f"Scenario {scenario_name} had no measurements for {', '.join(sorted(missing))}",
-                details=None,
-                test_class_name_override=scenario_name,
+                message=message, details=details, test_class_name_override=scenario_name
             )
         )
 
-    for action in actions:
-        stats[action] = Statistics(action, measurements, start_time)
-        print(f"Statistics for {action}:\n{stats[action]}")
-        if action in scenario.guarantees and guarantees:
-            for stat, guarantee in scenario.guarantees[action].items():
-                duration = getattr(stats[action], stat)
-                less_than = less_than_is_regression(stat)
-                if duration < guarantee if less_than else duration > guarantee:
-                    failure = f"Scenario {scenario_name} failed: {action}: {stat}: {duration:.2f} {'<' if less_than else '>'} {guarantee:.2f}"
-                    print(failure)
-                    failures.append(
-                        TestFailureDetails(
-                            message=failure,
-                            details=str(stats[action]),
-                            test_class_name_override=scenario_name,
-                        )
-                    )
-                else:
-                    print(
-                        f"Scenario {scenario_name} succeeded: {action}: {stat}: {duration:.2f} {'>=' if less_than else '<='} {guarantee:.2f}"
-                    )
+    checks = scenario.guarantees if guarantees else {}
+    expected = load_actions(scenario).keys() | checks.keys()
+    for action in sorted(expected - stats.keys()):
+        fail(action, "no completed queries")
+    if not stats:
+        return stats, failures
+
+    for action, result in stats.items():
+        print(f"Statistics for {action}:\n{result}")
+        for stat, guarantee in checks.get(action, {}).items():
+            value = getattr(result, stat)
+            less_than = less_than_is_regression(stat)
+            if value < guarantee if less_than else value > guarantee:
+                fail(
+                    action,
+                    f"{stat}: {value:.2f} {'<' if less_than else '>'} {guarantee:.2f}",
+                    str(result),
+                )
+            else:
+                print(
+                    f"Scenario {scenario_name} succeeded: {action}: {stat}: {value:.2f} {'>=' if less_than else '<='} {guarantee:.2f}"
+                )
 
     plot_paths: list[str] = []
     num_plots = 1 if isinstance(measurements, MemoryStore) else 24
     for i in range(num_plots):
         plt.figure(figsize=(10, 6))
-        for action in actions:
+        for action in stats:
             interval = (end_time - start_time) / num_plots
             times, durations = measurements.get_data(
                 action, start_time + interval * i, start_time + interval * (i + 1)
@@ -578,10 +585,6 @@ def run_once(
                 periodic_dists={pd[0]: int(pd[1]) for pd in args.periodic_dist or []},
             )
             scenario = scenario_class(c, conn_infos)
-            # Bound before the try, because the finally reports against it and a
-            # setup() that raises would otherwise leave it unbound, replacing
-            # the failure with an UnboundLocalError.
-            start_time = time.time()
             Path(MZ_ROOT / "plots").mkdir(parents=True, exist_ok=True)
             try:
                 # Inside the try because setup() is what starts the worker
@@ -589,11 +592,6 @@ def run_once(
                 # through leaves those threads parked on an empty job queue,
                 # and only teardown()'s sentinels release them.
                 scenario.setup(c, conn_infos)
-                # After setup(), because this is the denominator of the reported
-                # qps. Starting the thread pool and opening the connections is
-                # harness time, and a scenario with a qps guarantee has less
-                # slack than that costs.
-                start_time = time.time()
                 if not args.benchmarking_env:
                     # Don't let the garbage collector interfere with our measurements
                     gc.disable()
@@ -609,8 +607,7 @@ def run_once(
                 new_stats, new_failures = report(
                     mz_string,
                     scenario,
-                    state.measurements,
-                    start_time,
+                    state,
                     guarantees,
                     suffix,
                 )

@@ -201,6 +201,8 @@ class PgReadReplica(Scenario):
 
 
 class PgReadReplicaRTR(Scenario):
+    version = "1.1.0"
+
     def __init__(self, c: Composition, conn_infos: dict[str, PgConnInfo]):
         self.init(
             [
@@ -231,6 +233,9 @@ class PgReadReplicaRTR(Scenario):
                       SELECT COUNT(*) FROM t2;
 
                     > CREATE DEFAULT INDEX ON mv_sum;
+
+                    > SELECT * FROM mv_sum;
+                    0
                     """),
                 LoadPhase(
                     duration=120,
@@ -246,16 +251,17 @@ class PgReadReplicaRTR(Scenario):
                             action=StandaloneQuery(
                                 "SET REAL_TIME_RECENCY TO TRUE; SELECT * FROM mv_sum",
                                 conn_infos["materialized"],
-                                strict_serializable=False,
+                                strict_serializable=True,
                             ),
-                            dist=Periodic(per_second=125),
+                            # At 125 reads/s the coordinator stalled for 30s
+                            # during recency determination locally (SQL-690).
+                            dist=Periodic(per_second=75),
                             report_regressions=False,  # TODO: Currently not stable enough, reenable when RTR becomes more consistent
                         ),
                     ],
                 ),
             ],
             guarantees={
-                # TODO(def-): Lower max when RTR becomes more performant
                 "SET REAL_TIME_RECENCY TO TRUE; SELECT * FROM mv_sum (standalone)": {
                     "qps": 50,
                     "p99": 5000,
@@ -1433,13 +1439,14 @@ class HydrationChurn(Action):
                     f"Hydration churn {self.name} could not close the old connection: {e}"
                 )
 
-    def run(self, start_time: float, conns: queue.Queue, state: State):
+    def run(self, conns: queue.Queue, state: State):
         # `Action.run` records a measurement whenever `_run` returns. A failed
         # iteration did no hydration and spent its time in the backoff, so it
         # records nothing rather than entering the series as a fast one.
+        start_time = time.monotonic()
         if not self._churn():
             return
-        duration = time.time() - start_time
+        duration = time.monotonic() - start_time
         state.measurements.add(str(self), Measurement(duration, start_time))
 
     def _run(self, conns: queue.Queue):
@@ -1514,10 +1521,8 @@ class ReadIsolationUnderHydration(Scenario):
     does not advance the frontier any sooner, so it would report no improvement
     where there was one.
 
-    Compare p50 and p99, not qps. An open loop offers a fixed number of
-    queries, every one of them is drained before the run ends, and each is
-    timestamped when it was scheduled rather than when it completed, so the
-    reported qps is the offered rate whatever the replica does.
+    Compare p50 and p99. Throughput is capped by the offered rate, so it
+    can stay flat even as reads slow down.
 
     Check `queries` on both sides before comparing percentiles. A query that
     raises is logged and dropped rather than recorded, so a run that lost

@@ -15,6 +15,7 @@ import time
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from functools import partial
 from textwrap import dedent
 
 import psycopg
@@ -150,6 +151,8 @@ class State:
     measurements: MeasurementsStore
     load_phase_duration: int | None
     periodic_dists: dict[str, int]
+    load_start: float | None = None
+    load_deadline: float = 0
 
 
 def execute_query(cur: psycopg.Cursor, query: str) -> None:
@@ -171,14 +174,10 @@ def execute_query(cur: psycopg.Cursor, query: str) -> None:
 
 
 class Action:
-    def run(
-        self,
-        start_time: float,
-        conns: queue.Queue,
-        state: State,
-    ):
+    def run(self, conns: queue.Queue, state: State):
+        start_time = time.monotonic()
         self._run(conns)
-        duration = time.time() - start_time
+        duration = time.monotonic() - start_time
         state.measurements.add(str(self), Measurement(duration, start_time))
 
     def _run(self, conns: queue.Queue):
@@ -330,33 +329,34 @@ class PooledQuery(Action):
 
 
 def sleep_until(timestamp: float) -> None:
-    time_to_sleep = timestamp - time.time()
+    time_to_sleep = timestamp - time.monotonic()
     if time_to_sleep > 0:
         time.sleep(time_to_sleep)
 
 
 class Distribution:
-    def generate(
-        self, duration: int, action_name: str, state: State
-    ) -> Iterator[float]:
+    def generate(self, action_name: str, state: State) -> Iterator[None]:
         raise NotImplementedError
 
 
 class Periodic(Distribution):
-    """Run the action in each thread in one second, spread apart by the 1/per_second"""
+    """Dispatch at a fixed rate, skipping missed intervals."""
 
     def __init__(self, per_second: float):
         self.per_second = per_second
 
-    def generate(
-        self, duration: int, action_name: str, state: State
-    ) -> Iterator[float]:
+    def generate(self, action_name: str, state: State) -> Iterator[None]:
         per_second = state.periodic_dists.get(action_name) or self.per_second
-        next_time = time.time()
-        for i in range(int(duration * per_second)):
-            yield next_time
-            next_time += 1 / per_second
-            sleep_until(next_time)
+        if per_second <= 0:
+            return
+        start = time.monotonic()
+        tick = 0
+        while (now := time.monotonic()) < state.load_deadline:
+            yield
+            # Keep the original cadence across small wakeup delays, but never
+            # replay missed ticks in a burst after a dispatcher stall.
+            tick = max(tick, int((now - start) * per_second)) + 1
+            sleep_until(min(start + tick / per_second, state.load_deadline))
 
 
 class Gaussian(Distribution):
@@ -366,28 +366,18 @@ class Gaussian(Distribution):
         self.mean = mean
         self.stddev = stddev
 
-    def generate(
-        self, duration: int, action_name: str, state: State
-    ) -> Iterator[float]:
-        end_time = time.time() + duration
-        next_time = time.time()
-        while time.time() < end_time:
-            yield next_time
-            next_time += max(0, random.gauss(self.mean, self.stddev))
-            sleep_until(next_time)
+    def generate(self, action_name: str, state: State) -> Iterator[None]:
+        while (now := time.monotonic()) < state.load_deadline:
+            yield
+            delay = max(0, random.gauss(self.mean, self.stddev))
+            sleep_until(min(now + delay, state.load_deadline))
 
 
 class PhaseAction:
     report_regressions: bool
     action: Action
 
-    def run(
-        self,
-        duration: int,
-        jobs: queue.Queue,
-        conns: queue.Queue,
-        state: State,
-    ) -> None:
+    def run(self, jobs: queue.Queue, conns: queue.Queue, state: State) -> None:
         raise NotImplementedError
 
 
@@ -399,18 +389,10 @@ class OpenLoop(PhaseAction):
         self.dist = dist
         self.report_regressions = report_regressions
 
-    def run(
-        self,
-        duration: int,
-        jobs: queue.Queue,
-        conns: queue.Queue,
-        state: State,
-    ) -> None:
-        for start_time in self.dist.generate(duration, str(self.action), state):
-            # Bind start_time now. A late-bound closure would read the loop's
-            # latest value once a backlogged job finally runs, dropping the
-            # queue-wait time this open-loop benchmark exists to measure.
-            jobs.put(lambda st=start_time: self.action.run(st, conns, state))
+    def run(self, jobs: queue.Queue, conns: queue.Queue, state: State) -> None:
+        job = partial(self.action.run, conns, state)
+        for _ in self.dist.generate(str(self.action), state):
+            jobs.put(job)
 
 
 class ClosedLoop(PhaseAction):
@@ -418,17 +400,10 @@ class ClosedLoop(PhaseAction):
         self.action = action
         self.report_regressions = report_regressions
 
-    def run(
-        self,
-        duration: int,
-        jobs: queue.Queue,
-        conns: queue.Queue,
-        state: State,
-    ) -> None:
-        end_time = time.time() + duration
-        while time.time() < end_time:
+    def run(self, jobs: queue.Queue, conns: queue.Queue, state: State) -> None:
+        while time.monotonic() < state.load_deadline:
             try:
-                self.action.run(time.time(), conns, state)
+                self.action.run(conns, state)
             except Exception as e:
                 # Losing a worker changes the load for every other action.
                 print(f"Action {self.action} failed, continuing: {e}")
@@ -478,16 +453,19 @@ class LoadPhase(Phase):
         duration = state.load_phase_duration or self.duration
         print(f"Load phase for {duration}s")
         threads = [
-            threading.Thread(
-                target=phase_action.run,
-                args=(duration, jobs, conns, state),
-            )
+            threading.Thread(target=phase_action.run, args=(jobs, conns, state))
             for phase_action in self.phase_actions
         ]
+        now = time.monotonic()
+        if state.load_start is None:
+            state.load_start = now
+        state.load_deadline = now + duration
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join()
+        # Open loops can still have outstanding queries when cleanup starts.
+        jobs.join()
 
 
 def run_job(jobs: queue.Queue) -> None:
