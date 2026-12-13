@@ -263,6 +263,9 @@ schema.
 - Check whether your SQL library or ORM wraps every query in a transaction, and
   disable that behavior.
 
+For the other costs of transaction blocks and how to avoid them, see [Avoid
+unnecessary transaction blocks](/serve-results/transactions/).
+
 ### Reduce client-side latency
 
 Run clients in the same cloud region as your Materialize region. For example,

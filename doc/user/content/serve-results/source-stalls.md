@@ -172,11 +172,13 @@ stalled data blocks even under serializable, because the other objects in its
 [time domain](/sql/begin/#same-timedomain-error) keep advancing.
 
 Issue single-statement queries instead. Some SQL clients and BI tools open
-transactions implicitly, so check your client's autocommit setting.
+transactions implicitly, so check your client's autocommit setting. See [Turn
+on autocommit](/serve-results/transactions/#turn-on-autocommit).
 
 ## Related pages
 
 - [Understand the lifecycle of a source](/ingest-data/lifecycle-of-a-source/)
+- [Avoid unnecessary transaction blocks](/serve-results/transactions/)
 - [Isolation levels](/serve-results/isolation-level/)
 - [`EXPLAIN TIMESTAMP`](/sql/explain-timestamp/)
 - [Troubleshoot unresponsive queries](/serve-results/troubleshooting/unresponsive-queries/)
