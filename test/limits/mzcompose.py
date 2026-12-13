@@ -137,8 +137,37 @@ class Generator:
         target = (
             f"MATERIALIZED VIEW {materialized_view}" if materialized_view else query
         )
-        cls.EXPLAIN = f"EXPLAIN OPTIMIZED PLAN FOR {target}"
+        options = " WITH (arity)" if cls.EXPECTED_PLAN else ""
+        cls.EXPLAIN = f"EXPLAIN OPTIMIZED PLAN{options} FOR {target}"
         print(f"> {query}")
+
+    @classmethod
+    def check_plan(cls, plan: str) -> None:
+        """Require the expected operators and at least one column per matched join input."""
+        missing = set(cls.EXPECTED_PLAN)
+        parents: list[tuple[int, bool]] = []
+        for line in plan.splitlines():
+            node = line.lstrip()
+            indent = len(line) - len(node)
+            while parents and parents[-1][0] >= indent:
+                parents.pop()
+
+            # A zero-column input collapses to one tuple with a multiplicity,
+            # even if the other input gives the join a positive arity.
+            if parents and parents[-1][1] and not re.search(r"\barity: [1-9]", node):
+                raise AssertionError(
+                    f"{cls.__name__} expected at least one column in join input {node}\n{plan}"
+                )
+
+            matches = [p for p in cls.EXPECTED_PLAN if re.match(p, node)]
+            missing.difference_update(matches)
+            checked_join = bool(matches) and node.startswith(("Join ", "CrossJoin "))
+            parents.append((indent, checked_join))
+
+        if missing:
+            raise AssertionError(
+                f"{cls.__name__} expected {sorted(missing)} in optimized plan:\n{plan}"
+            )
 
     @classmethod
     def explain(cls, c: Composition) -> float | None:
@@ -160,12 +189,7 @@ class Generator:
             if cls.EXPECTED_PLAN:
                 row = cur.fetchone()
                 assert row is not None
-                plan = row[0]
-                for pattern in cls.EXPECTED_PLAN:
-                    if not re.search(rf"^ *(?:{pattern})", plan, re.MULTILINE):
-                        raise AssertionError(
-                            f"{cls.__name__} expected /{pattern}/ in optimized plan:\n{plan}"
-                        )
+                cls.check_plan(row[0])
             return wallclock
 
     @classmethod
@@ -1717,7 +1741,7 @@ def create_rows_view(count: int) -> None:
     print(f"> SET statement_timeout='{sql_timeout(60)}s'")
     # INSERT and DELETE buffer their rows against max_result_size. Store only
     # the ranges so a single DELETE can still retract the entire input.
-    batch_size = 10_000  # 100 ranges at the smallest default of one million rows.
+    batch_size = 10_000  # 100 ranges per million rows.
     print("> CREATE TABLE batches (lo INTEGER, hi INTEGER);")
     print(
         f"> INSERT INTO batches SELECT i, LEAST(i + {batch_size - 1}, {count}) "
@@ -1794,19 +1818,19 @@ class RowsJoinOneToMany(Generator):
 
 
 class RowsJoinCross(Generator):
-    VERSION = "2.0.0"
+    VERSION = "3.0.0"
     EXPECTED_PLAN = ("CrossJoin",)
-    COUNT = 1_000_000
-
-    MAX_COUNT = 64_000_000
+    COUNT = 2_000
+    MAX_COUNT = 8_000  # 64 million pairs, about 30s locally.
 
     @classmethod
     def body(cls) -> None:
         create_rows_view(cls.COUNT)
         cls.store_explain_and_run(
-            "SELECT COUNT(*) FROM rows_input AS a1 CROSS JOIN rows_input AS a2"
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE a1.f1 < a2.f1) "
+            "FROM rows_input AS a1 CROSS JOIN rows_input AS a2"
         )
-        print(f"{cls.COUNT**2}")
+        print(f"{cls.COUNT**2} {cls.COUNT * (cls.COUNT - 1) // 2}")
 
 
 class RowsJoinLargeRetraction(Generator):
