@@ -2589,6 +2589,18 @@ steps:
       # More consistent results
       queue: linux-x86_64-medium-mem
 
+  - id: 0dt-catalog-server-huge-catalog
+    topics: [0dt-migration, kafka, kafka-sink, mysql, postgres, sql-server]
+    label: Zero downtime catalog server with a huge catalog
+    depends_on: build-x86_64
+    timeout_in_minutes: 60
+    plugins:
+      - ./ci/plugins/mzcompose:
+          composition: 0dt
+          run: catalog-server-huge-catalog
+    agents:
+      queue: linux-x86_64-medium-mem
+
   - group: Orchestratord
     key: orchestratord-test
     steps:
