@@ -88,7 +88,7 @@ This again has some implications:
 - The actual derived requirements in terms of read holds, for both
   `environmentd`s are not easily visible in durable configuration state.
 
-## mz.next Milestone 1: Durable read holds
+## MZ.next Milestone 1: Durable read holds
 
 Looking at this through the mz.next lens, we propose this solution: we record
 durably, in the catalog shard, what different _participants_ (think adapters or
