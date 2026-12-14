@@ -91,14 +91,24 @@ The durably recorded overall since of a collection is the source of truth. It
 is used to drive forward the one critical since handle in persist. A restarting
 `environmentd` of the same version can pick up where the previous incarnation
 left off. And a new-version deployment can record its read-hold requirements in
-durable state as well and we have a global view of what is happening.
+durable state as well and we have a global view of what is happening. So we
+move towards more decoupling by removing direct communication between
+components about read holds they require. Participants record read holds as
+data in the catalog, and each participant can independently observe change to
+them and act on them.
+
+We will still have coupling related to read holds between `environmentd` and
+`clusterd`. Right now, the adapter in `environmentd` acquires read hold and
+then downgrade them based on "exhaust" (frontier updates) from the cluster. As
+future milestones, we will also remove this decoupling, building on the basis
+of making read holds durable and visible in the catalog.
 
 This will a) force us to build out capabilities that will be required for
 moving towards the full mz.next architecture while being somewhat contained and
 manageable in scope and b) the durable read holds and the capabilities we need
 to enable them will allow us to do "true" zero-downtime upgrades.
 
-I will expand on these, especially the second point, in the following sections.
+I will expand on these in the following sections.
 
 Linear: [Coordinate read holds across adapter instances](https://linear.app/materializeinc/project/adapter-multiple-adapter-instances-must-coordinate-in-maintaining-read-917b6f45a5e7)
 ([Horizontally Scalable Adapter](https://linear.app/materializeinc/initiative/horizontally-scalable-adapter-aka-true-zero-downtime-upgrades-77102c2d4b7f)).
