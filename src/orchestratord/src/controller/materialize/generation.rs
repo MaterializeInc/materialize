@@ -1864,12 +1864,13 @@ mod tests {
         mz.metadata.uid = Some("test".into());
         mz.status = Some(mz.status());
 
+        let current = concat!("v", env!("CARGO_PKG_VERSION"));
         for (version, auth) in [
-            ("v26.47.0", AuthenticatorKind::None),
-            ("v26.47.0", AuthenticatorKind::Frontegg),
-            ("v26.47.0", AuthenticatorKind::Password),
-            ("v26.47.0", AuthenticatorKind::Sasl),
-            ("v26.47.0", AuthenticatorKind::Oidc),
+            (current, AuthenticatorKind::None),
+            (current, AuthenticatorKind::Frontegg),
+            (current, AuthenticatorKind::Password),
+            (current, AuthenticatorKind::Sasl),
+            (current, AuthenticatorKind::Oidc),
             ("v0.146.0", AuthenticatorKind::None),
         ] {
             mz.spec.environmentd_image_ref = format!("environmentd:{version}");
