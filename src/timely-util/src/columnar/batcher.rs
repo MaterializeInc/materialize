@@ -922,33 +922,33 @@ mod tests {
         assert_eq!(out, vec![(1, 0, 1), (2, 0, 1), (3, 0, 1)]);
     }
 
-    /// A diff whose columnar reference has no `Ord`. It only compiles as a chunker diff while
-    /// the chunker does not compare diffs.
-    #[derive(Columnar, Clone, Debug, Default, PartialEq, Eq)]
-    struct Unordered {
-        sum: i64,
-    }
-
-    impl differential_dataflow::difference::IsZero for Unordered {
-        fn is_zero(&self) -> bool {
-            self.sum == 0
-        }
-    }
-
-    impl Semigroup for Unordered {
-        fn plus_equals(&mut self, rhs: &Self) {
-            self.sum += rhs.sum;
-        }
-    }
-
-    impl<'a> Semigroup<columnar::Ref<'a, Unordered>> for Unordered {
-        fn plus_equals(&mut self, rhs: &columnar::Ref<'a, Unordered>) {
-            self.sum += *rhs.sum;
-        }
-    }
-
     #[mz_ore::test]
     fn diffs_are_summed_without_being_compared() {
+        /// A diff for this test only, whose columnar reference has no `Ord`. It compiles as a
+        /// chunker diff only while the chunker does not compare diffs.
+        #[derive(Columnar, Clone, Debug, Default, PartialEq, Eq)]
+        struct Unordered {
+            sum: i64,
+        }
+
+        impl differential_dataflow::difference::IsZero for Unordered {
+            fn is_zero(&self) -> bool {
+                self.sum == 0
+            }
+        }
+
+        impl Semigroup for Unordered {
+            fn plus_equals(&mut self, rhs: &Self) {
+                self.sum += rhs.sum;
+            }
+        }
+
+        impl<'a> Semigroup<columnar::Ref<'a, Unordered>> for Unordered {
+            fn plus_equals(&mut self, rhs: &columnar::Ref<'a, Unordered>) {
+                self.sum += *rhs.sum;
+            }
+        }
+
         let diff = |sum| Unordered { sum };
         let out = run_chunker(&[
             (2u64, 0u64, diff(5)),
