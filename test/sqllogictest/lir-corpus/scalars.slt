@@ -64,3 +64,9 @@ SELECT a, pg_encoding_to_char(a + 5) FROM t
 -3  NULL
 1  UTF8
 2  NULL
+
+query error division by zero
+SELECT 1 / 0
+
+query error division by zero
+SELECT a, 10 / (a - 1) FROM t

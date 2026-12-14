@@ -21,7 +21,12 @@ runner can replay them. `lir_corpus_dialect` enforces it:
   variable is set.
 * Then come queries, each a plain `SELECT` that a materialized view can wrap,
   with `rowsort` and its expected rows listed.
-* No record expects an error.
+* A query may instead expect an evaluation error, as `query error <pattern>`.
+  The view that wraps it is created and fails on every read. The pattern must
+  match both the query's error and the view's, which can differ in a prefix
+  (`division by zero` matches both), and the query must have only one possible
+  error, since which of several is reported is unspecified.
+* No statement expects an error.
 * The one other record allowed enables the `DATUMS` load generator, the only
   deterministic append-only input, which the monotonic plans need.
 
@@ -32,5 +37,5 @@ not catch these, but the coverage test fails on them, since such an item has no
 pin.
 
 When a new plan variant appears, add a query here that plans to it. A variant
-that no SQL can reach goes in the exemptions in `lir_corpus.rs`, with the
+that the corpus cannot reach goes in the exemptions in `lir_corpus.rs`, with the
 reason.

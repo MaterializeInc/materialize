@@ -24,11 +24,13 @@ use itertools::Itertools;
 use mz_compute_types::plan::LIR_VERSION;
 use mz_compute_types::plan::pinned;
 use mz_environmentd::test_util;
+use mz_ore::error::ErrorExt;
 use mz_sql_parser::ast::display::AstDisplay;
 use mz_sql_parser::ast::{Raw, Statement};
 use mz_sqllogictest::ast::{Mode, Output, Record, Sort};
 use mz_sqllogictest::parser::Parser;
 use postgres::SimpleQueryMessage;
+use regex::Regex;
 use serde_json::Value;
 
 /// Enums whose variants the corpus need not reach. These are vocabularies
@@ -67,11 +69,6 @@ const EXEMPT_VARIANTS: &[(&str, &str, &str)] = &[
         "Multiple",
         "`ReduceReduction` (in `fixpoint_logical_02`) gives each basic aggregate a reduce of \
          its own",
-    ),
-    (
-        "ConstantRows",
-        "Err",
-        "a constant error fails every read, which expected rows cannot express",
     ),
     (
         "PinnedSinkKind",
@@ -120,7 +117,15 @@ struct CorpusFile {
 
 struct Query {
     sql: String,
-    columns: usize,
+    outcome: Outcome,
+}
+
+/// What a corpus query returns.
+enum Outcome {
+    /// Rows, with this many columns.
+    Rows { columns: usize },
+    /// An error whose text matches this regex.
+    Error(String),
 }
 
 /// The one statement the dialect allows outside `statement ok` and `query`:
@@ -147,7 +152,7 @@ fn parse_corpus_file(name: &str, contents: &str) -> CorpusFile {
             } => {
                 assert!(
                     expected_error.is_none(),
-                    "{location}: the corpus expects no errors"
+                    "{location}: setup statements expect no errors"
                 );
                 assert!(
                     file.queries.is_empty(),
@@ -188,31 +193,41 @@ fn parse_corpus_file(name: &str, contents: &str) -> CorpusFile {
                 sql,
                 output,
             } => {
-                let output = output
-                    .unwrap_or_else(|e| panic!("{location}: the corpus expects no errors: {e}"));
-                assert_eq!(
-                    output.mode,
-                    Mode::Cockroach,
-                    "{location}: files use `mode cockroach`, which fixes how expected rows \
-                     are sorted and formatted"
-                );
-                assert_eq!(
-                    output.sort,
-                    Sort::Row,
-                    "{location}: queries use rowsort, since a materialized view has no order"
-                );
-                assert!(
-                    matches!(output.output, Output::Values(_)),
-                    "{location}: queries list their expected rows"
-                );
                 let statement = parse_one(&location.to_string(), sql);
                 assert!(
                     matches!(&statement, Statement::Select(select) if select.as_of.is_none()),
                     "{location}: queries are plain SELECTs, so a materialized view can wrap them"
                 );
+                let outcome = match output {
+                    Ok(output) => {
+                        assert_eq!(
+                            output.mode,
+                            Mode::Cockroach,
+                            "{location}: files use `mode cockroach`, which fixes how expected \
+                             rows are sorted and formatted"
+                        );
+                        assert_eq!(
+                            output.sort,
+                            Sort::Row,
+                            "{location}: queries use rowsort, since a materialized view has no \
+                             order"
+                        );
+                        assert!(
+                            matches!(output.output, Output::Values(_)),
+                            "{location}: queries list their expected rows"
+                        );
+                        Outcome::Rows {
+                            columns: output.types.len(),
+                        }
+                    }
+                    Err(pattern) => {
+                        Regex::new(pattern).unwrap_or_else(|e| panic!("{location}: {e}"));
+                        Outcome::Error(pattern.to_owned())
+                    }
+                };
                 file.queries.push(Query {
                     sql: sql.to_owned(),
-                    columns: output.types.len(),
+                    outcome,
                 });
             }
             Record::Simple {
@@ -375,12 +390,13 @@ fn single_entry<'a>(value: &'a Value, path: &str) -> (&'a str, &'a Value) {
     (key.as_str(), value)
 }
 
-/// Rows of a query as text, sorted.
+/// The rows of a query as text, sorted, or its error as the sqllogictest runner
+/// matches it.
 #[allow(clippy::disallowed_methods)]
-fn rows(client: &mut postgres::Client, sql: &str) -> Vec<Vec<Option<String>>> {
+fn read(client: &mut postgres::Client, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
     let mut rows: Vec<Vec<Option<String>>> = client
         .simple_query(sql)
-        .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+        .map_err(|e| e.to_string_with_causes())?
         .into_iter()
         .filter_map(|message| match message {
             SimpleQueryMessage::Row(row) => Some(
@@ -392,7 +408,7 @@ fn rows(client: &mut postgres::Client, sql: &str) -> Vec<Vec<Option<String>>> {
         })
         .collect();
     rows.sort();
-    rows
+    Ok(rows)
 }
 
 fn fallbacks(server: &test_util::TestServerWithRuntime) -> u64 {
@@ -423,7 +439,7 @@ fn lir_corpus_covers_lir() {
         .with_pinned_plans_dir(pins_dir.path())
         .with_system_parameter_default("enable_load_generator_datums".into(), "true".into());
 
-    // Each view's rows, keyed by schema-qualified name.
+    // Each view's rows or error, keyed by schema-qualified name.
     let mut expected = BTreeMap::new();
     {
         let server = harness.clone().start_blocking();
@@ -442,22 +458,46 @@ fn lir_corpus_covers_lir() {
                     .batch_execute(sql)
                     .unwrap_or_else(|e| panic!("{name}: {sql}: {e:?}"));
             }
-            for (i, Query { sql, columns }) in file.queries.iter().enumerate() {
+            for (i, Query { sql, outcome }) in file.queries.iter().enumerate() {
                 let view = format!("{name}.q{i}");
+                let columns = match outcome {
+                    Outcome::Rows { columns } => *columns,
+                    // An error record lists no column types.
+                    Outcome::Error(_) => client
+                        .prepare(sql)
+                        .unwrap_or_else(|e| panic!("{view}: {sql}: {e:?}"))
+                        .columns()
+                        .len(),
+                };
                 // Output columns need not have distinct names, but a view's do.
-                let columns = (0..*columns).map(|c| format!("c{c}")).join(", ");
+                let columns = (0..columns).map(|c| format!("c{c}")).join(", ");
                 client
                     .batch_execute(&format!(
                         "CREATE MATERIALIZED VIEW {view} ({columns}) AS {sql}"
                     ))
                     .unwrap_or_else(|e| panic!("{view}: {sql}: {e:?}"));
-                let rows = rows(&mut client, &format!("SELECT * FROM {view}"));
-                assert_eq!(
-                    rows,
-                    self::rows(&mut client, sql),
-                    "{view} returns what its query returns: {sql}"
-                );
-                expected.insert(view, rows);
+                let result = read(&mut client, &format!("SELECT * FROM {view}"));
+                let direct = read(&mut client, sql);
+                match outcome {
+                    Outcome::Rows { .. } => {
+                        assert!(result.is_ok(), "{view} returns rows: {result:?}: {sql}");
+                        assert_eq!(
+                            result, direct,
+                            "{view} returns what its query returns: {sql}"
+                        );
+                    }
+                    Outcome::Error(pattern) => {
+                        let pattern = Regex::new(pattern).unwrap();
+                        for (reader, read_result) in [("query", &direct), ("view", &result)] {
+                            assert!(
+                                read_result.as_ref().is_err_and(|e| pattern.is_match(e)),
+                                "{view}: the {reader} fails with an error matching /{pattern}/, \
+                                 not {read_result:?}: {sql}"
+                            );
+                        }
+                    }
+                }
+                expected.insert(view, result);
             }
         }
 
@@ -487,11 +527,11 @@ fn lir_corpus_covers_lir() {
     let server = harness.start_blocking();
     let mut client = server.connect(postgres::NoTls).unwrap();
     assert_eq!(fallbacks(&server), 0, "every item runs its pinned plan");
-    for (view, rows) in &expected {
+    for (view, result) in &expected {
         assert_eq!(
-            &self::rows(&mut client, &format!("SELECT * FROM {view}")),
-            rows,
-            "{view} returns the same rows from its pinned plan"
+            &read(&mut client, &format!("SELECT * FROM {view}")),
+            result,
+            "{view} returns the same rows or error from its pinned plan"
         );
     }
 
