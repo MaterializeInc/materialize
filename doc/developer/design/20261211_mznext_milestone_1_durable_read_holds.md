@@ -23,15 +23,21 @@ this yet, Frank is working on a doc, and we'll link here when that's ready]
 
 ## Current durable configuration state
 
-As of today, environment state is split between _the catalog_ (the root persist
-shard of an environment), and other persist shards. For our purposes here, an
-interesting distinction is that the since frontier of a collection is not
+Materialize stores the durable state of an environment in persist. For our
+purposes here, we distinguish between user data and durable configuration
+state. When a user is creating a table, the fact that the table exists, its
+schema, what persist shard is backing it, these are durable configuration
+state. The contents of the table itself are user data.
+
+Today, we store durable configuration state in the catalog, which is itself a persist shard. But not all configuration state is durable right now.
+
+An interesting distinction is that the since frontier of a collection is not
 stored in the catalog, and neither are read holds[^read-holds]. Instead, the
 catalog knows about dependencies between objects, which has implications for
-required read holds, and the persist shard itself maintains a since frontier
-that has to be manually driven forward.
+required read holds, and the persist shard itself maintains a since frontier.
+The adapter maintains in-memory data structure for deriving read holds and uses
+that to drive forward the persist since.
 
-TODO: Arg, this is tricky, what I want to say is that yes, the durable environemtn state is in the catalog and all the other shards, but we treat the catalog shard as special, and as the "durable configuration state", while the other persist shards are "user shards"/"user data". Can you propose how I could explain this here?
 
 [^read-holds]: A hold on the since of a collection. The overall since of a collection is the minimum across the holds.
 
@@ -101,7 +107,7 @@ them and act on them.
 We will still have coupling related to read holds between `environmentd` and
 `clusterd`. Right now, the adapter in `environmentd` acquires read hold and
 then downgrade them based on "exhaust" (frontier updates) from the cluster. As
-future milestones, we will also remove this decoupling, building on the basis
+future milestones, we will also remove this coupling, building on the basis
 of making read holds durable and visible in the catalog.
 
 This will a) force us to build out capabilities that will be required for
