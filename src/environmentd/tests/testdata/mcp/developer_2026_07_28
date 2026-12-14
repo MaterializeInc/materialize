@@ -143,6 +143,15 @@ MCP-Protocol-Version: 2026-07-28
 400 Bad Request
 {"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: not a JSON-RPC 2.0 request","data":{"error_type":"InvalidRequest"}}}
 
+# MCP params are always an object.
+mcp-developer
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: notifications/initialized
+{"jsonrpc":"2.0","method":"notifications/initialized","params":[]}
+----
+400 Bad Request
+{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid params: params must be an object","data":{"error_type":"InvalidParams"}}}
+
 # A notification with a matching Mcp-Method is still answered 202.
 mcp-developer
 MCP-Protocol-Version: 2026-07-28

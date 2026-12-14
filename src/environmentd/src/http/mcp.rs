@@ -1218,8 +1218,23 @@ async fn handle_mcp_request(
     // any other status as a response to parse and close on the empty body.
     if is_notification {
         // 2026-07-28 refuses a notification it cannot accept with a 400.
-        if protocol.is_modern() && request.jsonrpc != JSONRPC_VERSION {
-            let err = McpRequestError::InvalidRequest("not a JSON-RPC 2.0 request".into());
+        let refusal = if !protocol.is_modern() {
+            None
+        } else if request.jsonrpc != JSONRPC_VERSION {
+            Some(McpRequestError::InvalidRequest(
+                "not a JSON-RPC 2.0 request".into(),
+            ))
+        } else if RawRequest::parse(&body)
+            .and_then(|raw| raw.params)
+            .is_some_and(|params| !params.is_object())
+        {
+            Some(McpRequestError::InvalidParams(
+                "params must be an object".into(),
+            ))
+        } else {
+            None
+        };
+        if let Some(err) = refusal {
             record_request(McpCallStatus::Error(err.error_type()));
             let response = McpResponse::error(None, err.into());
             return (StatusCode::BAD_REQUEST, Json(response)).into_response();
