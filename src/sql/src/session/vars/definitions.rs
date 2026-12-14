@@ -1084,6 +1084,16 @@ pub static PG_SOURCE_SNAPSHOT_STATEMENT_TIMEOUT: VarDefinition = VarDefinition::
     false,
 );
 
+/// Sets the `idle_in_transaction_session_timeout` value to use during the
+/// snapshotting phase of PG sources.
+pub static PG_SOURCE_SNAPSHOT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT: VarDefinition =
+    VarDefinition::new(
+        "pg_source_snapshot_idle_in_transaction_session_timeout",
+        value!(Duration; mz_postgres_util::DEFAULT_SNAPSHOT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT),
+        "Sets the `idle_in_transaction_session_timeout` value to use during the snapshotting phase of PG sources (Materialize)",
+        false,
+    );
+
 /// Sets the `wal_sender_timeout` value to use during the replication phase of
 /// PG sources.
 pub static PG_SOURCE_WAL_SENDER_TIMEOUT: VarDefinition = VarDefinition::new(
@@ -2197,6 +2207,12 @@ feature_flags!(
     {
         name: enable_postgres_source_failover,
         desc: "the FAILOVER option for PostgreSQL sources",
+        default: false,
+        enable_for_item_parsing: true,
+    },
+    {
+        name: enable_postgres_sink,
+        desc: "CREATE SINK INTO POSTGRES",
         default: false,
         enable_for_item_parsing: true,
     },

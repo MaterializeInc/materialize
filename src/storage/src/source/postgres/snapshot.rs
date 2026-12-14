@@ -662,6 +662,18 @@ pub(crate) fn render<'scope>(
             )
             .await?;
 
+            // The leader's transaction idles until every worker finishes its COPY, and a server
+            // timeout that ends its session in that window fails the final COMMIT.
+            super::set_timeout(
+                &client,
+                "idle_in_transaction_session_timeout",
+                config
+                    .config
+                    .parameters
+                    .pg_source_snapshot_idle_in_transaction_session_timeout,
+            )
+            .await?;
+
             let snapshot_info = loop {
                 match snapshot_input.next().await {
                     Some(AsyncEvent::Data(_, mut data)) => {

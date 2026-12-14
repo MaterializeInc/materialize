@@ -91,6 +91,7 @@ def cargo(
     rustflags: list[str],
     channel: str | None = None,
     extra_env: dict[str, str] = {},
+    extra_cflags: list[str] = [],
 ) -> list[str]:
     """Construct a Cargo invocation for cross compiling.
 
@@ -100,6 +101,11 @@ def cargo(
         rustflags: Override the flags passed to the Rust compiler. If the list
             is empty, the default flags are used.
         channel: The Rust toolchain channel to use. Either None/"stable" or "nightly".
+        extra_env: Environment variables to set for Cargo.
+        extra_cflags: Flags to append to the `CFLAGS` and `CXXFLAGS` of the
+            environment Cargo runs in. Setting those two in `extra_env`
+            replaces their values, including the hardening flags of the
+            ci-builder image.
 
     Returns:
         A list of arguments specifying the beginning of the command to invoke.
@@ -159,6 +165,7 @@ def cargo(
 
     return [
         *_enter_builder(arch, channel),
+        *_append_cflags(extra_cflags),
         "env",
         *(f"{k}={v}" for k, v in env.items()),
         "cargo",
@@ -166,6 +173,19 @@ def cargo(
         "--target",
         _target,
     ]
+
+
+def _append_cflags(flags: list[str]) -> list[str]:
+    """Construct a command prefix that appends `flags` to `CFLAGS` and `CXXFLAGS`.
+
+    A shell does the appending, because the command can run inside the
+    ci-builder, whose environment this process cannot read.
+    """
+    if not flags:
+        return []
+    # The flags travel as `$0`, outside the script, so they need no quoting.
+    script = 'exec env CFLAGS="$CFLAGS $0" CXXFLAGS="$CXXFLAGS $0" "$@"'
+    return ["sh", "-c", script, " ".join(flags)]
 
 
 def tool(

@@ -34,7 +34,7 @@ if [[ ! "${MZDEV_NO_SHELLCHECK:-}" ]]; then
 fi
 
 # Check that GNU sed is available (required by gen-completion).
-if ! command_exists gsed && ! (sed --version 2>/dev/null | grep -q "GNU sed"); then
+if ! command_exists gsed && ! grep -q "GNU sed" < <(sed --version 2>/dev/null); then
     echo -e "lint: $(red fatal:) GNU sed is required but not found" >&2
     echo -e "hint: on macOS, install it with: brew install gnu-sed" >&2
     exit 1

@@ -10,8 +10,6 @@
 #![recursion_limit = "256"]
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
@@ -20,13 +18,9 @@ use std::process::ExitCode;
 
 use chrono::Utc;
 use clap::ArgAction;
-use mz_adapter_types::dyncfgs::{
-    ENABLE_BACKGROUND_ALTER_CLUSTER, ENABLE_CLUSTER_RECONFIGURATION_LAG_GATE,
-};
 use mz_orchestrator_tracing::{StaticTracingConfig, TracingCliArgs};
 use mz_ore::cli::{self, CliConfig, KeyValueArg};
 use mz_ore::metrics::MetricsRegistry;
-use mz_sql::session::vars::{ENABLE_LOGICAL_COMPACTION_WINDOW, Var, VarInput};
 use mz_sqllogictest::runner::{self, Outcomes, RunConfig, Runner, WriteFmt};
 use mz_sqllogictest::util;
 use mz_tracing::CloneableEnvFilter;
@@ -147,54 +141,6 @@ async fn main() -> ExitCode {
         .await
         .unwrap();
 
-    // sqllogictest requires that Materialize have some system variables set to some specific value
-    // to pass. If the caller hasn't set this variable, then we set it for them. If the caller has
-    // set this variable, then we assert that it's set to the right value.
-    let required_system_defaults: Vec<_> = [(ENABLE_LOGICAL_COMPACTION_WINDOW.flag, "true")].into();
-    let mut system_parameter_defaults: BTreeMap<_, _> = args
-        .system_parameter_default
-        .clone()
-        .into_iter()
-        .map(|kv| (kv.key, kv.value))
-        .collect();
-    for (var, value) in required_system_defaults {
-        let parse = |value| {
-            var.parse(VarInput::Flat(value))
-                .expect("invalid value")
-                .format()
-        };
-        let value = parse(value);
-        match system_parameter_defaults.entry(var.name().to_string()) {
-            Entry::Vacant(entry) => {
-                entry.insert(value);
-            }
-            Entry::Occupied(entry) => {
-                assert_eq!(
-                    value,
-                    parse(entry.get()),
-                    "sqllogictest test requires {} to have a value of {}",
-                    var.name(),
-                    value
-                )
-            }
-        }
-    }
-
-    // Pin background ALTER CLUSTER on for the suite so a config-shape
-    // `ALTER CLUSTER` returns immediately rather than blocking on the
-    // wait-shim. This is a dyncfg (set by name), and a caller-provided value
-    // wins.
-    system_parameter_defaults
-        .entry(ENABLE_BACKGROUND_ALTER_CLUSTER.name().to_string())
-        .or_insert_with(|| "true".to_string());
-    system_parameter_defaults
-        .entry(ENABLE_CLUSTER_RECONFIGURATION_LAG_GATE.name().to_string())
-        .or_insert_with(|| "true".to_string());
-
-    system_parameter_defaults
-        .entry("enable_frontend_transaction_completion".to_string())
-        .or_insert_with(|| "true".to_string());
-
     let config = RunConfig {
         stdout: &OutputStream::new(io::stdout(), args.timestamps),
         stderr: &OutputStream::new(io::stderr(), args.timestamps),
@@ -211,7 +157,11 @@ async fn main() -> ExitCode {
         orchestrator_process_wrapper: args.orchestrator_process_wrapper.clone(),
         tracing: tracing_args.clone(),
         tracing_handle,
-        system_parameter_defaults,
+        system_parameter_defaults: args
+            .system_parameter_default
+            .iter()
+            .map(|kv| (kv.key.clone(), kv.value.clone()))
+            .collect(),
         persist_dir: match tempfile::tempdir() {
             Ok(t) => t,
             Err(e) => {

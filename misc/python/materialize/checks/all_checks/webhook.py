@@ -85,6 +85,11 @@ class Webhook(Check):
                 > SHOW COLUMNS FROM webhook_bytes
                 body false bytea ""
 
+                > SELECT name, regexp_match(url, '/api/webhook/.*')[1] FROM mz_internal.mz_webhook_sources WHERE name IN ('webhook_text', 'webhook_json', 'webhook_bytes')
+                webhook_bytes /api/webhook/materialize/public/webhook_bytes
+                webhook_json /api/webhook/materialize/public/webhook_json
+                webhook_text /api/webhook/materialize/public/webhook_text
+
                 > SELECT * FROM webhook_text
                 fooä
                 bar❤️
@@ -169,6 +174,9 @@ class WebhookTable(Check):
                 hello_world
                 anotha_one!
                 threeeeeee
+
+                > SELECT count(*) FROM mz_internal.mz_webhook_sources WHERE name = 'webhook_table_text'
+                0
 
                 >[version>=14000] SHOW CREATE TABLE webhook_table_text
                 materialize.public.webhook_table_text "CREATE TABLE materialize.public.webhook_table_text FROM WEBHOOK BODY FORMAT TEXT;"

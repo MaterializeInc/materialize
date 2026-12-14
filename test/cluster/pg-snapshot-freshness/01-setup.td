@@ -12,12 +12,15 @@
 # created upstream before `t_paused` so it has the smaller OID: the snapshot
 # operator copies tables in OID order, so `t_alongside` finishes its copy
 # before the `pg_snapshot_pause` failpoint holds `t_paused`.
+# The role's `idle_in_transaction_session_timeout` is shorter than the hold, which
+# keeps the snapshot sessions idle in their transaction.
 
 $ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
 ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true
 
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 ALTER USER postgres WITH replication;
+ALTER USER postgres SET idle_in_transaction_session_timeout = '5s';
 DROP SCHEMA IF EXISTS public CASCADE;
 DROP PUBLICATION IF EXISTS mz_source;
 CREATE SCHEMA public;

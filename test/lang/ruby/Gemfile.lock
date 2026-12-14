@@ -1,11 +1,11 @@
 GEM
   remote: https://rubygems.org/
   specs:
-    pg (1.7.0-aarch64-linux)
-    pg (1.7.0-arm64-darwin)
-    pg (1.7.0-x86_64-linux)
-    power_assert (3.1.0)
-    test-unit (3.7.9)
+    pg (1.7.1-aarch64-linux)
+    pg (1.7.1-arm64-darwin)
+    pg (1.7.1-x86_64-linux)
+    power_assert (3.1.1)
+    test-unit (3.8.0)
       power_assert
 
 PLATFORMS
@@ -15,7 +15,7 @@ PLATFORMS
 
 DEPENDENCIES
   pg (~> 1.7.0)
-  test-unit (~> 3.7.0)
+  test-unit (~> 3.8.0)
 
 BUNDLED WITH
    2.4.10

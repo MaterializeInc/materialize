@@ -32,7 +32,6 @@ use mz_adapter_types::bootstrap_builtin_cluster_config::{
     CATALOG_SERVER_CLUSTER_DEFAULT_REPLICATION_FACTOR, PROBE_CLUSTER_DEFAULT_REPLICATION_FACTOR,
     SUPPORT_CLUSTER_DEFAULT_REPLICATION_FACTOR, SYSTEM_CLUSTER_DEFAULT_REPLICATION_FACTOR,
 };
-use mz_adapter_types::dyncfgs::ENABLE_CLUSTER_RECONFIGURATION_LAG_GATE;
 
 use mz_auth::password::Password;
 use mz_catalog::config::ClusterReplicaSizeMap;
@@ -51,9 +50,7 @@ use mz_ore::tracing::{
 };
 use mz_persist_client::PersistLocation;
 use mz_persist_client::cache::PersistClientCache;
-use mz_persist_client::cfg::{
-    CONSENSUS_CONNECTION_POOL_MAX_SIZE, PersistConfig, SHARD_METRICS, ShardMetricsExport,
-};
+use mz_persist_client::cfg::{CONSENSUS_CONNECTION_POOL_MAX_SIZE, PersistConfig};
 use mz_persist_client::rpc::PersistGrpcPubSubServer;
 use mz_postgres_util::{
     Sql, batch_execute as pg_batch_execute, execute as pg_execute, query_one as pg_query_one, sql,
@@ -239,21 +236,7 @@ impl Default for TestHarness {
             deploy_generation: 0,
             // This and startup_log_filter below are both (?) needed to suppress clusterd messages.
             // If we need those in the future, we might need to change both.
-            system_parameter_defaults: BTreeMap::from([
-                (
-                    "enable_frontend_transaction_completion".to_string(),
-                    "true".to_string(),
-                ),
-                ("log_filter".to_string(), "error".to_string()),
-                (
-                    ENABLE_CLUSTER_RECONFIGURATION_LAG_GATE.name().to_string(),
-                    "true".to_string(),
-                ),
-                (
-                    SHARD_METRICS.name().to_string(),
-                    ShardMetricsExport::Summary.as_str().to_string(),
-                ),
-            ]),
+            system_parameter_defaults: BTreeMap::from([("log_filter".into(), "error".into())]),
             internal_console_redirect_url: None,
             cors_allowed_origins: Vec::new(),
             metrics_registry: None,
@@ -871,6 +854,7 @@ impl Listeners {
         let persist_clients =
             PersistClientCache::new(persist_cfg, &metrics_registry, |_, _| persist_pubsub_client);
         let persist_clients = Arc::new(persist_clients);
+        let persist_shutdown = PersistShutdownGuard(Arc::clone(&persist_clients));
         let system_dyncfgs = Arc::clone(&persist_clients.cfg().configs);
 
         let secrets_controller = Arc::clone(&orchestrator);
@@ -1011,6 +995,7 @@ impl Listeners {
         Ok(TestServer {
             inner,
             metrics_registry,
+            _persist_shutdown: persist_shutdown,
             _temp_dir: temp_dir,
             _scratch_dir: scratch_dir,
         })
@@ -1021,9 +1006,31 @@ impl Listeners {
 pub struct TestServer {
     pub inner: crate::Server,
     pub metrics_registry: MetricsRegistry,
+    // Must drop after `inner`, whose drop joins the coordinator thread. Persist awaits tasks on
+    // its isolated runtime, for example to encode batches, and a task cancelled by the shutdown
+    // never resolves, so the join would hang.
+    _persist_shutdown: PersistShutdownGuard,
     /// The `TempDir`s are saved to prevent them from being dropped, and thus cleaned up too early.
     _temp_dir: Option<TempDir>,
     _scratch_dir: TempDir,
+}
+
+/// Shuts down persist's isolated runtime when dropped.
+struct PersistShutdownGuard(Arc<PersistClientCache>);
+
+impl Drop for PersistShutdownGuard {
+    fn drop(&mut self) {
+        // Dropping persist's isolated runtime doesn't wait for its threads, which can then still
+        // be opening TLS connections to the metadata store when libc's `exit` runs AWS-LC's
+        // destructors. That currently aborts the test process, but might change in the future,
+        // see https://github.com/aws/aws-lc/issues/3818
+        //
+        // The shutdown panics in an asynchronous context, where tests usually drop their
+        // `TestServer`, so it runs on its own thread.
+        std::thread::scope(|s| {
+            s.spawn(|| self.0.shutdown_isolated_runtime(Duration::from_secs(10)));
+        });
+    }
 }
 
 impl TestServer {

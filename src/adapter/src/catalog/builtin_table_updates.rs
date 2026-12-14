@@ -15,10 +15,8 @@ use mz_audit_log::VersionedStorageUsage;
 use mz_catalog::builtin::{
     BuiltinTable, MZ_CLUSTER_REPLICA_SIZE_INTERNAL, MZ_CLUSTER_REPLICA_SIZES, MZ_EGRESS_IPS,
     MZ_LICENSE_KEYS, MZ_ROLE_AUTH, MZ_SESSIONS, MZ_STORAGE_USAGE_BY_SHARD, MZ_SUBSCRIPTIONS,
-    MZ_WEBHOOKS_SOURCES,
 };
 use mz_catalog::memory::error::Error;
-use mz_catalog::memory::objects::{CatalogItem, DataSourceDesc};
 use mz_controller::clusters::ReplicaAllocation;
 use mz_license_keys::ValidatedLicenseKey;
 use mz_orchestrator::{CpuLimit, DiskLimit, MemoryLimit};
@@ -104,55 +102,6 @@ impl CatalogState {
             ]),
             diff,
         )
-    }
-
-    pub(super) fn pack_item_update(
-        &self,
-        id: CatalogItemId,
-        diff: Diff,
-    ) -> Vec<BuiltinTableUpdate<&'static BuiltinTable>> {
-        let entry = self.get_entry(&id);
-        let updates = match entry.item() {
-            CatalogItem::Source(source) => {
-                match &source.data_source {
-                    DataSourceDesc::Webhook { .. } => {
-                        vec![self.pack_webhook_source_update(id, diff)]
-                    }
-                    // Old-syntax subsource metadata (mz_postgres/mysql/sql_server_source_tables)
-                    // is now derived from create_sql by materialized views over
-                    // mz_catalog_raw, so ingestion exports need no special packing.
-                    DataSourceDesc::Ingestion { .. }
-                    | DataSourceDesc::OldSyntaxIngestion { .. }
-                    | DataSourceDesc::IngestionExport { .. }
-                    | DataSourceDesc::Introspection(_)
-                    | DataSourceDesc::Progress
-                    | DataSourceDesc::Catalog => vec![],
-                }
-            }
-            // mz_sinks, mz_kafka_sinks and mz_iceberg_sinks read create_sql
-            // out of mz_catalog_raw, so there is nothing to pack here.
-            CatalogItem::Sink(_) => vec![],
-            // Tables, views, materialized views, indexes, types, functions
-            // and metric sinks are exposed through relations derived from
-            // `mz_catalog_raw`, and logs and secrets never had builtin-table
-            // rows, so none pack a row here.
-            CatalogItem::Table(_)
-            | CatalogItem::View(_)
-            | CatalogItem::MaterializedView(_)
-            | CatalogItem::Index(_)
-            | CatalogItem::Type(_)
-            | CatalogItem::Func(_)
-            | CatalogItem::Log(_)
-            | CatalogItem::Secret(_)
-            | CatalogItem::MetricSink(_) => vec![],
-            // Connection details (mz_kafka_connections, mz_ssh_tunnel_connections,
-            // mz_aws_connections, mz_aws_privatelink_connections) are now derived
-            // from the persisted create_sql by materialized views over
-            // mz_catalog_raw, so connections need no special packing here.
-            CatalogItem::Connection(_) => vec![],
-        };
-
-        updates
     }
 
     pub fn pack_storage_usage_update(
@@ -298,29 +247,6 @@ impl CatalogState {
                 Datum::String(&conn.authenticated_role_id().to_string()),
                 Datum::from(conn.client_ip().map(|ip| ip.to_string()).as_deref()),
                 Datum::TimestampTz(connect_dt.try_into().expect("must fit")),
-            ]),
-            diff,
-        )
-    }
-
-    pub fn pack_webhook_source_update(
-        &self,
-        item_id: CatalogItemId,
-        diff: Diff,
-    ) -> BuiltinTableUpdate<&'static BuiltinTable> {
-        let url = self
-            .try_get_webhook_url(&item_id)
-            .expect("webhook source should exist");
-        let url = url.to_string();
-        let name = &self.get_entry(&item_id).name().item;
-        let id_str = item_id.to_string();
-
-        BuiltinTableUpdate::row(
-            &*MZ_WEBHOOKS_SOURCES,
-            Row::pack_slice(&[
-                Datum::String(&id_str),
-                Datum::String(name),
-                Datum::String(&url),
             ]),
             diff,
         )

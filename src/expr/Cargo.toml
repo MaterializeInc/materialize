@@ -68,6 +68,7 @@ aws-lc-rs.workspace = true
 tracing.workspace = true
 uncased.workspace = true
 unicode-normalization.workspace = true
+url.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 proptest = { workspace = true, optional = true }
 proptest-derive = { workspace = true, optional = true }

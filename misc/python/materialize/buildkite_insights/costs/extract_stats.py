@@ -9,7 +9,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 from materialize.buildkite_insights.util.data_io import (
     SimpleFilePath,
@@ -143,8 +143,8 @@ def main() -> None:
                 if any(job.get("retries_count") for job in build["jobs"]):
                     continue
                 year_month_day = f"{created.year}-{created.month:02}-{created.day:02}"
-                start = datetime.fromisoformat(build["started_at"])
-                finished = datetime.fromisoformat(build["finished_at"])
+                start = datetime.fromisoformat(build["started_at"]).astimezone(UTC)
+                finished = datetime.fromisoformat(build["finished_at"]).astimezone(UTC)
                 duration = (finished - start).total_seconds()
                 is_main = build["branch"] == "main"
                 with_build = any(
@@ -192,8 +192,8 @@ def main() -> None:
                 # Can't calculate cost for mac-aarch64
                 cost = 0
 
-            start = datetime.fromisoformat(job["started_at"])
-            finished = datetime.fromisoformat(job["finished_at"])
+            start = datetime.fromisoformat(job["started_at"]).astimezone(UTC)
+            finished = datetime.fromisoformat(job["finished_at"]).astimezone(UTC)
             duration = (finished - start).total_seconds()
 
             total_cost = cost * duration / 3600

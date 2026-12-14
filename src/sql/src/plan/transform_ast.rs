@@ -33,7 +33,30 @@ pub(crate) fn transform<N>(scx: &StatementContext, node: &mut N) -> Result<(), P
 where
     N: for<'a> VisitMutNode<'a, Aug>,
 {
-    let mut func_rewriter = FuncRewriter::new(scx);
+    transform_inner(scx, node, true)
+}
+
+/// Like [`transform`], but leaves identifiers that name a keyword function,
+/// such as `current_timestamp`, to resolve as columns.
+pub(crate) fn transform_without_keywords<N>(
+    scx: &StatementContext,
+    node: &mut N,
+) -> Result<(), PlanError>
+where
+    N: for<'a> VisitMutNode<'a, Aug>,
+{
+    transform_inner(scx, node, false)
+}
+
+fn transform_inner<N>(
+    scx: &StatementContext,
+    node: &mut N,
+    rewrite_keywords: bool,
+) -> Result<(), PlanError>
+where
+    N: for<'a> VisitMutNode<'a, Aug>,
+{
+    let mut func_rewriter = FuncRewriter::new(scx, rewrite_keywords);
     node.visit_mut(&mut func_rewriter);
     func_rewriter.status?;
 
@@ -66,14 +89,16 @@ struct FuncRewriter<'a> {
     scx: &'a StatementContext<'a>,
     status: Result<(), PlanError>,
     rewriting_table_factor: bool,
+    rewrite_keywords: bool,
 }
 
 impl<'a> FuncRewriter<'a> {
-    fn new(scx: &'a StatementContext<'a>) -> FuncRewriter<'a> {
+    fn new(scx: &'a StatementContext<'a>, rewrite_keywords: bool) -> FuncRewriter<'a> {
         FuncRewriter {
             scx,
             status: Ok(()),
             rewriting_table_factor: false,
+            rewrite_keywords,
         }
     }
 
@@ -501,7 +526,7 @@ impl<'a> FuncRewriter<'a> {
             // Rewrites special keywords that SQL considers to be function calls
             // to actual function calls. For example, `SELECT current_timestamp`
             // is rewritten to `SELECT current_timestamp()`.
-            Expr::Identifier(ident) if ident.len() == 1 => {
+            Expr::Identifier(ident) if self.rewrite_keywords && ident.len() == 1 => {
                 let ident = normalize::ident(ident[0].clone());
                 let fn_ident = match ident.as_str() {
                     "current_role" => Some("current_user"),

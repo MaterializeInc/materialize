@@ -198,6 +198,19 @@ pub struct Resources {
     pub connection_info: Box<ConnectionInfo>,
 }
 
+/// How long to wait before checking again whether `generation` is ready or
+/// promoted.
+fn retry_delay(generation: u64) -> Duration {
+    // The first generation has no predecessor serving traffic, so every
+    // second waited here delays a new environment becoming usable. Later
+    // generations wait on catchup, which takes far longer than the poll.
+    if generation == 1 {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(rand::random_range(5..10))
+    }
+}
+
 impl Resources {
     pub fn new(config: &super::Config, mz: &Materialize, generation: u64) -> Result<Self, Error> {
         let public_service = Box::new(create_public_service_object(config, mz, generation));
@@ -242,7 +255,7 @@ impl Resources {
         trace!("creating new environmentd statefulset");
         apply_resource(&statefulset_api, &*self.environmentd_statefulset).await?;
 
-        let retry_action = Action::requeue(Duration::from_secs(rand::random_range(5..10)));
+        let retry_action = Action::requeue(retry_delay(self.generation));
 
         let statefulset = get_resource(
             &statefulset_api,
@@ -389,7 +402,7 @@ impl Resources {
         namespace: &str,
     ) -> Result<Option<Action>, Error> {
         let service_api: Api<Service> = Api::namespaced(client.clone(), namespace);
-        let retry_action = Action::requeue(Duration::from_secs(rand::random_range(5..10)));
+        let retry_action = Action::requeue(retry_delay(self.generation));
 
         let promote_url = reqwest::Url::parse(&format!(
             "{}/api/leader/promote",
@@ -1798,6 +1811,8 @@ struct SkipCatchupError {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use k8s_openapi::api::core::v1::{HTTPGetAction, Probe, TCPSocketAction};
     use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
@@ -1805,7 +1820,9 @@ mod tests {
     use mz_cloud_resources::crd::materialize::v1alpha1::{Materialize, MaterializeSpec};
     use mz_cloud_resources::crd::materialize::{AdditionalTrustBundle, TrustBundleKeyRef};
 
-    use super::{additional_trust_bundle_args, environmentd_probe, validate_probe_handlers};
+    use super::{
+        additional_trust_bundle_args, environmentd_probe, retry_delay, validate_probe_handlers,
+    };
 
     fn base() -> Probe {
         Probe {
@@ -1816,6 +1833,18 @@ mod tests {
                 port: IntOrString::Int(6877),
             }),
             ..Default::default()
+        }
+    }
+
+    #[mz_ore::test]
+    fn retry_delay_is_short_only_for_first_generation() {
+        assert_eq!(retry_delay(1), Duration::from_secs(1));
+        for generation in [2, 3, 100] {
+            let delay = retry_delay(generation);
+            assert!(
+                (Duration::from_secs(5)..Duration::from_secs(10)).contains(&delay),
+                "generation {generation} retried after {delay:?}"
+            );
         }
     }
 

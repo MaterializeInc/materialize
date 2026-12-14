@@ -11,12 +11,6 @@
 # Ingest some more data and read it back
 #
 
-# TODO: Remove when https://linear.app/materializeinc/issue/SS-292 is fixed
-$ skip-if
-SELECT true
-
-
-
 $ set schema={"type": "record", "name": "schema", "fields": [ {"name": "f1", "type": "string" } ] }
 
 $ set-sql-timeout duration=120s

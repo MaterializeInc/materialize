@@ -2263,8 +2263,16 @@ async fn test_max_connections_limits() {
     let metrics_registry = MetricsRegistry::new();
 
     let tenant_id = Uuid::new_v4();
-    let regular_user = UserConfig::generate(tenant_id.clone(), "user@_.com", Vec::new());
-    let admin_user = UserConfig::generate(tenant_id.clone(), "admin@_.com", vec!["mzadmin".into()]);
+    let regular_user = UserConfig::generate(
+        tenant_id.clone(),
+        "user@_.com",
+        vec!["MaterializePlatform".into()],
+    );
+    let admin_user = UserConfig::generate(
+        tenant_id.clone(),
+        "admin@_.com",
+        vec!["MaterializePlatformAdmin".into()],
+    );
     let users = BTreeMap::from([
         (regular_user.email.clone(), regular_user.clone()),
         (admin_user.email.clone(), admin_user.clone()),
@@ -2297,7 +2305,6 @@ async fn test_max_connections_limits() {
             decoding_key: DecodingKey::from_rsa_pem(&ca.pkey.public_key_to_pem().unwrap()).unwrap(),
             tenant_id: Some(tenant_id),
             now: SYSTEM_TIME.clone(),
-            admin_role: "mzadmin".to_string(),
             refresh_drop_lru_size: DEFAULT_REFRESH_DROP_LRU_CACHE_SIZE,
             refresh_drop_factor: DEFAULT_REFRESH_DROP_FACTOR,
         },
@@ -3643,6 +3650,44 @@ fn test_invalid_webhook_body() {
         .send()
         .expect("failed to POST event");
     assert!(resp.status().is_success());
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_webhook_source_url_follows_http_host_name() {
+    let data_dir = TempDir::new().unwrap();
+    let harness = test_util::TestHarness::default().data_directory(data_dir.path());
+
+    // The harness passes the address of its HTTP listener as the host name, and
+    // every start binds a new port, so a restart changes the host name.
+    let assert_url = |server: &test_util::TestServerWithRuntime| {
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        let url: String = client
+            .query_one(
+                "SELECT url FROM mz_internal.mz_webhook_sources WHERE name = 'webhook_text'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        let port = server.http_local_addr().port();
+        assert_eq!(
+            url,
+            format!("https://localhost:{port}/api/webhook/materialize/public/webhook_text"),
+        );
+    };
+
+    {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        client
+            .batch_execute("CREATE SOURCE webhook_text FROM WEBHOOK BODY FORMAT TEXT")
+            .unwrap();
+        assert_url(&server);
+    }
+
+    let server = harness.start_blocking();
+    assert_url(&server);
 }
 
 #[mz_ore::test]
@@ -5577,7 +5622,7 @@ async fn test_cert_reloading() {
         description: None,
         created_at: Utc::now(),
     }];
-    let roles = Vec::new();
+    let roles = vec!["MaterializePlatform".to_string()];
     let users = BTreeMap::from([(
         email.clone(),
         UserConfig {
@@ -5622,7 +5667,6 @@ async fn test_cert_reloading() {
             decoding_key: DecodingKey::from_rsa_pem(&ca.pkey.public_key_to_pem().unwrap()).unwrap(),
             tenant_id: Some(tenant_id),
             now: SYSTEM_TIME.clone(),
-            admin_role: "mzadmin".to_string(),
             refresh_drop_lru_size: DEFAULT_REFRESH_DROP_LRU_CACHE_SIZE,
             refresh_drop_factor: DEFAULT_REFRESH_DROP_FACTOR,
         },

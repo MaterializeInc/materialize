@@ -1276,6 +1276,7 @@ impl SystemVars {
             &PG_SOURCE_TCP_USER_TIMEOUT,
             &PG_SOURCE_TCP_CONFIGURE_SERVER,
             &PG_SOURCE_SNAPSHOT_STATEMENT_TIMEOUT,
+            &PG_SOURCE_SNAPSHOT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
             &PG_SOURCE_WAL_SENDER_TIMEOUT,
             &PG_SOURCE_SNAPSHOT_COLLECT_STRICT_COUNT,
             &MYSQL_SOURCE_TCP_KEEPALIVE,
@@ -1944,6 +1945,12 @@ impl SystemVars {
         *self.expect_value(&PG_SOURCE_SNAPSHOT_STATEMENT_TIMEOUT)
     }
 
+    /// Returns the `pg_source_snapshot_idle_in_transaction_session_timeout` configuration
+    /// parameter.
+    pub fn pg_source_snapshot_idle_in_transaction_session_timeout(&self) -> Duration {
+        *self.expect_value(&PG_SOURCE_SNAPSHOT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT)
+    }
+
     /// Returns the `pg_source_wal_sender_timeout` configuration parameter.
     pub fn pg_source_wal_sender_timeout(&self) -> Option<Duration> {
         *self.expect_value(&PG_SOURCE_WAL_SENDER_TIMEOUT)
@@ -2439,6 +2446,7 @@ impl SystemVars {
             || name == PG_SOURCE_TCP_USER_TIMEOUT.name()
             || name == PG_SOURCE_TCP_CONFIGURE_SERVER.name()
             || name == PG_SOURCE_SNAPSHOT_STATEMENT_TIMEOUT.name()
+            || name == PG_SOURCE_SNAPSHOT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT.name()
             || name == PG_SOURCE_WAL_SENDER_TIMEOUT.name()
             || name == PG_SOURCE_SNAPSHOT_COLLECT_STRICT_COUNT.name()
             || name == MYSQL_SOURCE_TCP_KEEPALIVE.name()

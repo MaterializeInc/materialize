@@ -51,6 +51,57 @@ SELECT id, regexp_match(url, '(/api/webhook/.*)') FROM mz_internal.mz_webhook_so
 ----
 u1 {/api/webhook/materialize/public/webhook_bytes}
 
+# The URL follows the names of the source, its schema and its database.
+
+statement ok
+CREATE DATABASE "other db"
+
+statement ok
+CREATE SCHEMA "other db"."a/b"
+
+statement ok
+CREATE SOURCE "other db"."a/b".webhook_elsewhere IN CLUSTER webhook_cluster FROM WEBHOOK BODY FORMAT BYTES
+
+query TT
+SELECT name, regexp_match(url, '(/api/webhook/.*)') FROM mz_internal.mz_webhook_sources ORDER BY name
+----
+webhook_bytes {/api/webhook/materialize/public/webhook_bytes}
+webhook_elsewhere {/api/webhook/other%20db/a%2Fb/webhook_elsewhere}
+
+statement ok
+ALTER SOURCE "other db"."a/b".webhook_elsewhere RENAME TO webhook_renamed
+
+query TT
+SELECT name, regexp_match(url, '(/api/webhook/.*)') FROM mz_internal.mz_webhook_sources ORDER BY name
+----
+webhook_bytes {/api/webhook/materialize/public/webhook_bytes}
+webhook_renamed {/api/webhook/other%20db/a%2Fb/webhook_renamed}
+
+statement ok
+ALTER SCHEMA "other db"."a/b" RENAME TO c
+
+query TT
+SELECT name, regexp_match(url, '(/api/webhook/.*)') FROM mz_internal.mz_webhook_sources ORDER BY name
+----
+webhook_bytes {/api/webhook/materialize/public/webhook_bytes}
+webhook_renamed {/api/webhook/other%20db/c/webhook_renamed}
+
+statement ok
+DROP DATABASE "other db"
+
+# A webhook table is a table, and only sources are listed.
+
+statement ok
+CREATE TABLE webhook_table FROM WEBHOOK BODY FORMAT BYTES
+
+query TT
+SELECT name, regexp_match(url, '(/api/webhook/.*)') FROM mz_internal.mz_webhook_sources
+----
+webhook_bytes {/api/webhook/materialize/public/webhook_bytes}
+
+statement ok
+DROP TABLE webhook_table
+
 statement ok
 CREATE SOURCE webhook_bytes_include_headers IN CLUSTER webhook_cluster FROM WEBHOOK
     BODY FORMAT BYTES

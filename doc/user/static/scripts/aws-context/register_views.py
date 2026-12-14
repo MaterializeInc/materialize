@@ -189,7 +189,9 @@ for quoted, view in zip(products, views):
     ops.append(put_edge(skill_id, table_id, "AWS::CONTEXT::APPLIES_TO"))
 
     for col, spec in cols.items():
-        col_id = f"glueColumn:{enc}:{col}"
+        # Node IDs allow only [\w\-.#:@/%~], so the column name is encoded
+        # like the table ARN.
+        col_id = f"glueColumn:{enc}:{urllib.parse.quote(col, safe='')}"
         ops.append(
             put_node(
                 col_id,

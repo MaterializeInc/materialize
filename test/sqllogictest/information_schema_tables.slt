@@ -918,7 +918,7 @@ SOURCE
 materialize
 mz_internal
 mz_webhook_sources
-BASE TABLE
+VIEW
 materialize
 mz_internal
 pg_attrdef_all_databases

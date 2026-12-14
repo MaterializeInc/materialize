@@ -44,6 +44,10 @@ class ServiceHealthcheck(TypedDict, total=False):
     """The period after container start during which failing healthchecks will
     not be counted towards the retry limit."""
 
+    start_interval: str
+    """The interval at which to run the healthcheck during the start period,
+    until the container first becomes healthy."""
+
 
 class ServiceDependency(TypedDict, total=False):
     """Configuration for a check to determine whether the containers for this
