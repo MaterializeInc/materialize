@@ -7891,6 +7891,7 @@ dependencies = [
  "axum-server",
  "clap",
  "data-encoding",
+ "derivative",
  "futures",
  "gcp_auth",
  "hex",
