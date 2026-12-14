@@ -118,7 +118,6 @@ Console
 │   │   └── Indexes
 │   └── Query
 │       ├── SQL editor
-│       ├── Query plans
 │       └── Query history
 └── Utility
     ├── Admin (every Console)
@@ -184,7 +183,7 @@ flowchart LR
 | Status > History | What happened? | recent changes (DDL, restarts, out-of-memory kills); incident and maintenance history; alert history |
 | Data | What is my data, and is it healthy? | sources and tables, views and materialized views, sinks; each object's columns, definition, upstream path, freshness, errors; adding a source |
 | Compute | What runs, and what does it cost? | clusters with size, replicas, hydration, CPU and memory, largest objects, worker skew, restarts; indexes; cost; create and resize |
-| Query | Let me ask something. | the SQL editor with an object browser beside it; query plans; query history |
+| Query | Let me ask something. | the SQL editor, with an object browser beside it and each query's plan beside its results; query history |
 | Admin | Who can do what, and what are we billed? | the overview; login and SSO; roles and users; app passwords; license; usage and billing; connections and secrets |
 | Support | Where do I get help? | help and support; getting started; the integrations directory; connecting other tools to an environment |
 
