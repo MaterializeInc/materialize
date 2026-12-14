@@ -4289,6 +4289,48 @@ metrics:
   - worker_id
   source: src/storage/src/statistics.rs
   visibility: internal
+- name: mz_spanner_per_source_deletes
+  help: The number of deletes for all tables in this source
+  labels:
+  - source_id
+  - worker_id
+  source: src/storage/src/metrics/source/spanner.rs
+  visibility: internal
+- name: mz_spanner_per_source_ignored_messages
+  help: The number of row changes ignored because no table of the source ingests them
+  labels:
+  - source_id
+  - worker_id
+  source: src/storage/src/metrics/source/spanner.rs
+  visibility: internal
+- name: mz_spanner_per_source_inserts
+  help: The number of inserts for all tables in this source
+  labels:
+  - source_id
+  - worker_id
+  source: src/storage/src/metrics/source/spanner.rs
+  visibility: internal
+- name: mz_spanner_per_source_partitions
+  help: The number of change stream partitions the source is reading
+  labels:
+  - source_id
+  - worker_id
+  source: src/storage/src/metrics/source/spanner.rs
+  visibility: internal
+- name: mz_spanner_per_source_updates
+  help: The number of updates for all tables in this source
+  labels:
+  - source_id
+  - worker_id
+  source: src/storage/src/metrics/source/spanner.rs
+  visibility: internal
+- name: mz_spanner_snapshot_table_count
+  help: The number of tables that the source still needs to snapshot
+  labels:
+  - source_id
+  - worker_id
+  source: src/storage/src/metrics/source/spanner.rs
+  visibility: internal
 - name: mz_sql_server_per_source_deletes
   help: The number of deletes for all tables in this source
   labels:

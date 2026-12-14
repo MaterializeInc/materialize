@@ -9065,6 +9065,7 @@ dependencies = [
  "mz-rocksdb",
  "mz-row-spine",
  "mz-service",
+ "mz-spanner-util",
  "mz-sql-parser",
  "mz-sql-server-util",
  "mz-ssh-util",
