@@ -1,0 +1,48 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import React from "react";
+
+import { REGISTER_URL } from "~/externalUrls";
+
+import { getFronteggTheme } from "./index";
+
+type SignupMessage = (props?: { goToSignup?: () => void }) => React.ReactNode;
+
+const renderSignupMessage = (
+  requiresExternalRegistration: boolean,
+  goToSignup?: () => void,
+) => {
+  const signupMessage = getFronteggTheme({ requiresExternalRegistration })
+    .loginBox?.login?.signupMessage as SignupMessage;
+  render(<>{signupMessage({ goToSignup })}</>);
+  return screen.getByRole("link", { name: "Sign up" });
+};
+
+describe("getFronteggTheme sign-up link", () => {
+  it("sends production users to the marketing site's sign-up page", async () => {
+    const goToSignup = vi.fn();
+    const link = renderSignupMessage(true, goToSignup);
+
+    expect(link).toHaveAttribute("href", REGISTER_URL);
+    await userEvent.click(link);
+    expect(goToSignup).not.toHaveBeenCalled();
+  });
+
+  it("opens Frontegg's own sign-up form on other stacks", async () => {
+    const goToSignup = vi.fn();
+    const link = renderSignupMessage(false, goToSignup);
+
+    expect(link).toHaveAttribute("href", "/account/sign-up");
+    await userEvent.click(link);
+    expect(goToSignup).toHaveBeenCalledOnce();
+  });
+});
