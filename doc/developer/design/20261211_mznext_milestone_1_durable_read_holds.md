@@ -110,10 +110,11 @@ then downgrade them based on "exhaust" (frontier updates) from the cluster. As
 future milestones, we will also remove this coupling, building on the basis
 of making read holds durable and visible in the catalog.
 
-This will a) force us to build out capabilities that will be required for
-moving towards the full mz.next architecture while being somewhat contained and
-manageable in scope and b) the durable read holds and the capabilities we need
-to enable them will allow us to do "true" zero-downtime upgrades.
+
+This gives us a concrete, somewhat contained reason to finish building out the
+catalog implications and subscription framework, which I believe is central to
+achieving the decoupling we're after with mz.next. And as a user-visible
+milestone we can implement "true" zero-downtime upgrades.
 
 I will expand on these in the following sections.
 
@@ -188,18 +189,25 @@ both when it itself is making those changes and when another writer applies
 changes. Adapters subscribe to catalog changes and derive implications the same
 way they derive them when writing down durable catalog changes.
 
+It's worth dwelling on this one! I think the catalog implications/subscriber
+work is a central part of how we achieve the decoupling that we want to do as
+part of mz.next.
+
+Once we derive all implications from durable catalog changes, it doesn't matter
+anymore who made those changes. And once we can subscribe to catalog changes it
+doesn't matter anymore where we derive and enact those implications. We can do
+it in the same process that made the changes, in another instance of the same
+process, or in an entirely different component of the system.
+
+In other words, we can start decoupling components while they still live
+in the same process.
+
 We have large parts of the catalog subscriber/[catalog implications](../guide-adapter.md#catalog-changes-and-their-implications) framework
 work in place, but there remains a substantial bit of work to do (Linear):
 
 - [Derive implications from catalog changes](https://linear.app/materializeinc/project/adapter-derive-implications-from-catalog-changes-4dad87428ac3)
 - [Subscribe to catalog changes and act on them](https://linear.app/materializeinc/project/adapter-subscribe-to-catalog-changes-and-act-on-them-c9d3127b960d)
 - [Allow concurrent writers of durable catalog state](https://linear.app/materializeinc/project/adapter-allow-concurrent-writers-of-durable-catalog-state-1f9c5d1bdcb3)
-
-The framework for catalog implications, and being able to subscribe to catalog
-changes is an important enabler of the desired mz.next architecture, where we
-decouple components via durable state, so individual components need to be able
-to subscribe to changes and enact them.
-
 
 ## Prerequisite: Forward/Backward compatibility for the catalog, AKA allow different versions to work with the catalog
 
