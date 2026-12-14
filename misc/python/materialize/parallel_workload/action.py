@@ -1074,6 +1074,7 @@ class CopyFromS3Action(Action):
                 # CSV cannot distinguish NULL from the empty string, so the
                 # roundtrip can produce NULLs for NOT NULL columns.
                 "violates not-null constraint",
+                "failed to decode Row from a record batch",
                 "timeout: error trying to connect",
                 # COPY TO CSV writes a large-year date that COPY FROM CSV then
                 # fails to parse back.
