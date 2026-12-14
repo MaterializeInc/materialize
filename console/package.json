@@ -94,7 +94,7 @@
     "lodash.debounce": "^4.0.8",
     "markdown-table": "^3.0.4",
     "mitt": "^3.0.1",
-    "motion": "^14.9.0",
+    "motion": "^15.0.0",
     "oidc-client-ts": "^3.5.0",
     "openapi-fetch": "^0.17.0",
     "papaparse": "^5.7.0",
