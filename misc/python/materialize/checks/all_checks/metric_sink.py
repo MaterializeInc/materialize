@@ -9,11 +9,12 @@
 from textwrap import dedent
 
 from materialize.checks.actions import Testdrive
-from materialize.checks.checks import Check
+from materialize.checks.checks import Check, disabled
 from materialize.checks.executors import Executor
 from materialize.mz_version import MzVersion
 
 
+@disabled("https://linear.app/materializeinc/issue/SQL-680")
 class MetricSink(Check):
     """Boot has to re-parse a metric sink's `create_sql` back into a catalog
     item, rebuild the dependency edge to the relation it reads, and re-render

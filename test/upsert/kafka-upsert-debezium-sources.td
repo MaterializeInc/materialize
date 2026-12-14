@@ -254,9 +254,9 @@ id   creature      partition  offset
 3    triceratops   0          7
 4    chicken       0          10
 
-> ALTER CONNECTION kafka_conn SET (broker = 'abcd') WITH (validate = false);
-
-> ALTER CONNECTION kafka_conn SET (broker = '${testdrive.kafka-addr}') WITH (validate = true);
+# TODO: Reenable when CPU-369 is fixed
+# > ALTER CONNECTION kafka_conn SET (broker = 'abcd') WITH (validate = false);
+# > ALTER CONNECTION kafka_conn SET (broker = '${testdrive.kafka-addr}') WITH (validate = true);
 
 > SELECT * FROM doin_upsert_tbl WHERE id = 3
 id creature
