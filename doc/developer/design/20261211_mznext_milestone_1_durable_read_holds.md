@@ -5,7 +5,7 @@ Different names are used, but I will use _mz.next_ here. Details are still
 open, but there is consensus on the broad direction which I would currently
 summarize as:
 
-> We make materialize simpler to understand, simpler to operate, and more
+> We make Materialize simpler to understand, simpler to operate, and more
 > scalable along multiple dimensions by replacing coupling and direct
 > communication protocols between components with "more" _durable configuration
 > state_. While keeping ad-hoc protocols when required for performance.
@@ -15,7 +15,7 @@ within current ongoing engineering/product efforts, and describe how it will
 move us towards both the mz.next goals and improved zero-downtime upgrades.
 
 The goal is _not_ to argue more broadly for the merit of the mz.next approach,
-explain it, or lay out more milestone beyond an immediate next step that
+explain it, or lay out more milestones beyond an immediate next step that
 moves us towards the desired long-term goals.
 
 [TODO: insert link to broader mz.next design doc/proposal, we might not have
@@ -27,12 +27,12 @@ As of today, environment state is split between _the catalog_, a persist shard
 that contains roughly objects that users can create via SQL DDL, builtin
 objects, and other persist shards. For our purposes here, an interesting
 distinction is that the since frontier of a collection is not stored in the
-catalog, and neither are [^read holds]. Instead, the catalog knows about
+catalog, and neither are read holds[^read-holds]. Instead, the catalog knows about
 dependencies between objects, which has implications for required read holds,
 and the persist shard itself maintains a since frontier that has to be manually
 driven forward.
 
-[^read holds] A hold on the since of a collection. The overall since of a collection is the minimum across the holds.
+[^read-holds]: A hold on the since of a collection. The overall since of a collection is the minimum across the holds.
 
 ## In-memory read holds and how we drive forward persist sinces
 
@@ -74,7 +74,7 @@ This again has some implications:
 
 - The read-only `environmentd` re-derives read holds, which hopefully match up
   with what the leader `environmentd` does.
-- Using leaded read handles is fine-ish, but then there needs to be a protocol
+- Using leased read handles is fine-ish, but then there needs to be a protocol
   of handing over the critical handles when promoting the new version to be the
   leader. We currently do this by re-booting the new-version `environmentd` in
   read/write mode. Which caused on the order of 10s of seconds of downtime.
@@ -90,17 +90,18 @@ durably, in the catalog shard, what different _participants_ (think adapters or
 The durably recorded overall since of a collection is the source of truth. It
 is used to drive forward the one critical since handle in persist. A restarting
 `environmentd` of the same version can pick up where the previous incarnation
-left of. And a new-version deployment can record its read-hold requirements in
+left off. And a new-version deployment can record its read-hold requirements in
 durable state as well and we have a global view of what is happening.
 
 This will a) force us to build out capabilities that will be required for
 moving towards the full mz.next architecture while being somewhat contained and
 manageable in scope and b) the durable read holds and the capabilities we need
-to enable them will allows us to do "true" zero-downtime upgrades.
+to enable them will allow us to do "true" zero-downtime upgrades.
 
 I will expand on these, especially the second point, in the following sections.
 
-[TODO insert links to initiaive in linear or directly to relevant projects]
+Linear: [Coordinate read holds across adapter instances](https://linear.app/materializeinc/project/adapter-multiple-adapter-instances-must-coordinate-in-maintaining-read-917b6f45a5e7)
+([Horizontally Scalable Adapter](https://linear.app/materializeinc/initiative/horizontally-scalable-adapter-aka-true-zero-downtime-upgrades-77102c2d4b7f)).
 
 ## Prerequisite: Enable concurrent catalog writers and subscribers
 
@@ -123,7 +124,7 @@ fn sequence_ddl(ddl) -> Result {
 This assumes that there is only one active writer of catalog state (the
 leader), and the `commit` fails when it notices any unexpected catalog changes
 (the persist upper moved). This comes from the assumption (that we baked in
-early in Materialize's life time) that there is only one active writer of
+early in Materialize's lifetime) that there is only one active writer of
 catalog state. When bootstrapping, `environmentd` will read a snapshot of the
 catalog into memory, parse, and build up in-memory representations of it.
 Sequencing DDL then means applying changes to the catalog and then updating the
@@ -131,13 +132,13 @@ in-memory data structures and messaging the controllers to effect changes when
 needed.
 
 Here, we're proposing that read holds be the first thing that we allow multiple
-`environmentd` instance to update concurrently, but in order to do that simple
+`environmentd` instances to update concurrently, but in order to do that simple
 first step, we need to build out the generic machinery that will allow
 concurrent writers of catalog state.
 
 Luckily, we have gotten started on implementing this quite a while ago but have
-so far not finished it. The idea is that adapters stop minting changes to in
-memory state and controller commands as they are preparing curable catalog
+so far not finished it. The idea is that adapters stop minting changes to
+in-memory state and controller commands as they are preparing durable catalog
 changes. Instead, durable state comes first, and then the _catalog
 implications_ are derived from that.
 
@@ -147,7 +148,7 @@ With this, the adapters sequence catalog changes like this (simplified):
 fn sequence_ddl(ddl) -> Result {
   loop {
     let catalog_changes = prepare_durable_txn(ddl)
-    let (committed_changes, concurrent_update) durable_catalog.commit(catalog_changes)
+    let (committed_changes, concurrent_update) = durable_catalog.commit(catalog_changes)
 
     if concurrent_update {
       self.sync_to_catalog()
@@ -155,7 +156,7 @@ fn sequence_ddl(ddl) -> Result {
     }
 
     let in_memory_changes = derive_catalog_implications(committed_changes)
-    let controller_changes = derive_controller_implications(commited_changes)
+    let controller_changes = derive_controller_implications(committed_changes)
 
     in_memory_catalog.update(in_memory_changes)
     controllers.apply_changes(controller_changes)
@@ -168,10 +169,12 @@ both when it itself is making those changes and when another writer applies
 changes. Adapters subscribe to catalog changes and derive implications the same
 way they derive them when writing down durable catalog changes.
 
-We have large parts of the catalog subscriber/catalog implications framework
-work in place, but there remains a substantial bit of work to do:
+We have large parts of the catalog subscriber/[catalog implications](../guide-adapter.md#catalog-changes-and-their-implications) framework
+work in place, but there remains a substantial bit of work to do (Linear):
 
-[TODO insert links to initiaive in linear or directly to relevant projects]
+- [Derive implications from catalog changes](https://linear.app/materializeinc/project/adapter-derive-implications-from-catalog-changes-4dad87428ac3)
+- [Subscribe to catalog changes and act on them](https://linear.app/materializeinc/project/adapter-subscribe-to-catalog-changes-and-act-on-them-c9d3127b960d)
+- [Allow concurrent writers of durable catalog state](https://linear.app/materializeinc/project/adapter-allow-concurrent-writers-of-durable-catalog-state-1f9c5d1bdcb3)
 
 The framework for catalog implications, and being able to subscribe to catalog
 changes is an important enabler of the desired mz.next architecture, where we
@@ -183,14 +186,14 @@ to subscribe to changes and enact them.
 
 Currently, when a new-version `environmentd` takes over writing to the catalog,
 as the leader, it writes a version update fence to the catalog and potentially
-applies migration that change the schema in ways that older versions cannot
+applies migrations that change the schema in ways that older versions cannot
 read. The solution we have in mind for this is to separate catalog version from
 writer version, and to delay schema changes/migrations until all participants
-in the catalog are of a sufficient version. The details of this are in [TODO,
-insert link to Catalog Version Gating, in recent zero-downtime design doc].
+in the catalog are of a sufficient version. The details of this are in
+[Catalog Version Gating](20251219_zero_downtime_upgrades_physical_isolation_high_availability.md#catalog-version-gating).
 [Also TODO, maybe copy over text from there or massage before].
 
-[TODO insert links to initiaive in linear or directly to relevant projects]
+Linear: [Allow multiple versions to interact with the catalog](https://linear.app/materializeinc/project/adapter-allow-multiple-versions-to-interact-with-the-catalog-7e7af8db119d).
 
 ## User-facing outcome: "True" zero-downtime upgrades
 
@@ -226,7 +229,7 @@ fn sequence_ddl(ddl) -> Result {
   let catalog_changes = prepare_durable_txn(ddl)
 
   // leaving out the whole concurrent changes machinery ...
-  let controller_changes = derive_controller_implications(commited_changes)
+  let controller_changes = derive_controller_implications(committed_changes)
 
   controllers.apply_changes(controller_changes)
 }
@@ -245,7 +248,7 @@ fn sequence_ddl(ddl) -> Result {
 
 ```
 
-While `clusterd` itself run a loop that looks like this:
+While `clusterd` itself runs a loop that looks like this:
 
 ```
 fn worker_loop() -> Result {
