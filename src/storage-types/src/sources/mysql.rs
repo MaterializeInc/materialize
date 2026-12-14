@@ -373,18 +373,40 @@ impl SourceTimestamp for GtidPartition {
     }
 }
 
+/// Parses the last transaction id of a GTID interval, which is `start-end` or a lone `start`.
+fn parse_interval_end(interval_str: &str) -> Result<u64, io::Error> {
+    let mut vals_iter = interval_str.split('-').map(str::parse::<u64>);
+    let start = vals_iter
+        .next()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("couldn't parse int: {}", interval_str),
+            )
+        })?
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("couldn't parse int: {}: {}", interval_str, e),
+            )
+        })?;
+    match vals_iter.next() {
+        Some(Ok(end)) => Ok(end),
+        None => Ok(start),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid gtid interval: {}", interval_str),
+        )),
+    }
+}
+
 /// Parses a GTID Set string received from a MySQL server (e.g. from @@gtid_purged or @@gtid_executed).
 ///
-/// Returns the frontier of all future GTIDs that are not contained in the provided GTID set.
-///
-/// This includes singlular partitions that represent each UUID seen in the GTID Set, and range
-/// partitions that represent the missing UUIDs between the singular partitions, which are
-/// each set to GtidState::Absent.
+/// Returns the UUID and last transaction id of each GTID in the set, in the order of the set.
 ///
 /// TODO(roshan): Add compatibility for MySQL 8.3 'Tagged' GTIDs
-pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>, io::Error> {
-    let mut partitions = Antichain::new();
-    let mut gap_lower = Some(Uuid::nil());
+fn parse_gtid_set(gtid_set_str: &str) -> Result<Vec<(Uuid, u64)>, io::Error> {
+    let mut gtids = Vec::new();
     for mut gtid_str in gtid_set_str.split(',') {
         if gtid_str.is_empty() {
             continue;
@@ -414,33 +436,7 @@ pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>,
         // is implemented?
         let mut intervals = intervals.split(':');
         let end = match (intervals.next(), intervals.next()) {
-            (Some(interval_str), None) => {
-                let mut vals_iter = interval_str.split('-').map(str::parse::<u64>);
-                let start = vals_iter
-                    .next()
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("couldn't parse int: {}", interval_str),
-                        )
-                    })?
-                    .map_err(|e| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("couldn't parse int: {}: {}", interval_str, e),
-                        )
-                    })?;
-                match vals_iter.next() {
-                    Some(Ok(end)) => end,
-                    None => start,
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("invalid gtid interval: {}", interval_str),
-                        ));
-                    }
-                }
-            }
+            (Some(interval_str), None) => parse_interval_end(interval_str)?,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -448,6 +444,20 @@ pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>,
                 ));
             }
         };
+        gtids.push((uuid, end));
+    }
+    Ok(gtids)
+}
+
+/// Returns the frontier of all future GTIDs that are not contained in the provided GTID set.
+///
+/// This includes singlular partitions that represent each UUID seen in the GTID Set, and range
+/// partitions that represent the missing UUIDs between the singular partitions, which are
+/// each set to GtidState::Absent.
+pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>, io::Error> {
+    let mut partitions = Antichain::new();
+    let mut gap_lower = Some(Uuid::nil());
+    for (uuid, end) in parse_gtid_set(gtid_set_str)? {
         // Create a partition representing all the UUIDs in the gap between the previous one and this one
         if let Some(gap_upper) = uuid.backward_checked(1) {
             let gap_lower = gap_lower.expect("uuids are in alphabetical order");
