@@ -429,6 +429,19 @@ fn is_valid_request_id(id: &serde_json::Value) -> bool {
     )
 }
 
+/// Whether `tools/list` params carry a non-null cursor. The server returns every
+/// tool in one page and never issues a cursor, so any cursor is invalid.
+fn has_cursor(params: Option<&serde_json::Value>) -> bool {
+    #[derive(Deserialize)]
+    struct ToolsListParams {
+        #[serde(default)]
+        cursor: Option<serde::de::IgnoredAny>,
+    }
+    params
+        .and_then(|params| ToolsListParams::deserialize(params).ok())
+        .is_some_and(|params| params.cursor.is_some())
+}
+
 fn invalid_id() -> McpRequestError {
     McpRequestError::InvalidRequest("id must be a string or a number".into())
 }
@@ -439,10 +452,10 @@ fn invalid_id() -> McpRequestError {
 enum McpMethod {
     #[serde(rename = "initialize")]
     Initialize(#[allow(dead_code)] InitializeParams),
-    /// `params` is accepted and ignored: clients may attach `_meta`, and a unit
-    /// variant would fail the whole request with a non-JSON-RPC 422.
+    /// `params` is kept loose: clients may attach `_meta`, and a unit variant
+    /// would fail the whole request with a non-JSON-RPC 422.
     #[serde(rename = "tools/list")]
-    ToolsList(#[allow(dead_code)] Option<serde_json::Value>),
+    ToolsList(Option<serde_json::Value>),
     #[serde(rename = "tools/call")]
     ToolsCall(#[serde(deserialize_with = "deserialize_tools_call")] ToolsCallParams),
     /// Keepalive, and the post-initialize acknowledgement. Named so their
@@ -1430,8 +1443,11 @@ async fn handle_mcp_method(
                 read_data_product_tool_enabled,
             )
         }
-        McpMethod::ToolsList(_) => {
+        McpMethod::ToolsList(params) => {
             debug!(endpoint = %endpoint_type, "Processing tools/list");
+            if protocol.is_modern() && has_cursor(params.as_ref()) {
+                return Err(McpRequestError::InvalidParams("invalid cursor".into()));
+            }
             handle_tools_list(
                 endpoint_type,
                 query_tool_enabled,
@@ -4225,5 +4241,18 @@ mod tests {
             .check("tools/list", ToolName::NotToolsCall)
             .expect_err("non-ASCII Mcp-Method");
         assert_eq!(err.error_code(), error_codes::HEADER_MISMATCH);
+    }
+
+    #[mz_ore::test]
+    fn tools_list_cursor() {
+        let parse =
+            |params: &str| serde_json::from_str::<serde_json::Value>(params).expect("valid JSON");
+        assert!(!has_cursor(None));
+        for params in [r#"{}"#, r#"{"cursor":null}"#, r#"{"_meta":{}}"#] {
+            assert!(!has_cursor(Some(&parse(params))), "{params} has no cursor");
+        }
+        for params in [r#"{"cursor":"abc"}"#, r#"{"cursor":""}"#, r#"{"cursor":1}"#] {
+            assert!(has_cursor(Some(&parse(params))), "{params} has a cursor");
+        }
     }
 }
