@@ -118,6 +118,7 @@ def get_minimal_system_parameters(
         "enable_load_generator_counter": "true",
         "enable_logical_compaction_window": "true",
         "enable_postgres_sink": "true",
+        "enable_gcp_workload_identity": "true",
         "enable_postgres_source_failover": "true",
         "enable_mcp_unified": "true",
         "enable_metric_sink": "true",

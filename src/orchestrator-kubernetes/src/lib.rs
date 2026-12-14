@@ -29,10 +29,10 @@ use k8s_openapi::api::core::v1::{
     NodeSelectorRequirement, NodeSelectorTerm, ObjectFieldSelector, ObjectReference,
     PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimTemplate, Pod,
     PodAffinity, PodAffinityTerm, PodAntiAffinity, PodSecurityContext, PodSpec, PodTemplateSpec,
-    PreferredSchedulingTerm, ResourceRequirements, SeccompProfile, Secret, SecretVolumeSource,
-    SecurityContext, Service as K8sService, ServicePort, ServiceSpec, Sysctl, Toleration,
-    TopologySpreadConstraint, Volume, VolumeMount, VolumeResourceRequirements,
-    WeightedPodAffinityTerm,
+    PreferredSchedulingTerm, ProjectedVolumeSource, ResourceRequirements, SeccompProfile, Secret,
+    SecretVolumeSource, SecurityContext, Service as K8sService, ServiceAccountTokenProjection,
+    ServicePort, ServiceSpec, Sysctl, Toleration, TopologySpreadConstraint, Volume, VolumeMount,
+    VolumeProjection, VolumeResourceRequirements, WeightedPodAffinityTerm,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
@@ -129,6 +129,9 @@ pub struct KubernetesOrchestratorConfig {
     /// CA certificates that services trust in addition to the CAs in their
     /// image.
     pub additional_trust_bundle: Option<AdditionalTrustBundle>,
+    /// The audience of the service account token that services present to
+    /// Google Cloud for workload identity federation.
+    pub gcp_workload_identity_audience: Option<String>,
 }
 
 /// Where pods mount the certificates of an [`AdditionalTrustBundle`].
@@ -182,6 +185,43 @@ pub fn additional_trust_bundle_volume(
         ..Default::default()
     };
     Ok((volume, mount))
+}
+
+/// Where pods mount the service account token they present to Google Cloud for
+/// workload identity federation.
+pub const GCP_WORKLOAD_IDENTITY_TOKEN_DIR: &str =
+    "/var/run/secrets/materialize/gcp-workload-identity";
+
+/// The token's file name in [`GCP_WORKLOAD_IDENTITY_TOKEN_DIR`]. Pass the
+/// joined path to `--gcp-workload-identity-token-file`.
+pub const GCP_WORKLOAD_IDENTITY_TOKEN_FILE: &str = "token";
+
+/// The volume and mount that place a token of the pod's service account for
+/// `audience` in [`GCP_WORKLOAD_IDENTITY_TOKEN_DIR`].
+pub fn gcp_workload_identity_token_volume(audience: &str) -> (Volume, VolumeMount) {
+    const VOLUME_NAME: &str = "gcp-workload-identity-token";
+    let volume = Volume {
+        name: VOLUME_NAME.to_owned(),
+        projected: Some(ProjectedVolumeSource {
+            sources: Some(vec![VolumeProjection {
+                service_account_token: Some(ServiceAccountTokenProjection {
+                    audience: Some(audience.to_owned()),
+                    expiration_seconds: None,
+                    path: GCP_WORKLOAD_IDENTITY_TOKEN_FILE.to_owned(),
+                }),
+                ..Default::default()
+            }]),
+            default_mode: None,
+        }),
+        ..Default::default()
+    };
+    let mount = VolumeMount {
+        name: VOLUME_NAME.to_owned(),
+        mount_path: GCP_WORKLOAD_IDENTITY_TOKEN_DIR.to_owned(),
+        read_only: Some(true),
+        ..Default::default()
+    };
+    (volume, mount)
 }
 
 impl KubernetesOrchestratorConfig {
@@ -1194,6 +1234,14 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
             ));
         }
 
+        // No argument here. The controller forwards environmentd's
+        // `--gcp-workload-identity-token-file` to every replica.
+        if let Some(audience) = &self.config.gcp_workload_identity_audience {
+            let (volume, volume_mount) = gcp_workload_identity_token_volume(audience);
+            volumes.push(volume);
+            volume_mounts.push(volume_mount);
+        }
+
         if let Some(name_prefix) = &self.config.name_prefix {
             args.push(format!("--secrets-reader-name-prefix={}", name_prefix));
         }
@@ -2027,6 +2075,22 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[mz_ore::test]
+    fn gcp_workload_identity_token_volume_projects_a_token_for_the_audience() {
+        let (volume, mount) = gcp_workload_identity_token_volume("materialize");
+        let sources = volume.projected.expect("projected volume").sources;
+        let token = sources
+            .expect("sources")
+            .into_iter()
+            .next()
+            .and_then(|source| source.service_account_token)
+            .expect("service account token");
+        assert_eq!(token.audience.as_deref(), Some("materialize"));
+        assert_eq!(token.path, GCP_WORKLOAD_IDENTITY_TOKEN_FILE);
+        assert_eq!(mount.mount_path, GCP_WORKLOAD_IDENTITY_TOKEN_DIR);
+        assert_eq!(mount.name, volume.name);
     }
 
     #[mz_ore::test]

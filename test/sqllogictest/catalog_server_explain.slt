@@ -5321,7 +5321,7 @@ mz_catalog.mz_columns:
           Project: #6, #0..=#3, #7, #4, #5
           Map: null
         →Arrange (#0{schema_name}, #1{relation_name})
-          →Constant (2020 rows)
+          →Constant (2026 rows)
         →Arrange (#1{schema_name}, #2{name})
           →Fused with Child Map/Filter/Project
             Project: #6, #4, #3
@@ -5734,7 +5734,7 @@ mz_catalog.mz_materialized_views:
           Project: #5, #0, #6, #1, #7, #2, #9, #3, #4, #8
           Map: "s1"
       →Arrange (#1{schema_name}, #2{name})
-        →Constant (56 rows)
+        →Constant (57 rows)
       →Arrange (empty key) (#0{schema_name}) (#0{schema_name}, #1{name})
         →Fused with Child Map/Filter/Project
           Project: #4, #3, #5
@@ -6295,6 +6295,21 @@ Target cluster: mz_catalog_server
 EOF
 
 query T multiline
+EXPLAIN MATERIALIZED VIEW "mz_internal"."mz_gcp_connections";
+----
+mz_internal.mz_gcp_connections:
+  →Read mz_internal.mz_catalog_raw
+
+Source mz_internal.mz_catalog_raw
+  project=(#2, #5..=#7, #4, #8)
+  filter=(("Item" = (#0{data} ->> "kind")) AND ("gcp" = (parse_catalog_create_sql(#1) ->> "connection_type")))
+  map=(((((#0{data} -> "value") -> "definition") -> "V1") ->> "create_sql"), parse_catalog_id(((#0{data} -> "key") -> "gid")), parse_connection_details(#1), case when ("workload-identity" = (#3{details} ->> "auth_kind")) then ("arn:aws:sts::123456789000:assumed-role/MaterializeConnection/local-az1-<ENV_ID>-" || #2) else null end, (#3{details} ->> "service_account_key_secret_id"), (#3{details} ->> "workload_identity_provider"), (#3{details} ->> "service_account"), ((("principal://iam.googleapis.com/" || regexp_replace["/providers/[^/]+$", case_insensitive=false, limit=1](#6, "")) || "/subject/") || #4{subject}))
+
+Target cluster: mz_catalog_server
+
+EOF
+
+query T multiline
 EXPLAIN MATERIALIZED VIEW "mz_internal"."mz_history_retention_strategies";
 ----
 mz_internal.mz_history_retention_strategies:
@@ -6305,7 +6320,7 @@ mz_internal.mz_history_retention_strategies:
           Project: #3, #5
           Map: ("s" || ((#4{data} -> "value") ->> "catalog_id"))
         →Arrange (#2{name}, #0{object_type}, #1{schema_name})
-          →Constant (178 rows)
+          →Constant (179 rows)
         →Arrange (((#0{data} -> "key") ->> "object_name"), ((#0{data} -> "key") ->> "object_type"), ((#0{data} -> "key") ->> "schema_name"))
           →Fused with Child Map/Filter/Project
             Project: #0
@@ -6467,7 +6482,7 @@ mz_internal.mz_materialized_view_refresh_strategies:
         Project: #0..=#3, #3
         Map: "on-commit", null, null
       →Arrange (#1{name}, #0{schema_name})
-        →Constant (56 rows)
+        →Constant (57 rows)
       →Arrange (((#0{data} -> "key") ->> "object_name"), ((#0{data} -> "key") ->> "schema_name"))
         →Fused with Child Map/Filter/Project
           Project: #0
@@ -6651,7 +6666,7 @@ mz_internal.mz_object_dependencies:
               Project: #4..=#6, #2
               Filter: case when (#7{ref_kind} = "func") then (#3{object_type} = "8") else case when (#7{ref_kind} = "type") then (#3{object_type} = "7") else ((#3{object_type} != "7") AND (#3{object_type} != "8")) end end
           →Arrange (#0{object_schema}..=#2{object_type}) (#3{ref_schema}, #4{ref_name})
-            →Constant (1188 rows)
+            →Constant (1196 rows)
           →Arrange (#1{schema_name}..=#3{object_type})
             →Fused with Child Map/Filter/Project
               Project: #5, #4, #2, #3
@@ -9430,7 +9445,7 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_columns";
 ----
 Explained Query (fast path):
-  →Constant (2020 rows)
+  →Constant (2026 rows)
 
 Target cluster: mz_catalog_server
 
@@ -9480,7 +9495,7 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_materialized_views";
 ----
 Explained Query (fast path):
-  →Constant (56 rows)
+  →Constant (57 rows)
 
 Target cluster: mz_catalog_server
 
@@ -12062,7 +12077,7 @@ Explained Query:
               Project: #3, #4
               Filter: case when (#2{ref_kind} = "func") then (#5{object_type} = "8") else case when (#2{ref_kind} = "type") then (#5{object_type} = "7") else ((#5{object_type} != "7") AND (#5{object_type} != "8")) end end
           →Unarranged Raw Stream
-            →Constant (1188 rows)
+            →Constant (1196 rows)
           →Arrange (#1{schema_name}..=#3{object_type})
             →Fused with Child Map/Filter/Project
               Project: #5, #4, #2, #3
@@ -12228,7 +12243,7 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_ontology_entity_types";
 ----
 Explained Query (fast path):
-  →Constant (138 rows)
+  →Constant (139 rows)
 
 Target cluster: mz_catalog_server
 
@@ -12238,7 +12253,7 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_ontology_link_types";
 ----
 Explained Query (fast path):
-  →Constant (182 rows)
+  →Constant (183 rows)
 
 Target cluster: mz_catalog_server
 
@@ -12252,7 +12267,7 @@ Explained Query:
     cte l0 =
       →Differential Join %1:mz_schemas[#0{id}] » %2:mz_objects[#2{schema_id}] » %0[#0{schema_name}, #1{table_name}] » %3:mz_columns[#0{id}]
         →Arrange (#0{schema_name}, #1{table_name})
-          →Constant (138 rows)
+          →Constant (139 rows)
         →Arrange (#0{id})
           →Fused with Child Map/Filter/Project
             Project: #1, #3

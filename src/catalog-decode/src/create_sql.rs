@@ -1042,8 +1042,8 @@ pub fn source_export_details(a: &str) -> Result<serde_json::Value, String> {
 /// Extracts connection-detail metadata from a catalog `create_sql`.
 ///
 /// Returns a per-connection-type object with the fields that the
-/// `mz_kafka_connections`, `mz_ssh_tunnel_connections`, and `mz_aws_connections`
-/// builtin views need. For everything else (other connection types, including
+/// `mz_kafka_connections`, `mz_ssh_tunnel_connections`, `mz_aws_connections`,
+/// and `mz_gcp_connections` builtin views need. For everything else (other connection types, including
 /// aws-privatelink whose only detail is context-derived, and non-connection
 /// statements) it returns jsonb `null`, so callers filter on `IS NOT NULL` and
 /// gate on the connection type separately (via
@@ -1065,6 +1065,12 @@ pub fn source_export_details(a: &str) -> Result<serde_json::Value, String> {
 ///   "secret_access_key_secret_id": <text | null>,
 ///   "session_token": <text | null>, "session_token_secret_id": <text | null>,
 ///   "assume_role_arn": <text | null>, "assume_role_session_name": <text | null>
+/// }
+/// // gcp
+/// {
+///   "auth_kind": "service-account-key" | "workload-identity",
+///   "service_account_key_secret_id": <text | null>,
+///   "workload_identity_provider": <text | null>, "service_account": <text | null>
 /// }
 /// ```
 ///
@@ -1177,6 +1183,31 @@ pub fn connection_details(a: &str) -> Result<serde_json::Value, String> {
                 "assume_role_arn": assume_role_arn,
                 "assume_role_session_name":
                     string_option(&stmt.values, ConnectionOptionName::AssumeRoleSessionName),
+            }))
+        }
+        CreateConnectionType::Gcp => {
+            // Planning accepts the provider with or without the audience
+            // prefix and keeps the name without it (see
+            // `plan_gcp_workload_identity`). Match that.
+            let provider =
+                string_option(&stmt.values, ConnectionOptionName::WorkloadIdentityProvider).map(
+                    |provider| match provider.strip_prefix("//iam.googleapis.com/") {
+                        Some(name) => name.to_string(),
+                        None => provider,
+                    },
+                );
+            let auth_kind = if provider.is_some() {
+                "workload-identity"
+            } else {
+                "service-account-key"
+            };
+            Ok(json!({
+                "auth_kind": auth_kind,
+                "service_account_key_secret_id":
+                    secret_id_option(&stmt.values, ConnectionOptionName::ServiceAccountKey),
+                "workload_identity_provider": provider,
+                "service_account":
+                    string_option(&stmt.values, ConnectionOptionName::ServiceAccount),
             }))
         }
         _ => Ok(serde_json::Value::Null),
@@ -1702,6 +1733,40 @@ mod tests {
         assert_eq!(out["endpoint"], json!("localhost"));
         assert_eq!(out["region"], json!("useast1"));
         assert_eq!(out["assume_role_session_name"], json!("mysession"));
+    }
+
+    #[mz_ore::test]
+    fn connection_gcp_service_account_key() {
+        let sql = "CREATE CONNECTION \"materialize\".\"public\".\"c\" TO GCP \
+             (SERVICE ACCOUNT KEY = SECRET [u1 AS \"materialize\".\"public\".\"key\"])";
+        let out = super::connection_details(sql).expect("ok");
+        assert_eq!(
+            out,
+            json!({
+                "auth_kind": "service-account-key",
+                "service_account_key_secret_id": "u1",
+                "workload_identity_provider": null,
+                "service_account": null,
+            }),
+        );
+    }
+
+    #[mz_ore::test]
+    fn connection_gcp_workload_identity_drops_audience_prefix() {
+        let sql = "CREATE CONNECTION \"materialize\".\"public\".\"c\" TO GCP \
+             (WORKLOAD IDENTITY PROVIDER = '//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/q', \
+              SERVICE ACCOUNT = 'reader@p.iam.gserviceaccount.com')";
+        let out = super::connection_details(sql).expect("ok");
+        assert_eq!(
+            out,
+            json!({
+                "auth_kind": "workload-identity",
+                "service_account_key_secret_id": null,
+                "workload_identity_provider":
+                    "projects/1/locations/global/workloadIdentityPools/p/providers/q",
+                "service_account": "reader@p.iam.gserviceaccount.com",
+            }),
+        );
     }
 
     #[mz_ore::test]

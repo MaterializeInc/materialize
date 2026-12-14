@@ -539,6 +539,7 @@ mz_format_privileges
 mz_frontiers
 mz_frontiers_ind
 mz_functions
+mz_gcp_connections
 mz_global_frontiers
 mz_global_id_to_name
 mz_history_retention_strategies

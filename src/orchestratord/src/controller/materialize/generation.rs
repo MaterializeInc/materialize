@@ -48,7 +48,9 @@ use mz_cloud_provider::CloudProvider;
 use mz_cloud_resources::crd::materialize::v1alpha1::Materialize;
 use mz_cloud_resources::crd::{ManagedResource, recommended_k8s_labels};
 use mz_orchestrator_kubernetes::{
-    ADDITIONAL_TRUST_BUNDLE_DIR, ADDITIONAL_TRUST_BUNDLE_FILE, additional_trust_bundle_volume,
+    ADDITIONAL_TRUST_BUNDLE_DIR, ADDITIONAL_TRUST_BUNDLE_FILE, GCP_WORKLOAD_IDENTITY_TOKEN_DIR,
+    GCP_WORKLOAD_IDENTITY_TOKEN_FILE, additional_trust_bundle_volume,
+    gcp_workload_identity_token_volume,
 };
 use mz_ore::instrument;
 
@@ -108,6 +110,18 @@ static V26_50_0: LazyLock<Version> = LazyLock::new(|| Version {
 static V26_54_0: LazyLock<Version> = LazyLock::new(|| Version {
     major: 26,
     minor: 54,
+    patch: 0,
+    pre: Prerelease::new("dev.0").expect("dev.0 is valid prerelease"),
+    build: BuildMetadata::new("").expect("empty string is valid buildmetadata"),
+});
+
+/// Version at which `environmentd` learned
+/// `--gcp-workload-identity-token-file` and
+/// `--orchestrator-kubernetes-gcp-workload-identity-audience`. Older images
+/// reject the unknown arguments and fail to start.
+static V26_56_0: LazyLock<Version> = LazyLock::new(|| Version {
+    major: 26,
+    minor: 56,
     patch: 0,
     pre: Prerelease::new("dev.0").expect("dev.0 is valid prerelease"),
     build: BuildMetadata::new("").expect("empty string is valid buildmetadata"),
@@ -1011,6 +1025,12 @@ fn create_environmentd_statefulset_object(
         args.extend(bundle_args);
     }
 
+    if let Some((volume, volume_mount, token_args)) = gcp_workload_identity_args(mz)? {
+        volumes.push(volume);
+        volume_mounts.push(volume_mount);
+        args.extend(token_args);
+    }
+
     // Add Sentry arguments.
     if let Some(sentry_dsn) = &config.tracing.sentry_dsn {
         args.push(format!("--sentry-dsn={}", sentry_dsn));
@@ -1498,6 +1518,33 @@ fn additional_trust_bundle_args(
     Ok(Some((volume, volume_mount, args)))
 }
 
+/// The volume, mount and `environmentd` arguments that give `environmentd` and
+/// its `clusterd` pods a service account token for
+/// `gcpWorkloadIdentityAudience`, if it is set.
+fn gcp_workload_identity_args(
+    mz: &Materialize,
+) -> Result<Option<(Volume, VolumeMount, Vec<String>)>, anyhow::Error> {
+    let Some(audience) = &mz.spec.gcp_workload_identity_audience else {
+        return Ok(None);
+    };
+    if !mz.meets_minimum_version(&V26_56_0) {
+        anyhow::bail!(
+            "gcpWorkloadIdentityAudience requires environmentd v{}.{}.{} or later",
+            V26_56_0.major,
+            V26_56_0.minor,
+            V26_56_0.patch,
+        );
+    }
+    let (volume, volume_mount) = gcp_workload_identity_token_volume(audience);
+    let args = vec![
+        format!(
+            "--gcp-workload-identity-token-file={GCP_WORKLOAD_IDENTITY_TOKEN_DIR}/{GCP_WORKLOAD_IDENTITY_TOKEN_FILE}"
+        ),
+        format!("--orchestrator-kubernetes-gcp-workload-identity-audience={audience}"),
+    ];
+    Ok(Some((volume, volume_mount, args)))
+}
+
 /// Rejects a probe that sets more than one handler (`exec`, `grpc`, `httpGet`,
 /// `tcpSocket`), which Kubernetes would reject when the pod is created.
 ///
@@ -1821,7 +1868,8 @@ mod tests {
     use mz_cloud_resources::crd::materialize::{AdditionalTrustBundle, TrustBundleKeyRef};
 
     use super::{
-        additional_trust_bundle_args, environmentd_probe, retry_delay, validate_probe_handlers,
+        additional_trust_bundle_args, environmentd_probe, gcp_workload_identity_args, retry_delay,
+        validate_probe_handlers,
     };
 
     fn base() -> Probe {
@@ -1937,6 +1985,40 @@ mod tests {
 
         mz.spec.additional_trust_bundle = None;
         assert!(additional_trust_bundle_args(&mz).unwrap().is_none());
+    }
+
+    #[mz_ore::test]
+    fn gcp_workload_identity_args_require_supported_version() {
+        let mut mz = Materialize {
+            spec: MaterializeSpec {
+                environmentd_image_ref: "materialize/environmentd:v26.55.0".to_owned(),
+                gcp_workload_identity_audience: Some("materialize".to_owned()),
+                ..Default::default()
+            },
+            metadata: ObjectMeta::default(),
+            status: None,
+        };
+        let err = gcp_workload_identity_args(&mz).unwrap_err();
+        assert!(
+            err.to_string().contains("v26.56.0"),
+            "unexpected error: {err}"
+        );
+
+        mz.spec.environmentd_image_ref = "materialize/environmentd:v26.56.0-dev.0".to_owned();
+        let (volume, volume_mount, args) = gcp_workload_identity_args(&mz)
+            .unwrap()
+            .expect("audience is set");
+        assert_eq!(volume_mount.name, volume.name);
+        assert_eq!(
+            args,
+            vec![
+                "--gcp-workload-identity-token-file=/var/run/secrets/materialize/gcp-workload-identity/token".to_owned(),
+                "--orchestrator-kubernetes-gcp-workload-identity-audience=materialize".to_owned(),
+            ]
+        );
+
+        mz.spec.gcp_workload_identity_audience = None;
+        assert!(gcp_workload_identity_args(&mz).unwrap().is_none());
     }
 
     #[mz_ore::test]

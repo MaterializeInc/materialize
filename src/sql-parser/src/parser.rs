@@ -3041,6 +3041,7 @@ impl<'a> Parser<'a> {
                 USER,
                 USERNAME,
                 WAREHOUSE,
+                WORKLOAD,
             ])? {
                 ACCESS => match self.expect_one_of_keywords(&[KEY, DELEGATION])? {
                     KEY => {
@@ -3124,8 +3125,11 @@ impl<'a> Parser<'a> {
                 }
                 SERVICE => match self.expect_one_of_keywords(&[ACCOUNT, NAME])? {
                     ACCOUNT => {
-                        self.expect_keyword(KEY)?;
-                        ConnectionOptionName::ServiceAccountKey
+                        if self.parse_keyword(KEY) {
+                            ConnectionOptionName::ServiceAccountKey
+                        } else {
+                            ConnectionOptionName::ServiceAccount
+                        }
                     }
                     NAME => ConnectionOptionName::ServiceName,
                     _ => unreachable!(),
@@ -3157,6 +3161,10 @@ impl<'a> Parser<'a> {
                 URL => ConnectionOptionName::Url,
                 // TYPE => ConnectionOptionName::CatalogType,
                 WAREHOUSE => ConnectionOptionName::Warehouse,
+                WORKLOAD => {
+                    self.expect_keywords(&[IDENTITY, PROVIDER])?;
+                    ConnectionOptionName::WorkloadIdentityProvider
+                }
                 USER | USERNAME => ConnectionOptionName::User,
                 _ => unreachable!(),
             },

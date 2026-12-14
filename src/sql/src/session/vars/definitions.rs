@@ -2217,6 +2217,12 @@ feature_flags!(
         enable_for_item_parsing: true,
     },
     {
+        name: enable_gcp_workload_identity,
+        desc: "GCP connections that use WORKLOAD IDENTITY PROVIDER",
+        default: false,
+        enable_for_item_parsing: true,
+    },
+    {
         name: enable_load_generator_counter,
         desc: "Create a LOAD GENERATOR COUNTER",
         default: false,

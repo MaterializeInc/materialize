@@ -1,0 +1,108 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+# Behavioural tests for mz_internal.mz_gcp_connections, see MZ_GCP_CONNECTIONS
+# in src/catalog/src/builtin/mz_internal.rs. The subject and principal columns
+# are rebuilt from the AWS context that the sqllogictest env configures (see
+# ConnectionContext::for_tests).
+
+mode cockroach
+
+reset-server
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_gcp_workload_identity TO true;
+----
+COMPLETE 0
+
+query TTT
+SELECT c.name, c.type, c.nullable::text
+FROM mz_catalog.mz_columns c
+JOIN mz_catalog.mz_objects o ON c.id = o.id
+JOIN mz_catalog.mz_schemas s ON o.schema_id = s.id
+WHERE o.name = 'mz_gcp_connections' AND s.name = 'mz_internal'
+ORDER BY c.position
+----
+id  text  false
+service_account_key_secret_id  text  true
+workload_identity_provider  text  true
+service_account  text  true
+subject  text  true
+principal  text  true
+
+query I
+SELECT count(*) FROM mz_internal.mz_gcp_connections
+----
+0
+
+statement ok
+CREATE SECRET gcp_key AS '{"type":"service_account","project_id":"x","client_email":"a@b.com","private_key":"x","token_uri":"https://oauth2.googleapis.com/token"}'
+
+statement ok
+CREATE CONNECTION gcp_with_key TO GCP (SERVICE ACCOUNT KEY = SECRET gcp_key) WITH (VALIDATE = false)
+
+# A key connection has no subject. The key is shown as its secret id.
+query TTTTT
+SELECT
+    service_account_key_secret_id = (SELECT id FROM mz_secrets WHERE name = 'gcp_key'),
+    workload_identity_provider,
+    service_account,
+    subject,
+    principal
+FROM mz_internal.mz_gcp_connections g
+JOIN mz_connections c USING (id)
+WHERE c.name = 'gcp_with_key'
+----
+true  NULL  NULL  NULL  NULL
+
+statement ok
+CREATE CONNECTION gcp_federated TO GCP (
+    WORKLOAD IDENTITY PROVIDER = '//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/pool/providers/provider',
+    SERVICE ACCOUNT = 'reader@p.iam.gserviceaccount.com'
+) WITH (VALIDATE = false)
+
+# The subject is the session of the AWS connection role that names this
+# environment and this connection. The principal binds that subject in the pool.
+query TTTTT
+SELECT
+    service_account_key_secret_id,
+    workload_identity_provider,
+    service_account,
+    subject = 'arn:aws:sts::123456789000:assumed-role/MaterializeConnection/'
+        || mz_environment_id() || '-' || g.id,
+    principal = 'principal://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/pool/subject/'
+        || subject
+FROM mz_internal.mz_gcp_connections g
+JOIN mz_connections c USING (id)
+WHERE c.name = 'gcp_federated'
+----
+NULL  projects/123/locations/global/workloadIdentityPools/pool/providers/provider  reader@p.iam.gserviceaccount.com  true  true
+
+statement ok
+CREATE CONNECTION kc TO KAFKA (BROKER 'localhost:9092', SECURITY PROTOCOL PLAINTEXT) WITH (VALIDATE = false)
+
+query I
+SELECT count(*) FROM mz_internal.mz_gcp_connections g
+JOIN mz_connections c USING (id)
+WHERE c.type != 'gcp'
+----
+0
+
+query I
+SELECT count(*) FROM mz_internal.mz_gcp_connections
+----
+2
+
+statement ok
+DROP CONNECTION gcp_federated
+
+query I
+SELECT count(*) FROM mz_internal.mz_gcp_connections
+----
+1

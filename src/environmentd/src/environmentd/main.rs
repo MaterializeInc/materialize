@@ -273,6 +273,10 @@ pub struct Args {
     /// `--additional-trust-bundle`.
     #[clap(long, env = "ORCHESTRATOR_KUBERNETES_ADDITIONAL_TRUST_BUNDLE")]
     orchestrator_kubernetes_additional_trust_bundle: Option<String>,
+    /// The audience of a service account token to mount into service
+    /// (clusterd) pods, where `--gcp-workload-identity-token-file` points.
+    #[clap(long, env = "ORCHESTRATOR_KUBERNETES_GCP_WORKLOAD_IDENTITY_AUDIENCE")]
+    orchestrator_kubernetes_gcp_workload_identity_audience: Option<String>,
     #[clap(long, env = "ORCHESTRATOR_PROCESS_WRAPPER")]
     orchestrator_process_wrapper: Option<String>,
     /// Where the process orchestrator should store secrets.
@@ -633,6 +637,13 @@ pub struct Args {
     /// Details: <https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_for-user_externalid.html>
     #[clap(long, env = "AWS_EXTERNAL_ID_PREFIX", value_name = "ID", value_parser = AwsExternalIdPrefix::new_from_cli_argument_or_environment_variable)]
     aws_external_id_prefix: Option<AwsExternalIdPrefix>,
+    /// A file with an OIDC token that identifies this deployment to a GCP
+    /// workload identity provider, such as a projected Kubernetes service
+    /// account token. Without it, GCP connections that use workload identity
+    /// federation present the AWS connection role. Passed on to every
+    /// cluster replica, which must find a token at the same path.
+    #[clap(long, env = "GCP_WORKLOAD_IDENTITY_TOKEN_FILE", value_name = "PATH")]
+    gcp_workload_identity_token_file: Option<PathBuf>,
     /// The list of supported AWS PrivateLink availability zone ids.
     /// Must be zone IDs, of format e.g. "use-az1".
     #[clap(
@@ -909,6 +920,9 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
                             enable_user_namespaces: args
                                 .orchestrator_kubernetes_enable_user_namespaces,
                             additional_trust_bundle,
+                            gcp_workload_identity_audience: args
+                                .orchestrator_kubernetes_gcp_workload_identity_audience
+                                .clone(),
                         },
                         &metrics_registry,
                     ))
@@ -1101,6 +1115,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
         &args.tracing.startup_log_filter,
         args.aws_external_id_prefix,
         args.aws_connection_role_arn,
+        args.gcp_workload_identity_token_file,
         secrets_reader,
         cloud_resource_reader,
     );

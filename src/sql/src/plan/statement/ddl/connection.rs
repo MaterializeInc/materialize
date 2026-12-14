@@ -29,7 +29,9 @@ use mz_ssh_util::keys::SshKeyPair;
 use mz_storage_types::connections::aws::{
     AwsAssumeRole, AwsAuth, AwsConnection, AwsConnectionReference, AwsCredentials,
 };
-use mz_storage_types::connections::gcp::{GcpConnection, GcpConnectionReference};
+use mz_storage_types::connections::gcp::{
+    GcpAuth, GcpConnection, GcpConnectionReference, GcpWorkloadIdentity,
+};
 use mz_storage_types::connections::inline::ReferencedConnection;
 use mz_storage_types::connections::string_or_secret::StringOrSecret;
 use mz_storage_types::connections::{
@@ -80,6 +82,7 @@ generate_extracted_config!(
     (Scope, String),
     (SecretAccessKey, with_options::Secret),
     (SecurityProtocol, String),
+    (ServiceAccount, String),
     (ServiceAccountKey, with_options::Secret),
     (ServiceName, String),
     (SshTunnel, with_options::Object),
@@ -91,7 +94,8 @@ generate_extracted_config!(
     (CatalogType, IcebergCatalogType),
     (Url, String),
     (User, StringOrSecret),
-    (Warehouse, String)
+    (Warehouse, String),
+    (WorkloadIdentityProvider, String)
 );
 
 generate_extracted_config!(
@@ -130,7 +134,7 @@ pub(super) fn validate_options_per_connection_type(
         .as_slice(),
         CreateConnectionType::AwsPrivatelink => &[AvailabilityZones, Port, ServiceName],
         CreateConnectionType::GlueSchemaRegistry => &[AwsConnection, Registry],
-        CreateConnectionType::Gcp => &[ServiceAccountKey],
+        CreateConnectionType::Gcp => &[ServiceAccount, ServiceAccountKey, WorkloadIdentityProvider],
         CreateConnectionType::Csr => &[
             AwsPrivatelink,
             Password,
@@ -334,11 +338,31 @@ impl ConnectionOptionExtracted {
                 ConnectionDetails::AwsPrivatelink(connection)
             }
             CreateConnectionType::Gcp => {
-                let credentials_json = self
-                    .service_account_key
-                    .ok_or_else(|| sql_err!("SERVICE ACCOUNT KEY option is required"))?
-                    .into();
-                ConnectionDetails::Gcp(GcpConnection { credentials_json })
+                let auth = match (self.service_account_key, self.workload_identity_provider) {
+                    (Some(_), Some(_)) => sql_bail!(
+                        "cannot specify both SERVICE ACCOUNT KEY and WORKLOAD IDENTITY PROVIDER"
+                    ),
+                    (None, None) => sql_bail!(
+                        "one of SERVICE ACCOUNT KEY or WORKLOAD IDENTITY PROVIDER is required"
+                    ),
+                    (Some(key), None) => {
+                        if self.service_account.is_some() {
+                            sql_bail!(
+                                "SERVICE ACCOUNT requires WORKLOAD IDENTITY PROVIDER. \
+                                 A key already names its service account."
+                            );
+                        }
+                        GcpAuth::ServiceAccountKey(key.into())
+                    }
+                    (None, Some(provider)) => {
+                        scx.require_feature_flag(&vars::ENABLE_GCP_WORKLOAD_IDENTITY)?;
+                        GcpAuth::WorkloadIdentity(plan_gcp_workload_identity(
+                            provider,
+                            self.service_account,
+                        )?)
+                    }
+                };
+                ConnectionDetails::Gcp(GcpConnection { auth })
             }
             CreateConnectionType::Kafka => {
                 let (tls, sasl) = plan_kafka_security(scx, &self)?;
@@ -800,6 +824,14 @@ impl ConnectionOptionExtracted {
                                         BIGLAKE_CATALOG_URI
                                     );
                                 }
+                                let gcp_item = scx.catalog.get_item(&gcp_connection.connection_id);
+                                if let Connection::Gcp(gcp) = gcp_item.connection()? {
+                                    if !matches!(gcp.auth, GcpAuth::ServiceAccountKey(_)) {
+                                        sql_bail!(
+                                            "invalid CONNECTION: ICEBERG requires a GCP CONNECTION with a SERVICE ACCOUNT KEY"
+                                        );
+                                    }
+                                }
                                 IcebergCatalogAuth::Gcp(gcp_connection)
                             }
                             (None, None) => sql_bail!(
@@ -954,6 +986,67 @@ fn get_gcp_connection_reference(
             connection: id,
         }),
         _ => sql_bail!("{} is not a GCP connection", item.name().item),
+    })
+}
+
+/// Checks the options of a GCP connection that uses workload identity
+/// federation.
+///
+/// NOTE: Both values end up in URLs and audiences that are sent to Google,
+/// so only the characters their formats allow may pass.
+fn plan_gcp_workload_identity(
+    provider: String,
+    service_account: Option<String>,
+) -> Result<GcpWorkloadIdentity, PlanError> {
+    // The audience form of the name carries this prefix. Accept both.
+    let provider = provider
+        .strip_prefix("//iam.googleapis.com/")
+        .unwrap_or(&provider);
+    let valid_id =
+        |id: &str| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let valid = match provider.split('/').collect::<Vec<_>>().as_slice() {
+        [
+            "projects",
+            project,
+            "locations",
+            "global",
+            "workloadIdentityPools",
+            pool,
+            "providers",
+            name,
+        ] => {
+            !project.is_empty()
+                && project.chars().all(|c| c.is_ascii_digit())
+                && valid_id(pool)
+                && valid_id(name)
+        }
+        _ => false,
+    };
+    if !valid {
+        sql_bail!(
+            "invalid WORKLOAD IDENTITY PROVIDER {}: expected \
+             projects/<project number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>",
+            provider.quoted()
+        );
+    }
+
+    if let Some(service_account) = &service_account {
+        let valid = service_account.matches('@').count() == 1
+            && service_account.ends_with(".gserviceaccount.com")
+            && service_account
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'));
+        if !valid {
+            sql_bail!(
+                "invalid SERVICE ACCOUNT {}: expected the email address of a service account",
+                service_account.quoted()
+            );
+        }
+    }
+
+    Ok(GcpWorkloadIdentity {
+        provider: provider.to_string(),
+        service_account,
     })
 }
 

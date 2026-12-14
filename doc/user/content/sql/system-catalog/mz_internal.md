@@ -443,6 +443,21 @@ At this time, we do not make any guarantees about the freshness of these numbers
 
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_global_frontiers -->
 
+## `mz_gcp_connections`
+
+The `mz_gcp_connections` table contains a row for each GCP connection in the
+system.
+
+<!-- RELATION_SPEC mz_internal.mz_gcp_connections -->
+| Field                           | Type      | Meaning
+|---------------------------------|-----------|--------
+| `id`                            | [`text`]  | The ID of the connection.
+| `service_account_key_secret_id` | [`text`]  | The ID of the secret referenced by the `SERVICE ACCOUNT KEY` option, if set.
+| `workload_identity_provider`    | [`text`]  | The resource name of the workload identity pool provider, if the connection uses workload identity federation.
+| `service_account`               | [`text`]  | The value of the `SERVICE ACCOUNT` option, if set.
+| `subject`                       | [`text`]  | The AWS identity Materialize presents to the workload identity provider for this connection, if the connection uses workload identity federation.
+| `principal`                     | [`text`]  | The IAM principal to grant access to, if the connection uses workload identity federation. Assumes the provider maps `google.subject` to `assertion.arn`.
+
 ## `mz_history_retention_strategies`
 
 The `mz_history_retention_strategies` describes the history retention strategies
