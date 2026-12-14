@@ -272,6 +272,7 @@ Instead, the work in the adapter should look like this:
 ```
 fn sequence_ddl(ddl) -> Result {
   let catalog_changes = prepare_durable_txn(ddl)
+  durable_catalog.commit(catalog_changes)
 }
 
 ```
