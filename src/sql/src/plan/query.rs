@@ -479,7 +479,10 @@ pub fn plan_copy_item(
     //
     // Note: This method is called for both `COPY INTO <table> FROM` and `COPY <expr> TO <external>`
     // so it's not always guaranteed that our `item` is a table.
-    let mfp = if let Some(table_defaults) = item.writable_table_details() {
+    let mfp = if item.writable_table_details().is_some() && columns.is_empty() {
+        // No column list means the source data has every column, in table order.
+        Some(MapFilterProject::new(table_desc.arity()))
+    } else if let Some(table_defaults) = item.writable_table_details() {
         let mut table_defaults = table_defaults.to_vec();
 
         for default in &mut table_defaults {
@@ -487,16 +490,11 @@ pub fn plan_copy_item(
         }
 
         // Fill in any omitted columns and rearrange into correct order
-        let source_column_names: Vec<_> = if columns.is_empty() {
-            // No column list means the source data has every column, in table order.
-            table_desc.iter_names().cloned().collect()
-        } else {
-            columns
-                .iter()
-                .cloned()
-                .map(normalize::column_name)
-                .collect()
-        };
+        let source_column_names: Vec<_> = columns
+            .iter()
+            .cloned()
+            .map(normalize::column_name)
+            .collect();
 
         let mut default_exprs = Vec::new();
         let mut project_keys = Vec::with_capacity(table_desc.arity());
