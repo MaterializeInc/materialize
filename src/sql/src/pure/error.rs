@@ -387,6 +387,12 @@ pub enum MySqlSourcePurificationError {
         "You are using MySQL version {version}. Materialize requires MySQL 8.0.1 or later to use the \"CREATE TABLE FROM SOURCE\" syntax for MySQL sources."
     )]
     UnsupportedMySqlVersion { version: String },
+    #[error(
+        "the MySQL server's GTID history contains tagged GTIDs, which Materialize does not support"
+    )]
+    TaggedGtids { tag: String },
+    #[error("the MySQL server's GTID set is not supported: {0}")]
+    UnsupportedGtidSet(String),
 }
 
 impl MySqlSourcePurificationError {
@@ -430,6 +436,11 @@ impl MySqlSourcePurificationError {
                 itertools::join(schemas.iter(), ", ")
             )),
             Self::InvalidConnection(e) => e.detail(),
+            Self::TaggedGtids { tag } => Some(format!(
+                "@@gtid_executed contains the GTID tag '{tag}'. MySQL 8.4 and later tag the \
+                 transactions of a session that sets gtid_next to 'AUTOMATIC:<tag>' or \
+                 '<uuid>:<tag>:<number>'."
+            )),
             _ => None,
         }
     }
@@ -466,6 +477,11 @@ impl MySqlSourcePurificationError {
                 option
             )),
             Self::InvalidConnection(e) => e.hint(),
+            Self::TaggedGtids { .. } => Some(
+                "Tags remain in @@gtid_executed until the server's GTID history is reset, so a \
+                 MySQL source cannot be created on this server while it has any."
+                    .into(),
+            ),
             _ => None,
         }
     }

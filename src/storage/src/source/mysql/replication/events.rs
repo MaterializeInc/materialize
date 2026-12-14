@@ -179,7 +179,10 @@ pub(super) async fn handle_query_event(
                                 .filter(|output| {
                                     !ctx.errored_outputs.contains(&output.output_index)
                                     // Only drop sources that were created before the table was dropped.
-                                    && output.initial_gtid_set.less_equal(new_gtid)
+                                    && output
+                                        .initial_gtid_set
+                                        .as_ref()
+                                        .is_ok_and(|set| set.less_equal(new_gtid))
                                 })
                                 .collect();
                             (name, kept)

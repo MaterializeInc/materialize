@@ -187,6 +187,36 @@ def workflow_replica_connection(c: Composition, parser: WorkflowArgumentParser) 
         )
 
 
+def workflow_tagged_gtids(c: Composition, parser: WorkflowArgumentParser) -> None:
+    """
+    Validates that MySQL sources reject tagged GTIDs with an error.
+    """
+
+    mysql_version = get_targeted_mysql_version(parser)
+    # Tagged GTIDs were introduced in MySQL 8.3.
+    if tuple(int(p) for p in mysql_version.split(".")[:2]) < (8, 3):
+        print(f"Skipping, MySQL {mysql_version} does not support tagged GTIDs")
+        return
+
+    with c.override(create_mysql(mysql_version)):
+        c.up("materialized", "mysql")
+        try:
+            c.run_testdrive_files(
+                f"--var=mysql-root-password={MySql.DEFAULT_ROOT_PASSWORD}",
+                f"--var=default-replica-size=scale={Materialized.Size.DEFAULT_SIZE},workers={Materialized.Size.DEFAULT_SIZE}",
+                "tagged-gtids/tagged-gtids.td",
+            )
+        finally:
+            # Tags stay in the server's GTID history, which would make every later
+            # source creation on this server fail.
+            c.exec(
+                "mysql",
+                "bash",
+                "-c",
+                f"export MYSQL_PWD={MySql.DEFAULT_ROOT_PASSWORD} && mysql -u root -e 'RESET BINARY LOGS AND GTIDS'",
+            )
+
+
 def workflow_schema_change_restart(
     c: Composition, parser: WorkflowArgumentParser
 ) -> None:

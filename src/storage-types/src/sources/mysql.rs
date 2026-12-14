@@ -373,6 +373,18 @@ impl SourceTimestamp for GtidPartition {
     }
 }
 
+/// Returns the first GTID tag in a GTID Set string, if any.
+///
+/// MySQL 8.4+ GTIDs can carry a tag (`<uuid>:<tag>:<transaction id>`), and each tag numbers its
+/// transactions independently of the untagged GTIDs of the same server. A [`GtidPartition`] holds
+/// one transaction id per server UUID, so MySQL sources can't represent tagged GTIDs.
+pub fn gtid_set_tag(gtid_set_str: &str) -> Option<&str> {
+    gtid_set_str
+        .split(',')
+        .flat_map(|gtid_str| gtid_str.trim().split(':').skip(1))
+        .find(|part| part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+}
+
 /// Parses a GTID Set string received from a MySQL server (e.g. from @@gtid_purged or @@gtid_executed).
 ///
 /// Returns the frontier of all future GTIDs that are not contained in the provided GTID set.
@@ -381,8 +393,17 @@ impl SourceTimestamp for GtidPartition {
 /// partitions that represent the missing UUIDs between the singular partitions, which are
 /// each set to GtidState::Absent.
 ///
-/// TODO(roshan): Add compatibility for MySQL 8.3 'Tagged' GTIDs
+/// Returns an error for tagged GTIDs, see [`gtid_set_tag`].
 pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>, io::Error> {
+    if let Some(tag) = gtid_set_tag(gtid_set_str) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "tagged GTIDs are not supported, found tag '{}' in gtid set: {}",
+                tag, gtid_set_str
+            ),
+        ));
+    }
     let mut partitions = Antichain::new();
     let mut gap_lower = Some(Uuid::nil());
     for mut gtid_str in gtid_set_str.split(',') {
@@ -568,6 +589,28 @@ mod tests {
             "14c1b43a-eb64-11eb-8a9a-0242ac130002:1-5,14c1b43a-eb64-11eb-8a9a-0242ac130003:1-3:4";
         let result = gtid_set_frontier(gtid_set_str);
         assert_err!(result);
+    }
+
+    #[mz_ore::test]
+    fn test_gtid_set_frontier_tagged() {
+        let gtid_set_str = "14c1b43a-eb64-11eb-8a9a-0242ac130002:1-5, 3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5:my_tag:1-3";
+        assert_eq!(gtid_set_tag(gtid_set_str), Some("my_tag"));
+        let err = gtid_set_frontier(gtid_set_str).unwrap_err();
+        assert!(
+            err.to_string().contains("tagged GTIDs are not supported"),
+            "{err}"
+        );
+        // Only tagged transactions for a server UUID.
+        assert_eq!(
+            gtid_set_tag("3E11FA47-71CA-11E1-9E33-C80AA9429562:_t:1"),
+            Some("_t")
+        );
+        assert_eq!(
+            gtid_set_tag(
+                "3E11FA47-71CA-11E1-9E33-C80AA9429562:1-3:5,\n14c1b43a-eb64-11eb-8a9a-0242ac130002:7"
+            ),
+            None
+        );
     }
 
     #[mz_ore::test]

@@ -215,6 +215,20 @@ pub(crate) fn render<'scope>(
             // we should start replication from.
             let min_frontier = Antichain::from_elem(GtidPartition::minimum());
             for output in source_outputs.into_iter() {
+                let initial_gtid_set = match &output.initial_gtid_set {
+                    Ok(initial_gtid_set) => initial_gtid_set.clone(),
+                    Err(err) => {
+                        return Ok(return_definite_error(
+                            err.clone(),
+                            &output_indexes,
+                            &mut data_outputs,
+                            data_cap_sets,
+                            &definite_error_handle,
+                            definite_error_cap_set,
+                        )
+                        .await);
+                    }
+                };
                 // If an output is resuming at the minimum frontier then its snapshot
                 // has not yet been committed.
                 // We need to resume from a frontier before the output's snapshot frontier
@@ -227,7 +241,7 @@ pub(crate) fn render<'scope>(
                 // We've chosen the frontier beyond the GTID Set recorded
                 // during purification as this resume point.
                 if &output.resume_upper == &min_frontier {
-                    output_uppers.push(output.initial_gtid_set.clone());
+                    output_uppers.push(initial_gtid_set);
                 } else {
                     output_uppers.push(output.resume_upper.clone());
                 }
@@ -381,6 +395,24 @@ pub(crate) fn render<'scope>(
                     // We receive a GtidEvent that tells us the GTID of the incoming RowsEvents (and other events)
                     Some(EventData::GtidEvent(event)) => {
                         let source_id = Uuid::from_bytes(event.sid());
+                        // See `gtid_set_tag` for why tagged GTIDs are unsupported.
+                        if let Some(tag) = event.tag() {
+                            let err = DefiniteError::UnsupportedGtidState(format!(
+                                "tagged GTIDs are not supported, found transaction {}:{}:{}",
+                                source_id,
+                                tag,
+                                event.gno()
+                            ));
+                            return Ok(return_definite_error(
+                                err,
+                                &output_indexes,
+                                &mut data_outputs,
+                                data_cap_sets,
+                                &definite_error_handle,
+                                definite_error_cap_set,
+                            )
+                            .await);
+                        }
                         let tx_id = NonZeroU64::new(event.gno()).unwrap();
 
                         // We are potentially about to ingest a big transaction that we don't want

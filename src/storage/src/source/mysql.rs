@@ -145,7 +145,8 @@ impl SourceRender for MySqlSourceConnection {
                 desc,
                 text_columns: details.text_columns.clone(),
                 exclude_columns: details.exclude_columns.clone(),
-                initial_gtid_set: gtid_set_frontier(&initial_gtid_set).expect("invalid gtid set"),
+                initial_gtid_set: gtid_set_frontier(&initial_gtid_set)
+                    .map_err(|err| DefiniteError::UnsupportedGtidState(err.to_string())),
                 resume_upper,
                 export_id: id.clone(),
                 binlog_full_metadata: details.binlog_full_metadata,
@@ -248,7 +249,9 @@ struct SourceOutputInfo {
     desc: MySqlTableDesc,
     text_columns: Vec<String>,
     exclude_columns: Vec<String>,
-    initial_gtid_set: Antichain<GtidPartition>,
+    /// An error if the GTID set recorded at purification can't be represented, which the
+    /// replication operator reports as a definite error.
+    initial_gtid_set: Result<Antichain<GtidPartition>, DefiniteError>,
     resume_upper: Antichain<GtidPartition>,
     export_id: GlobalId,
     binlog_full_metadata: bool,

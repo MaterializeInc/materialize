@@ -21,6 +21,7 @@ use mz_sql_parser::ast::{
     ExternalReferences, Ident, MySqlConfigOptionName, TableConstraint, WithOptionValue,
 };
 use mz_sql_parser::ast::{UnresolvedItemName, Value};
+use mz_storage_types::sources::mysql::{gtid_set_frontier, gtid_set_tag};
 use mz_storage_types::sources::{SourceExportStatementDetails, SourceReferenceResolver};
 use prost::Message;
 
@@ -349,6 +350,18 @@ pub(super) async fn purify_source_exports(
     reference_policy: &SourceReferencePolicy,
     binlog_full_metadata: bool,
 ) -> Result<PurifiedSourceExports, PlanError> {
+    // The source parses this GTID set when it starts, so reject sets it can't represent here.
+    if let Some(tag) = gtid_set_tag(&initial_gtid_set) {
+        Err(MySqlSourcePurificationError::TaggedGtids {
+            tag: tag.to_string(),
+        })?
+    }
+    if let Err(err) = gtid_set_frontier(&initial_gtid_set) {
+        Err(MySqlSourcePurificationError::UnsupportedGtidSet(
+            err.to_string(),
+        ))?
+    }
+
     let requested_exports = match requested_references.as_ref() {
         Some(requested) if matches!(reference_policy, SourceReferencePolicy::NotAllowed) => {
             Err(PlanError::UseTablesForSources(requested.to_string()))?
