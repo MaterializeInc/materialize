@@ -2156,6 +2156,9 @@ class MySqlInitialLoadMultiWorkerSingleTable(MySqlCdc):
     # single INSERT suffices.
     MAX_SCALE = 6
 
+    def version(self) -> ScenarioVersion:
+        return ScenarioVersion.create(1, 1, 0)
+
     def shared(self) -> Action:
         # The PK is a CHAR(26) holding the base-36 sequence value, left-padded to a
         # fixed width so the keys sort lexicographically.
@@ -2179,6 +2182,9 @@ INSERT INTO pk_table SELECT LPAD(CONV(@i := @i + 1, 10, 36), 26, '0'), @i FROM m
             """)
 
     def benchmark(self) -> MeasurementSource:
+        # Once the read timestamp reaches the batch upper, persist can answer
+        # count(*) from metadata. Also count the nullable f2 column so each
+        # iteration loads the snapshot into clusterd's blob cache.
         return Td(f"""
 > CREATE SECRET IF NOT EXISTS mysqlpass AS '${{arg.mysql-root-password}}'
 > CREATE CONNECTION IF NOT EXISTS mysql_conn TO MYSQL (
@@ -2195,9 +2201,9 @@ INSERT INTO pk_table SELECT LPAD(CONV(@i := @i + 1, 10, 36), 26, '0'), @i FROM m
 > CREATE TABLE pk_table FROM SOURCE mz_source_mysqlcdc (REFERENCE public.pk_table);
   /* A */
 
-> SELECT count(*) FROM pk_table
+> SELECT count(*), count(f2) FROM pk_table
   /* B */
-{self.n()}
+{self.n()} {self.n()}
             """)
 
 
