@@ -87,7 +87,7 @@ For each metric we collect, benchmarks would be established according to industr
 
 ## Solution Proposal
 
-Organize each environment by what things are: **Status**, **Data**, **Compute**, and **Query**. Every object and cluster gets one home. Tools that cut across homes become lenses. A lens is a view that can be opened on top of a page, displaying a particular view of the page's scope. Examples include Freshness, Advice, and Critical Path.
+Organize each environment by what things are: **Monitoring**, **Data**, **Compute**, and the **SQL Editor**. Every object and cluster gets one home. Tools that cut across homes become lenses. A lens is a view that can be opened on top of a page, displaying a particular view of the page's scope. Examples include Freshness, Advice, and Critical Path.
 
 The cloud Console adds an Environments page, which lists every environment.
 
@@ -102,10 +102,11 @@ Console
 │   ├── Setup flow ............... lands here: no environment
 │   └── Add an environment
 ├── An environment (same sections in every Console)
-│   ├── Status
-│   │   ├── Now .................. lands here inside an environment
+│   ├── Monitoring
+│   │   ├── Status ............... lands here inside an environment
 │   │   ├── Freshness
-│   │   └── Event Log
+│   │   ├── Event Log
+│   │   └── SQL Workload
 │   ├── Data
 │   │   ├── Sources
 │   │   ├── Tables
@@ -116,9 +117,7 @@ Console
 │   ├── Compute
 │   │   ├── Clusters
 │   │   └── Indexes
-│   └── Query
-│       ├── SQL editor
-│       └── Query history
+│   └── SQL Editor
 └── Utility
     ├── Admin (every Console)
     │   ├── Overview ............. lands here: BYOC with a stack, no cloud regions
@@ -137,7 +136,7 @@ Console
 ### Three areas
 
 - **Environments (cloud Console only).** This hub page lists every environment the organization has, grouped by where it runs: cloud regions or BYOC stacks.
-- **The selected environment.** Within the selected environment, we have four sections: Status, Data, Compute and Query. This section is consistent across all deployment modes.
+- **The selected environment.** Within the selected environment, we have four sections: Monitoring, Data, Compute and the SQL Editor. This section is consistent across all deployment modes.
 - **Utility.** Consists of two sections: Admin and Support. Admin holds access, billing and license. Support holds help, getting started, the integrations directory and a page for connecting other tools. Some of these views are specific to environments; in those cases, an environment menu will be provided.
 
 ### Landing pages
@@ -146,18 +145,18 @@ Where a person lands after login depends on which Console they open and how many
 
 | Who | Lands on |
 | --- | --- |
-| Cloud customer with one environment | Status > Now |
+| Cloud customer with one environment | Monitoring > Status |
 | Cloud customer with several environments | Environments page |
 | Organization with no environment yet | The setup flow |
 | BYOC customer with no stack yet, cloud Console | Environments page |
 | BYOC customer with a stack and no cloud regions, cloud Console | The Admin overview |
-| Any customer, in-cluster or self-managed Console | Status > Now |
+| Any customer, in-cluster or self-managed Console | Monitoring > Status |
 
 ```mermaid
 %%{init: {"flowchart": {"rankSpacing": 20}}}%%
 flowchart LR
   start([Person logs in]) --> console{Which Console?}
-  console -- "In-cluster or self-managed" --> now(["Status > Now"])
+  console -- "In-cluster or self-managed" --> now(["Monitoring > Status"])
   console -- Cloud --> byoc{BYOC organization?}
   byoc -- Yes --> stack{Has a BYOC stack?}
   stack -- No --> envs([Environments page])
@@ -170,7 +169,7 @@ flowchart LR
   count -- "Two or more" --> envs
 ```
 
-**Status > Now replaces the SQL Shell as the landing page inside an environment.** It is the only page that serves monitoring and diagnosing on arrival. It can say that something is wrong before anyone goes looking.
+**Monitoring > Status replaces the SQL Shell as the landing page inside an environment.** It is the only page that serves monitoring and diagnosing on arrival. It can say that something is wrong before anyone goes looking.
 
 **Admin has an overview page in every Console.** It links to each admin feature that Console offers. A BYOC customer with a stack and no cloud regions lands there in the cloud Console, because the cloud Console cannot reach a BYOC environment's database. The overview gives them a front door to account management.
 
@@ -178,12 +177,13 @@ flowchart LR
 
 | Section | Answers | Holds |
 | --- | --- | --- |
-| Status > Now | Is anything wrong right now? | objects ranked by how far behind they are, each with its slowest input; hydration exceptions; Materialize service status; active alerts; resource use across clusters; advice |
-| Status > Freshness | How far behind is it running? | freshness of a chosen cluster or schema, over a chosen time range |
-| Status > Event Log | What happened? | recent changes (DDL, restarts, out-of-memory kills); incident and maintenance history; alert history |
+| Monitoring > Status | Is anything wrong right now? | objects ranked by how far behind they are, each with its slowest input; hydration exceptions; Materialize service status; active alerts; resource use across clusters; advice |
+| Monitoring > Freshness | How far behind is it running? | freshness of a chosen cluster or schema, over a chosen time range |
+| Monitoring > Event Log | What happened? | recent changes (DDL, restarts, out-of-memory kills); incident and maintenance history; alert history |
+| Monitoring > SQL Workload | What ran, and how did it go? | a sample of the last 24 hours of statements from every client, apps and the SQL editor included, with duration, status and cluster |
 | Data | What is my data, and is it healthy? | sources and tables, views and materialized views, sinks; each object's columns, definition, upstream path, freshness, errors; adding a source |
 | Compute | What runs, and what does it cost? | clusters with size, replicas, hydration, CPU and memory, largest objects, worker skew, restarts; indexes; cost; create and resize |
-| Query | Let me ask something. | the SQL editor, with an object browser beside it and each query's plan beside its results; query history |
+| SQL Editor | Let me ask something. | the SQL editor, with an object browser beside it and each query's plan beside its results |
 | Admin | Who can do what, and what are we billed? | the overview; login and SSO; roles and users; app passwords; license; usage and billing; connections and secrets |
 | Support | Where do I get help? | help and support; getting started; the integrations directory; connecting other tools to an environment |
 
@@ -197,25 +197,25 @@ Here is a sample of the proposed navigation, styled in accordance with the exist
 
 ### The rules that decide placement
 
-- **Each object has one home, organized by type.** A user who wants to explore a particular Source will find it under Data > Sources. A particular cluster will be found under Compute > Clusters. When an object is referenced elsewhere, for example from the Status > Now page, that reference will link to the object's home.
+- **Each object has one home, organized by type.** A user who wants to explore a particular Source will find it under Data > Sources. A particular cluster will be found under Compute > Clusters. When an object is referenced elsewhere, for example from the Monitoring > Status page, that reference will link to the object's home.
 - **Data is the section for objects that can be queried.** Data holds things you can query from any cluster: Sources, Tables, Views, and Materialized Views. The one exception to this framing is Sinks. They are included in this section because they complete the logical flow: Sources to Dataflows to Sinks.
 - **Database and schema are a filter, not a navigation structure.** Today's Object Explorer files each object under its database, then its schema, then its type. In this proposal, an object's type decides its home. The database/schema hierarchy will be represented as navigational or filtering elements, for example in menus on list pages.
-- **A particular facet of a selected scope is a Lens.** A lens is a view of a particular facet or property of an object. It does not live in a section. It opens on the page whose scope it shows, and that page's URL records which lens is open, its scope and its time range, so a link opens the same view. A user looking at a cluster can open the Freshness lens on it. Critical Path opens only on an object's page. Advice also appears as a panel on Status > Now, across the whole environment.
-- **Freshness also has its own page, Status > Freshness.** A user who wants freshness before choosing an object picks a cluster or schema and a time range there. Freshness is the job interviewees named most, so it earns a place in the navigation. It sits between Now and Event Log because its time range covers both the present and the past.
+- **A particular facet of a selected scope is a Lens.** A lens is a view of a particular facet or property of an object. It does not live in a section. It opens on the page whose scope it shows, and that page's URL records which lens is open, its scope and its time range, so a link opens the same view. A user looking at a cluster can open the Freshness lens on it. Critical Path opens only on an object's page. Advice also appears as a panel on Monitoring > Status, across the whole environment.
+- **Freshness also has its own page, Monitoring > Freshness.** A user who wants freshness before choosing an object picks a cluster or schema and a time range there. Freshness is the job interviewees named most, so it earns a place in the navigation. It sits between Status and Event Log because its time range covers both the present and the past.
 - **URLs are a public interface.** Every destination, including a moment in the past, has a stable, documented address. A colleague, a support reply or an LLM skill can link to any finding.
 
 ### How the scenarios walk
 
 | Scenario | Path |
 | --- | --- |
-| Bulk load upstream | Status > Now names the slowest input → that source's page in Data shows the volume jump |
-| Noisy neighbor | Status > Now: view behind, inputs fresh → view's page → its cluster in Compute: CPU by object and recent changes name the new object |
-| Restart | Status > Now: cluster hydrating since 10:02 → cluster's hydration tab in Compute shows the restart and its reason |
-| Materialize incident | Status > Now: everything behind at once, service status names the incident |
-| Three hours later | Status > Event Log: alert history, if rules exist; otherwise the object's freshness history in Data, then its upstream path at that moment |
+| Bulk load upstream | Monitoring > Status names the slowest input → that source's page in Data shows the volume jump |
+| Noisy neighbor | Monitoring > Status: view behind, inputs fresh → view's page → its cluster in Compute: CPU by object and recent changes name the new object |
+| Restart | Monitoring > Status: cluster hydrating since 10:02 → cluster's hydration tab in Compute shows the restart and its reason |
+| Materialize incident | Monitoring > Status: everything behind at once, service status names the incident |
+| Three hours later | Monitoring > Event Log: alert history, if rules exist; otherwise the object's freshness history in Data, then its upstream path at that moment |
 | CPU-bound cluster | Compute: cluster CPU by object → view's page in Data: advice names the costly pattern → editor opens with `EXPLAIN ANALYZE` filled in |
 | Resize | Compute: cluster's memory and largest objects → resize, with cost shown → confirm with CPU, memory and a change marker |
-| New view | Query: object browser shows inputs' columns → write and run → the new view appears in Data with hydration progress |
+| New view | SQL Editor: object browser shows inputs' columns → write and run → the new view appears in Data with hydration progress |
 | First source | Data > Add a source. The source can be viewed in Data > Sources and opening the Freshness lens. |
 
 The scenario walks were a review by insiders, not a test with users. Their main value was the content and requirements they surfaced. Some placements depend on content that does not exist yet. Those gaps are listed in [Appendix: Feature Gaps](#appendix-feature-gaps).
@@ -276,12 +276,12 @@ The Scenarios presented in this document expose some gaps in the Console's curre
 
 | Feature | Scenarios | State |
 | --- | --- | --- |
-| Objects ranked by lag, with slowest input | Status > Now | data exists (`mz_materialization_lag`), no UI |
+| Objects ranked by lag, with slowest input | Monitoring > Status | data exists (`mz_materialization_lag`), no UI |
 | CPU by object, over time | noisy neighbor, CPU-bound cluster | current and cumulative only (`mz_scheduling_elapsed`), no history |
 | Lag per table of a source | a source's page | data exists, no UI |
 | "Not keeping up" versus "inputs stale" | any object page | data exists (local versus global lag), no UI |
 | Advice that recognizes more costly SQL patterns, such as `row_number() OVER` where a first-value pattern fits | CPU-bound cluster | advice data exists for four planner patterns and group size; none detects this pattern |
-| Active alerts and alert history | Status | not verified the Console can read alerts |
+| Active alerts and alert history | Monitoring | not verified the Console can read alerts |
 | Incident history | Materialize incident | public status page only; feed not verified |
 | Who manages a cluster (Terraform, mz-deploy) | resize | not recorded; a Console resize can be silently reverted |
 | Credit rate shown when choosing a cluster size | resize | data exists (`mz_catalog.mz_cluster_replica_sizes.credits_per_hour`), read only to sort sizes; credits, not dollars |
