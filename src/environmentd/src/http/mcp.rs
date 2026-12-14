@@ -439,10 +439,10 @@ fn invalid_id() -> McpRequestError {
 enum McpMethod {
     #[serde(rename = "initialize")]
     Initialize(#[allow(dead_code)] InitializeParams),
-    /// `params` is accepted and ignored: clients may attach `_meta`, and a unit
-    /// variant would fail the whole request with a non-JSON-RPC 422.
+    /// Not a unit variant: clients attach `params`, and a unit variant would fail
+    /// the whole request with a non-JSON-RPC 422.
     #[serde(rename = "tools/list")]
-    ToolsList(#[allow(dead_code)] Option<serde_json::Value>),
+    ToolsList(Option<ToolsListParams>),
     #[serde(rename = "tools/call")]
     ToolsCall(#[serde(deserialize_with = "deserialize_tools_call")] ToolsCallParams),
     /// Keepalive, and the post-initialize acknowledgement. Named so their
@@ -472,6 +472,15 @@ impl std::fmt::Display for McpMethod {
             McpMethod::Unknown => write!(f, "unknown"),
         }
     }
+}
+
+/// The client's `tools/list` params. Unknown fields such as `_meta` are ignored.
+#[derive(Debug, Deserialize)]
+struct ToolsListParams {
+    /// Any type is accepted, since the server never issues a cursor and so any
+    /// non-null cursor is invalid. A `String` would make a numeric cursor fail
+    /// the parse, which revisions before 2026-07-28 answer with a 422.
+    cursor: Option<serde::de::IgnoredAny>,
 }
 
 /// The client's `initialize` params. Deserialized so a malformed request fails,
@@ -1430,8 +1439,15 @@ async fn handle_mcp_method(
                 read_data_product_tool_enabled,
             )
         }
-        McpMethod::ToolsList(_) => {
+        McpMethod::ToolsList(params) => {
             debug!(endpoint = %endpoint_type, "Processing tools/list");
+            if protocol.is_modern()
+                && params
+                    .as_ref()
+                    .is_some_and(|params| params.cursor.is_some())
+            {
+                return Err(McpRequestError::InvalidParams("invalid cursor".into()));
+            }
             handle_tools_list(
                 endpoint_type,
                 query_tool_enabled,
@@ -3642,6 +3658,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":null}"#,
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"progressToken":0}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":1}}"#,
         ] {
             let req: McpRequest = serde_json::from_str(body)
                 .unwrap_or_else(|e| panic!("tools/list must deserialize: {body}: {e}"));
