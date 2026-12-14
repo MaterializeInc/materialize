@@ -94,15 +94,15 @@ Looking at this through the mz.next lens, we propose this solution: we record
 durably, in the catalog shard, what different _participants_ (think adapters or
 `environmentd`s for now) require as read holds.
 
-The durably recorded overall since of a collection is the source of truth. It
-is used to drive forward the one critical since handle in persist. A restarting
-`environmentd` of the same version can pick up where the previous incarnation
-left off. And a new-version deployment can record its read-hold requirements in
-durable state as well and we have a global view of what is happening. So we
-move towards more decoupling by removing direct communication between
-components about read holds they require. Participants record read holds as
-data in the catalog, and each participant can independently observe change to
-them and act on them.
+The durably recorded read holds are the source of truth. From these we derive
+an overall since of a collection and use it to drive forward the one critical
+since handle in persist. A restarting `environmentd` of the same version can
+pick up where the previous incarnation left off. And a new-version deployment
+can record its read-hold requirements in durable state as well and we have a
+global view of what is happening. So we move towards more decoupling by
+removing direct communication between components about read holds they require.
+Participants record read holds as data in the catalog, and each participant can
+independently observe change to them and act on them.
 
 We will still have coupling related to read holds between `environmentd` and
 `clusterd`. Right now, the adapter in `environmentd` acquires read hold and
@@ -289,3 +289,10 @@ adapters (via controllers) and clusters. Each component is responsible for its
 "side" of the contract. Adapters write down desired state, clusters enact it.
 But also clusters can actively participate, for example, by downgrading read
 holds that they require for their computation.
+
+## Open Questions
+
+Should we make "true" zero-downtime upgrades the first milestone or only the
+durable read holds change? All the prerequisites and the durable read holds
+changes are internal architectural changes, not visible to users. So we might
+want to aim higher and make "true" zero-downtime upgrades the first milestone.
