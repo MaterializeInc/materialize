@@ -113,8 +113,8 @@ of making read holds durable and visible in the catalog.
 
 This gives us a concrete, somewhat contained reason to finish building out the
 catalog implications and subscription framework, which I believe is central to
-achieving the decoupling we're after with mz.next. And as a user-visible
-milestone we can implement "true" zero-downtime upgrades.
+achieving the decoupling we're after with mz.next. And it will enable us to
+implement "true" zero-downtime upgrades.
 
 I will expand on these in the following sections.
 
@@ -226,8 +226,8 @@ Linear: [Allow multiple versions to interact with the catalog](https://linear.ap
 
 With the prerequisites and durable read-holds in place, it will be possible,
 with a bit of elbow grease, to implement "true" zero-downtime upgrades, where
-we don't have to restart a new-version `environmentd` when it takes over as a
-writer.
+we don't have to restart a new-version `environmentd` when it takes over as
+leader.
 
 A sketch of it is that the new version subscribes to catalog changes and
 applies the implications, _and_ participates actively, as a writer, for
