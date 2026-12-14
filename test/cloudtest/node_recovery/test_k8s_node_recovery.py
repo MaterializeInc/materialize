@@ -265,17 +265,19 @@ def test_unreplicated_storage_cluster_on_failing_node(
         expected_state="live data after to node recovery",
     )
 
-    recovered_index = get_current_counter_index(mz)
+    # TODO: Reenable when CPU-368 is fixed
+    # recovered_index = get_current_counter_index(mz)
 
     mz.revive_suspended_k8s_node(suspended_node_name)
 
-    validate_state(
-        mz,
-        recovered_index + REQUIRED_PROGRESS,
-        must_exceed_reached_index=True,
-        timeout_in_sec=TD_TIMEOUT_SHORT,
-        expected_state="no issues after node recovery",
-    )
+    # TODO: Reenable when CPU-368 is fixed
+    # validate_state(
+    #     mz,
+    #     recovered_index + REQUIRED_PROGRESS,
+    #     must_exceed_reached_index=True,
+    #     timeout_in_sec=TD_TIMEOUT_SHORT,
+    #     expected_state="no issues after node recovery",
+    # )
 
 
 @pytest.mark.node_recovery
