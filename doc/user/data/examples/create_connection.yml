@@ -733,6 +733,99 @@
         |-------|-------|-------------|
         | `VALIDATE` | `boolean` | Whether [connection validation](#connection-validation) should be performed on connection creation. Default: `false`. |
 
+- name: "syntax-gcp-workload-identity"
+  code: |
+    CREATE CONNECTION <connection_name> TO GCP (
+        WORKLOAD IDENTITY PROVIDER = '<provider>'
+        [, SERVICE ACCOUNT = '<service_account_email>']
+    )
+    [WITH (<with_options>)];
+  syntax_elements:
+    - name: "`<connection_name>`"
+      description: |
+        A name for the connection.
+    - name: "`WORKLOAD IDENTITY PROVIDER`"
+      description: |
+        *Value:* `text`. Required.
+
+        The resource name of the [workload identity pool
+        provider](https://docs.cloud.google.com/iam/docs/workload-identity-federation)
+        that Materialize presents its identity to, in the form
+        `projects/<project_number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`.
+        Use the project number, not the project ID.
+    - name: "`SERVICE ACCOUNT`"
+      description: |
+        *Value:* `text`
+
+        The email address of a service account to impersonate. If omitted,
+        Materialize accesses resources as the federated identity itself.
+    - name: "`WITH (<with_options>)`"
+      description: |
+        The following `<with_options>` are supported:
+
+        | Field | Value | Description |
+        |-------|-------|-------------|
+        | `VALIDATE` | `boolean` | Whether [connection validation](#connection-validation) should be performed on connection creation. Default: `false`. |
+
+- name: "syntax-spanner"
+  code: |
+    CREATE CONNECTION <connection_name> TO SPANNER (
+        PROJECT '<project_id>',
+        INSTANCE '<instance_id>',
+        DATABASE '<database_id>',
+        GCP CONNECTION <gcp_connection_name>
+        [, DATABASE ROLE '<role>']
+        [, ENDPOINT '<url>']
+    )
+    [WITH (<with_options>)];
+  syntax_elements:
+    - name: "`<connection_name>`"
+      description: |
+        A name for the connection.
+    - name: "`PROJECT`"
+      description: |
+        *Value:* `text`. Required.
+
+        The ID of the Google Cloud project that holds the instance.
+    - name: "`INSTANCE`"
+      description: |
+        *Value:* `text`. Required.
+
+        The ID of the Spanner instance.
+    - name: "`DATABASE`"
+      description: |
+        *Value:* `text`. Required.
+
+        The ID of the database. The database must use the GoogleSQL dialect.
+    - name: "`GCP CONNECTION`"
+      description: |
+        *Value:* object name. Required unless `ENDPOINT` is set.
+
+        The [GCP connection](#gcp) that Materialize authenticates with.
+    - name: "`DATABASE ROLE`"
+      description: |
+        *Value:* `text`
+
+        The [database
+        role](https://docs.cloud.google.com/spanner/docs/fgac-about) to read
+        with, for databases that use fine-grained access control.
+    - name: "`ENDPOINT`"
+      description: |
+        *Value:* `text`
+
+        The `http` or `https` URL of the Spanner API, for a Spanner deployment
+        outside Google Cloud. A connection with an `ENDPOINT` and no `GCP
+        CONNECTION` sends no credentials.
+
+        Default: the Google Cloud Spanner endpoint.
+    - name: "`WITH (<with_options>)`"
+      description: |
+        The following `<with_options>` are supported:
+
+        | Field | Value | Description |
+        |-------|-------|-------------|
+        | `VALIDATE` | `boolean` | Whether [connection validation](#connection-validation) should be performed on connection creation. Default: `true`. |
+
 - name: "syntax-iceberg-catalog-s3tables"
   code: |
     CREATE CONNECTION <connection_name> TO ICEBERG CATALOG (

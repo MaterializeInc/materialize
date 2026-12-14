@@ -202,6 +202,65 @@ and newlines in the SQL string literal.
 
 {{% include-syntax file="examples/create_connection" example="syntax-gcp" %}}
 
+#### Workload identity federation {#gcp-workload-identity}
+
+A GCP connection can authenticate without a long-lived key, through [workload
+identity
+federation](https://docs.cloud.google.com/iam/docs/workload-identity-federation).
+Materialize presents its own identity to a workload identity pool provider in
+your project and receives a short-lived Google Cloud access token. You can use
+such a connection to create [Spanner connections](#spanner). Iceberg catalog
+connections require a service account key.
+
+{{% include-syntax file="examples/create_connection" example="syntax-gcp-workload-identity" %}}
+
+##### Permissions {#gcp-workload-identity-permissions}
+
+{{< warning >}}
+Grant access only to the subject that Materialize reports for the connection.
+A grant to the whole pool, or to the AWS role alone, allows other Materialize
+customers to use the privileges you have granted!
+{{< /warning >}}
+
+In Materialize Cloud, the identity is an AWS role session that is unique to the
+connection. Create an [AWS
+provider](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-other-clouds)
+in your workload identity pool for the AWS account `664411391173`, with the
+default attribute mapping. Then retrieve the subject and the principal for the
+connection from the
+[`mz_internal.mz_gcp_connections`](/sql/system-catalog/mz_internal/#mz_gcp_connections)
+table:
+
+```mzsql
+SELECT id, subject, principal FROM mz_internal.mz_gcp_connections;
+```
+
+Grant the principal a role on the resources that the connection reads. If the
+connection sets `SERVICE ACCOUNT`, grant the principal the Workload Identity
+User role (`roles/iam.workloadIdentityUser`) on that service account instead.
+[Connection validation](#connection-validation) fails when the grant is not
+restricted to the connection's subject.
+
+Google Cloud limits a subject to 127 characters. If the subject of a connection
+is longer, map `google.subject` to a shorter expression in the provider.
+
+In a self-managed deployment on Kubernetes, the identity is the service account
+of the Materialize environment. Set `gcpWorkloadIdentityAudience` in the
+[Materialize custom
+resource](/self-managed-deployments/materialize-crd-field-descriptions/), and
+create an OIDC provider for your cluster's issuer that allows that audience.
+Google Cloud then sees the subject
+`system:serviceaccount:<namespace>:<service_account_name>`.
+
+##### Example {#gcp-workload-identity-example}
+
+```mzsql
+CREATE CONNECTION gcp_connection TO GCP (
+    WORKLOAD IDENTITY PROVIDER = 'projects/123456789012/locations/global/workloadIdentityPools/materialize/providers/aws',
+    SERVICE ACCOUNT = 'materialize-reader@my-project.iam.gserviceaccount.com'
+);
+```
+
 ### Kafka
 
 A Kafka connection establishes a link to a [Kafka] cluster. You can use Kafka
@@ -991,6 +1050,28 @@ CREATE CONNECTION sqlserver_connection TO SQL SERVER (
     USER 'SA',
     PASSWORD SECRET sqlserver_pass,
     DATABASE 'my_db'
+);
+```
+
+### Spanner
+{{< private-preview />}}
+
+A Spanner connection establishes a link to a single database of a
+[Spanner](https://docs.cloud.google.com/spanner/docs) instance. You can use
+Spanner connections to create [sources](/sql/create-source/spanner).
+
+#### Syntax {#spanner-syntax}
+
+{{% include-syntax file="examples/create_connection" example="syntax-spanner" %}}
+
+#### Example {#spanner-example}
+
+```mzsql
+CREATE CONNECTION spanner_connection TO SPANNER (
+    PROJECT 'my-project',
+    INSTANCE 'my-instance',
+    DATABASE 'my-database',
+    GCP CONNECTION gcp_connection
 );
 ```
 
