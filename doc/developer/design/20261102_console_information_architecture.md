@@ -105,7 +105,7 @@ Console
 │   ├── Status
 │   │   ├── Now .................. lands here inside an environment
 │   │   ├── Freshness
-│   │   └── History
+│   │   └── Event Log
 │   ├── Data
 │   │   ├── Sources
 │   │   ├── Tables
@@ -180,7 +180,7 @@ flowchart LR
 | --- | --- | --- |
 | Status > Now | Is anything wrong right now? | objects ranked by how far behind they are, each with its slowest input; hydration exceptions; Materialize service status; active alerts; resource use across clusters; advice |
 | Status > Freshness | How far behind is it running? | freshness of a chosen cluster or schema, over a chosen time range |
-| Status > History | What happened? | recent changes (DDL, restarts, out-of-memory kills); incident and maintenance history; alert history |
+| Status > Event Log | What happened? | recent changes (DDL, restarts, out-of-memory kills); incident and maintenance history; alert history |
 | Data | What is my data, and is it healthy? | sources and tables, views and materialized views, sinks; each object's columns, definition, upstream path, freshness, errors; adding a source |
 | Compute | What runs, and what does it cost? | clusters with size, replicas, hydration, CPU and memory, largest objects, worker skew, restarts; indexes; cost; create and resize |
 | Query | Let me ask something. | the SQL editor, with an object browser beside it and each query's plan beside its results; query history |
@@ -201,7 +201,7 @@ Here is a sample of the proposed navigation, styled in accordance with the exist
 - **Data is the section for objects that can be queried.** Data holds things you can query from any cluster: Sources, Tables, Views, and Materialized Views. The one exception to this framing is Sinks. They are included in this section because they complete the logical flow: Sources to Dataflows to Sinks.
 - **Database and schema are a filter, not a navigation structure.** Today's Object Explorer files each object under its database, then its schema, then its type. In this proposal, an object's type decides its home. The database/schema hierarchy will be represented as navigational or filtering elements, for example in menus on list pages.
 - **A particular facet of a selected scope is a Lens.** A lens is a view of a particular facet or property of an object. It does not live in a section. It opens on the page whose scope it shows, and that page's URL records which lens is open, its scope and its time range, so a link opens the same view. A user looking at a cluster can open the Freshness lens on it. Critical Path opens only on an object's page. Advice also appears as a panel on Status > Now, across the whole environment.
-- **Freshness also has its own page, Status > Freshness.** A user who wants freshness before choosing an object picks a cluster or schema and a time range there. Freshness is the job interviewees named most, so it earns a place in the navigation. It sits beside Now and History because it covers both: its time range can reach into the past.
+- **Freshness also has its own page, Status > Freshness.** A user who wants freshness before choosing an object picks a cluster or schema and a time range there. Freshness is the job interviewees named most, so it earns a place in the navigation. It sits between Now and Event Log because its time range covers both the present and the past.
 - **URLs are a public interface.** Every destination, including a moment in the past, has a stable, documented address. A colleague, a support reply or an LLM skill can link to any finding.
 
 ### How the scenarios walk
@@ -212,7 +212,7 @@ Here is a sample of the proposed navigation, styled in accordance with the exist
 | Noisy neighbor | Status > Now: view behind, inputs fresh → view's page → its cluster in Compute: CPU by object and recent changes name the new object |
 | Restart | Status > Now: cluster hydrating since 10:02 → cluster's hydration tab in Compute shows the restart and its reason |
 | Materialize incident | Status > Now: everything behind at once, service status names the incident |
-| Three hours later | Status > History: alert history, if rules exist; otherwise the object's freshness history in Data, then its upstream path at that moment |
+| Three hours later | Status > Event Log: alert history, if rules exist; otherwise the object's freshness history in Data, then its upstream path at that moment |
 | CPU-bound cluster | Compute: cluster CPU by object → view's page in Data: advice names the costly pattern → editor opens with `EXPLAIN ANALYZE` filled in |
 | Resize | Compute: cluster's memory and largest objects → resize, with cost shown → confirm with CPU, memory and a change marker |
 | New view | Query: object browser shows inputs' columns → write and run → the new view appears in Data with hydration progress |
