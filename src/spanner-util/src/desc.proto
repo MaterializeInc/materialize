@@ -1,0 +1,30 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+syntax = "proto3";
+
+package mz_spanner_util;
+
+import "repr/src/relation_and_scalar.proto";
+
+message ProtoSpannerTableDesc {
+  string schema_name = 1;
+  string name = 2;
+  repeated ProtoSpannerColumnDesc columns = 3;
+}
+
+message ProtoSpannerColumnDesc {
+  string name = 1;
+  string raw_type = 2;
+  // Unset when the column is not part of the source.
+  mz_repr.relation_and_scalar.ProtoColumnType column_type = 3;
+  optional uint32 primary_key_ordinal = 4;
+  bool text = 5;
+  bool generated = 6;
+}
