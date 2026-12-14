@@ -14,6 +14,7 @@ import React from "react";
 import { Column } from "~/api/materialize/object-explorer/objectColumns";
 import { AppErrorBoundary } from "~/components/AppErrorBoundary";
 import { LoadingContainer } from "~/components/LoadingContainer";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { UniversalTable } from "~/components/Table/UniversalTable";
 import { useUniversalTable } from "~/components/Table/useUniversalTable";
 import { MainContentContainer } from "~/layouts/BaseLayout";
@@ -23,9 +24,9 @@ import { pluralize } from "~/util";
 import { useObjectColumns } from "./queries";
 import { useSchemaObjectParams } from "./useSchemaObjectParams";
 
-const columnHelper = createColumnHelper<Column>();
+const columnHelper = createColumnHelper<UniversalTableFeatures, Column>();
 
-const tableColumns = [
+const tableColumns = columnHelper.columns([
   columnHelper.accessor("name", {
     header: "Name",
     cell: (info) => <Text noOfLines={1}>{info.getValue()}</Text>,
@@ -56,7 +57,7 @@ const tableColumns = [
       cellProps: { ...truncateMaxWidth, py: "2", verticalAlign: "top" },
     },
   }),
-];
+]);
 
 export interface ObjectColumnsListProps {
   databaseName: string;

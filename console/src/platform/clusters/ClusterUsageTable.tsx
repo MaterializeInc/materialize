@@ -11,7 +11,7 @@ import { Box, HStack, Text, Tooltip, VStack } from "@chakra-ui/react";
 import {
   ColumnFiltersState,
   createColumnHelper,
-  SortingFn,
+  SortFn,
 } from "@tanstack/react-table";
 import React from "react";
 import { useLocation } from "react-router-dom";
@@ -28,6 +28,7 @@ import { OVERFLOW_BUTTON_WIDTH } from "~/components/OverflowMenu";
 import PercentBar from "~/components/PercentBar";
 import StatusPill from "~/components/StatusPill";
 import { sortingFunctions } from "~/components/Table/tableColumnBuilders";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { TablePagination } from "~/components/Table/TablePagination";
 import { TableSearch } from "~/components/Table/TableSearch";
 import { UniversalTable } from "~/components/Table/UniversalTable";
@@ -181,7 +182,10 @@ const hydrationFraction = (counts: ReplicaHydrationCounts | null) =>
  * shows would collapse every replica into three ties, so this reaches past it
  * to the counts behind it.
  */
-const hydrationSortingFn: SortingFn<ClusterReplicaRow> = (rowA, rowB) => {
+const hydrationSortingFn: SortFn<UniversalTableFeatures, ClusterReplicaRow> = (
+  rowA,
+  rowB,
+) => {
   const a = hydrationFraction(rowA.original.hydration);
   const b = hydrationFraction(rowB.original.hydration);
 
@@ -255,7 +259,10 @@ const latestReplicaStatusAt = (replica: Replica | null) =>
     null,
   ) ?? null;
 
-const columnHelper = createColumnHelper<ClusterReplicaRow>();
+const columnHelper = createColumnHelper<
+  UniversalTableFeatures,
+  ClusterReplicaRow
+>();
 
 interface ClusterUsageTableMeta extends ClusterTableMeta {
   /**
@@ -342,7 +349,7 @@ const percentColumn = ({ id, header, read }: UtilizationColumn) =>
   columnHelper.accessor((row) => read(row.utilization), {
     id,
     header,
-    sortingFn: sortingFunctions.numericNullsLast,
+    sortFn: sortingFunctions.numericNullsLast,
     sortDescFirst: true,
     filterFn: utilizationFilterFn,
     cell: (info) => <ReplicaPercentCell value={info.getValue()} />,
@@ -353,11 +360,11 @@ const percentColumn = ({ id, header, read }: UtilizationColumn) =>
     },
   });
 
-const columns = [
+const columns = columnHelper.columns([
   columnHelper.accessor((row) => row.cluster.name, {
     id: "cluster",
     header: "Cluster",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
     cell: (info) => <ClusterNameCell cluster={info.row.original.cluster} />,
     meta: {
       minWidth: { md: "140px", sm: "auto" },
@@ -367,7 +374,7 @@ const columns = [
   columnHelper.accessor((row) => row.replica?.name ?? null, {
     id: REPLICA_COLUMN_ID,
     header: "Replica",
-    sortingFn: sortingFunctions.nullsLast,
+    sortFn: sortingFunctions.nullsLast,
     cell: (info) => info.getValue() ?? "-",
     // The filter counts the row's cluster's replicas, so it hides the rows of
     // whole clusters rather than individual replicas.
@@ -380,7 +387,7 @@ const columns = [
   columnHelper.accessor((row) => row.replica?.size ?? null, {
     id: "size",
     header: "Size",
-    sortingFn: sortingFunctions.nullsLast,
+    sortFn: sortingFunctions.nullsLast,
     sortDescFirst: true,
     cell: (info) => info.getValue() ?? "-",
   }),
@@ -390,7 +397,7 @@ const columns = [
   columnHelper.accessor((row) => row.owner ?? "", {
     id: OWNER_COLUMN_ID,
     header: "Owner",
-    sortingFn: (rowA, rowB) => {
+    sortFn: (rowA, rowB) => {
       const a = rowA.original.owner;
       const b = rowB.original.owner;
       if (a === null || b === null) {
@@ -441,7 +448,7 @@ const columns = [
     {
       id: HYDRATION_COLUMN_ID,
       header: "Hydration",
-      sortingFn: hydrationSortingFn,
+      sortFn: hydrationSortingFn,
       sortDescFirst: false,
       filterFn: hydrationFilterFn,
       enableGlobalFilter: false,
@@ -470,7 +477,7 @@ const columns = [
         Last status change
       </Text>
     ),
-    sortingFn: sortingFunctions.nullsLast,
+    sortFn: sortingFunctions.nullsLast,
     sortDescFirst: false,
     cell: (info) => {
       const { replica } = info.row.original;
@@ -494,7 +501,7 @@ const columns = [
     enableSorting: false,
     size: OVERFLOW_BUTTON_WIDTH,
   }),
-];
+]);
 
 const PAGE_SIZE = 20;
 
@@ -588,7 +595,7 @@ export const ClusterUsageTable = ({ clusters }: ClusterUsageTableProps) => {
     meta,
   });
 
-  const tableState = table.getState();
+  const tableState = table.state;
 
   // The whole query string is rewritten from this object, so it has to carry
   // every piece of table state worth bookmarking, not just the filters. Keys

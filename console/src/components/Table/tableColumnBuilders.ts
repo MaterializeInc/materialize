@@ -7,16 +7,18 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { Row } from "@tanstack/react-table";
+import { Row, RowData } from "@tanstack/react-table";
+
+import { UniversalTableFeatures } from "./tableFeatures";
 
 /**
  * Sorting function that pushes `null` / `undefined` values to the end and
  * compares the rest with numeric-aware locale collation (so "25cc" sorts
  * before "100cc" instead of lexicographically).
  */
-const nullsLast = <TData>(
-  rowA: Row<TData>,
-  rowB: Row<TData>,
+const nullsLast = <TData extends RowData>(
+  rowA: Row<UniversalTableFeatures, TData>,
+  rowB: Row<UniversalTableFeatures, TData>,
   columnId: string,
 ): number => {
   const a = rowA.getValue(columnId);
@@ -37,9 +39,9 @@ const nullsLast = <TData>(
  * treats "." as a separator, so it compares 12.48 as (12, 48) against 12.5 as
  * (12, 5) and reports 12.48 as the larger of the two.
  */
-const numericNullsLast = <TData>(
-  rowA: Row<TData>,
-  rowB: Row<TData>,
+const numericNullsLast = <TData extends RowData>(
+  rowA: Row<UniversalTableFeatures, TData>,
+  rowB: Row<UniversalTableFeatures, TData>,
   columnId: string,
 ): number => {
   const a = rowA.getValue<number | null | undefined>(columnId);

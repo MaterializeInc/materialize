@@ -15,6 +15,7 @@ import React from "react";
 import { renderComponent } from "~/test/utils";
 
 import { sortingFunctions } from "./tableColumnBuilders";
+import { UniversalTableFeatures } from "./tableFeatures";
 import { TablePagination } from "./TablePagination";
 import { TableSearch } from "./TableSearch";
 import { UniversalTable } from "./UniversalTable";
@@ -35,33 +36,35 @@ const testData: TestCluster[] = [
   { id: "5", name: "batch", replicas: 2, size: "200cc" },
 ];
 
-const columnHelper = createColumnHelper<TestCluster>();
+const columnHelper = createColumnHelper<UniversalTableFeatures, TestCluster>();
 
-const columns = [
+const columns = columnHelper.columns([
   columnHelper.accessor("name", {
     header: "Name",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
   }),
   columnHelper.accessor("replicas", {
     header: "Replicas",
-    sortingFn: "basic",
+    sortFn: "basic",
   }),
   columnHelper.accessor("size", {
     header: "Size",
-    sortingFn: sortingFunctions.nullsLast,
+    sortFn: sortingFunctions.nullsLast,
     cell: (info) => info.getValue() ?? "-",
     meta: {
       tooltip: "Cluster size configuration",
     },
   }),
-];
+]);
 
 const BasicTable = ({
   data = testData,
   getRowClassName,
 }: {
   data?: TestCluster[];
-  getRowClassName?: (row: Row<TestCluster>) => string | undefined;
+  getRowClassName?: (
+    row: Row<UniversalTableFeatures, TestCluster>,
+  ) => string | undefined;
 }) => {
   const table = useUniversalTable({ data, columns });
   return (
@@ -143,9 +146,7 @@ const TableAtPage = ({
     <div>
       <UniversalTable table={table} data-testid="test-table" />
       <TablePagination table={table} itemLabel="clusters" />
-      <div data-testid="page-index">
-        {table.getState().pagination.pageIndex}
-      </div>
+      <div data-testid="page-index">{table.state.pagination.pageIndex}</div>
     </div>
   );
 };
@@ -175,9 +176,7 @@ const LateDataTable = ({
     <div>
       <UniversalTable table={table} data-testid="test-table" />
       <TablePagination table={table} itemLabel="clusters" />
-      <div data-testid="page-index">
-        {table.getState().pagination.pageIndex}
-      </div>
+      <div data-testid="page-index">{table.state.pagination.pageIndex}</div>
     </div>
   );
 };
@@ -194,12 +193,12 @@ const DraftFilterPanel = () => {
   );
 };
 
-const filterableColumns = [
+const filterableColumns = columnHelper.columns([
   columnHelper.accessor("name", {
     header: "Name",
     meta: { renderFilter: () => <DraftFilterPanel /> },
   }),
-];
+]);
 
 const FilterableTable = () => {
   const table = useUniversalTable({
@@ -209,7 +208,7 @@ const FilterableTable = () => {
   return <UniversalTable table={table} data-testid="test-table" />;
 };
 
-const footerColumns = [
+const footerColumns = columnHelper.columns([
   columnHelper.accessor("name", { header: "Name", footer: "Total" }),
   columnHelper.accessor("replicas", {
     header: "Replicas",
@@ -219,7 +218,7 @@ const footerColumns = [
         .rows.reduce((sum, row) => sum + row.original.replicas, 0),
   }),
   columnHelper.accessor("size", { header: "Size" }),
-];
+]);
 
 const FooterTable = () => {
   const table = useUniversalTable({ data: testData, columns: footerColumns });
@@ -302,12 +301,15 @@ const groupedData: TestAccount[] = [
   },
 ];
 
-const groupColumnHelper = createColumnHelper<TestAccount>();
+const groupColumnHelper = createColumnHelper<
+  UniversalTableFeatures,
+  TestAccount
+>();
 
-const groupColumns = [
+const groupColumns = groupColumnHelper.columns([
   groupColumnHelper.accessor("name", { header: "Name" }),
   groupColumnHelper.accessor("cost", { header: "Cost" }),
-];
+]);
 
 const GroupedTable = ({
   initialExpanded,
@@ -319,8 +321,12 @@ const GroupedTable = ({
   initialExpanded?: true;
   onRowClick?: (row: TestAccount) => void;
   pageSize?: number;
-  rowTestId?: (row: Row<TestAccount>) => string | undefined;
-  expandLabel?: (row: Row<TestAccount>) => string | undefined;
+  rowTestId?: (
+    row: Row<UniversalTableFeatures, TestAccount>,
+  ) => string | undefined;
+  expandLabel?: (
+    row: Row<UniversalTableFeatures, TestAccount>,
+  ) => string | undefined;
 }) => {
   const table = useUniversalTable({
     data: groupedData,
@@ -343,6 +349,22 @@ const GroupedTable = ({
         expandLabel={expandLabel}
       />
       <TablePagination table={table} itemLabel="accounts" />
+    </div>
+  );
+};
+
+// Swaps `data` for an equal copy on demand, as a background refetch does.
+const RefetchingGroupedTable = () => {
+  const [data, setData] = React.useState(groupedData);
+  const table = useUniversalTable({
+    data,
+    columns: groupColumns,
+    getSubRows: (row) => row.clusters,
+  });
+  return (
+    <div>
+      <button onClick={() => setData([...groupedData])}>Refetch</button>
+      <UniversalTable table={table} data-testid="test-table" />
     </div>
   );
 };
@@ -741,6 +763,19 @@ describe("UniversalTable", () => {
 
       await user.click(screen.getByText("account-a"));
       expect(screen.queryByText("cluster-a1")).not.toBeInTheDocument();
+    });
+
+    it("keeps an opened group open when the data is replaced", async () => {
+      const user = userEvent.setup();
+      await renderComponent(<RefetchingGroupedTable />);
+
+      await user.click(screen.getByText("account-a"));
+      await user.click(screen.getByText("Refetch"));
+      // A second replacement: TanStack skips its auto-reset on the first run.
+      await user.click(screen.getByText("Refetch"));
+
+      expect(screen.getByText("cluster-a1")).toBeInTheDocument();
+      expect(caretFor("account-a")).toHaveAttribute("aria-expanded", "true");
     });
 
     // The caret and the row it sits in both toggle expansion. The caret must

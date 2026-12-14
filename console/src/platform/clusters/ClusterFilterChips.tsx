@@ -8,9 +8,10 @@
 // by the Apache License, Version 2.0.
 
 import { HStack, Tag, TagCloseButton, TagLabel } from "@chakra-ui/react";
-import { Table } from "@tanstack/react-table";
+import { RowData, Table } from "@tanstack/react-table";
 import React from "react";
 
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { HydrationBucket } from "~/platform/maintained-objects/filters";
 
 import { HYDRATION_COLUMN_ID, hydrationFilterLabel } from "./hydrationFilters";
@@ -28,8 +29,8 @@ interface Chip {
 }
 
 /** A utilization threshold: one chip per filtered column. */
-const utilizationChips = <TData,>(
-  table: Table<TData>,
+const utilizationChips = <TData extends RowData>(
+  table: Table<UniversalTableFeatures, TData>,
   columns: readonly { id: string; header: string }[],
 ): Chip[] =>
   columns.flatMap(({ id, header }) => {
@@ -49,7 +50,9 @@ const utilizationChips = <TData,>(
  * The hydration selection: one chip per selected bucket, so a single bucket can
  * be dropped without clearing the rest.
  */
-const hydrationChips = <TData,>(table: Table<TData>): Chip[] => {
+const hydrationChips = <TData extends RowData>(
+  table: Table<UniversalTableFeatures, TData>,
+): Chip[] => {
   const column = table.getColumn(HYDRATION_COLUMN_ID);
   if (!column) return [];
 
@@ -70,8 +73,8 @@ const hydrationChips = <TData,>(table: Table<TData>): Chip[] => {
  * The owner selection: one chip per selected role, as for hydration. A role
  * whose name isn't known, as while the roles load, goes by its id.
  */
-const ownerChips = <TData,>(
-  table: Table<TData>,
+const ownerChips = <TData extends RowData>(
+  table: Table<UniversalTableFeatures, TData>,
   ownerName: (ownerId: string) => string | undefined,
 ): Chip[] => {
   const column = table.getColumn(OWNER_COLUMN_ID);
@@ -89,7 +92,9 @@ const ownerChips = <TData,>(
   }));
 };
 
-const replicaCountChips = <TData,>(table: Table<TData>): Chip[] => {
+const replicaCountChips = <TData extends RowData>(
+  table: Table<UniversalTableFeatures, TData>,
+): Chip[] => {
   const column = table.getColumn(REPLICA_COLUMN_ID);
   const minimum = column?.getFilterValue() as number | undefined;
   if (!column || minimum === undefined) return [];
@@ -103,8 +108,8 @@ const replicaCountChips = <TData,>(table: Table<TData>): Chip[] => {
   ];
 };
 
-export interface ClusterFilterChipsProps<TData> {
-  table: Table<TData>;
+export interface ClusterFilterChipsProps<TData extends RowData> {
+  table: Table<UniversalTableFeatures, TData>;
   /** The utilization columns, in the order their chips should appear. */
   utilizationColumns: readonly { id: string; header: string }[];
   /** The name of the role with this id, for the owner filter's chips. */
@@ -119,7 +124,7 @@ export interface ClusterFilterChipsProps<TData> {
  * condition in one place, readable and removable without hunting across
  * headers. Renders nothing when no filter is applied.
  */
-export const ClusterFilterChips = <TData,>({
+export const ClusterFilterChips = <TData extends RowData>({
   table,
   utilizationColumns,
   ownerName,

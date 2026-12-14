@@ -16,14 +16,15 @@ import {
   useTheme,
   VStack,
 } from "@chakra-ui/react";
-import { Column } from "@tanstack/react-table";
+import { Column, RowData } from "@tanstack/react-table";
 import React from "react";
 
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { MaterializeTheme } from "~/theme";
 
-export interface UtilizationFilterPanelProps<TData> {
+export interface UtilizationFilterPanelProps<TData extends RowData> {
   /** The column to filter, whose `filterFn` must be `utilizationFilterFn`. */
-  column: Column<TData, unknown>;
+  column: Column<UniversalTableFeatures, TData, unknown>;
   /** Column heading, shown inside the panel to name what is being filtered. */
   label: string;
 }
@@ -35,7 +36,7 @@ export interface UtilizationFilterPanelProps<TData> {
  * Every utilization column reads the same way, a fraction of the replica's
  * allocation, so one panel serves all of them.
  */
-export const UtilizationFilterPanel = <TData,>({
+export const UtilizationFilterPanel = <TData extends RowData>({
   column,
   label,
 }: UtilizationFilterPanelProps<TData>) => {

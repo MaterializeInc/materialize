@@ -29,6 +29,7 @@ import {
 import ErrorBox from "~/components/ErrorBox";
 import { GraphEventOverlay, GraphTooltip } from "~/components/graphComponents";
 import { LoadingContainer } from "~/components/LoadingContainer";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { UniversalTable } from "~/components/Table/UniversalTable";
 import { useUniversalTable } from "~/components/Table/useUniversalTable";
 import {
@@ -427,9 +428,12 @@ interface LedgerTableMeta {
   grandTotal: number;
 }
 
-const ledgerColumnHelper = createColumnHelper<LedgerRow>();
+const ledgerColumnHelper = createColumnHelper<
+  UniversalTableFeatures,
+  LedgerRow
+>();
 
-const ledgerColumns = [
+const ledgerColumns = ledgerColumnHelper.columns([
   ledgerColumnHelper.display({
     id: "name",
     header: "Account / cluster",
@@ -505,7 +509,7 @@ const ledgerColumns = [
       formatCurrency((table.options.meta as LedgerTableMeta).grandTotal),
     meta: { isNumeric: true, cellProps: { whiteSpace: "nowrap" } },
   }),
-];
+]);
 
 /**
  * Direction-A unified ledger (SAS-128): one table listing every account

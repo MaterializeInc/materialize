@@ -4,7 +4,7 @@ How to build interactive data tables in the console with sorting, search, and pa
 
 ## Overview
 
-The console uses [TanStack Table](https://tanstack.com/table/latest) (v8) — a headless library that provides table logic (sorting, filtering, pagination, global search) without controlling rendering. We pair it with Chakra UI components for the visuals.
+The console uses [TanStack Table](https://tanstack.com/table/latest) (v9) — a headless library that provides table logic (sorting, filtering, pagination, global search) without controlling rendering. We pair it with Chakra UI components for the visuals.
 
 ## Files
 
@@ -12,7 +12,8 @@ Everything lives in [`src/components/Table/`](../src/components/Table/). Import 
 
 | File | Purpose |
 | --- | --- |
-| `useUniversalTable.ts` | React hook wrapping TanStack's `useReactTable`; also exports `getInitialTableState` for URL-driven initial state |
+| `useUniversalTable.ts` | React hook wrapping TanStack's `useTable`; also exports `getInitialTableState` for URL-driven initial state |
+| `tableFeatures.ts` | The TanStack features and row models every table is built with, and their `UniversalTableFeatures` type |
 | `UniversalTable.tsx` | Renders the table with Chakra UI |
 | `TableSearch.tsx` | Debounced global search input |
 | `TablePagination.tsx` | Page count text and prev/next buttons; auto-hides on a single page |
@@ -39,27 +40,31 @@ A minimal sortable table. Click any column header to sort.
 
 ```tsx
 import { createColumnHelper } from "@tanstack/react-table";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { UniversalTable } from "~/components/Table/UniversalTable";
 import { useUniversalTable } from "~/components/Table/useUniversalTable";
 
-const columnHelper = createColumnHelper<User>();
+const columnHelper = createColumnHelper<UniversalTableFeatures, User>();
 
-const columns = [
+const columns = columnHelper.columns([
   columnHelper.accessor("name", {
     header: "Name",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
   }),
   columnHelper.accessor("email", {
     header: "Email",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
   }),
-];
+]);
 
 export const UserList = ({ users }: { users: User[] }) => {
   const table = useUniversalTable({ data: users, columns });
   return <UniversalTable table={table} />;
 };
 ```
+
+Build the array with `columnHelper.columns([...])`. A plain array of columns
+with different value types does not type-check against the `columns` option.
 
 ### Full-featured table with search, pagination, and clickable rows
 
@@ -107,11 +112,12 @@ This is the most common bug when working with TanStack Table. **Don't put dynami
 ```tsx
 // columns are static. Read dynamic data inside the cell renderer.
 const columns = React.useMemo(
-  () => [
-    columnHelper.accessor("name", {
-      cell: (info) => <UserNameCell user={info.row.original} />,
-    }),
-  ],
+  () =>
+    columnHelper.columns([
+      columnHelper.accessor("name", {
+        cell: (info) => <UserNameCell user={info.row.original} />,
+      }),
+    ]),
   [],
 );
 
@@ -152,7 +158,7 @@ Columns that don't map directly to a field. Use an accessor function with a stab
 columnHelper.accessor((row) => row.email.split("@")[1], {
   id: "domain",
   header: "Domain",
-  sortingFn: "alphanumeric",
+  sortFn: "alphanumeric",
 });
 ```
 
@@ -186,18 +192,17 @@ columnHelper.display({
 Add or remove columns based on a flag. Wrap the array in `useMemo` — and only depend on the flag, not on changing data.
 
 ```tsx
-const columns = React.useMemo(() => {
-  const cols = [
-    columnHelper.accessor("name", { header: "Name" }),
-    columnHelper.accessor("email", { header: "Email" }),
-  ];
-
-  if (showRole) {
-    cols.push(columnHelper.accessor("role", { header: "Role" }));
-  }
-
-  return cols;
-}, [showRole]);
+const columns = React.useMemo(
+  () =>
+    columnHelper.columns([
+      columnHelper.accessor("name", { header: "Name" }),
+      columnHelper.accessor("email", { header: "Email" }),
+      ...(showRole
+        ? [columnHelper.accessor("role", { header: "Role" })]
+        : []),
+    ]),
+  [showRole],
+);
 ```
 
 ### Date and timestamp columns
@@ -212,7 +217,7 @@ import {
 
 columnHelper.accessor("createdAt", {
   header: "Created",
-  sortingFn: "basic",
+  sortFn: "basic",
   cell: (info) =>
     formatDate(info.getValue(), FRIENDLY_DATETIME_FORMAT_NO_SECONDS),
 });
@@ -243,7 +248,7 @@ import { sortingFunctions } from "~/components/Table/tableColumnBuilders";
 
 columnHelper.accessor("lastLoginAt", {
   header: "Last login",
-  sortingFn: sortingFunctions.nullsLast,
+  sortFn: sortingFunctions.nullsLast,
   cell: (info) => info.getValue() ?? "Never",
 });
 ```
@@ -300,7 +305,7 @@ footer cell) with `meta: { isNumeric: true }`.
 
 Use TanStack's built-ins whenever possible:
 
-| `sortingFn` | When to use |
+| `sortFn` | When to use |
 | --- | --- |
 | `"alphanumeric"` | Strings that may contain numbers (handles "item2" vs "item10") |
 | `"text"` | Plain case-insensitive text — faster than `alphanumeric` |
@@ -313,7 +318,7 @@ For one-off custom logic, pass an inline function:
 ```tsx
 columnHelper.accessor("name", {
   header: "Name",
-  sortingFn: (rowA, rowB, columnId) => {
+  sortFn: (rowA, rowB, columnId) => {
     const a = rowA.getValue<string>(columnId);
     const b = rowB.getValue<string>(columnId);
     return a.localeCompare(b, undefined, { numeric: true });
@@ -325,7 +330,7 @@ columnHelper.accessor("name", {
 
 ### `useUniversalTable(options)`
 
-Wraps TanStack's `useReactTable` with the core, sorted, filtered, and paginated row models pre-wired. Pass any TanStack option directly. Convenience shorthands:
+Wraps TanStack's `useTable` with the features in `tableFeatures.ts` and the core, sorted, filtered, expanded, and paginated row models pre-wired. Pass any TanStack option directly. Convenience shorthands:
 
 | Option | Description |
 | --- | --- |
@@ -335,7 +340,7 @@ Wraps TanStack's `useReactTable` with the core, sorted, filtered, and paginated 
 | `pageSize` | Shorthand for `initialState.pagination.pageSize`. Defaults to `25`. |
 | `initialExpanded` | Shorthand for `initialState.expanded`; `true` expands every group. Only meaningful with `getSubRows`. |
 
-Returns a TanStack `Table` instance. Use its native API — `table.getState()`, `table.setGlobalFilter("foo")`, `table.previousPage()`, etc. See the [TanStack docs](https://tanstack.com/table/v8/docs/api/core/table).
+Returns a TanStack `Table` instance. Use its native API — `table.state`, `table.setGlobalFilter("foo")`, `table.previousPage()`, etc. See the [TanStack docs](https://tanstack.com/table/latest/docs/api/core/table).
 
 ### `<UniversalTable />`
 
@@ -446,7 +451,7 @@ export const UserList = ({ users }: { users: User[] }) => {
   });
 
   // Write current state back whenever it changes.
-  const { sorting, pagination, globalFilter } = table.getState();
+  const { sorting, pagination, globalFilter } = table.state;
   useSyncObjectToSearchParams(
     React.useMemo(
       () => ({
@@ -498,11 +503,11 @@ A typical Chakra-only list page has a manual `.map()` over rows. To migrate:
 **After:**
 
 ```tsx
-const columnHelper = createColumnHelper<User>();
-const columns = [
-  columnHelper.accessor("name", { header: "Name", sortingFn: "alphanumeric" }),
-  columnHelper.accessor("email", { header: "Email", sortingFn: "alphanumeric" }),
-];
+const columnHelper = createColumnHelper<UniversalTableFeatures, User>();
+const columns = columnHelper.columns([
+  columnHelper.accessor("name", { header: "Name", sortFn: "alphanumeric" }),
+  columnHelper.accessor("email", { header: "Email", sortFn: "alphanumeric" }),
+]);
 
 const UserList = ({ users }: { users: User[] }) => {
   const navigate = useNavigate();
@@ -523,10 +528,10 @@ You get sorting for free. Render `<TableSearch>` and `<TablePagination>` to add 
 | Symptom | Likely cause |
 | --- | --- |
 | Tooltips disappear / table flickers when data refreshes | Dynamic dependencies in your `columns` `useMemo`. See [Important: keep columns static](#important-keep-columns-static). |
-| Column header doesn't respond to clicks | Missing `sortingFn` on the column, or `enableSorting: false`. |
+| Column header doesn't respond to clicks | Missing `sortFn` on the column, or `enableSorting: false`. |
 | Search returns no matches | The default `globalTextFilter` checks all cells via `String()`. Custom values without a sensible string representation won't match — pass a custom `globalFilterFn` or normalize the value in the accessor. |
 | Pagination buttons don't appear | Your data fits in one page. `TablePagination` auto-hides. Use a smaller `pageSize` to test. |
-| TypeScript error about `SortingFn<unknown>` | Cast the column's `sortingFn` to `SortingFn<YourType>`, or rely on `sortingFunctions` (already typed for any data type). |
+| TypeScript error about `SortFn<..., unknown>` | Type the column's `sortFn` as `SortFn<UniversalTableFeatures, YourType>`, or rely on `sortingFunctions` (already typed for any data type). |
 | Action column shows a sort indicator | Set `enableSorting: false` on the column. |
 
 ## Running the tests

@@ -18,6 +18,7 @@ import useLatestOfflineReplica, {
 } from "~/api/materialize/cluster/useLatestOfflineReplica";
 import { OVERFLOW_BUTTON_WIDTH } from "~/components/OverflowMenu";
 import { sortingFunctions } from "~/components/Table/tableColumnBuilders";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { TablePagination } from "~/components/Table/TablePagination";
 import { TableSearch } from "~/components/Table/TableSearch";
 import { UniversalTable } from "~/components/Table/UniversalTable";
@@ -106,12 +107,15 @@ const LastStatusChangeCell = ({
   );
 };
 
-const columnHelper = createColumnHelper<ClusterWithOwnership>();
+const columnHelper = createColumnHelper<
+  UniversalTableFeatures,
+  ClusterWithOwnership
+>();
 
-const columns = [
+const columns = columnHelper.columns([
   columnHelper.accessor("name", {
     header: "Name",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
     cell: (info) => <ClusterNameCell cluster={info.row.original} />,
     meta: {
       minWidth: { md: "280px", sm: "auto" },
@@ -121,7 +125,7 @@ const columns = [
   columnHelper.accessor((row) => row.replicas.length, {
     id: "replicaCount",
     header: "Replicas",
-    sortingFn: "basic",
+    sortFn: "basic",
   }),
   columnHelper.accessor(
     (row) => {
@@ -131,14 +135,14 @@ const columns = [
     {
       id: "sizes",
       header: "Size",
-      sortingFn: sortingFunctions.nullsLast,
+      sortFn: sortingFunctions.nullsLast,
       cell: (info) => info.getValue() ?? "-",
     },
   ),
   columnHelper.accessor("latestStatusUpdate", {
     id: "lastStatusChange",
     header: "Last status change",
-    sortingFn: sortingFunctions.nullsLast,
+    sortFn: sortingFunctions.nullsLast,
     cell: (info) => {
       const meta = info.table.options.meta as ClusterTableMeta;
       return (
@@ -156,7 +160,7 @@ const columns = [
     enableSorting: false,
     size: OVERFLOW_BUTTON_WIDTH,
   }),
-];
+]);
 
 export interface ClusterTableProps {
   clusters: ClusterWithOwnership[];
