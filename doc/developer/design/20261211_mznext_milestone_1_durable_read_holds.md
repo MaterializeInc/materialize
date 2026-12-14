@@ -7,7 +7,7 @@ summarize as:
 
 > We make Materialize simpler to understand, simpler to operate, and more
 > scalable along multiple dimensions by replacing coupling and direct
-> communication protocols between components with "more" _durable configuration
+> communication protocols between components with more _durable configuration
 > state_. While keeping ad-hoc protocols when required for performance.
 
 The goal of this note is to propose a concrete first milestone, situate it
@@ -23,14 +23,15 @@ this yet, Frank is working on a doc, and we'll link here when that's ready]
 
 ## Current durable configuration state
 
-As of today, environment state is split between _the catalog_, a persist shard
-that contains roughly objects that users can create via SQL DDL, builtin
-objects, and other persist shards. For our purposes here, an interesting
-distinction is that the since frontier of a collection is not stored in the
-catalog, and neither are read holds[^read-holds]. Instead, the catalog knows about
-dependencies between objects, which has implications for required read holds,
-and the persist shard itself maintains a since frontier that has to be manually
-driven forward.
+As of today, environment state is split between _the catalog_ (the root persist
+shard of an environment), and other persist shards. For our purposes here, an
+interesting distinction is that the since frontier of a collection is not
+stored in the catalog, and neither are read holds[^read-holds]. Instead, the
+catalog knows about dependencies between objects, which has implications for
+required read holds, and the persist shard itself maintains a since frontier
+that has to be manually driven forward.
+
+TODO: Arg, this is tricky, what I want to say is that yes, the durable environemtn state is in the catalog and all the other shards, but we treat the catalog shard as special, and as the "durable configuration state", while the other persist shards are "user shards"/"user data". Can you propose how I could explain this here?
 
 [^read-holds]: A hold on the since of a collection. The overall since of a collection is the minimum across the holds.
 
@@ -170,6 +171,8 @@ fn sequence_ddl(ddl) -> Result {
 
     in_memory_catalog.update(in_memory_changes)
     controllers.apply_changes(controller_changes)
+
+    break
   }
 }
 ```
@@ -239,6 +242,7 @@ fn sequence_ddl(ddl) -> Result {
   let catalog_changes = prepare_durable_txn(ddl)
 
   // leaving out the whole concurrent changes machinery ...
+  let committed_changes= durable_catalog.commit(catalog_changes)
   let controller_changes = derive_controller_implications(committed_changes)
 
   controllers.apply_changes(controller_changes)
