@@ -597,8 +597,8 @@ $ s3-verify-data bucket=copytos3 key=parquet_test/10 sort-rows=true
 > SELECT COUNT(*) FROM (SELECT * FROM t_scalars_from_parquet EXCEPT SELECT * FROM t_scalars_src) AS diff
 0
 
-# Regression (SS-361): without a column list every column comes from the file,
-# also when two columns share a type and a DEFAULT, and no default is evaluated.
+# Regression test for SS-361: without a column list every column comes from the
+# file and no DEFAULT is evaluated, also for two columns with the same DEFAULT.
 > CREATE TABLE t_defaults (a BIGINT DEFAULT 0, b BIGINT DEFAULT 0, c BIGINT)
 > INSERT INTO t_defaults VALUES (10, 20, 30)
 
