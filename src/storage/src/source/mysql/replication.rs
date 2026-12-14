@@ -69,7 +69,9 @@ use mz_repr::GlobalId;
 use mz_storage_types::dyncfgs::STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD;
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::MySqlSourceConnection;
-use mz_storage_types::sources::mysql::{GtidPartition, GtidState, gtid_set_frontier};
+use mz_storage_types::sources::mysql::{
+    GtidPartition, GtidState, gtid_set_frontier, gtid_source_id, parse_gtid_set,
+};
 use mz_timely_util::builder_async::{
     Event as AsyncEvent, OperatorBuilder as AsyncOperatorBuilder, PressOnDropButton,
 };
@@ -380,7 +382,10 @@ pub(crate) fn render<'scope>(
                     }
                     // We receive a GtidEvent that tells us the GTID of the incoming RowsEvents (and other events)
                     Some(EventData::GtidEvent(event)) => {
-                        let source_id = Uuid::from_bytes(event.sid());
+                        let source_id = gtid_source_id(
+                            Uuid::from_bytes(event.sid()),
+                            event.tag().map(|tag| tag.as_str()),
+                        );
                         let tx_id = NonZeroU64::new(event.gno()).unwrap();
 
                         // We are potentially about to ingest a big transaction that we don't want
@@ -521,6 +526,18 @@ async fn raw_stream(
         Ok(()) => (),
     };
 
+    // The partition of a tagged GTID does not hold its UUID and tag (see `gtid_source_id`), so
+    // look them up in the server's GTID set. A partition that set lacks is sent as a bare UUID.
+    let executed_gtid_set = query_sys_var(&mut conn, "global.gtid_executed").await?;
+    let mut tagged_sids = BTreeMap::new();
+    for (uuid, tag, _) in parse_gtid_set(&executed_gtid_set)? {
+        if let Some(tag) = tag {
+            let source_id = gtid_source_id(uuid, Some(&tag));
+            let tag = tag.try_into().map_err(anyhow::Error::new)?;
+            tagged_sids.insert(source_id, Sid::new(*uuid.as_bytes()).with_tag(tag));
+        }
+    }
+
     // To start the stream we need to provide a GTID set of the transactions that we've 'seen'
     // and the server will send us all transactions that have been committed after that point.
     // NOTE: The 'Gno' intervals in this transaction-set use an open set [start, end)
@@ -539,12 +556,13 @@ async fn raw_stream(
                     .interval()
                     .singleton()
                     .expect("Non-absent paritions will be singletons");
+                let sid = match tagged_sids.get(part_uuid) {
+                    Some(sid) => sid.clone(),
+                    None => Sid::new(*part_uuid.as_bytes()),
+                };
                 // NOTE: Since we enforce replica_preserve_commit_order=ON we can start the interval at 1
                 // since we know that all transactions with a lower transaction id were monotonic
-                Some(
-                    Sid::new(*part_uuid.as_bytes())
-                        .with_interval(GnoInterval::new(1, frontier_time.get())),
-                )
+                Some(sid.with_interval(GnoInterval::new(1, frontier_time.get())))
             }
         })
         .collect::<Vec<_>>();
