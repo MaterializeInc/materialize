@@ -1208,6 +1208,7 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::MaterializedView(&MZ_POSTGRES_SOURCE_TABLES),
         Builtin::MaterializedView(&MZ_MYSQL_SOURCE_TABLES),
         Builtin::MaterializedView(&MZ_SQL_SERVER_SOURCE_TABLES),
+        Builtin::MaterializedView(&MZ_SPANNER_SOURCE_TABLES),
         Builtin::MaterializedView(&MZ_KAFKA_SOURCE_TABLES),
         Builtin::MaterializedView(&MZ_SINKS),
         Builtin::MaterializedView(&MZ_VIEWS),

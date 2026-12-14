@@ -3229,6 +3229,7 @@ impl ConnectionResolver for CatalogState {
             Gcp(conn) => Gcp(conn),
             MySql(conn) => MySql(conn.into_inline_connection(self)),
             SqlServer(conn) => SqlServer(conn.into_inline_connection(self)),
+            Spanner(conn) => Spanner(conn.into_inline_connection(self)),
             IcebergCatalog(conn) => IcebergCatalog(conn.into_inline_connection(self)),
         }
     }

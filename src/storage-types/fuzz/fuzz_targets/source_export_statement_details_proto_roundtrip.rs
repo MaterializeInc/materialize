@@ -8,15 +8,15 @@
 // by the Apache License, Version 2.0.
 
 //! Fuzz target: a `SourceExportStatementDetails` must survive a proto encode +
-//! decode round trip losslessly. The Rust side is a 5-variant enum
-//! (Postgres / MySql / SqlServer / LoadGenerator / Kafka), so the conversion
+//! decode round trip losslessly. The Rust side is a 6-variant enum
+//! (Postgres / MySql / SqlServer / Spanner / LoadGenerator / Kafka), so the conversion
 //! has plenty of branches that need to round-trip. This value is serialized to
 //! the catalog, so a decoder bug here is a corruption/migration risk.
 //!
 //! Two complementary input arms (the first byte picks):
 //!
 //!  * **Structured arm.** Synthesizes a *valid, populated* value. The
-//!    Postgres / MySql / SqlServer variants carry a full table descriptor, which
+//!    Postgres / MySql / SqlServer / Spanner variants carry a full table descriptor, which
 //!    we generate with each `*TableDesc`'s proptest `Arbitrary` (driven from the
 //!    libFuzzer byte stream). The load-generator output and the empty Kafka
 //!    variant are picked directly. Random proto bytes essentially never produce
@@ -36,6 +36,7 @@ use libfuzzer_sys::fuzz_target;
 use mz_mysql_util::MySqlTableDesc;
 use mz_postgres_util::desc::PostgresTableDesc;
 use mz_proto::ProtoType;
+use mz_spanner_util::desc::SpannerTableDesc;
 use mz_sql_server_util::desc::SqlServerTableDesc;
 use mz_storage_types::sources::load_generator::LoadGeneratorOutput;
 use mz_storage_types::sources::{
@@ -120,13 +121,13 @@ fuzz_target!(|data: &[u8]| {
 
     if mode & 1 == 0 {
         // Structured arm: synthesize a valid value. Upper bits of `mode` select
-        // which of the 5 variants to build.
+        // which of the 6 variants to build.
         let seed = seed_from(rest);
         let mut runner = TestRunner::new_with_rng(
             Config::default(),
             TestRng::from_seed(RngAlgorithm::ChaCha, &seed),
         );
-        let value = match (mode >> 1) % 5 {
+        let value = match (mode >> 1) % 6 {
             0 => {
                 let Some(table) = arb::<PostgresTableDesc>(&mut runner) else {
                     return;
@@ -178,6 +179,18 @@ fuzz_target!(|data: &[u8]| {
             3 => {
                 let output = load_generator_output(rest.first().copied().unwrap_or(0));
                 SourceExportStatementDetails::LoadGenerator { output }
+            }
+            4 => {
+                let Some(table) = arb::<SpannerTableDesc>(&mut runner) else {
+                    return;
+                };
+                let Some(initial_ts) = arb::<u64>(&mut runner) else {
+                    return;
+                };
+                SourceExportStatementDetails::Spanner {
+                    table,
+                    initial_ts: MzOffset::from(initial_ts),
+                }
             }
             _ => SourceExportStatementDetails::Kafka {},
         };

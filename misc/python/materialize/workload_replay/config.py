@@ -40,6 +40,7 @@ additional_system_parameter_defaults = {
     "max_secrets": "1000000",
     "max_sinks": "1000000",
     "max_sources": "1000000",
+    "max_spanner_connections": "1000000",
     "max_sql_server_connections": "1000000",
     "max_tables": "1000000",
     # TODO: Reenable when CLU-125 is fixed

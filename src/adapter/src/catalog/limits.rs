@@ -22,7 +22,7 @@ use mz_sql::session::vars::{
     MAX_KAFKA_CONNECTIONS, MAX_MATERIALIZED_VIEWS, MAX_MYSQL_CONNECTIONS, MAX_NETWORK_POLICIES,
     MAX_OBJECTS_PER_SCHEMA, MAX_POSTGRES_CONNECTIONS, MAX_QUERY_POLICIES, MAX_REPLICAS_PER_CLUSTER,
     MAX_ROLES, MAX_SCHEMAS_PER_DATABASE, MAX_SECRETS, MAX_SINKS, MAX_SOURCES,
-    MAX_SQL_SERVER_CONNECTIONS, MAX_TABLES, SystemVars, Var,
+    MAX_SPANNER_CONNECTIONS, MAX_SQL_SERVER_CONNECTIONS, MAX_TABLES, SystemVars, Var,
 };
 
 use crate::AdapterError;
@@ -40,6 +40,7 @@ impl CatalogState {
         let mut new_postgres_connections = 0;
         let mut new_mysql_connections = 0;
         let mut new_sql_server_connections = 0;
+        let mut new_spanner_connections = 0;
         let mut new_aws_privatelink_connections = 0;
         let mut new_tables = 0;
         let mut new_sources = 0;
@@ -103,6 +104,7 @@ impl CatalogState {
                             ConnectionDetails::Postgres(_) => new_postgres_connections += 1,
                             ConnectionDetails::MySql(_) => new_mysql_connections += 1,
                             ConnectionDetails::SqlServer(_) => new_sql_server_connections += 1,
+                            ConnectionDetails::Spanner(_) => new_spanner_connections += 1,
                             ConnectionDetails::AwsPrivatelink(_) => {
                                 new_aws_privatelink_connections += 1
                             }
@@ -274,6 +276,7 @@ impl CatalogState {
         let mut current_postgres_connections = 0;
         let mut current_mysql_connections = 0;
         let mut current_sql_server_connections = 0;
+        let mut current_spanner_connections = 0;
         let mut current_kafka_connections = 0;
         for c in self.user_connections() {
             let connection = c
@@ -285,6 +288,7 @@ impl CatalogState {
                 ConnectionDetails::Postgres(_) => current_postgres_connections += 1,
                 ConnectionDetails::MySql(_) => current_mysql_connections += 1,
                 ConnectionDetails::SqlServer(_) => current_sql_server_connections += 1,
+                ConnectionDetails::Spanner(_) => current_spanner_connections += 1,
                 ConnectionDetails::Kafka(_) => current_kafka_connections += 1,
                 ConnectionDetails::Csr(_)
                 | ConnectionDetails::GlueSchemaRegistry(_)
@@ -321,6 +325,13 @@ impl CatalogState {
             SystemVars::max_sql_server_connections,
             "SQL Server Connection",
             MAX_SQL_SERVER_CONNECTIONS.name(),
+        )?;
+        self.validate_resource_limit(
+            current_spanner_connections,
+            new_spanner_connections,
+            SystemVars::max_spanner_connections,
+            "Spanner Connection",
+            MAX_SPANNER_CONNECTIONS.name(),
         )?;
         self.validate_resource_limit(
             current_aws_privatelink_connections,

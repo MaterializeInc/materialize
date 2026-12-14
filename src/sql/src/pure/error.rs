@@ -512,6 +512,103 @@ pub enum SqlServerSourcePurificationError {
     },
 }
 
+/// Logical errors detectable during purification for a Spanner source.
+#[derive(Debug, Clone, thiserror::Error, Eq, PartialEq)]
+pub enum SpannerSourcePurificationError {
+    #[error("{0} is not a SPANNER CONNECTION")]
+    NotSpannerConnection(FullItemName),
+    #[error("failed to connect to Spanner: {0}")]
+    Connect(String),
+    #[error("the database uses the {0} dialect")]
+    UnsupportedDialect(String),
+    #[error("CHANGE STREAM option is required")]
+    MissingChangeStream,
+    #[error("invalid change stream name {0}")]
+    InvalidChangeStreamName(String),
+    #[error("change stream {0} does not exist")]
+    ChangeStreamNotFound(String),
+    #[error("change stream {change_stream} cannot be used: {reason}")]
+    UnusableChangeStream {
+        change_stream: String,
+        reason: String,
+    },
+    #[error("Spanner sources do not support {0}")]
+    UnsupportedReferences(String),
+    #[error(
+        "Spanner sources do not support FORMAT, ENVELOPE, INCLUDE, EXPOSE PROGRESS, column names \
+         or key constraints"
+    )]
+    UnsupportedSourceOptions,
+    #[error("missing REFERENCE")]
+    RequiresExternalReference,
+    #[error("{option} refers to column {column}, which table {table} does not have")]
+    UnknownColumn {
+        option: String,
+        column: String,
+        table: String,
+    },
+    #[error("column {0} is in both TEXT COLUMNS and EXCLUDE COLUMNS")]
+    TextAndExcluded(String),
+    #[error("change stream {change_stream} does not watch column {column}")]
+    UnwatchedColumn {
+        column: String,
+        change_stream: String,
+    },
+    #[error("column {column} of type {spanner_type} cannot be ingested as text")]
+    UnsupportedTextColumn {
+        column: String,
+        spanner_type: String,
+    },
+    #[error("column {table}.{column} of type {spanner_type} is not supported")]
+    UnsupportedColumn {
+        table: String,
+        column: String,
+        spanner_type: String,
+        reason: String,
+    },
+    #[error("table {0} had all columns excluded")]
+    AllColumnsExcluded(String),
+    #[error("a Spanner schema named {0} is not supported")]
+    ReservedSchemaName(String),
+}
+
+impl SpannerSourcePurificationError {
+    pub fn detail(&self) -> Option<String> {
+        match self {
+            Self::UnsupportedDialect(_) => {
+                Some("Only GoogleSQL-dialect databases are supported.".into())
+            }
+            Self::UnsupportedColumn { reason, .. } => Some(reason.clone()),
+            Self::ReservedSchemaName(_) => {
+                Some("Materialize uses this name for the default schema of the database.".into())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn hint(&self) -> Option<String> {
+        match self {
+            Self::UnsupportedReferences(_) => Some(
+                "Add tables with CREATE TABLE ... FROM SOURCE after creating the source.".into(),
+            ),
+            Self::UnusableChangeStream { .. } => Some(
+                "Create the change stream with OPTIONS (value_capture_type = \
+                 'NEW_ROW_AND_OLD_VALUES') and without exclusion options."
+                    .into(),
+            ),
+            Self::UnsupportedColumn { .. } => Some(
+                "Use TEXT COLUMNS (...) to ingest the column as text, or EXCLUDE COLUMNS (...) \
+                 to leave it out."
+                    .into(),
+            ),
+            Self::UnsupportedTextColumn { .. } => {
+                Some("Use EXCLUDE COLUMNS (...) to leave the column out.".into())
+            }
+            _ => None,
+        }
+    }
+}
+
 impl SqlServerSourcePurificationError {
     pub fn detail(&self) -> Option<String> {
         match self {

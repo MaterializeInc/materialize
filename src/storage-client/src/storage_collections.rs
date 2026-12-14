@@ -2042,11 +2042,10 @@ impl StorageCollections for StorageCollectionsImpl {
                             Ingestion(ingestion) => {
                                 use GenericSourceConnection::*;
                                 match ingestion.desc.connection {
-                                    // Kafka, Postgres, MySql, and SQL Server sources all
-                                    // follow wall clock.
-                                    Kafka(_) | Postgres(_) | MySql(_) | SqlServer(_) => {
-                                        Some(TimeDependence::default())
-                                    }
+                                    // Kafka, Postgres, MySql, SQL Server, and Spanner
+                                    // sources all follow wall clock.
+                                    Kafka(_) | Postgres(_) | MySql(_) | SqlServer(_)
+                                    | Spanner(_) => Some(TimeDependence::default()),
                                     // Load generators not further specified.
                                     LoadGenerator(_) => None,
                                 }

@@ -501,6 +501,13 @@ schema_name  text  The␠schema␠of␠the␠upstream␠table␠being␠ingested
 table_name  text  The␠name␠of␠the␠upstream␠table␠being␠ingested.
 
 query TTT
+SELECT name, type, comment FROM objects WHERE schema = 'mz_internal' AND object = 'mz_spanner_source_tables' ORDER BY position
+----
+id  text  The␠ID␠of␠the␠table.␠Corresponds␠to␠`mz_catalog.mz_tables.id`.
+schema_name  text  The␠schema␠of␠the␠upstream␠table␠being␠ingested.␠A␠table␠outside␠any␠named␠schema␠reports␠`default`.
+table_name  text  The␠name␠of␠the␠upstream␠table␠being␠ingested.
+
+query TTT
 SELECT name, type, comment FROM objects WHERE schema = 'mz_internal' AND object = 'mz_kafka_source_tables' ORDER BY position
 ----
 id  text  The␠ID␠of␠the␠table.␠Corresponds␠to␠`mz_catalog.mz_tables.id`.
@@ -1003,6 +1010,7 @@ mz_source_statistics_raw
 mz_source_statistics_with_history
 mz_source_status_history
 mz_source_statuses
+mz_spanner_source_tables
 mz_sql_server_source_tables
 mz_sql_text
 mz_sql_text_redacted

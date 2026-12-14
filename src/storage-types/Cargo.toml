@@ -55,6 +55,7 @@ mz-rocksdb-types = { path = "../rocksdb-types" }
 mz-secrets = { path = "../secrets" }
 mz-ssh-util = { path = "../ssh-util" }
 mz-sql-parser = { path = "../sql-parser" }
+mz-spanner-util = { path = "../spanner-util" }
 mz-sql-server-util = { path = "../sql-server-util" }
 mz-timely-util = { path = "../timely-util" }
 mz-tracing = { path = "../tracing" }

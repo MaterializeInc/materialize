@@ -33,6 +33,7 @@ use mz_storage_types::connections::gcp::{
     GcpAuth, GcpConnection, GcpConnectionReference, GcpWorkloadIdentity,
 };
 use mz_storage_types::connections::inline::ReferencedConnection;
+use mz_storage_types::connections::spanner::SpannerConnection;
 use mz_storage_types::connections::string_or_secret::StringOrSecret;
 use mz_storage_types::connections::{
     AwsPrivatelink, AwsPrivatelinkConnection, AwsPrivatelinkRule, CsrConnection,
@@ -64,14 +65,17 @@ generate_extracted_config!(
     (Brokers, with_options::BrokersList),
     (Credential, StringOrSecret),
     (Database, String),
+    (DatabaseRole, String),
     (Endpoint, String),
     (GcpConnection, with_options::Object),
     (Host, String),
+    (Instance, String),
     (Oauth2ServerUrl, String),
     (Password, with_options::Secret),
     (Port, u16),
     (ProgressTopic, String),
     (ProgressTopicReplicationFactor, i32),
+    (Project, String),
     (PublicKey1, String),
     (PublicKey2, String),
     (Region, String),
@@ -202,6 +206,14 @@ pub(super) fn validate_options_per_connection_type(
             SslKey,
             SslMode,
             User,
+        ],
+        CreateConnectionType::Spanner => &[
+            Database,
+            DatabaseRole,
+            Endpoint,
+            GcpConnection,
+            Instance,
+            Project,
         ],
         CreateConnectionType::IcebergCatalog => &[
             AccessDelegation,
@@ -336,6 +348,37 @@ impl ConnectionOptionExtracted {
                     }
                 }
                 ConnectionDetails::AwsPrivatelink(connection)
+            }
+            CreateConnectionType::Spanner => {
+                scx.require_feature_flag(&vars::ENABLE_SPANNER_SOURCE)?;
+                let gcp_connection = get_gcp_connection_reference(scx, &self)?;
+                if let Some(endpoint) = &self.endpoint {
+                    let url: reqwest::Url = endpoint
+                        .parse()
+                        .map_err(|e| sql_err!("invalid ENDPOINT: {e}"))?;
+                    if !matches!(url.scheme(), "http" | "https") {
+                        sql_bail!("invalid ENDPOINT: the scheme must be http or https");
+                    }
+                }
+                // Without a GCP connection no credentials are sent, which only
+                // a self-managed endpoint can accept.
+                if gcp_connection.is_none() && self.endpoint.is_none() {
+                    sql_bail!("GCP CONNECTION option is required");
+                }
+                ConnectionDetails::Spanner(SpannerConnection {
+                    project: self
+                        .project
+                        .ok_or_else(|| sql_err!("PROJECT option is required"))?,
+                    instance: self
+                        .instance
+                        .ok_or_else(|| sql_err!("INSTANCE option is required"))?,
+                    database: self
+                        .database
+                        .ok_or_else(|| sql_err!("DATABASE option is required"))?,
+                    database_role: self.database_role,
+                    endpoint: self.endpoint,
+                    gcp_connection,
+                })
             }
             CreateConnectionType::Gcp => {
                 let auth = match (self.service_account_key, self.workload_identity_provider) {

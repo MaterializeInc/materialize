@@ -34,6 +34,7 @@ mz-repr = { path = "../../repr", features = ["proptest"] }
 # behind its `schemas` feature, which is on by default.)
 mz-mysql-util = { path = "../../mysql-util", features = ["proptest"] }
 mz-postgres-util = { path = "../../postgres-util" }
+mz-spanner-util = { path = "../../spanner-util", features = ["proptest"] }
 mz-sql-server-util = { path = "../../sql-server-util", features = ["proptest"] }
 prost = "0.14.3"
 proptest = "1.11.0"

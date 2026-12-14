@@ -102,6 +102,7 @@ fn connection_type_name(ct: &CreateConnectionType) -> &'static str {
         CreateConnectionType::Csr => "Confluent Schema Registry",
         CreateConnectionType::GlueSchemaRegistry => "Glue Schema Registry",
         CreateConnectionType::SqlServer => "SQL Server",
+        CreateConnectionType::Spanner => "Spanner",
         CreateConnectionType::IcebergCatalog => "Iceberg Catalog",
     }
 }
@@ -212,6 +213,14 @@ fn extract_source(stmt: &mz_sql_parser::ast::CreateSourceStatement<Raw>) -> Infr
             options,
         } => (
             "SQL Server".to_string(),
+            Some(raw_item_name_to_string(connection)),
+            options_to_properties!(options),
+        ),
+        CreateSourceConnection::Spanner {
+            connection,
+            options,
+        } => (
+            "Spanner".to_string(),
             Some(raw_item_name_to_string(connection)),
             options_to_properties!(options),
         ),

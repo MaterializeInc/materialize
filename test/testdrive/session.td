@@ -62,6 +62,7 @@ max_schemas_per_database                 1000                    "The maximum nu
 max_secrets                              100                     "The maximum number of secrets in the region, across all schemas (Materialize)."
 max_sinks                                1000                    "The maximum number of sinks in the region, across all schemas (Materialize)."
 max_sources                              200                     "The maximum number of sources in the region, across all schemas (Materialize)."
+max_spanner_connections                  1000                    "The maximum number of Spanner connections in the region, across all schemas (Materialize)."
 max_sql_server_connections               1000                    "The maximum number of SQL Server connections in the region, across all schemas (Materialize)."
 max_tables                               200                     "The maximum number of tables in the region, across all schemas (Materialize)."
 network_policy                           default                 "Sets the fallback network policy applied to all users without an explicit policy."

@@ -463,7 +463,12 @@ KNOWN_MISSING_FROM_LD: set[str] = set("""
     with_0dt_caught_up_check_cutoff
     with_0dt_caught_up_check_stability_period
     with_0dt_deployment_ddl_check_interval
+    enable_spanner_source
     enable_gcp_workload_identity
+    max_spanner_connections
+    spanner_source_heartbeat_interval
+    spanner_source_snapshot_progress_report_interval
+    spanner_source_read_stall_timeout
     """.split())
 
 # LaunchDarkly flags that are no longer synchronized parameters (in the current

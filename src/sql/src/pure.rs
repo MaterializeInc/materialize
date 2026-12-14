@@ -84,7 +84,9 @@ use crate::names::{
 use crate::plan::error::PlanError;
 use crate::plan::statement::ddl::load_generator_ast_to_generator;
 use crate::plan::{SourceReferences, StatementContext};
-use crate::pure::error::{IcebergSinkPurificationError, SqlServerSourcePurificationError};
+use crate::pure::error::{
+    IcebergSinkPurificationError, SpannerSourcePurificationError, SqlServerSourcePurificationError,
+};
 use crate::pure::mysql::{ensure_binlog_full_metadata, is_binlog_full_metadata};
 use crate::{kafka_util, normalize};
 
@@ -103,6 +105,7 @@ pub use source_preparation::{
 
 pub mod mysql;
 pub mod postgres;
+pub mod spanner;
 pub mod sql_server;
 
 pub(crate) struct RequestedSourceExport<T> {
@@ -272,6 +275,12 @@ pub enum PurifiedExportDetails {
         excl_columns: Option<Vec<Ident>>,
         capture_instance: Arc<str>,
         initial_lsn: mz_sql_server_util::cdc::Lsn,
+    },
+    Spanner {
+        table: mz_spanner_util::desc::SpannerTableDesc,
+        text_columns: Option<Vec<Ident>>,
+        exclude_columns: Option<Vec<Ident>>,
+        initial_ts: MzOffset,
     },
     Kafka {},
     LoadGenerator {
@@ -838,6 +847,7 @@ enum PreparedSourceConnection {
         CatalogItemId,
         mz_storage_types::connections::MySqlConnection,
     ),
+    Spanner(mz_storage_types::connections::spanner::SpannerConnection),
     LoadGenerator(mz_storage_types::sources::load_generator::LoadGenerator),
 }
 
@@ -914,6 +924,19 @@ impl CreateSourcePreparation {
                 };
                 PreparedSourceConnection::SqlServer(
                     item.id(),
+                    connection.clone().into_inline_connection(catalog),
+                )
+            }
+            CreateSourceConnection::Spanner { connection, .. } => {
+                scx.require_feature_flag(&crate::session::vars::ENABLE_SPANNER_SOURCE)?;
+                let item = scx.get_item_by_resolved_name(connection)?;
+                let Connection::Spanner(connection) = item.connection()? else {
+                    return Err(SpannerSourcePurificationError::NotSpannerConnection(
+                        scx.catalog.resolve_full_name(item.name()),
+                    )
+                    .into());
+                };
+                PreparedSourceConnection::Spanner(
                     connection.clone().into_inline_connection(catalog),
                 )
             }
@@ -1277,6 +1300,32 @@ async fn execute_create_source_preparation(
             {
                 excl_cols_option.value = Some(WithOptionValue::Sequence(normalized_excl_columns));
             }
+        }
+        (
+            CreateSourceConnection::Spanner { options, .. },
+            PreparedSourceConnection::Spanner(connection),
+        ) => {
+            let crate::plan::statement::ddl::SpannerConfigOptionExtracted {
+                change_stream,
+                seen: _,
+            } = options.clone().try_into()?;
+            let change_stream =
+                change_stream.ok_or(SpannerSourcePurificationError::MissingChangeStream)?;
+            // Tables are added with `CREATE TABLE ... FROM SOURCE`.
+            if let Some(references) = external_references {
+                Err(SpannerSourcePurificationError::UnsupportedReferences(
+                    references.to_string(),
+                ))?
+            }
+            // NOTE: Anything else of the old syntax would create a progress
+            // subsource, which a Spanner source never has.
+            if uses_old_syntax {
+                Err(SpannerSourcePurificationError::UnsupportedSourceOptions)?
+            }
+
+            (_, _, retrieved_source_references) =
+                spanner::source_references(&connection, &change_stream, storage_configuration)
+                    .await?;
         }
         (
             CreateSourceConnection::MySql { options, .. },
@@ -1886,6 +1935,15 @@ async fn purify_alter_source_refresh_references(
             .await?;
             source_references
         }
+        GenericSourceConnection::Spanner(spanner_source) => {
+            let (_, _, references) = spanner::source_references(
+                &spanner_source.connection,
+                &spanner_source.change_stream,
+                storage_configuration,
+            )
+            .await?;
+            references
+        }
         GenericSourceConnection::LoadGenerator(load_gen_connection) => {
             let reference_client = SourceReferenceClient::LoadGenerator {
                 generator: &load_gen_connection.load_generator,
@@ -2092,6 +2150,25 @@ async fn execute_table_from_source_preparation(
             // There should be exactly one source_export returned for this statement
             let (_, purified_export) = purified_source_exports.source_exports.into_element();
             purified_export
+        }
+        GenericSourceConnection::Spanner(spanner_source) => {
+            let (client, stream_desc, references) = spanner::source_references(
+                &spanner_source.connection,
+                &spanner_source.change_stream,
+                storage_configuration,
+            )
+            .await?;
+            retrieved_source_references = references;
+            spanner::purify_source_export(
+                &client,
+                &stream_desc,
+                &retrieved_source_references,
+                &requested_references,
+                &qualified_text_columns,
+                &qualified_exclude_columns,
+                &unresolved_source_name,
+            )
+            .await?
         }
         GenericSourceConnection::LoadGenerator(load_gen_connection) => {
             let reference_client = SourceReferenceClient::LoadGenerator {
@@ -2361,6 +2438,14 @@ fn finish_table_from_source(
                 with_options,
             )?;
         }
+        PurifiedExportDetails::Spanner { .. } => {
+            spanner::generate_source_export_statement_values(&scx, purified_export)?.apply(
+                "Spanner",
+                columns,
+                constraints,
+                with_options,
+            )?;
+        }
         PurifiedExportDetails::LoadGenerator { .. } => {
             let (desc, output) = match purified_export.details {
                 PurifiedExportDetails::LoadGenerator { table, output } => (table, output),
@@ -2446,6 +2531,9 @@ pub fn generate_progress_subsource_statement(
         }
         CreateSourceConnection::MySql { .. } => {
             &mz_storage_types::sources::mysql::MYSQL_PROGRESS_DESC
+        }
+        CreateSourceConnection::Spanner { .. } => {
+            &mz_storage_types::sources::spanner::SPANNER_PROGRESS_DESC
         }
         CreateSourceConnection::LoadGenerator { .. } => {
             &mz_storage_types::sources::load_generator::LOAD_GEN_PROGRESS_DESC
@@ -2546,6 +2634,9 @@ pub fn generate_subsource_statements(
                 source_name,
                 subsources,
             )?
+        }
+        PurifiedExportDetails::Spanner { .. } => {
+            bail_internal!("Spanner sources have no subsources")
         }
         PurifiedExportDetails::LoadGenerator { .. } => {
             let mut subsource_stmts = Vec::with_capacity(subsources.len());

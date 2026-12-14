@@ -392,6 +392,9 @@ impl<T: Timestamp + TimestampManipulation + Lattice + Codec64 + Display + Sync>
                                 .await;
                                 to_vec_row(uppers)
                             }
+                            GenericSourceConnection::Spanner(_) => {
+                                unimplemented!("Spanner sources are not rendered yet")
+                            }
                             GenericSourceConnection::LoadGenerator(_) => {
                                 let uppers =
                                     reclock_resume_uppers::<LoadGeneratorSourceConnection, _>(
