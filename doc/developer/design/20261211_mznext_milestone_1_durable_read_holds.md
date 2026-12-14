@@ -265,7 +265,7 @@ fn sequence_ddl(ddl) -> Result {
 ```
 
 Where the current controllers are a component that sits in `environmentd` and
-has a protocol to talk to `clusterd`.
+has a protocol for talking to `clusterd`.
 
 Instead, the work in the adapter should look like this:
 
