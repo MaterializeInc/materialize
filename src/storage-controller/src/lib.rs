@@ -62,7 +62,9 @@ use mz_storage_client::controller::{
     StorageMetadata, StorageTxn, StorageWriteOp, TableRegistration, WallclockLag,
     WallclockLagHistogramPeriod,
 };
-use mz_storage_client::freshness_histogram::{FreshnessHistogramSender, Observation};
+use mz_storage_client::freshness_histogram::{
+    FreshnessHistogramSender, Observation, frontier_lag_ms,
+};
 use mz_storage_client::healthcheck::{
     MZ_AWS_PRIVATELINK_CONNECTION_STATUS_HISTORY_DESC, MZ_SINK_STATUS_HISTORY_DESC,
     MZ_SOURCE_STATUS_HISTORY_DESC, REPLICA_STATUS_HISTORY_DESC,
@@ -3823,10 +3825,8 @@ where
                 };
 
                 if sample_freshness {
-                    let lag_ms = (!collection_unreadable).then(|| {
-                        let lag = frontier_lag(&frontiers.write_frontier);
-                        u64::try_from(lag.as_millis()).unwrap_or(u64::MAX)
-                    });
+                    let lag_ms = (!collection_unreadable)
+                        .then(|| frontier_lag_ms(now_ms, &frontiers.write_frontier));
                     observations.push(Observation {
                         object_id: id,
                         observed_at_ms: now_ms,

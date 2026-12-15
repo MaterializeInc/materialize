@@ -20,7 +20,8 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use mz_ore::metrics::IntCounter;
-use mz_repr::{Datum, GlobalId, RelationDesc, Row, SqlScalarType};
+use mz_repr::{Datum, GlobalId, RelationDesc, Row, SqlScalarType, Timestamp};
+use timely::progress::Antichain;
 use tokio::sync::mpsc;
 
 pub const SECOND_MS: u64 = 1_000;
@@ -58,6 +59,13 @@ pub struct Observation {
     /// `None` if the object was unreadable.
     pub lag_ms: Option<u64>,
     pub labels: BTreeMap<&'static str, String>,
+}
+
+/// Lag at the observation time. A completed collection has zero lag.
+pub fn frontier_lag_ms(now_ms: u64, frontier: &Antichain<Timestamp>) -> u64 {
+    frontier
+        .as_option()
+        .map_or(0, |ts| mz_cluster_client::wallclock_lag_ms(now_ms, ts))
 }
 
 /// Bucket widths below one second, as `(range start, width)` in milliseconds,
@@ -361,6 +369,16 @@ impl FreshnessHistogramSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[mz_ore::test]
+    fn freshness_preserves_milliseconds_while_legacy_lag_rounds_up() {
+        let legacy = mz_cluster_client::WallclockLagFn::new((|| 10_000).into());
+        for lag in [120, 4_999] {
+            let ts = Timestamp::new(10_000 - lag);
+            assert_eq!(frontier_lag_ms(10_000, &Antichain::from_elem(ts)), lag);
+            assert_eq!(legacy(ts).as_secs(), lag.div_ceil(1_000));
+        }
+    }
 
     #[mz_ore::test]
     fn round_thresholds_are_bucket_bounds() {

@@ -40,7 +40,7 @@ use mz_repr::adt::timestamp::CheckedTimestamp;
 use mz_repr::refresh_schedule::RefreshSchedule;
 use mz_repr::{Datum, Diff, GlobalId, RelationDesc, Row, Timestamp};
 use mz_storage_client::controller::{IntrospectionType, WallclockLag, WallclockLagHistogramPeriod};
-use mz_storage_client::freshness_histogram::Observation;
+use mz_storage_client::freshness_histogram::{Observation, frontier_lag_ms};
 use mz_storage_types::read_holds::{self, ReadHold};
 use mz_storage_types::read_policy::ReadPolicy;
 use thiserror::Error;
@@ -595,10 +595,7 @@ impl Instance {
                 *stash.entry(key).or_default() += Diff::ONE;
 
                 if sample_freshness {
-                    let lag_ms = readable.then(|| {
-                        let lag = frontier_lag(&write_frontier);
-                        u64::try_from(lag.as_millis()).unwrap_or(u64::MAX)
-                    });
+                    let lag_ms = readable.then(|| frontier_lag_ms(now_ms, &write_frontier));
                     observations.push(Observation {
                         object_id: *id,
                         observed_at_ms: now_ms,
