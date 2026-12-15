@@ -11,7 +11,8 @@
 priority: 70
 
 steps:
-  - label: Bump change date
+  - id: bump-change-date
+    label: Bump change date
     timeout_in_minutes: 10
     command: ci/license/bump-change-date.sh
     agents:

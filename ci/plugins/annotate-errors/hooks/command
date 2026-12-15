@@ -11,7 +11,7 @@
 
 set -uo pipefail
 
-# The post-command hook annotates a failure from the log between these markers.
+# The pre-exit hook annotates a failure from the log between these markers.
 start="\$ $BUILDKITE_COMMAND"
 end="ci-annotate-errors: Annotating the failure above"
 

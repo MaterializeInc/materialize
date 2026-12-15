@@ -13,7 +13,8 @@
 priority: -50
 
 steps:
-  - command: bin/ci-builder run stable bin/pyactivate -m ci.cleanup.aws
+  - id: cleanup-aws
+    command: bin/ci-builder run stable bin/pyactivate -m ci.cleanup.aws
     timeout_in_minutes: 10
     agents:
       queue: linux-x86_64
@@ -24,7 +25,8 @@ steps:
     plugins:
        - ./ci/plugins/scratch-aws-access
 
-  - command: bin/ci-builder run stable bin/pyactivate -m ci.cleanup.launchdarkly
+  - id: cleanup-launchdarkly
+    command: bin/ci-builder run stable bin/pyactivate -m ci.cleanup.launchdarkly
     timeout_in_minutes: 10
     agents:
       queue: linux-x86_64

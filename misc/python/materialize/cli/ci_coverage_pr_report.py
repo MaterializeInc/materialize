@@ -8,6 +8,7 @@
 # by the Apache License, Version 2.0.
 
 import argparse
+import html
 import os
 import re
 import subprocess
@@ -198,8 +199,9 @@ ci-coverage-pr-report creates a code coverage report for CI.""",
 
     for lcov_file in args.tests:
         mark_covered_lines(lcov_file, coverage)
+    missing_unit_tests = args.unittests and not os.path.isfile(args.unittests)
     if args.unittests:
-        if os.path.isfile(args.unittests):
+        if not missing_unit_tests:
             mark_covered_lines(args.unittests, coverage, unittests=True)
         else:
             test_case = junit_xml.TestCase("Unit Tests", "Code Coverage")
@@ -270,6 +272,25 @@ ci-coverage-pr-report creates a code coverage report for CI.""",
     junit_report = MZ_ROOT / ci_util.junit_report_filename("coverage")
     with junit_report.open("w") as f:
         junit_xml.to_xml_report_file(f, [junit_suite])
+
+    # Show coverage immediately. The command hook records the final result,
+    # including any subsequent failure generating or uploading the HTML report.
+    if buildkite.is_in_buildkite():
+        summary = "\n\n".join(
+            f"{error['message']}\n"
+            f"<pre>{html.escape((error['output'] or '')[:10000])}</pre>"
+            for case in test_cases
+            for error in case.errors
+        )
+        try:
+            buildkite.add_annotation(
+                "error" if missing_unit_tests else "info",
+                "Code coverage",
+                summary,
+                context="coverage",
+            )
+        except Exception as e:
+            print(f"Could not annotate coverage: {e}")
 
 
 if __name__ == "__main__":

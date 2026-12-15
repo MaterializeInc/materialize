@@ -31,10 +31,15 @@ class BuildDataStorage(BaseDataStorage):
         build_id = buildkite.get_var(BuildkiteEnvVar.BUILDKITE_BUILD_ID)
         branch = buildkite.get_var(BuildkiteEnvVar.BUILDKITE_BRANCH)
         commit_hash = buildkite.get_var(BuildkiteEnvVar.BUILDKITE_COMMIT)
-        main_ancestor_commit_hash = git.get_common_ancestor_commit(
-            remote=git.get_remote(), branch="main"
-        )
-        mz_version = MzVersion.parse_cargo()
+        # mkpipeline captures these before a command can modify the checkout.
+        mz_version = os.getenv("CI_ANALYTICS_MZ_VERSION")
+        if mz_version is not None:
+            main_ancestor_commit_hash = os.getenv("CI_ANALYTICS_MAIN_ANCESTOR")
+        else:
+            main_ancestor_commit_hash = git.get_common_ancestor_commit(
+                remote=git.get_remote(), branch="main"
+            )
+            mz_version = str(MzVersion.parse_cargo())
 
         sql_statements = []
         sql_statements.append(f"""
@@ -57,7 +62,7 @@ class BuildDataStorage(BaseDataStorage):
               {as_sanitized_literal(branch)},
               {as_sanitized_literal(commit_hash)},
               {as_sanitized_literal(main_ancestor_commit_hash)},
-              {as_sanitized_literal(str(mz_version))},
+              {as_sanitized_literal(mz_version)},
               now(),
               {self.data_version}
             WHERE NOT EXISTS
@@ -87,7 +92,7 @@ class BuildDataStorage(BaseDataStorage):
         shard_index = buildkite.get_var(
             BuildkiteEnvVar.BUILDKITE_PARALLEL_JOB, "NULL::INT"
         )
-        retry_count = buildkite.get_var(BuildkiteEnvVar.BUILDKITE_RETRY_COUNT)
+        retry_count = buildkite.get_var(BuildkiteEnvVar.BUILDKITE_RETRY_COUNT, "0")
         agent_type = buildkite.get_var(
             BuildkiteEnvVar.BUILDKITE_AGENT_META_DATA_AWS_INSTANCE_TYPE
         ) or buildkite.get_var(BuildkiteEnvVar.BUILDKITE_AGENT_META_DATA_INSTANCE_TYPE)
@@ -103,7 +108,24 @@ class BuildDataStorage(BaseDataStorage):
         else:
             start_time_with_tz = "NULL::TIMESTAMPTZ"
 
+        # The connector commits each statement separately. Keep the previous
+        # attempt current until one UPDATE switches both flags together.
+        same_shard = f"""
+            build_id = {as_sanitized_literal(build_id)}
+            AND build_step_id = {as_sanitized_literal(step_id)}
+            AND shard_index IS NOT DISTINCT FROM {shard_index}
+        """
         sql_statements = []
+        # Record the expected count before the first shard can appear green.
+        if shards := os.getenv("CI_ANALYTICS_SHARDS"):
+            sql_statements.append(f"""
+                INSERT INTO build_step_shards (build_id, build_step_id, shard_count)
+                SELECT {as_sanitized_literal(build_id)}, {as_sanitized_literal(step_id)}, {int(shards)}
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM build_step_shards WHERE build_id = {as_sanitized_literal(build_id)}
+                    AND build_step_id = {as_sanitized_literal(step_id)}
+                );
+                """)
         sql_statements.append(f"""
             INSERT INTO build_job
             (
@@ -130,7 +152,7 @@ class BuildDataStorage(BaseDataStorage):
               {start_time_with_tz},
               now(),
               now(),
-              TRUE,
+              NOT EXISTS (SELECT 1 FROM build_job WHERE {same_shard} AND is_latest_retry),
               {was_successful},
               {as_sanitized_literal(agent_type)}
             WHERE NOT EXISTS
@@ -141,15 +163,15 @@ class BuildDataStorage(BaseDataStorage):
             );
             """)
 
-        sql_statements.append(f"""
-            UPDATE build_job
-            SET is_latest_retry = FALSE
-            WHERE build_id = {as_sanitized_literal(build_id)}
-            AND build_step_id = {as_sanitized_literal(step_id)}
-            AND (shard_index = {shard_index} OR shard_index IS NULL)
-            AND build_job_id <> {as_sanitized_literal(job_id)}
-            ;
-            """)
+        if int(retry_count) > 0:
+            sql_statements.append(f"""
+                UPDATE build_job
+                SET is_latest_retry = (build_job_id = {as_sanitized_literal(job_id)})
+                WHERE {same_shard}
+                AND NOT EXISTS (
+                    SELECT 1 FROM build_job WHERE {same_shard} AND retry_count > {retry_count}
+                );
+                """)
 
         # The build_job_id guard makes the INSERT safe to replay, and the
         # UPDATE assigns a fixed value.

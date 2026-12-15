@@ -20,4 +20,5 @@ DELETE FROM console_scalability_result WHERE build_job_id IN (SELECT build_job_i
 DELETE FROM build_annotation_error WHERE build_job_id IN (SELECT build_job_id FROM build_annotation WHERE build_id IN (%build-ids%));
 DELETE FROM build_annotation WHERE build_id IN (%build-ids%);
 DELETE FROM build_job WHERE build_id IN (%build-ids%);
+DELETE FROM build_step_shards WHERE build_id IN (%build-ids%);
 DELETE FROM build WHERE build_id IN (%build-ids%);

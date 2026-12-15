@@ -11,7 +11,8 @@
 priority: 80
 
 steps:
-  - command: bin/ci-builder run stable bin/pyactivate -m ci.deploy_mz.version
+  - id: deploy-mz-version
+    command: bin/ci-builder run stable bin/pyactivate -m ci.deploy_mz.version
     timeout_in_minutes: 30
     concurrency: 1
     concurrency_group: deploy-mz/version
@@ -32,7 +33,8 @@ steps:
     concurrency: 1
     concurrency_group: deploy-mz/linux/aarch64
 
-  - command: bin/ci-builder run stable bin/pyactivate -m ci.deploy_mz.docker
+  - id: deploy-mz-docker
+    command: bin/ci-builder run stable bin/pyactivate -m ci.deploy_mz.docker
     timeout_in_minutes: 30
     depends_on:
       - linux-x86_64

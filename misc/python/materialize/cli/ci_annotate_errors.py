@@ -16,13 +16,15 @@ import json
 import mmap
 import os
 import re
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import urllib.parse
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from itertools import chain
@@ -413,6 +415,19 @@ class ObservedErrorWithLocation(ObservedError):
 @dataclass(kw_only=True, unsafe_hash=True)
 class FailureInCoverageRun(ObservedError):
 
+    @classmethod
+    def from_junit(cls, error: JunitError) -> "FailureInCoverageRun":
+        return cls(
+            error_type="Failure",
+            internal_error_type=(
+                "UNKNOWN ERROR"
+                if error.testcase == "Unit Tests"
+                else "FAILURE_IN_COVERAGE_MODE"
+            ),
+            error_message="\n".join(filter(None, [error.message, error.text])),
+            location=error.testcase,
+        )
+
     def to_text(self) -> str:
         return f"{self.location}: {self.error_message_as_text()}"
 
@@ -532,41 +547,84 @@ and finds associated open GitHub issues in Materialize repository.""",
         metavar="MARKER",
         help="also search this job's log on Buildkite, up to the last MARKER",
     )
+    parser.add_argument(
+        "--command-step",
+        action="store_true",
+        help="limit analytics to this command attempt and its annotations",
+    )
     parser.add_argument("log_files", nargs="*", help="log files to search in")
     args = parser.parse_args()
-
-    if args.buildkite_log_until:
-        # Unlike output the caller captures, Buildkite's log has secrets redacted.
-        try:
-            args.log_files.insert(0, write_buildkite_log(args.buildkite_log_until))
-        except Exception as e:
-            if not args.test_result:
-                raise
-            print(f"Could not retrieve the Buildkite job log: {e}", file=sys.stderr)
-            # Let the unexplained failure path record the failed attempt.
-            args.test_desc += (
-                f"\nCould not retrieve the job log (exit status {args.test_result}).\n"
-                f"<pre>{html.escape(str(e))}</pre>\n"
-                "See the linked job for the command output."
-            )
 
     test_analytics_config = create_test_analytics_config_with_hostname(
         args.cloud_hostname
     )
     test_analytics = TestAnalyticsDb(test_analytics_config)
 
-    test_analytics.builds.add_build_job(was_successful=args.test_result == 0)
+    if args.command_step:
+        # Coverage is displayed immediately, but belongs to the final attempt.
+        coverage = []
+        report = ci_util.junit_report_filename("coverage")
+        if report.is_file():
+            try:
+                coverage = [
+                    FailureInCoverageRun.from_junit(error)
+                    for error in _get_errors_from_junit_file(str(report))
+                ]
+            except Exception as e:
+                print(f"Could not read coverage report: {e}", file=sys.stderr)
 
-    number_of_unknown_errors, ignore_failure = annotate_logged_errors(
-        args.log_files,
-        test_analytics,
-        args.test_cmd,
-        args.test_desc,
-        args.test_result,
-        args.log_start_at_last,
-    )
+        failed = bool(args.test_result) or any(
+            e.internal_error_type == "UNKNOWN ERROR" for e in coverage
+        )
+        test_analytics.builds.add_build_job(was_successful=not failed)
+        if failed or coverage:
+            add_annotation_summary(test_analytics, is_failure=failed)
+            store_errors(test_analytics, coverage)
 
+    attempt = None
+    if args.command_step and args.test_result:
+        # The ledger needs both the job and the failure annotation. Save them
+        # while fetching the log so a slow lookup can't hide the attempt.
+        attempt = ThreadPoolExecutor(max_workers=1).submit(
+            test_analytics.submit_updates
+        )
+        # Keep the error details on a separate queue until the job is stored.
+        test_analytics = TestAnalyticsDb(test_analytics_config)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        if args.buildkite_log_until:
+            # Unlike output the caller captures, Buildkite's log has secrets redacted.
+            try:
+                args.log_files.insert(
+                    0, write_buildkite_log(args.buildkite_log_until, tmp)
+                )
+            except Exception as e:
+                if not args.test_result:
+                    raise
+                print(f"Could not retrieve the Buildkite job log: {e}", file=sys.stderr)
+                # Let the unexplained failure path record the failed attempt.
+                args.test_desc += (
+                    f"\nCould not retrieve the job log (exit status {args.test_result}).\n"
+                    f"<pre>{html.escape(str(e))}</pre>\n"
+                    "See the linked job for the command output."
+                )
+
+        number_of_unknown_errors, ignore_failure = annotate_logged_errors(
+            args.log_files,
+            test_analytics,
+            args.test_cmd,
+            args.test_desc,
+            args.test_result,
+            args.log_start_at_last,
+            command_step=args.command_step,
+        )
+
+    # Include connection retries and notification settings in the budget.
+    if args.command_step:
+        signal.alarm(30)
     try:
+        if attempt is not None:
+            attempt.result()
         test_analytics.submit_updates()
     except Exception as e:
         if not isinstance(e, TestAnalyticsUploadError):
@@ -574,6 +632,9 @@ and finds associated open GitHub issues in Materialize repository.""",
 
         # An error during an upload must never cause the build to fail
         test_analytics.on_upload_failed(e)
+    finally:
+        if args.command_step:
+            signal.alarm(0)
 
     if ignore_failure and args.test_result:
         print(
@@ -601,6 +662,7 @@ def annotate_errors(
     test_desc: str,
     test_result: int,
     ignore_failure: bool,
+    command_step: bool,
 ) -> None:
     assert len(unknown_errors) > 0 or len(known_errors) > 0
     annotation_style = "info" if not unknown_errors else "error"
@@ -622,7 +684,7 @@ def annotate_errors(
 
     add_annotation_raw(style=annotation_style, markdown=annotation.to_markdown())
 
-    store_annotation_in_test_analytics(test_analytics_db, annotation)
+    store_annotation_in_test_analytics(test_analytics_db, annotation, command_step)
 
 
 def annotate_unexplained_failure(
@@ -632,6 +694,7 @@ def annotate_unexplained_failure(
     test_result: int,
     build_history_on_main: BuildHistory | None = None,
     log_file: str | None = None,
+    command_step: bool = False,
 ) -> None:
     """
     Safety net: the test failed, but there are no unknown or known errors to
@@ -639,7 +702,12 @@ def annotate_unexplained_failure(
     unnoticed, with the end of `log_file` and the current failures on main
     branch.
     """
-    if ui.env_is_truthy("BUILDKITE") and test_result != 0 and not job_was_canceled():
+    # For commands the pre-exit hook already checked the agent's final status.
+    if (
+        ui.env_is_truthy("BUILDKITE")
+        and test_result != 0
+        and (command_step or not job_was_canceled())
+    ):
         annotation = Annotation(
             suite_name=get_suite_name(),
             buildkite_job_id=os.getenv("BUILDKITE_JOB_ID", ""),
@@ -663,7 +731,7 @@ def annotate_unexplained_failure(
                     markdown += f"\n    {line.rstrip()[:500]}"
         add_annotation_raw(style="error", markdown=markdown)
 
-        store_annotation_in_test_analytics(test_analytics, annotation)
+        store_annotation_in_test_analytics(test_analytics, annotation, command_step)
 
 
 def group_identical_errors(
@@ -690,6 +758,7 @@ def annotate_logged_errors(
     test_desc: str,
     test_result: int,
     log_start_at_last: str | None = None,
+    command_step: bool = False,
 ) -> tuple[int, bool]:
     """
     Returns the number of unknown errors, 0 when all errors are known or there
@@ -697,15 +766,18 @@ def annotate_logged_errors(
     This will be used to fail a test even if the test itself succeeded, as long
     as it had any unknown error logs.
     """
-    if not log_files and test_result == 0:
-        return (0, False)
-
-    executor = ThreadPoolExecutor()
-    artifacts_future = executor.submit(ci_util.get_artifacts)
+    # A command's Buildkite log is linked directly to the job.
+    artifacts_future = (
+        None
+        if command_step or not log_files
+        else ThreadPoolExecutor().submit(ci_util.get_artifacts)
+    )
 
     errors = get_errors(log_files, log_start_at_last)
 
     if not errors:
+        if not command_step:
+            test_analytics.builds.add_build_job(was_successful=test_result == 0)
         # No error pattern was detected in the logs and no junit report
         # contains an error, but the test may still have failed.
         annotate_unexplained_failure(
@@ -713,7 +785,14 @@ def annotate_logged_errors(
             test_cmd,
             test_desc,
             test_result,
+            # Avoid further history requests if the log API is down.
+            build_history_on_main=(
+                None
+                if log_files
+                else BuildHistory(os.getenv("BUILDKITE_PIPELINE_SLUG", ""), "main", [])
+            ),
             log_file=log_files[0] if log_files else None,
+            command_step=command_step,
         )
         return (0, False)
 
@@ -726,12 +805,18 @@ def annotate_logged_errors(
     # The first matching issue wins, so Linear issues come first. Issues moved
     # from database-issues to Linear stay behind closed with the same
     # ci-regexp.
-    known_issues, linear_issues_with_invalid_regex = get_known_issues_from_linear()
-    github_known_issues, issues_with_invalid_regex = get_known_issues_from_github(token)
-    known_issues.extend(github_known_issues)
     unknown_errors: list[ObservedBaseError] = []
-    unknown_errors.extend(linear_issues_with_invalid_regex)
-    unknown_errors.extend(issues_with_invalid_regex)
+    known_issues: list[KnownGitHubIssue] = []
+    try:
+        known_issues, invalid_linear = get_known_issues_from_linear()
+        unknown_errors.extend(invalid_linear)
+        github_issues, invalid_github = get_known_issues_from_github(token)
+        known_issues.extend(github_issues)
+        unknown_errors.extend(invalid_github)
+    except Exception:
+        if not command_step:
+            raise
+        traceback.print_exc()
 
     job = os.getenv("BUILDKITE_JOB_ID")
 
@@ -839,7 +924,7 @@ def annotate_logged_errors(
                 )
 
     if errors:
-        artifacts = artifacts_future.result()
+        artifacts = artifacts_future.result() if artifacts_future else []
         for error in errors:
             if isinstance(error, ErrorLog):
                 for artifact in artifacts:
@@ -868,16 +953,7 @@ def annotate_logged_errors(
                 )
             elif isinstance(error, JunitError):
                 if "in Code Coverage" in error.text or "covered" in error.message:
-                    msg = "\n".join(filter(None, [error.message, error.text]))
-                    # Don't bother looking up known issues for code coverage report, just print it verbatim as an info message
-                    known_errors.append(
-                        FailureInCoverageRun(
-                            error_type="Failure",
-                            internal_error_type="FAILURE_IN_COVERAGE_MODE",
-                            error_message=msg,
-                            location=error.testcase,
-                        )
-                    )
+                    known_errors.append(FailureInCoverageRun.from_junit(error))
                 else:
                     # JUnit error
                     all_error_details_raw = error.text
@@ -936,6 +1012,12 @@ def annotate_logged_errors(
                 ignore_failure = False
                 break
 
+    if not command_step:
+        # A log error can fail a passing test. The insert commits separately
+        # from the update for workflows that have already recorded their job.
+        test_analytics.builds.add_build_job(
+            was_successful=not test_result and not unknown_errors
+        )
     build_history_on_main = get_failures_on_main(test_analytics)
     if unknown_errors or known_errors:
         try:
@@ -948,6 +1030,7 @@ def annotate_logged_errors(
                 test_desc,
                 test_result,
                 ignore_failure,
+                command_step,
             )
         except Exception as e:
             print(f"Annotating failed, continuing: {e}")
@@ -955,10 +1038,16 @@ def annotate_logged_errors(
         # Errors were detected in the logs, but all of them were classified
         # away, yet the test may still have failed.
         annotate_unexplained_failure(
-            test_analytics, test_cmd, test_desc, test_result, build_history_on_main
+            test_analytics,
+            test_cmd,
+            test_desc,
+            test_result,
+            build_history_on_main,
+            command_step=command_step,
         )
 
-    store_known_issues_in_test_analytics(test_analytics, known_issues)
+    if not command_step:
+        store_known_issues_in_test_analytics(test_analytics, known_issues)
 
     return (len(unknown_errors), ignore_failure)
 
@@ -1044,6 +1133,8 @@ def _get_errors_from_log_file(
             if marker_position >= 0:
                 start_position = marker_position
 
+        if os.path.basename(log_file_name) == "buildkite.log":
+            log_file_name = "buildkite.log"
         error_logs.extend(_collect_errors_in_logs(data, log_file_name, start_position))
         error_logs.extend(
             _collect_service_panics_in_logs(data, log_file_name, start_position)
@@ -1406,7 +1497,7 @@ def job_was_canceled() -> bool:
     raise ValueError("Job not found")
 
 
-def write_buildkite_log(until: str) -> str:
+def write_buildkite_log(until: str, directory: str) -> str:
     log = ""
     # The agent uploads the log in chunks, so `until` can take a moment to show.
     for _ in range(30):
@@ -1418,9 +1509,10 @@ def write_buildkite_log(until: str) -> str:
         if until in log:
             break
         time.sleep(2)
-    with open("buildkite.log", "w") as f:
+    path = os.path.join(directory, "buildkite.log")
+    with open(path, "w") as f:
         f.write(log.rsplit(until, 1)[0])
-    return "buildkite.log"
+    return path
 
 
 def get_suite_name(include_retry_info: bool = True) -> str:
@@ -1458,15 +1550,34 @@ def store_known_issues_in_test_analytics(
         test_analytics.known_issues.add_or_update_issue(issue)
 
 
-def store_annotation_in_test_analytics(
-    test_analytics: TestAnalyticsDb, annotation: Annotation
-) -> None:
-    # the build step was already inserted before
-    # the buildkite status may have been successful but the build may still fail due to unknown errors in the log
-    test_analytics.builds.update_build_job_success(
-        was_successful=not annotation.is_failure
+def add_annotation_summary(test_analytics: TestAnalyticsDb, is_failure: bool) -> None:
+    test_analytics.build_annotations.add_annotation(
+        build_annotation_storage.AnnotationEntry(
+            test_suite=get_suite_name(include_retry_info=False),
+            test_retry_count=get_retry_count(),
+            is_failure=is_failure,
+        ),
     )
 
+
+def store_annotation_in_test_analytics(
+    test_analytics: TestAnalyticsDb, annotation: Annotation, command_step: bool
+) -> None:
+    if not command_step:
+        # Unknown errors can fail an otherwise successful test.
+        test_analytics.builds.update_build_job_success(
+            was_successful=not annotation.is_failure
+        )
+        add_annotation_summary(test_analytics, annotation.is_failure)
+
+    store_errors(
+        test_analytics, chain(annotation.known_errors, annotation.unknown_errors)
+    )
+
+
+def store_errors(
+    test_analytics: TestAnalyticsDb, errors: Iterable[ObservedBaseError]
+) -> None:
     error_entries = [
         AnnotationErrorEntry(
             error_type=error.internal_error_type,
@@ -1482,17 +1593,10 @@ def store_annotation_in_test_analytics(
             ),
             occurrence_count=error.occurrences,
         )
-        for error in chain(annotation.known_errors, annotation.unknown_errors)
+        for error in errors
     ]
 
-    test_analytics.build_annotations.add_annotation(
-        build_annotation_storage.AnnotationEntry(
-            test_suite=get_suite_name(include_retry_info=False),
-            test_retry_count=get_retry_count(),
-            is_failure=annotation.is_failure,
-            errors=error_entries,
-        ),
-    )
+    test_analytics.build_annotations.add_errors(error_entries)
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ from typing import Any
 import requests
 import yaml
 
-from materialize import git, mzbuild, spawn, ui
+from materialize import ci_util, git, mzbuild, spawn, ui
 from materialize.buildkite_insights.buildkite_api import generic_api
 from materialize.mz_version import MzVersion
 from materialize.mzcompose.composition import Composition
@@ -593,7 +593,7 @@ so it is executed.""",
                 lto,
                 keep_steps,
             )
-    add_annotate_errors_plugin(pipeline)
+    add_annotate_errors_plugin(pipeline, args.dry_run)
     truncate_skip_length(pipeline)
     handle_sanitizer_skip(pipeline, args.sanitizer)
     prioritize_pipeline(pipeline, args.priority, args.pipeline)
@@ -699,13 +699,28 @@ def prioritize_pipeline(pipeline: Any, priority: int, pipeline_name: str) -> Non
         step["priority"] = step.get("priority", 0) + priority + agent_priority
 
 
-def add_annotate_errors_plugin(pipeline: Any) -> None:
-    """Annotate failed commands, like the mzcompose and cloudtest plugins do."""
-    for step in steps(pipeline):
-        if "command" in step:
-            step.setdefault("plugins", []).append(
-                {"./ci/plugins/annotate-errors": None}
+def add_annotate_errors_plugin(pipeline: Any, dry_run: bool) -> None:
+    """Record command attempts and annotate failures."""
+    commands = [step for step in steps(pipeline) if "command" in step]
+    if not commands:
+        return
+
+    # A command can change HEAD or leave Cargo.toml in conflict. Snapshot the
+    # original checkout once, reusing the comparison made for pipeline trimming.
+    metadata = {"CI_ANALYTICS_MZ_VERSION": f"v{ci_util.get_mz_version()}"}
+    if not dry_run:
+        try:
+            metadata["CI_ANALYTICS_MAIN_ANCESTOR"] = (
+                git.rev_parse("HEAD")
+                if os.environ["BUILDKITE_BRANCH"] == "main"
+                else (_main_comparison or _compare_with_main(timeout=10))[0]
             )
+        except Exception as e:
+            print(f"Could not determine main ancestor for test analytics: {e}")
+
+    for step in commands:
+        step.setdefault("env", {}).update(metadata)
+        step.setdefault("plugins", []).append({"./ci/plugins/annotate-errors": None})
 
 
 def truncate_skip_length(pipeline: Any) -> None:
@@ -1079,6 +1094,9 @@ def set_parallelism_name(pipeline: Any) -> None:
     for step in steps(pipeline):
         if step.get("parallelism", 1) > 1:
             step["label"] += " %N"
+            # Only native parallel jobs share a step ID after fan-out.
+            if "command" in step:
+                step["env"]["CI_ANALYTICS_SHARDS"] = str(step["parallelism"])
 
 
 def _resolve_shard_marker(value: str, index: int) -> str:
@@ -1574,11 +1592,11 @@ def trim_builds(
             )
 
 
-_github_changed_files: set[str] | None = None
+_main_comparison: tuple[str, set[str]] | None = None
 
 
-def _changed_files_from_main() -> set[str]:
-    """Files that diverged from origin/main, via the GitHub compare API with a
+def _compare_with_main(timeout: int | None = None) -> tuple[str, set[str]]:
+    """Merge base and files that diverged from origin/main, via the GitHub compare API with a
     local git fallback."""
     try:
         head = spawn.capture(["git", "rev-parse", "HEAD"]).strip()
@@ -1591,15 +1609,17 @@ def _changed_files_from_main() -> set[str]:
         resp = requests.get(
             f"https://api.github.com/repos/{git.get_github_repo()}/compare/main...{head}",
             headers=headers,
+            timeout=timeout,
         )
         resp.raise_for_status()
-        files = resp.json().get("files", [])
+        comparison = resp.json()
+        files = comparison.get("files", [])
         # The compare API caps its file list at 300. Beyond that the list is
         # truncated, and trusting it would silently treat changed files as
         # unchanged and trim their tests, so fall back to a local diff.
         if len(files) >= 300:
             raise RuntimeError("compare API file list truncated at 300 files")
-        return {f["filename"] for f in files}
+        return comparison["merge_base_commit"]["sha"], {f["filename"] for f in files}
     except Exception as e:
         # Try locally if Github is down or the change has not been pushed yet when running locally
         print(f"Failed to get changed files from Github, running locally: {e}")
@@ -1611,21 +1631,22 @@ def _changed_files_from_main() -> set[str]:
             == "true"
         ):
             command.append("--unshallow")
-        spawn.runv(command + ["origin", "main"])
+        subprocess.run(command + ["origin", "main"], check=True, timeout=timeout)
 
-        return set(
-            spawn.capture(["git", "diff", "--name-only", "origin/main..."]).splitlines()
+        ancestor = spawn.capture(["git", "merge-base", "HEAD", "FETCH_HEAD"]).strip()
+        return ancestor, set(
+            spawn.capture(["git", "diff", "--name-only", ancestor, "HEAD"]).splitlines()
         )
 
 
 def have_paths_changed(globs: Iterable[str]) -> bool:
     """Reports whether the specified globs have diverged from origin/main."""
-    global _github_changed_files
-    if _github_changed_files is None:
-        _github_changed_files = _changed_files_from_main()
-
+    global _main_comparison
+    if _main_comparison is None:
+        _main_comparison = _compare_with_main()
+    _, changed_files = _main_comparison
     for file in spawn.capture(["git", "ls-files", *globs]).splitlines():
-        if file in _github_changed_files:
+        if file in changed_files:
             return True
     return False
 

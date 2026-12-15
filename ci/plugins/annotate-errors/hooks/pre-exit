@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+set -uo pipefail
+
+# Pre-exit also runs if setup failed before the command.
+if [[ -z ${BUILDKITE_COMMAND_EXIT_STATUS:-} ]]; then exit 0; fi
+
+result=$BUILDKITE_COMMAND_EXIT_STATUS
+args=(--command-step --test-cmd="$BUILDKITE_COMMAND")
+# The agent marks timed-out jobs as canceled even if the command trapped TERM.
+if [[ ${BUILDKITE_JOB_TIMED_OUT:-} == true ]]; then
+  # The cancellation grace period is too short to wait for the job log.
+  result=124
+  args+=(--test-desc="Command timed out.")
+elif [[ ${BUILDKITE_JOB_CANCELLED:-} == true ]]; then
+  exit 0
+elif [[ $result -eq 0 && -n ${BUILDKITE_ARTIFACT_PATHS:-} && ${CI_ARTIFACTS_UPLOADED:-} != true ]]; then
+  # Automatic uploads run after post-command and can fail a passing command.
+  result=1
+  args+=(--test-desc="Automatic artifact upload failed.")
+elif [[ $result -ne 0 ]]; then
+  # Must match the markers the command hook prints.
+  args+=(
+    --log-start-at-last="\$ $BUILDKITE_COMMAND"
+    --buildkite-log-until="ci-annotate-errors: Annotating the failure above"
+  )
+fi
+args+=(--test-result="$result")
+
+# The macOS agent has no Docker
+if [[ $(uname) == Darwin ]]; then
+  cmd=(bin/ci-annotate-errors)
+else
+  cmd=(bin/ci-builder run min bin/ci-annotate-errors)
+fi
+
+# Bound setup, log retrieval and upload on both platforms. Pipe stdout so
+# ci-builder doesn't request a Docker TTY when stdin isn't a terminal.
+python3 - "$result" "${cmd[@]}" "${args[@]}" <<'PY' | cat
+import os, signal, subprocess, sys, time
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+signal.signal(signal.SIGTERM, interrupt)
+budget = 45 if sys.argv[1] == "0" else 180
+minutes = os.getenv("BUILDKITE_TIMEOUT", "")
+if os.getenv("BUILDKITE_JOB_TIMED_OUT") == "true":
+    budget = 8  # Only the agent's cancellation grace period is left.
+elif minutes.isdigit() and int(minutes) > 0:
+    # The agent writes this file at job start, before checkout.
+    start = os.path.getmtime(os.environ["BUILDKITE_ENV_FILE"])
+    # Leave two seconds to stop the group and two for the agent to finish.
+    budget = min(budget, start + int(minutes) * 60 - time.time() - 4)
+if budget > 0:
+    with subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, start_new_session=True) as proc:
+        try:
+            proc.wait(timeout=budget)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            # The shell can exit before docker, which still owns the output pipe.
+            os.killpg(proc.pid, signal.SIGTERM)
+            time.sleep(2)
+            os.killpg(proc.pid, signal.SIGKILL)
+PY
+# A failing pre-exit hook would replace the command's exit status.
+exit 0

@@ -31,6 +31,7 @@ class BuildHistoryAnalysis(BaseDataStorage):
             else "shard_index IS NULL"
         )
 
+        current_build = buildkite.get_var(buildkite.BuildkiteEnvVar.BUILDKITE_BUILD_ID)
         rows = self.query_data(f"""
                 SELECT
                     build_number,
@@ -42,9 +43,11 @@ class BuildHistoryAnalysis(BaseDataStorage):
                 WHERE
                     pipeline = {as_sanitized_literal(pipeline)} AND
                     build_step_key = {as_sanitized_literal(step_key)} AND
+                    build_id IS DISTINCT FROM {as_sanitized_literal(current_build)} AND
                     {shard_index_comparison}
                 ORDER BY
                     build_number DESC
+                LIMIT 5
                 """)
 
         result = []

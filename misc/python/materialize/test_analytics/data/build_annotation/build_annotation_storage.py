@@ -27,7 +27,6 @@ class AnnotationEntry:
     test_suite: str
     test_retry_count: int
     is_failure: bool
-    errors: list[AnnotationErrorEntry]
 
 
 class BuildAnnotationStorage(BaseDataStorage):
@@ -61,7 +60,12 @@ class BuildAnnotationStorage(BaseDataStorage):
             ;
                 """)
 
-        for error in annotation.errors:
+        self.database_connector.add_update_statements(sql_statements)
+
+    def add_errors(self, errors: list[AnnotationErrorEntry]) -> None:
+        job_id = buildkite.get_var(BuildkiteEnvVar.BUILDKITE_JOB_ID)
+        sql_statements = []
+        for error in errors:
             sql_statements.append(f"""
                 INSERT INTO build_annotation_error
                 (
