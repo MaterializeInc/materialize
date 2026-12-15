@@ -21,11 +21,12 @@ import { AUTH_COLORS } from "~/theme/authPage";
  * every x position is a percent of the page width plus a pixel offset, and
  * every y position is in pixels from the top or the bottom of the page.
  *
- * It is still. On the sign-in page a few things in it move, slowly, for a
- * reader who has not asked for less motion: the tiles drift and the symbols
- * twinkle, the edge of the globe breathes and a light runs along it, glows
- * travel along its rings, and the mark beside LIVE breathes. See
- * `authPageBackground`.
+ * It is still. On the sign-in page it moves, for a reader who has not asked
+ * for less motion. Most of what moves tells one story, again and again, see
+ * `STORY`: a write travels in along a ring, the edge of the globe lights up,
+ * the view updates, and the agent reads it. Around that, the tiles drift and
+ * the symbols twinkle, a light runs along the edge, the mark beside LIVE
+ * breathes and the terminal's cursor blinks. See `authPageBackground`.
  */
 
 /**
@@ -80,13 +81,24 @@ type Icon = keyof typeof ICONS;
  * its animation. `keyframes` is the animation the declarations name. Pieces
  * of a kind share their keyframes and differ in the custom properties the
  * keyframes read.
+ *
+ * `layer` is what the piece belongs to: the globe, the rings of dots on it,
+ * which lie under what else is on the globe, or the field of tiles and
+ * symbols either side of the box, where the stronger things are nearer than
+ * the faint ones. The page moves the two depths of the field apart a little
+ * as the pointer moves, see `AuthBackdropLayers`.
  */
+export type AuthMotionLayer = "dots" | "globe" | "near" | "far";
 export type AuthMotionPiece = {
   css: string;
   keyframes?: string;
+  layer: AuthMotionLayer;
   // Only shown in a window at least this tall, and at least this wide.
   minHeight?: number;
   minWidth?: number;
+  // Only moves on a screen with at least this many device pixels to a CSS
+  // pixel, and is shown still on others.
+  minDensity?: number;
 };
 
 // The tiles either side of the box, see `formField`.
@@ -185,8 +197,9 @@ const globeDepthFade = (shape: GlobeShape, ring: number) =>
 // How strong a glow along a ring is.
 const globeGlowStrength = (shape: GlobeShape, ring: number) =>
   0.4 + 0.5 * globeDepthFade(shape, ring);
-// The distance between dots along a ring.
+// The distance between dots along a ring, and how big a dot is.
 const GLOBE_DOT_SPACING = 14;
+const GLOBE_DOT_SIZE = 1.6;
 const GLOBE_DOT_COLOUR = "#d4d4dc";
 // The flat fill of the globe: a little lavender over the page colour. The
 // globe's own light is lavender: its fill, its lit edge and the middle of
@@ -294,7 +307,22 @@ const GLOBE_SQL_ADVANCE =
   GLOBE_SQL_SIZE * CODE_FONT_ADVANCE + GLOBE_SQL_SPACING;
 
 // The panels, each drawn around its own centre, with its size.
-const PANEL_TEXT = `${CODE_FONT} font-size="7" letter-spacing=".2"`;
+const PANEL_TEXT_SIZE = 7;
+const PANEL_TEXT_SPACING = 0.2;
+const PANEL_TEXT = `${CODE_FONT} font-size="${PANEL_TEXT_SIZE}" letter-spacing="${PANEL_TEXT_SPACING}"`;
+// The second line of the agent's read in the terminal, and where it starts.
+const TERMINAL_READ_END = { text: "WHERE id = 4417;", x: -64.5, y: 5 };
+// The cursor that waits after it on a page that moves: a block as tall as a
+// letter, one letter's width after the last one.
+const TERMINAL_CURSOR = {
+  across:
+    TERMINAL_READ_END.x +
+    (TERMINAL_READ_END.text.length + 1) *
+      (PANEL_TEXT_SIZE * CODE_FONT_ADVANCE + PANEL_TEXT_SPACING),
+  down: TERMINAL_READ_END.y - 2.4,
+  width: 3.6,
+  height: 7,
+};
 // One row of the view: whether the row was removed or added, then the id, the
 // balance and the open orders. A removed row is dim and struck through.
 const viewRow = (
@@ -329,6 +357,14 @@ const liveMarkup = ({ across, down, radius }: LiveMark) =>
 // of its strength is left at the faintest point.
 const LIVE_DOT_SECONDS = 2.8;
 const LIVE_DOT_LOW = 0.3;
+// The bars of the chart: how wide and how far apart they are, where their
+// feet are, and how round their corners. And the last bar, the lit one.
+const CHART_BAR = { width: 6, step: 10.6, floor: 22, round: 1.5 };
+const CHART_LIT_BAR = {
+  x: -52 + 9 * CHART_BAR.step,
+  height: 38,
+  strength: 0.85,
+};
 // The panels on the globe. They use the names and numbers of the walkthrough
 // on materialize.com: a view counts each customer's open orders, the
 // customer_context view updates the row for customer 4417, and an agent
@@ -348,7 +384,7 @@ const GLOBE_PANELS = {
         .join(""),
       `<path d="M-88 -18H88" stroke="#fff" stroke-opacity=".08"/>`,
       `<text x="-78" y="-6" ${PANEL_TEXT}>${coloured(SYNTAX.punctuation, "=>")} ${sqlMarkup("SELECT * FROM customer_context")}</text>`,
-      `<text x="-64.5" y="5" ${PANEL_TEXT}>${sqlMarkup("WHERE id = 4417;")}</text>`,
+      `<text x="${TERMINAL_READ_END.x}" y="${TERMINAL_READ_END.y}" ${PANEL_TEXT}>${sqlMarkup(TERMINAL_READ_END.text)}</text>`,
       `<rect x="-88" y="12" width="176" height="14" fill="#fff" fill-opacity=".03"/>`,
       `<rect x="-88" y="12" width="2" height="14" fill="${PINK}"/>`,
       `<text x="-78" y="21.5" ${PANEL_TEXT} fill="${SYNTAX.name}">4417</text>`,
@@ -373,32 +409,27 @@ const GLOBE_PANELS = {
       viewRow(22, "+1", ["4417", "1280.00", "2"]),
     ].join(""),
     live: VIEW_LIVE_DOT,
+    moves: liveMarkup(VIEW_LIVE_DOT),
   },
   // A bar chart with no labels. The bars are plain but for three: one green,
-  // one pink, and the last one, lit, in lavender.
+  // one pink, and the last one, lit, in lavender. The lit bar is drawn on
+  // its own, because on a page that moves it rises when the view updates.
   chart: {
     width: 128,
     height: 64,
     content: [
       `<path d="M-54 22.5H54" stroke="#fff" stroke-opacity=".12"/>`,
       ...(
-        [
-          [9],
-          [15],
-          [11],
-          [21, GREEN],
-          [17],
-          [26],
-          [19, PINK],
-          [31],
-          [24],
-          [38, LAVENDER, 0.85],
-        ] as [number, string?, number?][]
+        [[9], [15], [11], [21, GREEN], [17], [26], [19, PINK], [31], [24]] as [
+          number,
+          string?,
+        ][]
       ).map(
-        ([height, colour, opacity], i) =>
-          `<rect x="${-52 + i * 10.6}" y="${22 - height}" width="6" height="${height}" rx="1.5" fill="${colour ?? "#fff"}" fill-opacity="${opacity ?? (colour ? 0.55 : 0.16)}"/>`,
+        ([height, colour], i) =>
+          `<rect x="${-52 + i * CHART_BAR.step}" y="${CHART_BAR.floor - height}" width="${CHART_BAR.width}" height="${height}" rx="${CHART_BAR.round}" fill="${colour ?? "#fff"}" fill-opacity="${colour ? 0.55 : 0.16}"/>`,
       ),
     ].join(""),
+    moves: `<rect x="${CHART_LIT_BAR.x}" y="${CHART_BAR.floor - CHART_LIT_BAR.height}" width="${CHART_BAR.width}" height="${CHART_LIT_BAR.height}" rx="${CHART_BAR.round}" fill="${LAVENDER}" fill-opacity="${CHART_LIT_BAR.strength}"/>`,
   },
   // The same customer as a JSON record.
   json: {
@@ -413,6 +444,15 @@ const GLOBE_PANELS = {
   },
 };
 
+// A panel: its size, what is drawn on it, and what on it moves on a page that
+// moves, which draws that itself. `live` is where the mark beside LIVE is.
+type GlobePanel = {
+  width: number;
+  height: number;
+  content: string;
+  moves?: string;
+  live?: LiveMark;
+};
 // Where things go on the globe. Distances across are in pixels from the top
 // of the circle (negative is to the left), depths are in pixels in from the
 // lit edge. The SQL and the panels stay clear of the column the auth box
@@ -439,16 +479,15 @@ type GlobeLayout = {
   pulses: [number, number, number, string][];
   // On a page that moves, glows that travel along a ring take the place of
   // those: the ring, where the middle of the glow starts and where it ends,
-  // how long the glow is, its colour, how many seconds one round takes, and
-  // how far into its round it is when the page loads, as a share.
+  // how long the glow is, its colour, and when in the story it travels, see
+  // `STORY`.
   flows: {
     ring: number;
     from: number;
     to: number;
     length: number;
     colour: string;
-    seconds: number;
-    startsAt: number;
+    during: StoryStep;
   }[];
   // The panels: which one, how far across its centre is, and how deep.
   panels: {
@@ -506,11 +545,10 @@ const GLOBE_LAYOUT: GlobeLayout = {
     [4, -250, 60, AMBER],
     [7, 470, -70, GREEN],
   ],
-  // Two on each side, one travelling towards the box and one away from it:
-  // a write and a read on the left, an updated view and Materialize's own
-  // work on the right. Each runs along a stretch of ring with no marks on
-  // it, clear of the SQL and the panels, and they keep different times, so
-  // they are never in step.
+  // The story's three journeys: a write travels in to the box on the left,
+  // the updated view travels out to the view on the right, and the agent's
+  // read travels out to the terminal on the left. Each runs along a stretch
+  // of ring with no marks on it, clear of the SQL and the panels.
   flows: [
     {
       ring: 11,
@@ -518,35 +556,23 @@ const GLOBE_LAYOUT: GlobeLayout = {
       to: -250,
       length: 96,
       colour: AMBER,
-      seconds: 7,
-      startsAt: 0.1,
-    },
-    {
-      ring: 13,
-      from: -250,
-      to: -680,
-      length: 96,
-      colour: PINK,
-      seconds: 9,
-      startsAt: 0.55,
-    },
-    {
-      ring: 7,
-      from: 630,
-      to: 250,
-      length: 96,
-      colour: GREEN,
-      seconds: 8,
-      startsAt: 0.35,
+      during: "write",
     },
     {
       ring: 9,
       from: 250,
       to: 620,
       length: 96,
-      colour: LAVENDER,
-      seconds: 11,
-      startsAt: 0.8,
+      colour: GREEN,
+      during: "update",
+    },
+    {
+      ring: 13,
+      from: -250,
+      to: -470,
+      length: 96,
+      colour: PINK,
+      during: "read",
     },
   ],
   panels: [
@@ -578,11 +604,16 @@ const GLOBE_PANEL_CONTENT_OPACITY = 0.8;
 const buildGlobeSvg = (
   centre: string,
   layout: GlobeLayout,
-  // On a page that moves, the globe is drawn without what moves on it: the
-  // mark beside LIVE and the glows along the rings. The page draws those
-  // itself, see `globeLiveDot` and `globeFlows`.
-  { moving = false }: { moving?: boolean } = {},
+  // A still page draws all of the globe as one image. A page that moves
+  // draws it in two, with the rings of dots, which turn, in a piece of their
+  // own between them, see `globeDots`: `under` is the globe itself, and
+  // `over` is what lies on it, the marks, the SQL and the panels. It also
+  // leaves out what else moves on the globe and draws that itself: the mark
+  // beside LIVE, the lit bar of the chart and the glows along the rings, see
+  // `globeLiveDot`, `globeStory` and `globeFlows`.
+  draw: "all" | "under" | "over" = "all",
 ) => {
+  const moving = draw !== "all";
   const { left, right, shape } = layout;
   const centreDown = shape.radius;
   const ringRadius = (ring: number) => globeRingRadius(shape, ring);
@@ -631,14 +662,9 @@ const buildGlobeSvg = (
   // The panels lie on the globe, turned to follow its curve.
   let panels = "";
   const panelPlaces = layout.panels.map((panel) => {
-    const definition: {
-      width: number;
-      height: number;
-      content: string;
-      live?: LiveMark;
-    } = GLOBE_PANELS[panel.kind];
-    const { width, height, live } = definition;
-    const content = `${definition.content}${live && !moving ? liveMarkup(live) : ""}`;
+    const definition: GlobePanel = GLOBE_PANELS[panel.kind];
+    const { width, height } = definition;
+    const content = `${definition.content}${moving ? "" : (definition.moves ?? "")}`;
     const { x, y, angle, scale } = globePanelPlace(panel, shape);
     if (panel.minWidth) minWidths.add(panel.minWidth);
     panels += [
@@ -852,11 +878,23 @@ const buildGlobeSvg = (
     onDivider(
       [
         `<g transform="translate(0 ${-globeLift(shape)})">`,
-        `${globe} fill="url(#band)"/>${globe} fill="url(#cover)"/>${globe} fill="${GLOBE_FILL}"/>`,
-        `<g fill="none" stroke="url(#sides)" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="0.01 ${GLOBE_DOT_SPACING}">${rings}</g>`,
-        `<g fill="none" stroke-width="1" stroke-linecap="round">${pulses}</g>`,
-        marks,
-        `<g class="wide"><g ${CODE_FONT} font-size="${GLOBE_SQL_SIZE}" letter-spacing="${GLOBE_SQL_SPACING}" dominant-baseline="central">${sql}</g>${panels}</g>`,
+        ...(draw === "over"
+          ? []
+          : [
+              `${globe} fill="url(#band)"/>${globe} fill="url(#cover)"/>${globe} fill="${GLOBE_FILL}"/>`,
+            ]),
+        ...(draw === "all"
+          ? [
+              `<g fill="none" stroke="url(#sides)" stroke-width="${GLOBE_DOT_SIZE}" stroke-linecap="round" stroke-dasharray="0.01 ${GLOBE_DOT_SPACING}">${rings}</g>`,
+              `<g fill="none" stroke-width="1" stroke-linecap="round">${pulses}</g>`,
+            ]
+          : []),
+        ...(draw === "under"
+          ? []
+          : [
+              marks,
+              `<g class="wide"><g ${CODE_FONT} font-size="${GLOBE_SQL_SIZE}" letter-spacing="${GLOBE_SQL_SPACING}" dominant-baseline="central">${sql}</g>${panels}</g>`,
+            ]),
         `</g>`,
       ].join(""),
     ),
@@ -911,6 +949,7 @@ const globeLiveDot = (
     {
       css: `left:0;right:0;${band};background-image:${disc};opacity:${GLOBE_PANEL_CONTENT_OPACITY};animation:mz-auth-live ${LIVE_DOT_SECONDS}s ease-in-out infinite`,
       keyframes: `@keyframes mz-auth-live{50%{opacity:${(GLOBE_PANEL_CONTENT_OPACITY * LIVE_DOT_LOW).toFixed(2)}}}`,
+      layer: "globe",
       minHeight: panel.minHeight,
       // Like the panel, only in a window wide enough for it.
       minWidth: Math.max(AUTH_WIDE_MIN_WIDTH_PX, panel.minWidth ?? 0),
@@ -918,13 +957,146 @@ const globeLiveDot = (
   ];
 };
 
-// Things that travel along a circle around the centre of the globe share one
-// animation: a round starts with the thing fading in at one place, it is
-// turned about the centre of the globe to another at an even speed, fading
-// out as it arrives, and it rests unseen for the remainder of the round.
-const TRAVEL_SHARE = 0.7;
-const TRAVEL_FADE_SHARE = 0.1;
-const TRAVEL_KEYFRAMES = `@keyframes mz-auth-travel{0%{opacity:0;transform:rotate(var(--mz-from))}${(TRAVEL_FADE_SHARE * 100).toFixed(0)}%,${((TRAVEL_SHARE - TRAVEL_FADE_SHARE) * 100).toFixed(0)}%{opacity:1}${(TRAVEL_SHARE * 100).toFixed(0)}%,100%{opacity:0;transform:rotate(var(--mz-to))}}`;
+/**
+ * The rings of dots on a page that moves, where the globe turns: the dots
+ * travel slowly along their rings, under the marks, the SQL and the panels,
+ * which stay where they are.
+ *
+ * The rings are one image in a box of their own, turned about the centre of
+ * the globe. So that it can turn for ever, the dots here are the same angle
+ * apart on every ring, the angle that puts the dots of the outer ring as far
+ * apart as on a still page. Turning the box by that angle puts every dot
+ * where its neighbour was, so the turn starts again from the start without
+ * a jump. The deeper rings are a little denser for it than on a still page.
+ */
+const GLOBE_TURN = {
+  // How long the globe takes to turn by one dot, in seconds.
+  seconds: 2.6,
+  // The box reaches this far past the dots at each side.
+  margin: 30,
+  // A dot is under two pixels across. On a screen with one device pixel to
+  // a CSS pixel it gets brighter and fainter as it crosses from one pixel to
+  // the next, by about a third, and a field of them shimmers. On a denser
+  // screen it holds steady. So the globe only turns on a denser screen.
+  minDensity: 1.5,
+};
+const globeDots = (centre: string, layout: GlobeLayout): AuthMotionPiece => {
+  const { shape, left, right } = layout;
+  const dotAngle = GLOBE_DOT_SPACING / globeRingRadius(shape, 0);
+  const width = left.reach + right.reach + 2 * GLOBE_TURN.margin;
+  const height = GLOBE_DEPTH_SHOWN + GLOBE_TURN.margin;
+  // In the box, the top of the globe is the middle of the top edge.
+  const originX = left.reach + GLOBE_TURN.margin;
+  const point = (radius: number, angle: number) =>
+    `${(originX + radius * Math.sin(angle)).toFixed(1)} ${(shape.radius - radius * Math.cos(angle)).toFixed(1)}`;
+  let rings = "";
+  for (let ring = 0; ring < shape.rings; ring++) {
+    const radius = globeRingRadius(shape, ring);
+    // Every other ring is shifted by half a dot, as on a still page.
+    const shift = ring % 2 ? 0.5 : 0;
+    // Each ring runs to the end of the fade or as deep as a tall window
+    // shows the globe, and a dot further, for the dot the turn brings in.
+    const dotsTo = (side: GlobeSide) =>
+      Math.floor(
+        Math.min(
+          Math.asin(Math.min(1, side.reach / radius)),
+          Math.acos(Math.max(-1, (shape.radius - GLOBE_DEPTH_SHOWN) / radius)),
+        ) /
+          dotAngle -
+          shift,
+      ) +
+      shift +
+      1;
+    rings += `<path d="M${point(radius, -dotsTo(left) * dotAngle)}A${radius} ${radius} 0 0 1 ${point(radius, dotsTo(right) * dotAngle)}" stroke-dasharray="0.01 ${(dotAngle * radius - 0.01).toFixed(4)}" stroke-opacity="${(GLOBE_DOT_STRENGTH * globeDepthFade(shape, ring)).toFixed(2)}"/>`;
+  }
+  const stop = (x: number, opacity: number) =>
+    `<stop offset="${((x + left.reach) / (left.reach + right.reach)).toFixed(3)}" stop-color="${GLOBE_DOT_COLOUR}" stop-opacity="${opacity}"/>`;
+  const svg = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">`,
+    // The rings fade out to both sides, as on a still page.
+    `<defs><linearGradient id="sides" gradientUnits="userSpaceOnUse" x1="${GLOBE_TURN.margin}" x2="${width - GLOBE_TURN.margin}" y1="0" y2="0">${stop(-left.reach, 0)}${stop(-left.full, 1)}${stop(right.full, 1)}${stop(right.reach, 0)}</linearGradient></defs>`,
+    `<g fill="none" stroke="url(#sides)" stroke-width="${GLOBE_DOT_SIZE}" stroke-linecap="round">${rings}</g>`,
+    `</svg>`,
+  ].join("");
+  return {
+    css: [
+      `left:calc(${centre} - ${originX}px)`,
+      `top:calc(${DIVIDER_TOP_CSS} - ${globeLift(shape)}px)`,
+      `width:${width}px`,
+      `height:${height}px`,
+      `background-image:${svgBackground(svg)}`,
+      `transform-origin:${originX}px ${shape.radius}px`,
+      `animation:mz-auth-turn ${GLOBE_TURN.seconds}s linear infinite`,
+    ].join(";"),
+    keyframes: `@keyframes mz-auth-turn{to{transform:rotate(${((dotAngle * 180) / Math.PI).toFixed(4)}deg)}}`,
+    layer: "dots",
+    minDensity: GLOBE_TURN.minDensity,
+  };
+};
+
+/**
+ * The story the sign-in page tells, again and again. It is the walkthrough on
+ * materialize.com, with the panels on the globe as its cast:
+ *
+ * 1. `write`: a write, amber, travels along a ring to the box.
+ * 2. `land`: it arrives, and the lit edge of the globe brightens and fades.
+ * 3. `update`: the updated view, green, travels out to the view.
+ * 4. `apply`: the view updates. Its old row dims, its new row lights up, a
+ *    ring spreads from the mark beside LIVE, and the chart's lit bar rises.
+ * 5. `read`: the agent's read, pink, travels out to the terminal.
+ * 6. `answer`: the row that comes back lights up in the terminal.
+ *
+ * Every piece of the story runs one animation of the same length, started at
+ * the same moment, so they keep in step for as long as the page is open.
+ * Each step is when it starts and ends, as shares of that length.
+ */
+const STORY = {
+  seconds: 12,
+  // The story starts once the page has arrived, see `AuthBackdropLayers`.
+  startsAfter: 1,
+  // The page tells the story this many times and then comes to rest, see
+  // `authPageBackground`.
+  rounds: 3,
+  steps: {
+    write: [0, 0.24],
+    land: [0.2, 0.46],
+    update: [0.26, 0.46],
+    apply: [0.44, 0.74],
+    read: [0.6, 0.78],
+    answer: [0.76, 1],
+  },
+};
+type StoryStep = keyof typeof STORY.steps;
+// A share of the story as a keyframe.
+const storyAt = (share: number) => `${+(share * 100).toFixed(2)}%`;
+// A moment part of the way through a step.
+const within = (step: StoryStep, share: number) => {
+  const [from, to] = STORY.steps[step];
+  return from + (to - from) * share;
+};
+/**
+ * The animation of one piece of the story. `frames` is what the piece looks
+ * like at moments of the story, as CSS declarations: before the first moment
+ * it looks as it does at the first, after the last as it does at the last.
+ * `timing` is how it gets from one moment to the next.
+ */
+const storyAnimation = (
+  name: string,
+  frames: [number, string][],
+  timing = "ease-in-out",
+) => {
+  const [first, last] = [frames[0], frames[frames.length - 1]];
+  const all: [number, string][] = [
+    ...(first[0] > 0 ? [[0, first[1]] as [number, string]] : []),
+    ...frames,
+    ...(last[0] < 1 ? [[1, last[1]] as [number, string]] : []),
+  ];
+  return {
+    css: `animation:mz-auth-${name} ${STORY.seconds}s ${timing} ${STORY.startsAfter}s infinite backwards`,
+    keyframes: `@keyframes mz-auth-${name}{${all.map(([at, look]) => `${storyAt(at)}{${look}}`).join("")}}`,
+  };
+};
+
 /**
  * A short arc that travels along a circle around the centre of the globe: a
  * glow along a ring, or the light on the edge.
@@ -941,10 +1113,9 @@ const globeTraveller = ({
   margin,
   from,
   to,
-  seconds,
-  startsAt,
   stops,
   strokes,
+  animation,
 }: {
   centre: string;
   shape: GlobeShape;
@@ -957,12 +1128,12 @@ const globeTraveller = ({
   // top of the circle.
   from: number;
   to: number;
-  seconds: number;
-  startsAt: number;
   // The colour along the arc, as gradient stops from its trailing end to its
   // leading end, and the strokes the arc is drawn with, as SVG attributes.
   stops: string;
   strokes: string[];
+  // The animation that turns the box from one angle to the other.
+  animation: (from: string, to: string) => { css: string; keyframes: string };
 }): AuthMotionPiece => {
   const half = length / 2 / radius;
   const width = 2 * Math.ceil(radius * Math.sin(half) + margin);
@@ -983,7 +1154,8 @@ const globeTraveller = ({
     `</svg>`,
   ].join("");
   const turned = (across: number) =>
-    `${degrees(Math.asin(across / radius))}deg`;
+    `rotate(${((Math.asin(across / radius) * 180) / Math.PI).toFixed(2)}deg)`;
+  const { css, keyframes } = animation(turned(from), turned(to));
   // The top of the arc's circle is this far under the line the globe is
   // drawn from.
   const top = shape.radius - radius - globeLift(shape) - margin;
@@ -995,22 +1167,24 @@ const globeTraveller = ({
       `height:${height}px`,
       `background-image:${svgBackground(svg)}`,
       `transform-origin:${width / 2}px ${+(margin + radius).toFixed(2)}px`,
-      `--mz-from:${turned(from)}`,
-      `--mz-to:${turned(to)}`,
       `opacity:0`,
-      `animation:mz-auth-travel ${seconds}s linear ${(-startsAt * seconds).toFixed(2)}s infinite`,
+      css,
     ].join(";"),
-    keyframes: TRAVEL_KEYFRAMES,
+    keyframes,
+    layer: "globe",
   };
 };
 
+// A glow fades in over the first part of its journey and out over the last,
+// each this share of the journey.
+const FLOW_FADE = 0.15;
 /**
  * The glows that travel along the rings of a page that moves, in place of the
  * still ones: bright at the leading end, like the glows on the lines of
- * materialize.com.
+ * materialize.com. Each makes its journey during one step of the story.
  */
 const globeFlows = (centre: string, layout: GlobeLayout): AuthMotionPiece[] =>
-  layout.flows.map(({ ring, colour, ...flow }) =>
+  layout.flows.map(({ ring, colour, during, ...flow }) =>
     globeTraveller({
       ...flow,
       centre,
@@ -1023,19 +1197,34 @@ const globeFlows = (centre: string, layout: GlobeLayout): AuthMotionPiece[] =>
         `stroke-width="6" opacity="${(0.2 * globeGlowStrength(layout.shape, ring)).toFixed(2)}"`,
         `stroke-width="1.5" opacity="${globeGlowStrength(layout.shape, ring).toFixed(2)}"`,
       ],
+      // It moves at an even speed.
+      animation: (from, to) =>
+        storyAnimation(
+          during,
+          [
+            [within(during, 0), `opacity:0;transform:${from}`],
+            [within(during, FLOW_FADE), `opacity:1`],
+            [within(during, 1 - FLOW_FADE), `opacity:1`],
+            [within(during, 1), `opacity:0;transform:${to}`],
+          ],
+          "linear",
+        ),
     }),
   );
 
 // The light on the edge of the globe: a stretch of the lit edge's hairline
 // that is brighter than the rest, with a soft glow around it. It crosses the
 // page from left to right, as far as the edge shows in a wide window, and
-// then rests.
+// then rests. It keeps its own time, apart from the story: for this share of
+// a round it travels, fading in and out over this share at each end.
 const EDGE_LIGHT = {
   colour: "#ebe4ff",
   length: 560,
   reach: 1150,
-  seconds: 13,
+  seconds: 14,
   startsAt: 0.15,
+  travels: 0.7,
+  fades: 0.1,
 };
 const globeEdgeLight = (centre: string, shape: GlobeShape): AuthMotionPiece =>
   globeTraveller({
@@ -1047,41 +1236,249 @@ const globeEdgeLight = (centre: string, shape: GlobeShape): AuthMotionPiece =>
     margin: 8,
     from: -EDGE_LIGHT.reach,
     to: EDGE_LIGHT.reach,
-    seconds: EDGE_LIGHT.seconds,
-    startsAt: EDGE_LIGHT.startsAt,
     stops: `<stop stop-color="${EDGE_LIGHT.colour}" stop-opacity="0"/><stop offset=".5" stop-color="${EDGE_LIGHT.colour}"/><stop offset="1" stop-color="${EDGE_LIGHT.colour}" stop-opacity="0"/>`,
     // The glow, and the hairline in it.
     strokes: [
       `stroke-width="14" opacity=".12"`,
       `stroke-width="1.6" opacity=".9"`,
     ],
+    animation: (from, to) => ({
+      css: `animation:mz-auth-light ${EDGE_LIGHT.seconds}s linear ${(-EDGE_LIGHT.startsAt * EDGE_LIGHT.seconds).toFixed(2)}s infinite`,
+      keyframes: `@keyframes mz-auth-light{0%{opacity:0;transform:${from}}${storyAt(EDGE_LIGHT.fades)},${storyAt(EDGE_LIGHT.travels - EDGE_LIGHT.fades)}{opacity:1}${storyAt(EDGE_LIGHT.travels)},100%{opacity:0;transform:${to}}}`,
+    }),
   });
 
-// The lit edge of the globe also breathes: a second, brighter copy of the
-// edge is laid over it in a band of its own, and comes and goes slowly. The
-// band starts this far above the top of the globe, for the glow outside the
-// edge, and is tall enough for the edge as it curves down to the sides of a
-// wide window.
-const EDGE_BREATH = { above: 130, height: 660, seconds: 6 };
-const globeEdgeBreath = (
-  centre: string,
-  shape: GlobeShape,
-): AuthMotionPiece => {
+// When the write lands, the lit edge of the globe brightens and fades: a
+// second, brighter copy of the edge is laid over it in a band of its own,
+// and comes and goes. The band starts this far above the top of the globe,
+// for the glow outside the edge, and is tall enough for the edge as it
+// curves down to the sides of a wide window. `strength` is how much of the
+// brighter copy shows at the brightest moment.
+const EDGE_PULSE = { above: 130, height: 660, strength: 0.75 };
+const globeEdgePulse = (centre: string, shape: GlobeShape): AuthMotionPiece => {
   const { radius } = shape;
   const at = (fromEdge: number) => `${+(radius + fromEdge).toFixed(2)}px`;
-  const top = `calc(${DIVIDER_TOP_CSS} - ${globeLift(shape) + EDGE_BREATH.above}px)`;
+  const top = `calc(${DIVIDER_TOP_CSS} - ${globeLift(shape) + EDGE_PULSE.above}px)`;
+  // It brightens quickly and takes the rest of the step to fade.
+  const { css, keyframes } = storyAnimation("land", [
+    [within("land", 0), `opacity:0`],
+    [within("land", 0.25), `opacity:${EDGE_PULSE.strength}`],
+    [within("land", 1), `opacity:0`],
+  ]);
   return {
     css: [
       `left:0`,
       `right:0`,
       `top:${top}`,
-      `height:${EDGE_BREATH.height}px`,
-      `background-image:radial-gradient(circle ${radius}px at ${centre} ${radius + EDGE_BREATH.above}px, rgba(170, 140, 255, 0) ${at(-70)}, rgba(170, 140, 255, 0.07) ${at(-12)}, rgba(226, 214, 255, 0.4) ${at(-1.68)}, rgba(150, 115, 255, 0.14) ${at(0)}, rgba(150, 115, 255, 0.05) ${at(36)}, transparent ${at(120)})`,
+      `height:${EDGE_PULSE.height}px`,
+      `background-image:radial-gradient(circle ${radius}px at ${centre} ${radius + EDGE_PULSE.above}px, rgba(170, 140, 255, 0) ${at(-70)}, rgba(170, 140, 255, 0.07) ${at(-12)}, rgba(226, 214, 255, 0.4) ${at(-1.68)}, rgba(150, 115, 255, 0.14) ${at(0)}, rgba(150, 115, 255, 0.05) ${at(36)}, transparent ${at(120)})`,
       `opacity:0`,
-      `animation:mz-auth-breath ${EDGE_BREATH.seconds}s ease-in-out infinite`,
+      css,
     ].join(";"),
-    keyframes: `@keyframes mz-auth-breath{50%{opacity:1}}`,
+    keyframes,
+    layer: "globe",
   };
+};
+
+/**
+ * A box on one of the panels of the globe, for something that moves there.
+ * `across` and `down` are where its middle is from the middle of the panel,
+ * and `width` and `height` its size, all in the panel's own units: the box is
+ * scaled and turned with the panel. `css` is what is drawn in the box and how
+ * it moves. A box turns about its middle, or about the middle of its bottom
+ * edge when what is in it grows from there.
+ */
+const panelPiece = (
+  centre: string,
+  layout: GlobeLayout,
+  kind: keyof typeof GLOBE_PANELS,
+  box: { across: number; down: number; width: number; height: number },
+  // Given how the box is turned, as a CSS transform, and the panel's scale.
+  look: (turn: string, scale: number) => { css: string; keyframes: string },
+  grows: "from the middle" | "from the bottom" = "from the middle",
+): AuthMotionPiece[] => {
+  const panel = layout.panels.find((placed) => placed.kind === kind);
+  if (!panel) return [];
+  const { x, y, angle, scale } = globePanelPlace(panel, layout.shape);
+  const [width, height] = [box.width * scale, box.height * scale];
+  // The point the box turns about, from the middle of the panel.
+  const [across, down] = [
+    box.across * scale,
+    (box.down + (grows === "from the bottom" ? box.height / 2 : 0)) * scale,
+  ];
+  const pivotX = x + across * Math.cos(angle) - down * Math.sin(angle);
+  // Pixels under the line the globe is drawn from.
+  const pivotDown =
+    y +
+    across * Math.sin(angle) +
+    down * Math.cos(angle) -
+    globeLift(layout.shape);
+  const { css, keyframes } = look(`rotate(${degrees(angle)}deg)`, scale);
+  return [
+    {
+      css: [
+        `left:calc(${centre} + ${(pivotX - width / 2).toFixed(2)}px)`,
+        `top:calc(${DIVIDER_TOP_CSS} + ${(pivotDown - (grows === "from the bottom" ? height : height / 2)).toFixed(2)}px)`,
+        `width:${width.toFixed(2)}px`,
+        `height:${height.toFixed(2)}px`,
+        `transform-origin:50% ${grows === "from the bottom" ? "100%" : "50%"}`,
+        css,
+      ].join(";"),
+      keyframes,
+      layer: "globe",
+      minHeight: panel.minHeight,
+      // Like the panel, only in a window wide enough for it.
+      minWidth: Math.max(AUTH_WIDE_MIN_WIDTH_PX, panel.minWidth ?? 0),
+    },
+  ];
+};
+// A row of a panel that lights up: a wash of colour over the row, stronger
+// at the left where the row's marker is.
+const rowWash = (colour: string) =>
+  `background-image:linear-gradient(90deg, color-mix(in srgb, ${colour} 30%, transparent), color-mix(in srgb, ${colour} 7%, transparent))`;
+// The ring that spreads from the mark beside LIVE grows to this many times
+// the size of the mark.
+const LIVE_PING_REACH = 5;
+// How much taller the chart's lit bar is at its tallest.
+const CHART_BAR_RISE = 1.22;
+// The terminal's cursor, after the last letter of the agent's read: how long
+// one blink takes, in seconds.
+const CURSOR_SECONDS = 1.1;
+/**
+ * What the story does on the panels: the view updates, the chart's lit bar
+ * rises with it, and the terminal shows the row that comes back. And, apart
+ * from the story, the terminal's cursor blinks.
+ */
+const globeStory = (centre: string, layout: GlobeLayout): AuthMotionPiece[] => {
+  const view = GLOBE_PANELS.view;
+  const piece = (
+    kind: keyof typeof GLOBE_PANELS,
+    box: Parameters<typeof panelPiece>[3],
+    look: Parameters<typeof panelPiece>[4],
+    grows?: Parameters<typeof panelPiece>[5],
+  ) => panelPiece(centre, layout, kind, box, look, grows);
+  return [
+    // The view's old row, the second of the three, dims as the update is
+    // applied, under a wash of the panel's own colour, and stays dim until
+    // the story starts again.
+    ...piece(
+      "view",
+      { across: 0, down: 10, width: view.width - 2, height: 12 },
+      (turn) => {
+        const animation = storyAnimation("old", [
+          [within("apply", 0), `opacity:0`],
+          [within("apply", 0.2), `opacity:.7`],
+          [0.94, `opacity:.7`],
+          [1, `opacity:0`],
+        ]);
+        return {
+          ...animation,
+          css: `background:color-mix(in srgb, ${SURFACE}, #fff 4.5%);opacity:0;transform:${turn};${animation.css}`,
+        };
+      },
+    ),
+    // Its new row, the last, lights up green and settles.
+    ...piece(
+      "view",
+      { across: 0, down: 22, width: view.width - 2, height: 12 },
+      (turn) => {
+        const animation = storyAnimation("new", [
+          [within("apply", 0.05), `opacity:0`],
+          [within("apply", 0.25), `opacity:1`],
+          [within("apply", 1), `opacity:0`],
+        ]);
+        return {
+          ...animation,
+          css: `${rowWash(GREEN)};opacity:0;transform:${turn};${animation.css}`,
+        };
+      },
+    ),
+    // A ring spreads from the mark beside LIVE and fades. Its box is as big
+    // as the ring gets and starts scaled down, so the ring stays a thin line.
+    ...piece(
+      "view",
+      {
+        across: VIEW_LIVE_DOT.across,
+        down: VIEW_LIVE_DOT.down,
+        width: VIEW_LIVE_DOT.radius * 2 * LIVE_PING_REACH,
+        height: VIEW_LIVE_DOT.radius * 2 * LIVE_PING_REACH,
+      },
+      (turn) => {
+        const small = `${turn} scale(${(1 / LIVE_PING_REACH).toFixed(3)})`;
+        const animation = storyAnimation(
+          "ping",
+          [
+            [within("apply", 0.1), `opacity:0;transform:${small}`],
+            [within("apply", 0.14), `opacity:.9`],
+            [within("apply", 0.6), `opacity:0;transform:${turn} scale(1)`],
+          ],
+          "ease-out",
+        );
+        return {
+          ...animation,
+          css: `box-sizing:border-box;border:1.5px solid ${GREEN};border-radius:50%;opacity:0;transform:${small};${animation.css}`,
+        };
+      },
+    ),
+    // The chart's lit bar rises from its foot as the view updates, and
+    // settles back.
+    ...piece(
+      "chart",
+      {
+        across: CHART_LIT_BAR.x + CHART_BAR.width / 2,
+        down: CHART_BAR.floor - CHART_LIT_BAR.height / 2,
+        width: CHART_BAR.width,
+        height: CHART_LIT_BAR.height,
+      },
+      (turn, scale) => {
+        const animation = storyAnimation("bar", [
+          [within("apply", 0.05), `transform:${turn} scaleY(1)`],
+          [within("apply", 0.3), `transform:${turn} scaleY(${CHART_BAR_RISE})`],
+          [within("apply", 1), `transform:${turn} scaleY(1)`],
+        ]);
+        return {
+          ...animation,
+          css: `background:${LAVENDER};border-radius:${(CHART_BAR.round * scale).toFixed(2)}px;opacity:${(CHART_LIT_BAR.strength * GLOBE_PANEL_CONTENT_OPACITY).toFixed(2)};transform:${turn};${animation.css}`,
+        };
+      },
+      "from the bottom",
+    ),
+    // The row that comes back to the terminal lights up pink and settles.
+    ...piece(
+      "terminal",
+      {
+        across: 0,
+        down: 19,
+        width: GLOBE_PANELS.terminal.width - 2,
+        height: 14,
+      },
+      (turn) => {
+        const animation = storyAnimation("answer", [
+          [within("answer", 0), `opacity:0`],
+          [within("answer", 0.25), `opacity:1`],
+          [within("answer", 1), `opacity:0`],
+        ]);
+        return {
+          ...animation,
+          css: `${rowWash(PINK)};opacity:0;transform:${turn};${animation.css}`,
+        };
+      },
+    ),
+    // The cursor waits after the last letter of the read.
+    ...piece(
+      "terminal",
+      {
+        across: TERMINAL_CURSOR.across,
+        down: TERMINAL_CURSOR.down,
+        width: TERMINAL_CURSOR.width,
+        height: TERMINAL_CURSOR.height,
+      },
+      (turn) => ({
+        css: `background:${SYNTAX.keyword};opacity:.6;transform:${turn};animation:mz-auth-blink ${CURSOR_SECONDS}s steps(1) infinite`,
+        keyframes: `@keyframes mz-auth-blink{50%{opacity:0}}`,
+      }),
+    ),
+  ];
 };
 
 // The top of the page, over the box: a soft light from above, so the top is
@@ -1170,16 +1567,16 @@ const FORM_FIELD = svgBackground(formField());
 // On a page that moves, the field is not one image: each tile and each symbol
 // is a piece of its own, in the place the image has it. The tiles drift up
 // and down and tilt a little as they go, the stronger ones further, as nearer
-// things do. The symbols dim, then light up brighter than they are at rest,
-// and settle. Each keeps its own time, so no two move together.
+// things do. The symbols dim, then light up a little brighter than they are
+// at rest, and settle. Each keeps its own time, so no two move together.
 const FIELD_DRIFT = {
   // How far a tile drifts either side of its place: this many pixels, and
   // this many more for a tile at full strength. And how far it tilts either
   // way, in degrees, in the same two parts.
   rise: 4,
   risePerStrength: 10,
-  tilt: 1.5,
-  tiltPerStrength: 5,
+  tilt: 0.75,
+  tiltPerStrength: 2.5,
   // The shortest and the longest time a tile takes to drift up and back
   // down, in seconds.
   seconds: [6, 11],
@@ -1187,14 +1584,20 @@ const FIELD_DRIFT = {
 const FIELD_TWINKLE = {
   // At its faintest a symbol has this share of its strength at rest, and at
   // its brightest this many times that strength, or as much as it can have.
-  low: 0.3,
-  high: 2.4,
+  low: 0.4,
+  high: 1.5,
   // The shortest and the longest time a symbol takes to dim, light up and
   // settle.
-  seconds: [3, 6.5],
+  seconds: [4, 8],
 };
+// When the page arrives the tiles appear one after another: the first after
+// this many seconds, each of the others this long after the one before, and
+// each takes this long to appear.
+const FIELD_ARRIVAL = { after: 0.35, apart: 0.07, seconds: 0.6 };
+// A tile or a symbol this strong or stronger is near, the others are far.
+const FIELD_NEAR_STRENGTH = 0.25;
 const FIELD_KEYFRAMES = {
-  drift: `@keyframes mz-auth-drift{0%,100%{transform:translateY(var(--mz-rise)) rotate(var(--mz-tilt))}50%{transform:translateY(calc(var(--mz-rise) * -1)) rotate(calc(var(--mz-tilt) * -1))}}`,
+  drift: `@keyframes mz-auth-drift{0%,100%{transform:translateY(var(--mz-rise)) rotate(var(--mz-tilt))}50%{transform:translateY(calc(var(--mz-rise) * -1)) rotate(calc(var(--mz-tilt) * -1))}}@keyframes mz-auth-appear{from{opacity:0}}`,
   twinkle: `@keyframes mz-auth-twinkle{0%,100%{opacity:var(--mz-rest)}30%{opacity:var(--mz-low)}65%{opacity:1}}`,
 };
 // A number between two others for each thing in a list: far from its
@@ -1208,12 +1611,16 @@ const fieldPiece = (
   y: number,
   size: number,
   markup: string,
+  // How strong it is, which says how near it is.
+  strength: number,
   // The animation, how long one round of it takes, and what its keyframes
   // read.
   animation: keyof typeof FIELD_KEYFRAMES,
   seconds: number,
   reads: string,
   index: number,
+  // Any animation after the first, as CSS.
+  then = "",
 ): AuthMotionPiece => ({
   css: [
     `left:calc(50% + ${x - size / 2}px)`,
@@ -1224,9 +1631,10 @@ const fieldPiece = (
     reads,
     // Each starts part of the way through its round, so they are out of step
     // from the first frame.
-    `animation:mz-auth-${animation} ${seconds.toFixed(1)}s ease-in-out ${(-spread(index, [0, seconds], 0.382)).toFixed(1)}s infinite`,
+    `animation:mz-auth-${animation} ${seconds.toFixed(1)}s ease-in-out ${(-spread(index, [0, seconds], 0.382)).toFixed(1)}s infinite${then}`,
   ].join(";"),
   keyframes: FIELD_KEYFRAMES[animation],
+  layer: strength >= FIELD_NEAR_STRENGTH ? "near" : "far",
   minWidth: AUTH_FIELD_MIN_WIDTH_PX,
 });
 const fieldPieces = (): AuthMotionPiece[] => [
@@ -1237,6 +1645,7 @@ const fieldPieces = (): AuthMotionPiece[] => [
       // Room for the tile's edge.
       size + 6,
       `<defs>${FIELD_TILE_DEFS}</defs>${fieldTile([0, 0, icon, size, opacity])}`,
+      opacity,
       "drift",
       spread(index, FIELD_DRIFT.seconds),
       [
@@ -1245,6 +1654,8 @@ const fieldPieces = (): AuthMotionPiece[] => [
         `--mz-tilt:${((index % 2 ? -1 : 1) * (FIELD_DRIFT.tilt + FIELD_DRIFT.tiltPerStrength * opacity)).toFixed(1)}deg`,
       ].join(";"),
       index,
+      // And it appears in its turn as the page arrives.
+      `,mz-auth-appear ${FIELD_ARRIVAL.seconds}s ease-out ${(FIELD_ARRIVAL.after + index * FIELD_ARRIVAL.apart).toFixed(2)}s backwards`,
     ),
   ),
   ...FIELD_MARKS.map(([mark, x, y, colour, scale, opacity], index) => {
@@ -1261,6 +1672,7 @@ const fieldPieces = (): AuthMotionPiece[] => [
       y,
       20,
       fieldMark([mark, 0, 0, colour, scale, brightest]),
+      opacity,
       "twinkle",
       spread(index, FIELD_TWINKLE.seconds),
       [
@@ -1274,26 +1686,32 @@ const fieldPieces = (): AuthMotionPiece[] => [
 ];
 
 // The page: the field of tiles either side of the box, and the horizon under
-// it. `still` is the whole page as one background. For a page that moves,
-// `withoutPieces` is the page without the things that move, and `pieces` is
-// those things, each on its own.
+// it. `still` is the whole page as one background. A page that moves is
+// drawn in layers: `under` is the page without anything that moves, `pieces`
+// is those things, each on its own, and `over` is what lies on the globe over
+// its turning rings of dots: the marks, the SQL and the panels.
 const centredPage = (layout: GlobeLayout) => {
-  const page = (moving: boolean) =>
+  const page = (...globe: string[]) =>
     [
-      ...(moving ? [] : [FORM_FIELD]),
-      svgBackground(buildGlobeSvg("50%", layout, { moving })),
+      ...globe,
       horizonEdge("50%", layout.shape),
       FORM_TOP_LIGHT,
       `linear-gradient(${SURFACE}, ${SURFACE})`,
     ].join(", ");
   return {
-    still: page(false),
-    withoutPieces: page(true),
+    still: page(FORM_FIELD, svgBackground(buildGlobeSvg("50%", layout, "all"))),
+    under: page(svgBackground(buildGlobeSvg("50%", layout, "under"))),
+    over: svgBackground(buildGlobeSvg("50%", layout, "over")),
+    // The story ends with everything in it back as it was, so this is a
+    // moment when little on the page is out of its place.
+    settlesAfter: STORY.startsAfter + STORY.rounds * STORY.seconds,
     pieces: [
-      globeEdgeBreath("50%", layout.shape),
+      globeDots("50%", layout),
+      globeEdgePulse("50%", layout.shape),
       globeEdgeLight("50%", layout.shape),
       ...globeFlows("50%", layout),
       ...globeLiveDot("50%", layout),
+      ...globeStory("50%", layout),
       ...fieldPieces(),
     ],
   };
@@ -1302,8 +1720,12 @@ const centredPage = (layout: GlobeLayout) => {
 /**
  * The background of every auth page, built once. `still` is the whole page as
  * one background, for every page but sign-in and for a reader who has asked
- * for less motion. On sign-in a few things move: the page is drawn from
- * `withoutPieces` with `pieces` on top. See `AuthBackdropLayers`.
+ * for less motion. On sign-in the page moves: it is drawn from `under`, then
+ * the rings of dots, then `over`, then the other `pieces`. It moves for
+ * `settlesAfter` seconds, long enough to tell its story a few times, and
+ * then gives way to the still page: something that moves costs the reader's
+ * computer a little on every frame, for as long as it moves. See
+ * `AuthBackdropLayers`.
  *
  * This module is only loaded on the auth pages, see `AuthPageBackdrop`.
  */
