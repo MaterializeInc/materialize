@@ -1,0 +1,55 @@
+[package]
+name = "mz-spanner-util"
+description = "Spanner utility library."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[example]]
+name = "cdc"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+google-cloud-auth.workspace = true
+google-cloud-gax.workspace = true
+google-cloud-spanner.workspace = true
+http.workspace = true
+itertools.workspace = true
+mz-ore = { path = "../ore", features = ["async"] }
+mz-proto = { path = "../proto" }
+mz-repr = { path = "../repr" }
+ordered-float.workspace = true
+proptest = { workspace = true, optional = true }
+proptest-derive = { workspace = true, optional = true }
+prost.workspace = true
+prost-types.workspace = true
+serde.workspace = true
+# The decoder reads float text from `serde_json::Number`, which only keeps it
+# with `arbitrary_precision`.
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+thiserror.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+mz-spanner-util = { path = ".", features = ["proptest"] }
+proptest.workspace = true
+proptest-derive.workspace = true
+
+[build-dependencies]
+mz-build-tools = { path = "../build-tools", default-features = false, features = ["protobuf-src"] }
+prost-build.workspace = true
+
+[features]
+default = []
+proptest = ["dep:proptest", "dep:proptest-derive", "mz-repr/proptest"]
