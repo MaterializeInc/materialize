@@ -408,8 +408,28 @@ pub(crate) fn render<'scope>(
                             )
                             .await);
                         }
-                        // Store the information of the active transaction for the subsequent events
-                        active_tx = Some((source_id, tx_id));
+                        // A transaction without a commit event, like most DDL, ends where the
+                        // next one starts.
+                        if let Some((source_id, tx_id)) = active_tx.replace((source_id, tx_id)) {
+                            let next_tx_id = tx_id.checked_add(1).unwrap();
+                            let next_gtid = GtidPartition::new_singleton(
+                                source_id,
+                                GtidState::Active(next_tx_id),
+                            );
+                            if let Err(err) = data_partitions.advance_frontier(next_gtid) {
+                                return Ok(return_definite_error(
+                                    err,
+                                    &output_indexes,
+                                    &mut data_outputs,
+                                    data_cap_sets,
+                                    &definite_error_handle,
+                                    definite_error_cap_set,
+                                )
+                                .await);
+                            }
+                            let new_upper = data_partitions.frontier();
+                            repl_context.advance_data_upper("gtid_event", new_upper);
+                        }
                     }
                     Some(EventData::RowsEvent(data)) => {
                         let (source_id, tx_id) = active_tx
@@ -527,7 +547,7 @@ async fn raw_stream(
     };
 
     // The partition of a tagged GTID does not hold its UUID and tag (see `gtid_source_id`), so
-    // look them up in the server's GTID set. A partition that set lacks is sent as a bare UUID.
+    // look them up in the server's GTID set.
     let executed_gtid_set = query_sys_var(&mut conn, "global.gtid_executed").await?;
     let mut tagged_sids = BTreeMap::new();
     for (uuid, tag, _) in parse_gtid_set(&executed_gtid_set)? {
@@ -558,14 +578,24 @@ async fn raw_stream(
                     .expect("Non-absent paritions will be singletons");
                 let sid = match tagged_sids.get(part_uuid) {
                     Some(sid) => sid.clone(),
+                    // NOTE: A v5 UUID is likely a tagged partition. Sent as a bare UUID, a server
+                    // that executes the tag later, like a lagging replica, resends its transactions.
+                    None if part_uuid.get_version_num() == 5 => {
+                        return Some(Err(TransientError::Generic(anyhow::anyhow!(
+                            "the MySQL server is behind the source, it has yet to execute a GTID \
+                             of tagged partition {part_uuid}"
+                        ))));
+                    }
                     None => Sid::new(*part_uuid.as_bytes()),
                 };
                 // NOTE: Since we enforce replica_preserve_commit_order=ON we can start the interval at 1
                 // since we know that all transactions with a lower transaction id were monotonic
-                Some(sid.with_interval(GnoInterval::new(1, frontier_time.get())))
+                Some(Ok(
+                    sid.with_interval(GnoInterval::new(1, frontier_time.get()))
+                ))
             }
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
 
     // Request that the stream provide us with a heartbeat message when no other messages have
     // been sent. This isn't strictly necessary, but is a lightweight additional general

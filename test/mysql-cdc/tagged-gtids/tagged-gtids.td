@@ -41,11 +41,14 @@ INSERT INTO t1 VALUES (2);
 1
 2
 
-# Replicate a known tag, a new tag and no tag.
+# Replicate a known tag, a new tag and no tag. The DDL has no commit event
+# and its tag is never used again.
 $ mysql-execute name=mysql
 INSERT INTO t1 VALUES (3);
 SET gtid_next = 'AUTOMATIC:after_source';
 INSERT INTO t1 VALUES (4);
+SET gtid_next = 'AUTOMATIC:ddl_only';
+CREATE DATABASE IF NOT EXISTS tagged_ddl;
 SET gtid_next = 'AUTOMATIC';
 INSERT INTO t1 VALUES (5);
 

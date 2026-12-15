@@ -221,12 +221,14 @@ def workflow_tagged_gtids(c: Composition, parser: WorkflowArgumentParser) -> Non
     # Tagged GTIDs were introduced in MySQL 8.3.
     if tuple(int(p) for p in mysql_version.split(".")[:2]) < (8, 3):
         return
-    with c.override(create_mysql(mysql_version)):
-        c.up("materialized", "mysql")
+    with c.override(create_mysql(mysql_version), create_mysql_replica(mysql_version)):
+        c.up("materialized", "mysql", "mysql-replica")
         c.run_testdrive_files(
             f"--var=mysql-root-password={MySql.DEFAULT_ROOT_PASSWORD}",
+            f"--var=reset-binlog={reset_binlog_stmt(mysql_version)}",
             f"--var=default-replica-size=scale={Materialized.Size.DEFAULT_SIZE},workers={Materialized.Size.DEFAULT_SIZE}",
             "tagged-gtids/tagged-gtids.td",
+            "tagged-gtids/lagging-replica.td",
         )
 
 
