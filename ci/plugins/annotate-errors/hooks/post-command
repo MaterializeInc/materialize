@@ -11,17 +11,16 @@
 
 set -uo pipefail
 
-# Annotating at the end of the command hook instead would leave the annotation
-# output as the last log group, which the agent expands when the command fails.
-if [[ $BUILDKITE_COMMAND_EXIT_STATUS -eq 0 ]]; then
-  exit 0
+# The CI ledger needs both the failed attempt and its passing retry.
+args=(--test-cmd="$BUILDKITE_COMMAND" --test-result="$BUILDKITE_COMMAND_EXIT_STATUS")
+if [[ $BUILDKITE_COMMAND_EXIT_STATUS -ne 0 ]]; then
+  # Must match the markers the command hook prints.
+  args+=(
+    --log-start-at-last="\$ $BUILDKITE_COMMAND"
+    --buildkite-log-until="ci-annotate-errors: Annotating the failure above"
+  )
 fi
 
-# Must match the markers the command hook prints.
-start="\$ $BUILDKITE_COMMAND"
-end="ci-annotate-errors: Annotating the failure above"
-
-args=(--test-cmd="$BUILDKITE_COMMAND" --test-result="$BUILDKITE_COMMAND_EXIT_STATUS" --log-start-at-last="$start" --buildkite-log-until="$end" --failures-only)
 # The macOS agent has no Docker
 if [[ $(uname) == Darwin ]]; then
   bin/ci-annotate-errors "${args[@]}"

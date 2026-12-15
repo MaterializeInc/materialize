@@ -532,11 +532,6 @@ and finds associated open GitHub issues in Materialize repository.""",
         metavar="MARKER",
         help="also search this job's log on Buildkite, up to the last MARKER",
     )
-    parser.add_argument(
-        "--failures-only",
-        action="store_true",
-        help="record nothing in test analytics, as only failures would be",
-    )
     parser.add_argument("log_files", nargs="*", help="log files to search in")
     args = parser.parse_args()
 
@@ -548,27 +543,19 @@ and finds associated open GitHub issues in Materialize repository.""",
             if not args.test_result:
                 raise
             print(f"Could not retrieve the Buildkite job log: {e}", file=sys.stderr)
-            add_annotation_raw(
-                style="error",
-                markdown=(
-                    f'<a href="#{html.escape(os.environ["BUILDKITE_JOB_ID"])}">'
-                    f"{html.escape(get_suite_name())}</a> failed "
-                    f"(exit status {args.test_result}).\n\n"
-                    "Could not retrieve the job log for error analysis:\n"
-                    f"<pre>{html.escape(str(e))}</pre>\n"
-                    "See the linked job for the command output."
-                ),
+            # Let the unexplained failure path record the failed attempt.
+            args.test_desc += (
+                f"\nCould not retrieve the job log (exit status {args.test_result}).\n"
+                f"<pre>{html.escape(str(e))}</pre>\n"
+                "See the linked job for the command output."
             )
-            return args.test_result
 
     test_analytics_config = create_test_analytics_config_with_hostname(
         args.cloud_hostname
     )
     test_analytics = TestAnalyticsDb(test_analytics_config)
 
-    # always insert a build job regardless whether it has annotations or not
-    if not args.failures_only:
-        test_analytics.builds.add_build_job(was_successful=args.test_result == 0)
+    test_analytics.builds.add_build_job(was_successful=args.test_result == 0)
 
     number_of_unknown_errors, ignore_failure = annotate_logged_errors(
         args.log_files,
@@ -580,8 +567,7 @@ and finds associated open GitHub issues in Materialize repository.""",
     )
 
     try:
-        if not args.failures_only:
-            test_analytics.submit_updates()
+        test_analytics.submit_updates()
     except Exception as e:
         if not isinstance(e, TestAnalyticsUploadError):
             print(traceback.format_exc())
@@ -711,6 +697,9 @@ def annotate_logged_errors(
     This will be used to fail a test even if the test itself succeeded, as long
     as it had any unknown error logs.
     """
+    if not log_files and test_result == 0:
+        return (0, False)
+
     executor = ThreadPoolExecutor()
     artifacts_future = executor.submit(ci_util.get_artifacts)
 

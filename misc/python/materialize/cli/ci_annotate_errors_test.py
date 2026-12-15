@@ -9,12 +9,78 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from materialize import MZ_ROOT
 from materialize.buildkite_insights.data.build_history import BuildHistory
 from materialize.cli import ci_annotate_errors
+
+
+@pytest.mark.parametrize("status,missing_log", [(1, False), (1, True), (0, False)])
+def test_command_step_reports_failure_and_passing_retry(
+    status: int, missing_log: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BUILDKITE", "true")
+    monkeypatch.setenv("BUILDKITE_COMMAND", "run tests")
+    monkeypatch.setenv("BUILDKITE_COMMAND_EXIT_STATUS", str(status))
+    monkeypatch.setenv("BUILDKITE_RETRY_COUNT", "0" if status else "1")
+    hooks = MZ_ROOT / "ci/plugins/annotate-errors/hooks"
+    # Capture the annotator's arguments without starting a builder container.
+    Path("bin").mkdir()
+    for name in ("ci-builder", "ci-annotate-errors"):
+        script = Path("bin") / name
+        script.write_text(
+            '#!/bin/bash\n: "${STEP_START_TIMESTAMP_WITH_TZ:?}"\n'
+            'printf "%s\\n" "$0" "$@" > args\nexit 1\n'
+        )
+        script.chmod(0o755)
+    subprocess.run(
+        ["bash", "-c", 'source "$1/pre-command"; bash "$1/post-command"', "_", hooks],
+        check=True,
+    )
+    args = Path("args").read_text().splitlines()
+    monkeypatch.setattr(sys, "argv", args[args.index("bin/ci-annotate-errors") :])
+    analytics = Mock()
+    monkeypatch.setattr(
+        ci_annotate_errors, "create_test_analytics_config_with_hostname", Mock()
+    )
+    monkeypatch.setattr(ci_annotate_errors, "TestAnalyticsDb", lambda _: analytics)
+    log = Mock(return_value="buildkite.log")
+    if missing_log:
+        log.side_effect = OSError("log unavailable")
+    else:
+        Path("buildkite.log").write_text("test failed\n")
+    monkeypatch.setattr(ci_annotate_errors, "write_buildkite_log", log)
+    artifacts = Mock(return_value=[])
+    monkeypatch.setattr(ci_annotate_errors.ci_util, "get_artifacts", artifacts)
+    monkeypatch.setattr(ci_annotate_errors, "job_was_canceled", lambda: False)
+    monkeypatch.setattr(
+        ci_annotate_errors,
+        "get_failures_on_main",
+        lambda _: BuildHistory("test", "main", []),
+    )
+    annotation = Mock()
+    monkeypatch.setattr(ci_annotate_errors, "add_annotation_raw", annotation)
+
+    assert ci_annotate_errors.main() == status
+    analytics.builds.add_build_job.assert_called_once_with(was_successful=status == 0)
+    analytics.submit_updates.assert_called_once_with()
+    if status:
+        log.assert_called_once_with("ci-annotate-errors: Annotating the failure above")
+        assert analytics.build_annotations.add_annotation.call_args.args[0].is_failure
+        if missing_log:
+            assert "log unavailable" in annotation.call_args.kwargs["markdown"]
+    else:
+        log.assert_not_called()
+        artifacts.assert_not_called()
+        annotation.assert_not_called()
+        analytics.build_annotations.add_annotation.assert_not_called()
 
 
 def test_cargo_bench_regression_details_render_as_a_table(
