@@ -178,10 +178,9 @@ FALLIBLE = [
     ("SELECT x.k AS c0, x.v / y.den AS c1 FROM {a} x JOIN {b} y ON x.k = y.k", EXACT),
     ("SELECT k AS c0, v / den AS c1 FROM {a} WHERE g > 2", EAGER),
 ]
-# TODO: Reenable when the two bugs these hit are fixed (not yet filed). Both
-# views keep failing with division by zero after the last `den = 0` row is
-# deleted, as a materialized view and as an index on either replica, so they
-# would end every run within minutes.
+# TODO: Reenable when SQL-795 is fixed. Both views keep failing with division
+# by zero after the last `den = 0` row is deleted, as a materialized view and
+# as an index on either replica, so they would end every run within minutes.
 #
 # The first is a join of three inputs on one key. The second is a temporal
 # filter with two upper bounds, the later one fallible, whose row is deleted
