@@ -1,0 +1,23 @@
+- name: "syntax"
+  code: |
+    CREATE SOURCE [IF NOT EXISTS] <src_name>
+    [IN CLUSTER <cluster_name>]
+    FROM SPANNER CONNECTION <connection_name> (
+        CHANGE STREAM '<change_stream_name>'
+    )
+  syntax_elements:
+    - name: "`<src_name>`"
+      description: |
+        The name for the source.
+    - name: "**IF NOT EXISTS**"
+      description: |
+        Optional. If specified, do not throw an error if a source with the same name already exists. Instead, issue a notice and skip the source creation.
+    - name: "**IN CLUSTER** `<cluster_name>`"
+      description: |
+        Optional. The [cluster](/sql/create-cluster) to maintain this source.
+    - name: "**CONNECTION** `<connection_name>`"
+      description: |
+        The name of the Spanner connection to use in the source. For details on creating connections, check the [`CREATE CONNECTION`](/sql/create-connection/#spanner) documentation page.
+    - name: "**CHANGE STREAM** `<change_stream_name>`"
+      description: |
+        The name of the [change stream](https://docs.cloud.google.com/spanner/docs/change-streams) to read.

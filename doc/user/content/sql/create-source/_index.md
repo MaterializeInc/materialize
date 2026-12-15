@@ -56,6 +56,14 @@ For details, see [CREATE SOURCE: SQL Server (New Syntax)](/sql/create-source/sql
 
 {{< /tab >}}
 
+{{< tab "Spanner" >}}
+
+{{% include-example file="examples/create_source_spanner" example="syntax" %}}
+
+For details, see [CREATE SOURCE: Spanner](/sql/create-source/spanner/).
+
+{{< /tab >}}
+
 {{< tab "Kafka/Redpanda (New)" >}}
 
 {{% include-example file="examples/create_source_kafka_v2" example="syntax" %}}
