@@ -1074,20 +1074,12 @@ class CopyFromS3Action(Action):
                 # CSV cannot distinguish NULL from the empty string, so the
                 # roundtrip can produce NULLs for NOT NULL columns.
                 "violates not-null constraint",
+                "failed to decode Row from a record batch",
                 "timeout: error trying to connect",
                 # COPY TO CSV writes a large-year date that COPY FROM CSV then
                 # fails to parse back.
                 # See https://linear.app/materializeinc/issue/SS-345
                 "expected_dur_like_tokens can only be called with",
-                # TODO: Reenable when SS-361 is fixed. A COPY FROM without a
-                # column list plans every target column as its DEFAULT, and
-                # that projection only acts as identity by accident. Expression
-                # memoization collapses two identical default literals, so any
-                # table with two same-type nullable columns (their defaults are
-                # identical typed nulls) decodes a shifted row. Shifts that are
-                # type-incompatible fail here, type-compatible ones are
-                # inserted silently.
-                "failed to decode Row from a record batch",
             ]
         )
         if exe.db.complexity == Complexity.DDL:
@@ -1114,10 +1106,7 @@ class CopyFromS3Action(Action):
                 return False
             s3_obj = self.rng.choice(candidates)
         table = s3_obj.table
-        # TODO: Reenable the implicit column list when SS-361 is fixed:
-        # https://linear.app/materializeinc/issue/SS-361
-        columns = ", ".join(column.name(True) for column in s3_obj.columns)
-        from_query = f"COPY INTO {table} ({columns}) FROM 's3://{s3_obj.bucket}/{s3_obj.key}' (FORMAT {s3_obj.format.upper()}, AWS CONNECTION = aws_conn)"
+        from_query = f"COPY INTO {table} FROM 's3://{s3_obj.bucket}/{s3_obj.key}' (FORMAT {s3_obj.format.upper()}, AWS CONNECTION = aws_conn)"
         exe.execute(from_query, explainable=False, http=Http.NO, fetch=False)
         # We don't know how many rows the file contained, resync the estimate
         # from the table itself.
