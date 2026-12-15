@@ -470,64 +470,13 @@ pub fn plan_copy_item(
     };
     let mut ordering = Vec::with_capacity(columns.len());
 
-    // TODO(cf2): The logic here to create the `source_desc` and the MFP are a bit duplicated and
-    // should be simplified. The reason they are currently separate code paths is so we can roll
-    // out `COPY ... FROM <url>` without touching the current `COPY ... FROM ... STDIN` behavior.
-
-    // If we're copying data into a table that users can write into (e.g. not a `CREATE TABLE ...
-    // FROM SOURCE ...`), then we generate an MFP.
-    //
-    // Note: This method is called for both `COPY INTO <table> FROM` and `COPY <expr> TO <external>`
-    // so it's not always guaranteed that our `item` is a table.
-    let mfp = if let Some(table_defaults) = item.writable_table_details() {
-        let mut table_defaults = table_defaults.to_vec();
-
-        for default in &mut table_defaults {
-            transform_ast::transform(scx, default)?;
-        }
-
-        // Fill in any omitted columns and rearrange into correct order
-        let source_column_names: Vec<_> = columns
-            .iter()
-            .cloned()
-            .map(normalize::column_name)
-            .collect();
-
-        let mut default_exprs = Vec::new();
-        let mut project_keys = Vec::with_capacity(table_desc.arity());
-
-        // For each column in the destination table, either project it from the source data, or provide
-        // an expression to fill in a default value.
-        let column_details = table_desc.iter().zip_eq(table_defaults);
-        for ((col_name, col_type), col_default) in column_details {
-            let maybe_src_idx = source_column_names.iter().position(|name| name == col_name);
-            if let Some(src_idx) = maybe_src_idx {
-                project_keys.push(src_idx);
-            } else {
-                // If one a column from the table does not exist in the source data, then a default
-                // value will get appended to the end of the input Row from the source data.
-                let hir = plan_default_expr(scx, &col_default, &col_type.scalar_type)?;
-                let mir = hir.lower_uncorrelated(scx.catalog.system_vars())?;
-                project_keys.push(source_column_names.len() + default_exprs.len());
-                default_exprs.push(mir);
-            }
-        }
-
-        let mfp = MapFilterProject::new(source_column_names.len())
-            .map(default_exprs)
-            .project(project_keys);
-        Some(mfp)
-    } else {
-        None
-    };
-
     // Create a mapping from input data to the table we're copying into.
     let source_desc = if columns.is_empty() {
         let indexes = (0..table_desc.arity()).map(ColumnIndex::from_raw);
         ordering.extend(indexes);
 
         // The source data should be in the same order as the table.
-        table_desc
+        table_desc.clone()
     } else {
         let columns: Vec<_> = columns.into_iter().map(normalize::column_name).collect();
         let column_by_name: BTreeMap<&ColumnName, (ColumnIndex, &SqlColumnType)> = table_desc
@@ -557,6 +506,54 @@ pub fn plan_copy_item(
 
         // The source data is a different shape than the destination table.
         RelationDesc::new(SqlRelationType::new(source_types), names)
+    };
+
+    // TODO(cf2): The logic here to create the `source_desc` and the MFP are a bit duplicated and
+    // should be simplified. The reason they are currently separate code paths is so we can roll
+    // out `COPY ... FROM <url>` without touching the current `COPY ... FROM ... STDIN` behavior.
+
+    // If we're copying data into a table that users can write into (e.g. not a `CREATE TABLE ...
+    // FROM SOURCE ...`), then we generate an MFP.
+    //
+    // Note: This method is called for both `COPY INTO <table> FROM` and `COPY <expr> TO <external>`
+    // so it's not always guaranteed that our `item` is a table.
+    let mfp = if let Some(table_defaults) = item.writable_table_details() {
+        let mut table_defaults = table_defaults.to_vec();
+
+        for default in &mut table_defaults {
+            transform_ast::transform(scx, default)?;
+        }
+
+        // Fill in any omitted columns and rearrange into correct order. The MFP's input is the
+        // source data, so its columns are those of `source_desc`.
+        let source_column_names: Vec<_> = source_desc.iter_names().cloned().collect();
+
+        let mut default_exprs = Vec::new();
+        let mut project_keys = Vec::with_capacity(table_desc.arity());
+
+        // For each column in the destination table, either project it from the source data, or provide
+        // an expression to fill in a default value.
+        let column_details = table_desc.iter().zip_eq(table_defaults);
+        for ((col_name, col_type), col_default) in column_details {
+            let maybe_src_idx = source_column_names.iter().position(|name| name == col_name);
+            if let Some(src_idx) = maybe_src_idx {
+                project_keys.push(src_idx);
+            } else {
+                // If one a column from the table does not exist in the source data, then a default
+                // value will get appended to the end of the input Row from the source data.
+                let hir = plan_default_expr(scx, &col_default, &col_type.scalar_type)?;
+                let mir = hir.lower_uncorrelated(scx.catalog.system_vars())?;
+                project_keys.push(source_column_names.len() + default_exprs.len());
+                default_exprs.push(mir);
+            }
+        }
+
+        let mfp = MapFilterProject::new(source_column_names.len())
+            .map(default_exprs)
+            .project(project_keys);
+        Some(mfp)
+    } else {
+        None
     };
 
     Ok((item.id(), source_desc, ordering, mfp))

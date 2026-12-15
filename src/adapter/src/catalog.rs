@@ -3058,6 +3058,141 @@ mod tests {
         .await;
     }
 
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
+    async fn test_copy_from_url_evaluates_only_omitted_defaults() {
+        use mz_expr::EvalError;
+        use mz_ore::collections::CollectionExt;
+        use mz_sql::plan::{CopyFromPlan, Params, Plan};
+
+        Catalog::with_debug(|mut catalog| async move {
+            // `t` has a default that fails when evaluated. `u` has two identical defaults, which the
+            // MFP optimizer deduplicates.
+            let tables = [
+                (
+                    "t",
+                    "(a pg_catalog.text, b pg_catalog.int4 DEFAULT 1 / 0, c pg_catalog.text)",
+                ),
+                (
+                    "u",
+                    "(a pg_catalog.bpchar(1) DEFAULT '6', b pg_catalog.bpchar(1) DEFAULT '6', \
+                     c pg_catalog.int8)",
+                ),
+            ];
+            let mut ops = Vec::new();
+            for (name, columns) in tables {
+                let (id, gid) = catalog
+                    .allocate_user_id_for_test()
+                    .await
+                    .expect("allocate id");
+                let item = catalog
+                    .state()
+                    .deserialize_item(
+                        gid,
+                        &format!("CREATE TABLE materialize.public.{name} {columns}"),
+                        &BTreeMap::new(),
+                        &mut LocalExpressionCache::Closed,
+                        None,
+                    )
+                    .expect("valid table");
+                ops.push(Op::CreateItem {
+                    item,
+                    name: QualifiedItemName {
+                        qualifiers: ItemQualifiers {
+                            database_spec: ResolvedDatabaseSpecifier::Id(DatabaseId::User(1)),
+                            schema_spec: SchemaSpecifier::Id(SchemaId::User(3)),
+                        },
+                        item: name.to_string(),
+                    },
+                    id,
+                    owner_id: MZ_SYSTEM_ROLE_ID,
+                });
+            }
+            let commit_ts = catalog.current_upper().await;
+            catalog
+                .transact(None, commit_ts, None, ops)
+                .await
+                .expect("create tables");
+
+            let conn_catalog = catalog.for_system_session();
+            let plan_copy = |table: &str, columns: &str| -> CopyFromPlan {
+                let sql = format!(
+                    "COPY INTO materialize.public.{table} {columns} \
+                     FROM 'http://example.com/data.csv' (FORMAT CSV)"
+                );
+                let stmt = mz_sql_parser::parser::parse_statements(&sql)
+                    .expect("parses")
+                    .into_element()
+                    .ast;
+                let (stmt, resolved_ids) = names::resolve(&conn_catalog, stmt).expect("resolves");
+                let (plan, _) = mz_sql::plan::plan(
+                    Some(&PlanContext::zero()),
+                    &conn_catalog,
+                    stmt,
+                    &Params::empty(),
+                    &resolved_ids,
+                )
+                .expect("plans");
+                match plan {
+                    Plan::CopyFrom(plan) => plan,
+                    other => panic!("expected a COPY FROM plan, got {other:?}"),
+                }
+            };
+            // Applies the plan's MFP to one row of source data, as clusterd does for every row it
+            // decodes.
+            let copy_row =
+                |table: &str, columns: &str, source_row: &[Datum]| -> Result<Row, EvalError> {
+                    let mfp = plan_copy(table, columns)
+                        .mfp
+                        .into_plan()
+                        .expect("valid MFP")
+                        .into_nontemporal()
+                        .expect("no temporal predicates");
+                    let arena = RowArena::new();
+                    let mut datums = source_row.to_vec();
+                    let mut row_buf = Row::default();
+                    let row = mfp.evaluate_into(&mut datums, &arena, &mut row_buf)?;
+                    Ok(row.expect("the MFP has no predicates").clone())
+                };
+
+            let table_row = [
+                Datum::String("hello"),
+                Datum::Int32(42),
+                Datum::String("world"),
+            ];
+            let u_row = [Datum::String("R"), Datum::String("3"), Datum::Int64(7)];
+            assert_eq!(
+                [copy_row("t", "", &table_row), copy_row("u", "", &u_row)],
+                [Ok(Row::pack_slice(&table_row)), Ok(Row::pack_slice(&u_row))],
+                "without a column list, the data supplies every column",
+            );
+            assert_eq!(
+                copy_row(
+                    "t",
+                    "(c, b, a)",
+                    &[
+                        Datum::String("world"),
+                        Datum::Int32(42),
+                        Datum::String("hello")
+                    ]
+                ),
+                Ok(Row::pack_slice(&table_row)),
+                "a full column list in another order supplies every column",
+            );
+            assert_eq!(
+                copy_row(
+                    "t",
+                    "(a, c)",
+                    &[Datum::String("hello"), Datum::String("world")]
+                ),
+                Err(EvalError::DivisionByZero),
+                "the default of an omitted column is evaluated",
+            );
+            catalog.expire().await;
+        })
+        .await;
+    }
+
     /// Resolving a statement and resolving its normalized `create_sql` must
     /// yield the same `ResolvedIds`.
     ///
