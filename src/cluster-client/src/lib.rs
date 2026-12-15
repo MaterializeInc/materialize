@@ -26,6 +26,11 @@ pub mod instances;
 pub mod metrics;
 pub mod params;
 
+/// Returns unrounded wallclock lag in milliseconds, or zero for a future timestamp.
+pub fn wallclock_lag_ms(now_ms: u64, time: &impl AsEpochMillis) -> u64 {
+    now_ms.saturating_sub(time.as_epoch_millis())
+}
+
 /// A function that computes the lag between the given time and wallclock time.
 ///
 /// Because sources usually tick once per second and we collect wallclock lag measurements once per
@@ -38,8 +43,7 @@ impl<T: AsEpochMillis> WallclockLagFn<T> {
     /// Create a new [`WallclockLagFn`].
     pub fn new(now: NowFn) -> Self {
         let inner = Arc::new(move |time: T| {
-            let time_ms = time.as_epoch_millis();
-            let lag_ms = now().saturating_sub(time_ms);
+            let lag_ms = wallclock_lag_ms(now(), &time);
             let lag_s = lag_ms.div_ceil(1000);
             Duration::from_secs(lag_s)
         });
