@@ -63,7 +63,7 @@ use mz_storage_client::controller::{
     WallclockLagHistogramPeriod,
 };
 use mz_storage_client::freshness_histogram::{
-    FreshnessHistogramSender, Observation, frontier_lag_ms,
+    FreshnessHistogramSender, FreshnessSampler, Observation, SECOND_MS, frontier_lag_ms,
 };
 use mz_storage_client::healthcheck::{
     MZ_AWS_PRIVATELINK_CONNECTION_STATUS_HISTORY_DESC, MZ_SINK_STATUS_HISTORY_DESC,
@@ -234,6 +234,7 @@ pub struct Controller {
     /// Migrated storage collections that can be written even in read only mode.
     migrated_storage_collections: BTreeSet<GlobalId>,
 
+    freshness_sampler: FreshnessSampler,
     /// Ticker for scheduling periodic maintenance work.
     maintenance_ticker: tokio::time::Interval,
     /// Whether maintenance work was scheduled.
@@ -2298,6 +2299,9 @@ impl StorageController for Controller {
                     self.stashed_responses.push(m);
                 }
             }
+            _ = self.freshness_sampler.ready(&self.now),
+                if !self.read_only
+                    && FRESHNESS_HISTOGRAM_ENABLED.get(self.config.config_set()) => {},
             _ = self.maintenance_ticker.tick() => {
                 self.maintenance_scheduled = true;
             },
@@ -2309,6 +2313,10 @@ impl StorageController for Controller {
         &mut self,
         storage_metadata: &StorageMetadata,
     ) -> Result<Option<Response>, anyhow::Error> {
+        if let Some(second) = self.freshness_sampler.take_scheduled() {
+            self.sample_freshness(second);
+        }
+
         // Perform periodic maintenance work.
         if self.maintenance_scheduled {
             self.maintain();
@@ -2781,6 +2789,7 @@ impl StorageController for Controller {
             wallclock_lag_last_recorded,
             storage_collections: _,
             migrated_storage_collections,
+            freshness_sampler: _,
             maintenance_ticker: _,
             maintenance_scheduled,
             instance_response_tx: _,
@@ -2988,6 +2997,7 @@ where
             wallclock_lag_last_recorded: now_dt,
             storage_collections,
             migrated_storage_collections: BTreeSet::new(),
+            freshness_sampler: FreshnessSampler::default(),
             maintenance_ticker,
             maintenance_scheduled: false,
             instance_response_rx,
@@ -3754,6 +3764,54 @@ where
             .differential_append(id, replica_updates);
     }
 
+    fn lag_labels(
+        instances: &BTreeMap<StorageInstanceId, Instance>,
+        extra_state: &CollectionStateExtra,
+    ) -> BTreeMap<&'static str, String> {
+        let instance_id = match extra_state {
+            CollectionStateExtra::Ingestion(i) => Some(i.instance_id),
+            CollectionStateExtra::Export(e) => Some(e.cluster_id()),
+            CollectionStateExtra::None => None,
+        };
+        let workload_class = instance_id
+            .and_then(|id| instances.get(&id))
+            .and_then(|i| i.workload_class.clone());
+        match workload_class {
+            Some(wc) => [("workload_class", wc.clone())].into(),
+            None => BTreeMap::new(),
+        }
+    }
+
+    fn sample_freshness(&self, second: u64) {
+        let now_ms = (self.now)();
+        if now_ms / SECOND_MS != second {
+            return;
+        }
+        let mut observations = Vec::new();
+        for frontiers in self.storage_collections.active_collection_frontiers() {
+            let id = frontiers.id;
+            let Some(collection) = self.collections.get(&id) else {
+                continue;
+            };
+            if collection.wallclock_lag_histogram_stash.is_none() {
+                continue;
+            }
+            let readable =
+                PartialOrder::less_than(&frontiers.read_capabilities, &frontiers.write_frontier);
+            observations.push(Observation {
+                object_id: id,
+                observed_at_ms: now_ms,
+                lag_ms: readable.then(|| frontier_lag_ms(now_ms, &frontiers.write_frontier)),
+                labels: Self::lag_labels(&self.instances, &collection.extra_state),
+            });
+        }
+        if !observations.is_empty() {
+            self.collection_manager
+                .freshness_histogram_sender()
+                .send(observations);
+        }
+    }
+
     /// Refresh the wallclock lag introspection and metrics with the current lag values.
     ///
     /// This method produces wallclock lag metrics of two different shapes:
@@ -3782,10 +3840,6 @@ where
             None => Duration::ZERO,
         };
 
-        let sample_freshness =
-            !self.read_only && FRESHNESS_HISTOGRAM_ENABLED.get(self.config.config_set());
-        let mut observations = Vec::new();
-
         for frontiers in self.storage_collections.active_collection_frontiers() {
             let id = frontiers.id;
             let Some(collection) = self.collections.get_mut(&id) else {
@@ -3811,39 +3865,10 @@ where
             if let Some(stash) = &mut collection.wallclock_lag_histogram_stash {
                 let bucket = lag.map_seconds(|secs| secs.next_power_of_two());
 
-                let instance_id = match &collection.extra_state {
-                    CollectionStateExtra::Ingestion(i) => Some(i.instance_id),
-                    CollectionStateExtra::Export(e) => Some(e.cluster_id()),
-                    CollectionStateExtra::None => None,
-                };
-                let workload_class = instance_id
-                    .and_then(|id| self.instances.get(&id))
-                    .and_then(|i| i.workload_class.clone());
-                let labels = match workload_class {
-                    Some(wc) => [("workload_class", wc.clone())].into(),
-                    None => BTreeMap::new(),
-                };
-
-                if sample_freshness {
-                    let lag_ms = (!collection_unreadable)
-                        .then(|| frontier_lag_ms(now_ms, &frontiers.write_frontier));
-                    observations.push(Observation {
-                        object_id: id,
-                        observed_at_ms: now_ms,
-                        lag_ms,
-                        labels: labels.clone(),
-                    });
-                }
-
+                let labels = Self::lag_labels(&self.instances, &collection.extra_state);
                 let key = (histogram_period, bucket, labels);
                 *stash.entry(key).or_default() += Diff::ONE;
             }
-        }
-
-        if sample_freshness {
-            self.collection_manager
-                .freshness_histogram_sender()
-                .send(observations);
         }
 
         // Record lags to persist, if it's time.

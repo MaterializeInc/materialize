@@ -45,6 +45,7 @@ use mz_compute_types::config::ComputeReplicaConfig;
 use mz_compute_types::dyncfgs::{
     COMPUTE_REPLICA_EXPIRATION_OFFSET, ENABLE_ARRANGEMENT_DICTIONARY_COMPRESSION_ALPHA,
 };
+use mz_controller_types::dyncfgs::FRESHNESS_HISTOGRAM_ENABLED;
 use mz_dyncfg::{ConfigSet, ConfigUpdates};
 use mz_expr::RowSetFinishing;
 use mz_expr::row::RowCollection;
@@ -57,6 +58,7 @@ use mz_ore::tracing::OpenTelemetryContext;
 use mz_persist_types::PersistLocation;
 use mz_repr::{GlobalId, RelationDesc, Row, Timestamp, frontier_within_lag};
 use mz_storage_client::controller::StorageController;
+use mz_storage_client::freshness_histogram::FreshnessSampler;
 use mz_storage_types::dyncfgs::ORE_OVERFLOWING_BEHAVIOR;
 use mz_storage_types::read_holds::ReadHold;
 use mz_storage_types::read_policy::ReadPolicy;
@@ -280,6 +282,7 @@ pub struct ComputeController {
     /// Introspection updates sender that's passed to new `Instance`s.
     introspection_tx: mpsc::UnboundedSender<IntrospectionUpdates>,
 
+    freshness_sampler: FreshnessSampler,
     /// Ticker for scheduling periodic maintenance work.
     maintenance_ticker: tokio::time::Interval,
     /// Whether maintenance work was scheduled.
@@ -367,6 +370,7 @@ impl ComputeController {
             response_tx,
             introspection_rx: Some(introspection_rx),
             introspection_tx,
+            freshness_sampler: FreshnessSampler::default(),
             maintenance_ticker,
             maintenance_scheduled: false,
         }
@@ -550,6 +554,7 @@ impl ComputeController {
             response_tx: _,
             introspection_rx: _,
             introspection_tx: _,
+            freshness_sampler: _,
             maintenance_ticker: _,
             maintenance_scheduled,
         } = self;
@@ -772,6 +777,8 @@ impl ComputeController {
                 let resp = resp.expect("`self.response_tx` not dropped");
                 self.stashed_response = Some(resp);
             }
+            _ = self.freshness_sampler.ready(&self.now),
+                if !self.read_only && FRESHNESS_HISTOGRAM_ENABLED.get(&self.dyncfg) => {},
             _ = self.maintenance_ticker.tick() => {
                 self.maintenance_scheduled = true;
             },
@@ -1220,6 +1227,12 @@ impl ComputeController {
     /// Processes the work queued by [`ComputeController::ready`].
     #[mz_ore::instrument(level = "debug")]
     pub fn process(&mut self) -> Option<ComputeControllerResponse> {
+        if let Some(second) = self.freshness_sampler.take_scheduled() {
+            for instance in self.instances.values() {
+                instance.call(move |instance| instance.sample_freshness(second));
+            }
+        }
+
         // Perform periodic maintenance work.
         if self.maintenance_scheduled {
             self.maintain();

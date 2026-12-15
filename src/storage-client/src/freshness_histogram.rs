@@ -16,11 +16,14 @@
 //! [`Record`] is the only place that knows how either is laid out in
 //! [`FRESHNESS_HISTOGRAM_RAW_DESC`].
 
+use mz_ore::now::NowFn;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use mz_ore::metrics::IntCounter;
 use mz_repr::{Datum, GlobalId, RelationDesc, Row, SqlScalarType, Timestamp};
+use rand::{RngExt, rngs::SmallRng};
 use timely::progress::Antichain;
 use tokio::sync::mpsc;
 
@@ -28,6 +31,55 @@ pub const SECOND_MS: u64 = 1_000;
 pub const MINUTE_MS: u64 = 60 * SECOND_MS;
 pub const HOUR_MS: u64 = 60 * MINUTE_MS;
 pub const DAY_MS: u64 = 24 * HOUR_MS;
+
+/// Samples at a uniformly random millisecond in each UTC second. A fixed
+/// interval can repeatedly observe the same phase of a source's progress.
+#[derive(Debug)]
+pub struct FreshnessSampler {
+    rng: SmallRng,
+    next_ms: Option<u64>,
+    scheduled: Option<u64>,
+}
+
+impl Default for FreshnessSampler {
+    fn default() -> Self {
+        Self {
+            rng: rand::make_rng(),
+            next_ms: None,
+            scheduled: None,
+        }
+    }
+}
+
+impl FreshnessSampler {
+    /// Wait for a sample. Cancellation must not redraw the offset when
+    /// another controller event wins the select.
+    pub async fn ready(&mut self, now: &NowFn) {
+        let mut sample_time =
+            |second: u64| second * SECOND_MS + self.rng.random_range(0..SECOND_MS);
+        while self.scheduled.is_none() {
+            let now_ms = now();
+            let second = now_ms / SECOND_MS;
+            let target = *self.next_ms.get_or_insert_with(|| sample_time(second));
+            let target_second = target / SECOND_MS;
+            if target_second < second || target_second > second + 1 {
+                // Missed the second or the wall clock moved backwards.
+                self.next_ms = Some(sample_time(second));
+            } else if now_ms >= target {
+                self.scheduled = Some(second);
+                self.next_ms = Some(sample_time(second + 1));
+            } else {
+                tokio::time::sleep(Duration::from_millis(target - now_ms)).await;
+            }
+        }
+    }
+
+    /// Take the scheduled UTC second. Discard the request if it has
+    /// expired by the time the frontiers are read.
+    pub fn take_scheduled(&mut self) -> Option<u64> {
+        self.scheduled.take()
+    }
+}
 
 /// The schema of `mz_internal.mz_freshness_histogram_raw`.
 ///
@@ -369,6 +421,48 @@ impl FreshnessHistogramSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt;
+    use rand::SeedableRng;
+
+    #[mz_ore::test(tokio::test)]
+    async fn samples_all_phases_of_a_periodic_frontier() {
+        let mut sampler = FreshnessSampler {
+            rng: SmallRng::seed_from_u64(42),
+            ..Default::default()
+        };
+        let mut quarters = [0; 4];
+        // Prime the next deadline, then simulate waking exactly on time.
+        sampler.ready(&(|| 999).into()).await;
+        assert_eq!(sampler.take_scheduled(), Some(0));
+        for second in 1..=10_000 {
+            let at = sampler.next_ms.unwrap();
+            assert_eq!(at / SECOND_MS, second);
+            sampler.ready(&(move || at).into()).await;
+            assert_eq!(sampler.take_scheduled(), Some(second));
+            let frontier = Antichain::from_elem(Timestamp::new(second * SECOND_MS));
+            let lag = frontier_lag_ms(at, &frontier);
+            quarters[usize::try_from(lag / 250).unwrap()] += 1;
+        }
+        for count in quarters {
+            assert!((2250..2750).contains(&count), "{quarters:?}");
+        }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn cancelled_wait_keeps_deadline_and_clock_jumps_skip_missed_samples() {
+        let mut sampler = FreshnessSampler {
+            next_ms: Some(1_500),
+            ..Default::default()
+        };
+        assert!(sampler.ready(&(|| 1_499).into()).now_or_never().is_none());
+        assert!(sampler.ready(&(|| 1_500).into()).now_or_never().is_some());
+        assert_eq!(sampler.take_scheduled(), Some(1));
+        assert!(sampler.ready(&(|| 1_999).into()).now_or_never().is_none());
+        for now in [9_999, 3_999] {
+            sampler.ready(&(move || now).into()).await;
+            assert_eq!(sampler.take_scheduled(), Some(now / SECOND_MS));
+        }
+    }
 
     #[mz_ore::test]
     fn freshness_preserves_milliseconds_while_legacy_lag_rounds_up() {

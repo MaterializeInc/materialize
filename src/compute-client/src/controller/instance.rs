@@ -25,8 +25,7 @@ use mz_compute_types::sinks::{
 };
 use mz_compute_types::sources::SourceInstanceDesc;
 use mz_controller_types::dyncfgs::{
-    ENABLE_PAUSED_CLUSTER_READHOLD_DOWNGRADE, FRESHNESS_HISTOGRAM_ENABLED,
-    WALLCLOCK_LAG_RECORDING_INTERVAL,
+    ENABLE_PAUSED_CLUSTER_READHOLD_DOWNGRADE, WALLCLOCK_LAG_RECORDING_INTERVAL,
 };
 use mz_dyncfg::{ConfigSet, ConfigUpdates};
 use mz_expr::RowSetFinishing;
@@ -40,7 +39,7 @@ use mz_repr::adt::timestamp::CheckedTimestamp;
 use mz_repr::refresh_schedule::RefreshSchedule;
 use mz_repr::{Datum, Diff, GlobalId, RelationDesc, Row, Timestamp};
 use mz_storage_client::controller::{IntrospectionType, WallclockLag, WallclockLagHistogramPeriod};
-use mz_storage_client::freshness_histogram::{Observation, frontier_lag_ms};
+use mz_storage_client::freshness_histogram::{Observation, SECOND_MS, frontier_lag_ms};
 use mz_storage_types::read_holds::{self, ReadHold};
 use mz_storage_types::read_policy::ReadPolicy;
 use thiserror::Error;
@@ -527,6 +526,45 @@ impl Instance {
             .set(u64::cast_from(connected_replica_count));
     }
 
+    pub fn sample_freshness(&self, second: u64) {
+        let now_ms = (self.now)();
+        // The instance task may have queued this call past its second.
+        if now_ms / SECOND_MS != second {
+            return;
+        }
+
+        let mut observations = Vec::new();
+        for (id, collection) in &self.collections {
+            if collection.wallclock_lag_histogram_stash.is_none() {
+                continue;
+            }
+            let write_frontier = collection.write_frontier();
+            let readable = if self.storage_collections.check_exists(*id).is_ok() {
+                self.storage_collections
+                    .collection_frontiers(*id)
+                    .is_ok_and(|f| PartialOrder::less_than(&f.read_capabilities, &f.write_frontier))
+            } else {
+                PartialOrder::less_than(&collection.read_frontier(), &write_frontier)
+            };
+            observations.push(Observation {
+                object_id: *id,
+                observed_at_ms: now_ms,
+                lag_ms: readable.then(|| frontier_lag_ms(now_ms, &write_frontier)),
+                labels: self
+                    .workload_class
+                    .iter()
+                    .map(|wc| ("workload_class", wc.clone()))
+                    .collect(),
+            });
+        }
+        if !observations.is_empty() {
+            // Failure to send means the `ComputeController` has been dropped.
+            let _ = self
+                .introspection_tx
+                .send(IntrospectionUpdates::Freshness(observations));
+        }
+    }
+
     /// Refresh the wallclock lag introspection and metrics with the current lag values.
     ///
     /// This method produces wallclock lag metrics of two different shapes:
@@ -570,9 +608,6 @@ impl Instance {
             })
             .collect();
 
-        let sample_freshness = !self.read_only && FRESHNESS_HISTOGRAM_ENABLED.get(&self.dyncfg);
-        let mut observations = Vec::new();
-
         // First, iterate over all collections and collect histogram measurements.
         for (id, collection) in &mut self.collections {
             let write_frontier = collection.write_frontier();
@@ -593,24 +628,7 @@ impl Instance {
 
                 let key = (histogram_period, bucket, histogram_labels.clone());
                 *stash.entry(key).or_default() += Diff::ONE;
-
-                if sample_freshness {
-                    let lag_ms = readable.then(|| frontier_lag_ms(now_ms, &write_frontier));
-                    observations.push(Observation {
-                        object_id: *id,
-                        observed_at_ms: now_ms,
-                        lag_ms,
-                        labels: histogram_labels.clone(),
-                    });
-                }
             }
-        }
-
-        if !observations.is_empty() {
-            // Failure to send means the `ComputeController` has been dropped.
-            let _ = self
-                .introspection_tx
-                .send(IntrospectionUpdates::Freshness(observations));
         }
 
         // Second, iterate over all per-replica collections and collect history measurements.
