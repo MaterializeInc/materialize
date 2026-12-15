@@ -31,7 +31,7 @@ import {
 } from "~/components/formComponentsV2";
 import { LoadingContainer } from "~/components/LoadingContainer";
 import { useToast } from "~/hooks/useToast";
-import { BYOC_PATH } from "~/platform/routeHelpers";
+import { BYOC_PATH, byocStackPath } from "~/platform/routeHelpers";
 
 import {
   buildGrantSnippet,
@@ -210,8 +210,8 @@ export const ByocGrantFlow = ({ stackName, steps }: ByocGrantFlowProps) => {
       setGeneralFormError(grantErrorMessage(error));
       return;
     }
-    // The grant is in place, so a failure here still moves on: the grant
-    // form no longer applies to this stack.
+    // The grant is in place, so a failure here still moves on: the stack's
+    // page offers to create a missing environment.
     try {
       await createEnvironment(stackName);
       toast({
@@ -221,10 +221,10 @@ export const ByocGrantFlow = ({ stackName, steps }: ByocGrantFlowProps) => {
       toast({
         status: "error",
         description:
-          "Access was granted, but the stack's environment couldn't be created.",
+          "Access was granted, but the stack's environment couldn't be created. Create it from the stack's page.",
       });
     }
-    navigate(BYOC_PATH);
+    navigate(byocStackPath(stackName));
   };
 
   let body: React.ReactNode;

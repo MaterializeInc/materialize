@@ -26,7 +26,7 @@ describe("ByocRoutes", () => {
           <Route path="byoc/*" element={<ByocRoutes />} />
         </Routes>
       </RenderWithPathname>,
-      { initialRouterEntries: ["/byoc/no-such-page"] },
+      { initialRouterEntries: ["/byoc/byoc-1/no-such-page"] },
     );
 
     expect(await screen.findByText("No stacks yet")).toBeVisible();
