@@ -107,10 +107,13 @@ describe("lagHistory", () => {
   it("buckets lag metrics by cluster", async () => {
     // Simple system test for historical lookback of one hour
     {
-      // Retry until the table has data in it
+      // Retry until the cluster has readings. One minute's readings land in
+      // separate appends up to a second apart, so another cluster's can come
+      // first.
       await testdrive(
         `> SET cluster to quickstart;
-        > select (select count(*) from mz_internal.mz_wallclock_global_lag_recent_history) > 0
+        > select count(*) > 0 from mz_internal.mz_wallclock_global_lag_recent_history
+          where object_id in (select id from mz_objects where cluster_id = 's2')
         true`,
         {
           noReset: true,
