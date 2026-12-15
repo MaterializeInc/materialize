@@ -38,10 +38,7 @@ from materialize.data_ingest.data_type import (
     DATA_TYPES,
     DATA_TYPES_FOR_COLUMNS,
     NUMBER_TYPES,
-    RANGE_TYPES,
-    UUID,
     Boolean,
-    Bytea,
     Char,
     DataType,
     DataValue,
@@ -58,7 +55,6 @@ from materialize.data_ingest.data_type import (
     MzTimestamp,
     Numeric383,
     NumRange,
-    Oid,
     Text,
     TextTextMap,
     Time,
@@ -101,6 +97,7 @@ from materialize.parallel_workload.database import (
     MAX_TYPES,
     MAX_VIEWS,
     MAX_WEBHOOK_SOURCES,
+    NO_MINMAX_TYPES,
     OCC_CONTENTION_EXHAUSTED_ERROR,
     WIDENING_CAST,
     Cluster,
@@ -503,18 +500,6 @@ class Action:
             result.extend(["identifier length exceeds 255 bytes"])
         return result
 
-    # MIN/MAX exist for every type except these (bytea, jsonb, map, list,
-    # array, uuid, oid, and the range types).
-    _MINMAX_EXCLUDED = (
-        Bytea,
-        Jsonb,
-        TextTextMap,
-        IntList,
-        IntArray,
-        UUID,
-        Oid,
-    ) + tuple(RANGE_TYPES)
-
     def aggregate_fns(self, column: Column, window: bool = False) -> list[str]:
         """Aggregate function templates valid for the column's type.
 
@@ -555,7 +540,7 @@ class Action:
             )
         if dt == Boolean:
             fns.extend(["BOOL_AND({})", "BOOL_OR({})"])
-        if dt not in self._MINMAX_EXCLUDED:
+        if dt not in NO_MINMAX_TYPES:
             fns.extend(["MAX({})", "MIN({})"])
         if window:
             # TODO: Reenable when CPU-200 is fixed.
@@ -3236,11 +3221,6 @@ class SourceInsertAction(Action):
     not a row count, since `MySqlSource.prepopulate_rows` already puts up to
     30,000 rows upstream before the source is even created."""
 
-    def applicable(self, exe: Executor) -> bool:
-        # TODO: Sources are not part of the table comparison, so inserting
-        # into them cannot be verified yet; skip until it covers sources.
-        return not correctness()
-
     def run(self, exe: Executor) -> bool:
         with exe.db.lock:
             sources = (
@@ -4833,17 +4813,21 @@ class ViewCheckAction(Action):
         if not rows:
             return False
         body = rows[0][0].rstrip(";")
+        # NOTE: Not EXCEPT ALL. A constant erroring expression on its right
+        # side counts its errors negatively (SQL-1006), and the statement then
+        # fails with "saw retractions" in place of the evaluation error.
         rows = exe.execute(
-            "SELECT 'only in view', r::text FROM"
-            f" ((SELECT * FROM {view}) EXCEPT ALL ({body})) AS r"
-            " UNION ALL SELECT 'only in body', r::text FROM"
-            f" (({body}) EXCEPT ALL (SELECT * FROM {view})) AS r",
+            "SELECT r::text, sum(side) FROM"
+            f" (SELECT r, 1 AS side FROM (SELECT * FROM {view}) AS r"
+            f" UNION ALL SELECT r, -1 FROM ({body}) AS r) AS sides"
+            " GROUP BY r HAVING sum(side) <> 0",
             http=Http.NO,
             fetch=True,
         )
         if rows:
             raise AssertionError(
-                f"{view} disagrees with its body at the same timestamp: {rows}"
+                f"{view} disagrees with its body at the same timestamp,"
+                f" rows with their surplus in the view: {rows}"
             )
         return True
 

@@ -9,6 +9,7 @@
 
 import random
 import threading
+import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -24,12 +25,17 @@ from materialize.data_ingest.data_type import (
     DATA_TYPES_FOR_MYSQL,
     DATA_TYPES_FOR_SQL_SERVER,
     NUMBER_TYPES,
+    RANGE_TYPES,
+    UUID,
     Boolean,
     Bytea,
     DataType,
     Int,
+    IntArray,
+    IntList,
     Jsonb,
     Long,
+    Oid,
     SmallInt,
     Text,
     TextTextMap,
@@ -136,6 +142,18 @@ MAX_INITIAL_LOADGEN_SOURCES = 1
 # survives. An equality on uuid or timestamp columns would bound the join just
 # as well but always produce an empty view, which tests nothing.
 JOIN_KEY_TYPES = NUMBER_TYPES + [Text]
+
+# MIN/MAX exist for every type except these.
+NO_MINMAX_TYPES = (
+    Bytea,
+    Jsonb,
+    TextTextMap,
+    IntList,
+    IntArray,
+    UUID,
+    Oid,
+    *RANGE_TYPES,
+)
 
 
 class BodyFormat(Enum):
@@ -507,9 +525,11 @@ class View(DBObject):
         all_columns = list(base_object.columns) + (
             list(base_object2.columns) if base_object2 else []
         )
+        # ViewCheckAction can only compare a view while none of its expressions
+        # errors, so correctness mode keeps them few.
         self.data_types = [
             rng.choice(list(DATA_TYPES_FOR_COLUMNS))
-            for i in range(rng.randint(1, MAX_COLUMNS))
+            for i in range(rng.randint(1, 8 if correctness() else MAX_COLUMNS))
         ]
         self.expressions = [
             expression(data_type, all_columns, rng, kind=ExprKind.MATERIALIZABLE)
@@ -582,7 +602,27 @@ class View(DBObject):
             )
             self.on_expr = f"{join_key} AND ({predicate})"
 
-        self.union = rng.random() < 0.1
+        self.join_kind = "JOIN"
+        self.set_op = "UNION ALL"
+        self.wrappers: list[Callable[[str], str]] = []
+        self.union = rng.random() < (0.3 if correctness() else 0.1)
+        if correctness():
+            # ViewCheckAction verifies any shape, so use the harsher ones.
+            self.join_kind = rng.choice(
+                ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]
+            )
+            self.set_op = rng.choice(
+                [
+                    "UNION ALL",
+                    "UNION",
+                    # TODO: Reenable when SQL-1006 is fixed
+                    # "INTERSECT",
+                    # "INTERSECT ALL",
+                    # "EXCEPT",
+                    # "EXCEPT ALL",
+                ]
+            )
+            self.wrappers = [self.wrapper(rng) for _ in range(rng.randint(0, 3))]
         if self.union:
             self.expressions2 = [
                 expression(data_type, all_columns, rng, kind=ExprKind.MATERIALIZABLE)
@@ -625,6 +665,100 @@ class View(DBObject):
             return f"{left_column} = {right_column}"
         return f"{rng.choice(left.columns)}::text = {rng.choice(right.columns)}::text"
 
+    def wrapper(self, rng: random.Random) -> Callable[[str], str]:
+        """A random relational operator over a query with this view's columns,
+        as a function of that query. It keeps the column names and types, so
+        wrappers stack and everything else can treat the view as before."""
+        names = [column.name(True) for column in self.columns]
+        types = [column.data_type for column in self.columns]
+        # Map has neither an ordering nor `=`.
+        comparable = [n for n, t in zip(names, types) if t is not TextTextMap]
+        kind = rng.choice(
+            ["distinct", "group", "recursive", "temporal"]
+            + (["topk", "top1", "window", "semijoin"] if comparable else [])
+        )
+
+        def order_by() -> str:
+            keys = rng.sample(comparable, rng.randint(1, len(comparable)))
+            suffixes = ["", " DESC", " NULLS FIRST", " DESC NULLS LAST"]
+            return ", ".join(f"{key}{rng.choice(suffixes)}" for key in keys)
+
+        if kind == "distinct":
+            return lambda query: f"SELECT DISTINCT * FROM ({query}) AS w"
+        if kind == "group":
+            select, keys = [], []
+            for name, typ in zip(names, types):
+                if typ not in NO_MINMAX_TYPES and rng.choice([True, False]):
+                    fn = rng.choice(["min", "max"])
+                    select.append(f"({fn}({name}))::{typ.name()} AS {name}")
+                elif typ is Long and rng.random() < 0.3:
+                    select.append(f"count(*) AS {name}")
+                else:
+                    select.append(name)
+                    keys.append(name)
+            tail = ""
+            if keys:
+                tail += f" GROUP BY {', '.join(keys)}"
+            if rng.random() < 0.3:
+                tail += " HAVING count(*) > 1"
+            if keys and rng.random() < 0.3:
+                tail += f" OPTIONS (AGGREGATE INPUT GROUP SIZE = {rng.choice([1, 16, 1000])})"
+            return lambda query: f"SELECT {', '.join(select)} FROM ({query}) AS w{tail}"
+        if kind == "recursive":
+            decl = ", ".join(f"{n} {t.name()}" for n, t in zip(names, types))
+            return lambda query: (
+                f"WITH MUTUALLY RECURSIVE r ({decl}) AS (SELECT * FROM ({query}) AS w"
+                " UNION SELECT * FROM r) SELECT * FROM r"
+            )
+        if kind == "temporal":
+            name, typ = rng.choice(list(zip(names, types)))
+            text = name if typ is Bytea else f"({name})::text"
+            # Each row enters or leaves at its own time within the span after
+            # the view's creation, so the view changes without any write.
+            deadline = (
+                f"({int(time.time() * 1000)} + crc32({text})::int8"
+                f" % {rng.choice([10, 60, 600]) * 1000})::mz_timestamp"
+            )
+            op = rng.choice(["<=", ">="])
+            return lambda query: (
+                f"SELECT * FROM ({query}) AS w WHERE mz_now() {op} {deadline}"
+            )
+        if kind == "topk":
+            tail = f" ORDER BY {order_by()} LIMIT {rng.randint(0, 20)}"
+            if rng.random() < 0.3:
+                tail += f" OFFSET {rng.randint(0, 5)}"
+            return lambda query: f"SELECT * FROM ({query}) AS w{tail}"
+        if kind == "top1":
+            key = rng.choice(comparable)
+            tail = f" ORDER BY {key}, {order_by()}"
+            return lambda query: (
+                f"SELECT DISTINCT ON ({key}) * FROM ({query}) AS w{tail}"
+            )
+        if kind == "window":
+            i = rng.randrange(len(names))
+            fns = ["lag({})", "lead({})", "first_value({})", "last_value({})"]
+            if types[i] not in NO_MINMAX_TYPES:
+                fns += ["min({})", "max({})"]
+            if types[i] is Long:
+                fns += ["row_number()", "rank()", "dense_rank()"]
+            call = rng.choice(fns).format(names[i])
+            over = f"OVER (PARTITION BY {rng.choice(names)} ORDER BY {order_by()})"
+            select = list(names)
+            select[i] = f"({call} {over})::{types[i].name()} AS {names[i]}"
+            return lambda query: f"SELECT {', '.join(select)} FROM ({query}) AS w"
+        key, other = rng.choice(comparable), rng.choice(names)
+        predicate = rng.choice(
+            [
+                f"{key} IN (SELECT {key} FROM w AS w2 WHERE w2.{other} IS NOT NULL)",
+                # NOTE: NOT IN lowers to a cross join of the outer keys with the
+                # subquery, which the LIMIT bounds.
+                f"{key} NOT IN (SELECT {key} FROM w AS w2 WHERE w2.{other} IS NULL"
+                " ORDER BY 1 LIMIT 10)",
+                f"(SELECT count(*) FROM w AS w2 WHERE w2.{key} = w.{key}) > 1",
+            ]
+        )
+        return lambda query: f"WITH w AS ({query}) SELECT * FROM w WHERE {predicate}"
+
     def name(self) -> str:
         if self.rename:
             return naughtify(f"v-{self.view_id}-{self.rename}")
@@ -647,7 +781,7 @@ class View(DBObject):
         def select_str(exprs: str) -> str:
             select = f"SELECT {exprs} FROM {self.base_object}"
             if self.base_object2:
-                select += f" JOIN {self.base_object2} ON {self.on_expr}"
+                select += f" {self.join_kind} {self.base_object2} ON {self.on_expr}"
             if self.repeat_row_const:
                 # `repeat_row(-1)` retracts each input row exactly once,
                 # producing a collection with a net-negative accumulation.
@@ -676,8 +810,10 @@ class View(DBObject):
                 ]
             )
 
-            query += f" UNION ALL {select_str(expressions_str2)}"
+            query += f" {self.set_op} {select_str(expressions_str2)}"
 
+        for wrapper in self.wrappers:
+            query = wrapper(query)
         return query
 
     def create(self, exe: Executor, or_replace: bool = False) -> None:
@@ -1770,7 +1906,11 @@ class Database:
         self.table_id = len(self.tables)
         self.incomplete_tables = {}
         self.views = []
-        for i in range(rng.randint(2, MAX_INITIAL_VIEWS)):
+        # Correctness mode checks every view, and the DML complexity never
+        # creates more than these.
+        # NOTE: `correctness` here is the constructor argument, the module
+        # function of the same name is shadowed in this scope.
+        for i in range(rng.randint(2, 10 if correctness else MAX_INITIAL_VIEWS)):
             # Only use tables for now since LIMIT 1 and statement_timeout are
             # not effective yet at preventing long-running queries and OoMs.
             base_object = rng.choice(self.tables)
