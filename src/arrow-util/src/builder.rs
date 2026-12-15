@@ -34,13 +34,20 @@ const EXTENSION_PREFIX: &str = "materialize.v1.";
 /// How a jsonb string scalar is written to a `Utf8` column.
 ///
 /// `LargeUtf8` columns always hold JSON text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JsonbStringEncoding {
     /// JSON text, quoted and escaped.
+    #[default]
     Json,
     /// The bare string contents. Readers cannot tell the string `"1"` from the
     /// number `1`, so this exists only for tables that already hold such values.
     Raw,
+}
+
+/// How an [`ArrowBuilder`] writes values where the schema leaves a choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArrowEncoding {
+    pub jsonb_strings: JsonbStringEncoding,
 }
 
 pub struct ArrowBuilder {
@@ -202,7 +209,7 @@ impl ArrowBuilder {
                 typename_from_field(field)?,
                 item_capacity,
                 data_capacity,
-                JsonbStringEncoding::Json,
+                ArrowEncoding::default(),
             )?);
         }
         Ok(Self {
@@ -217,13 +224,12 @@ impl ArrowBuilder {
     /// `item_capacity` is used to initialize the capacity of each column's builder which defines
     /// the number of values that can be appended to each column before reallocating.
     /// `data_capacity` is used to initialize the buffer size of the string and binary builders.
-    /// `jsonb_string_encoding` applies to jsonb columns the schema types as `Utf8`.
     /// Errors if the schema contains an unimplemented type.
     pub fn new_with_schema(
         schema: Arc<Schema>,
         item_capacity: usize,
         data_capacity: usize,
-        jsonb_string_encoding: JsonbStringEncoding,
+        encoding: ArrowEncoding,
     ) -> Result<Self, anyhow::Error> {
         let mut columns = vec![];
         for field in schema.fields() {
@@ -234,7 +240,7 @@ impl ArrowBuilder {
                 typename_from_field(field)?,
                 item_capacity,
                 data_capacity,
-                jsonb_string_encoding,
+                encoding,
             )?);
         }
         Ok(Self {
@@ -618,7 +624,7 @@ fn builder_for_datatype(
     data_type: &DataType,
     item_capacity: usize,
     data_capacity: usize,
-    jsonb_string_encoding: JsonbStringEncoding,
+    encoding: ArrowEncoding,
 ) -> Result<ColBuilder, anyhow::Error> {
     let builder = match &data_type {
         DataType::Boolean => {
@@ -675,7 +681,7 @@ fn builder_for_datatype(
                 typename_from_field(field)?,
                 item_capacity,
                 data_capacity,
-                jsonb_string_encoding,
+                encoding,
             )?;
             ColBuilder::ListBuilder(Box::new(
                 ListBuilder::new(inner_col_builder).with_field(Arc::clone(field)),
@@ -691,7 +697,7 @@ fn builder_for_datatype(
                     typename_from_field(field)?,
                     item_capacity,
                     data_capacity,
-                    jsonb_string_encoding,
+                    encoding,
                 )?;
                 field_builders.push(Box::new(inner_col_builder));
             }
@@ -716,7 +722,7 @@ fn builder_for_datatype(
                     typename_from_field(value_field)?,
                     item_capacity,
                     data_capacity,
-                    jsonb_string_encoding,
+                    encoding,
                 )?;
                 // Use the names from the schema's entries struct rather than
                 // arrow-rs's defaults (`entries`/`keys`/`values`) — when the
@@ -761,7 +767,7 @@ struct ArrowColumn {
     nullable: bool,
     data_type: DataType,
     extension_type_name: String,
-    jsonb_string_encoding: JsonbStringEncoding,
+    encoding: ArrowEncoding,
     inner: ColBuilder,
     /// The length of `inner` at the last call to [`Self::values_buffered_bytes`], and its
     /// result.
@@ -820,16 +826,11 @@ impl ArrowColumn {
         extension_type_name: String,
         item_capacity: usize,
         data_capacity: usize,
-        jsonb_string_encoding: JsonbStringEncoding,
+        encoding: ArrowEncoding,
     ) -> Result<Self, anyhow::Error> {
         Ok(Self {
-            jsonb_string_encoding,
-            inner: builder_for_datatype(
-                &data_type,
-                item_capacity,
-                data_capacity,
-                jsonb_string_encoding,
-            )?,
+            encoding,
+            inner: builder_for_datatype(&data_type, item_capacity, data_capacity, encoding)?,
             field_name,
             nullable,
             data_type,
@@ -1057,7 +1058,7 @@ impl ArrowColumn {
             }
             (ColBuilder::StringBuilder(builder), Datum::String(s))
                 if self.extension_type_name != "jsonb"
-                    || self.jsonb_string_encoding == JsonbStringEncoding::Raw =>
+                    || self.encoding.jsonb_strings == JsonbStringEncoding::Raw =>
             {
                 builder.append_value(s)
             }
@@ -1319,7 +1320,7 @@ mod tests {
     use super::*;
 
     /// Encodes `values` into a single jsonb column typed as `Utf8`.
-    fn encode_utf8_jsonb(values: &[&str], encoding: JsonbStringEncoding) -> Vec<String> {
+    fn encode_utf8_jsonb(values: &[&str], jsonb_strings: JsonbStringEncoding) -> Vec<String> {
         let desc = RelationDesc::builder()
             .with_column("j", SqlScalarType::Jsonb.nullable(false))
             .finish();
@@ -1328,9 +1329,13 @@ mod tests {
                 .then(|| (DataType::Utf8, "jsonb".to_string()))
         })
         .expect("jsonb is supported");
-        let mut builder =
-            ArrowBuilder::new_with_schema(Arc::new(schema), values.len(), 1024, encoding)
-                .expect("schema is supported");
+        let mut builder = ArrowBuilder::new_with_schema(
+            Arc::new(schema),
+            values.len(),
+            1024,
+            ArrowEncoding { jsonb_strings },
+        )
+        .expect("schema is supported");
         for value in values {
             let row = value.parse::<Jsonb>().expect("valid json").into_row();
             builder.add_row(&row).expect("row matches schema");
