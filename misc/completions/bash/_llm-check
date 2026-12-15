@@ -7,7 +7,7 @@
 
 
 
-_shtab_llm_check_option_strings=(-h --help --codex --openrouter --model --effort --runs --print-completion)
+_shtab_llm_check_option_strings=(-h --help --codex --model --effort --runs --print-completion)
 
 _shtab_llm_check_pos_1_COMPGEN=_llm_check_checks
 
@@ -18,7 +18,6 @@ _shtab_llm_check_pos_1_nargs='*'
 _shtab_llm_check__h_nargs=0
 _shtab_llm_check___help_nargs=0
 _shtab_llm_check___codex_nargs=0
-_shtab_llm_check___openrouter_nargs=0
 
 
 # Custom Preamble

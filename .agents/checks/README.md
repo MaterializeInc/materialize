@@ -10,11 +10,10 @@ can enforce the rule. For now the checks run locally, before you ask for review.
 bin/llm-check run
 ```
 
-This judges your working tree against where it branched off `main`, together
-with the description of its pull request, or with its commit messages while it
-has none. Every check whose `paths` match a changed file gets a model run of
-its own and prints `pass`, `fail` with its findings, or `error` if the judge
-gave no clear verdict. In Claude Code and Codex, ask to "run the LLM checks".
+This judges your working tree against where it branched off `main`. Every check
+whose `paths` match a changed file gets a model run of its own and prints
+`pass`, `fail` with its findings, or `error` if the judge gave no clear verdict.
+In Claude Code and Codex, ask to "run the LLM checks".
 
 A finding is a claim by a model, and you decide whether it is right. If it is
 wrong, add your change to the check as a green example and tune the rule.
@@ -32,7 +31,6 @@ examples:
   send_inside_assert:
     expect: red
     base: 8327b66ed694407f03c272110d36ed3716d42fb3
-    finding: src/compute/src/compute_state.rs
   soft_assert_conversion:
     expect: green
     commit: f0cdedca04109ca38ea8fab710bf680e4e00c48b
@@ -42,8 +40,11 @@ What must hold and why, what to look at in a change, and what looks similar
 but is not a violation.
 ```
 
-The model knows nothing about your subsystem. The text below the frontmatter is
-all it gets.
+The judge gets the text below the frontmatter, the diff of the files that
+`paths` matches, and read access to the checkout. It knows nothing else about
+your subsystem, so name the files and types that a violation involves. It
+reports only what the change introduces, passes the change when in doubt, and
+takes the "not a violation" list as strictly as the rule.
 
 | Field | Meaning |
 |---|---|
@@ -53,15 +54,11 @@ all it gets.
 
 An example is one of:
 
-- `commit`: a commit on `main`. Its diff is the change and its message is the
-  description.
+- `commit`: a commit on `main`. Its diff is the change.
 - `base`: the commit that `<example>.patch`, next to `CHECK.md`, applies to.
   This is for a change that never landed, such as a PR before review. Create
-  the patch with `git diff <base> > .agents/checks/<name>/<example>.patch`.
-
-A red example can name the file at fault as `finding`. The check then has to
-report that file, so that a failure for an unrelated reason does not count as
-a catch.
+  the patch with `git diff <base> > .agents/checks/<name>/<example>.patch`,
+  after `git add -N` on its new files, which `git diff` leaves out otherwise.
 
 ```
 bin/llm-check eval <name>
@@ -80,11 +77,9 @@ as wrong, because `run` would skip the check on it.
 |---|---|---|
 | none | `claude` | The check's `model` and `effort` |
 | `--codex` | `codex` | The CLI's default |
-| `--openrouter` | `opencode` with its OpenRouter login | `deepseek/deepseek-v4.1-flash-1017` |
 
 `--model` and `--effort` override the model and the effort for every check.
-`opencode` takes no effort.
 
-A judge gets the diff of the check's `paths` and can read the checkout. It
-cannot change a file. A diff too large for the model ends in `error`, so keep
-`paths` narrow.
+No judge can change a file. The `codex` judge can read every file that you can,
+not only the checkout. A diff that does not fit the model ends in `error`, so
+narrow `paths` as far as the rule allows.

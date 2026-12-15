@@ -18,7 +18,6 @@ _shtab_llm_check_commands() {
 _shtab_llm_check_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
   "--codex[judge with codex]"
-  "--openrouter[judge with opencode on OpenRouter]"
   "--model[instead of the check\'s own]:model:"
   "--effort[instead of the check\'s own]:effort:"
   "--runs[eval\: runs per example]:runs:"

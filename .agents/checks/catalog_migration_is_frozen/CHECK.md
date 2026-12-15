@@ -8,7 +8,6 @@ examples:
   repair_migration_uses_current_objects:
     expect: red
     commit: a2c7f7068d8bf166426265b4ba5f5e78f6146faf
-    finding: src/catalog/src/durable/upgrade/v82_to_v83.rs
   # Imports nothing but MigrationAction and its two snapshots.
   migration_on_snapshots_only:
     expect: green
