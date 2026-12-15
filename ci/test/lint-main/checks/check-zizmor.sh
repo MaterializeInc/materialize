@@ -19,8 +19,8 @@ cd "$(dirname "$0")/../../../.."
 
 # renovate: datasource=github-releases depName=zizmorcore/zizmor
 zizmor_version=1.33.1
-if ! zizmor --version >/dev/null 2>/dev/null; then
-  echo "lint: zizmor is not installed"
+if ! installed=$(zizmor --version 2>/dev/null) || [[ "$installed" != "zizmor $zizmor_version" ]]; then
+  echo "lint: expected zizmor $zizmor_version, found ${installed:-nothing}"
   echo "hint: Install with \`cargo install --locked zizmor@$zizmor_version\`"
   exit 1
 fi
