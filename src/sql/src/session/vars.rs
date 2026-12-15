@@ -1220,6 +1220,7 @@ impl SystemVars {
             &MAX_POSTGRES_CONNECTIONS,
             &MAX_MYSQL_CONNECTIONS,
             &MAX_SQL_SERVER_CONNECTIONS,
+            &MAX_SPANNER_CONNECTIONS,
             &MAX_AWS_PRIVATELINK_CONNECTIONS,
             &MAX_TABLES,
             &MAX_SOURCES,
@@ -1722,6 +1723,11 @@ impl SystemVars {
     /// Returns the value of the `max_sql_server_connections` configuration parameter.
     pub fn max_sql_server_connections(&self) -> u32 {
         *self.expect_value(&MAX_SQL_SERVER_CONNECTIONS)
+    }
+
+    /// Returns the value of the `max_spanner_connections` configuration parameter.
+    pub fn max_spanner_connections(&self) -> u32 {
+        *self.expect_value(&MAX_SPANNER_CONNECTIONS)
     }
 
     /// Returns the value of the `max_aws_privatelink_connections` configuration parameter.

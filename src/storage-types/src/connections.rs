@@ -96,6 +96,7 @@ pub mod aws;
 pub mod gcp;
 mod iceberg_credentials;
 pub mod inline;
+pub mod spanner;
 pub mod string_or_secret;
 
 /// The OAuth2 form field naming the scopes a token is requested for.
@@ -452,6 +453,7 @@ pub enum Connection<C: ConnectionAccess = InlinedConnection> {
     MySql(MySqlConnection<C>),
     SqlServer(SqlServerConnectionDetails<C>),
     IcebergCatalog(IcebergCatalogConnection<C>),
+    Spanner(spanner::SpannerConnection<C>),
 }
 
 impl<R: ConnectionResolver> IntoInlineConnection<Connection, R>
@@ -476,6 +478,7 @@ impl<R: ConnectionResolver> IntoInlineConnection<Connection, R>
             Connection::IcebergCatalog(iceberg) => {
                 Connection::IcebergCatalog(iceberg.into_inline_connection(r))
             }
+            Connection::Spanner(spanner) => Connection::Spanner(spanner.into_inline_connection(r)),
         }
     }
 }
@@ -495,6 +498,7 @@ impl<C: ConnectionAccess> Connection<C> {
             Connection::MySql(conn) => conn.validate_by_default(),
             Connection::SqlServer(conn) => conn.validate_by_default(),
             Connection::IcebergCatalog(conn) => conn.validate_by_default(),
+            Connection::Spanner(conn) => conn.validate_by_default(),
         }
     }
 }
@@ -526,6 +530,7 @@ impl Connection<InlinedConnection> {
                 conn.validate(id, storage_configuration).await?;
             }
             Connection::IcebergCatalog(conn) => conn.validate(id, storage_configuration).await?,
+            Connection::Spanner(conn) => conn.validate(id, storage_configuration).await?,
         }
         Ok(())
     }
@@ -555,6 +560,13 @@ impl Connection<InlinedConnection> {
         match self {
             Self::SqlServer(conn) => conn,
             o => unreachable!("{o:?} is not a SQL Server connection"),
+        }
+    }
+
+    pub fn unwrap_spanner(self) -> <InlinedConnection as ConnectionAccess>::Spanner {
+        match self {
+            Self::Spanner(conn) => conn,
+            o => unreachable!("{o:?} is not a Spanner connection"),
         }
     }
 
@@ -617,6 +629,8 @@ pub enum ConnectionValidationError {
     #[error(transparent)]
     Gcp(#[from] gcp::GcpConnectionValidationError),
     #[error(transparent)]
+    Spanner(#[from] spanner::SpannerConnectionValidationError),
+    #[error(transparent)]
     AwsPrivatelinkServiceName(#[from] InvalidAwsPrivatelinkServiceName),
     #[error("{}", .0.display_with_causes())]
     Other(#[from] anyhow::Error),
@@ -631,6 +645,7 @@ impl ConnectionValidationError {
             ConnectionValidationError::SqlServer(e) => e.detail(),
             ConnectionValidationError::Aws(e) => e.detail(),
             ConnectionValidationError::Gcp(e) => e.detail(),
+            ConnectionValidationError::Spanner(e) => e.detail(),
             ConnectionValidationError::AwsPrivatelinkServiceName(_) => None,
             ConnectionValidationError::Other(_) => None,
         }
@@ -644,6 +659,7 @@ impl ConnectionValidationError {
             ConnectionValidationError::SqlServer(e) => e.hint(),
             ConnectionValidationError::Aws(e) => e.hint(),
             ConnectionValidationError::Gcp(e) => e.hint(),
+            ConnectionValidationError::Spanner(e) => e.hint(),
             ConnectionValidationError::AwsPrivatelinkServiceName(e) => Some(e.hint()),
             ConnectionValidationError::Other(_) => None,
         }
@@ -664,6 +680,7 @@ impl<C: ConnectionAccess> AlterCompatible for Connection<C> {
             (Self::SqlServer(s), Self::SqlServer(o)) => s.alter_compatible(id, o),
             (Self::GlueSchemaRegistry(s), Self::GlueSchemaRegistry(o)) => s.alter_compatible(id, o),
             (Self::IcebergCatalog(s), Self::IcebergCatalog(o)) => s.alter_compatible(id, o),
+            (Self::Spanner(s), Self::Spanner(o)) => s.alter_compatible(id, o),
             _ => {
                 tracing::warn!(
                     "Connection incompatible:\nself:\n{:#?}\n\nother\n{:#?}",

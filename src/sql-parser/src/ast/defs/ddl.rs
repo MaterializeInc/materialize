@@ -904,14 +904,17 @@ pub enum ConnectionOptionName {
     Brokers,
     Credential,
     Database,
+    DatabaseRole,
     Endpoint,
     GcpConnection,
     Host,
+    Instance,
     Oauth2ServerUrl,
     Password,
     Port,
     ProgressTopic,
     ProgressTopicReplicationFactor,
+    Project,
     PublicKey1,
     PublicKey2,
     Region,
@@ -963,13 +966,16 @@ impl ConnectionOptionName {
             | ConnectionOptionName::Broker
             | ConnectionOptionName::Brokers
             | ConnectionOptionName::Database
+            | ConnectionOptionName::DatabaseRole
             | ConnectionOptionName::Endpoint
             | ConnectionOptionName::GcpConnection
             | ConnectionOptionName::Host
+            | ConnectionOptionName::Instance
             | ConnectionOptionName::Oauth2ServerUrl
             | ConnectionOptionName::Port
             | ConnectionOptionName::ProgressTopic
             | ConnectionOptionName::ProgressTopicReplicationFactor
+            | ConnectionOptionName::Project
             | ConnectionOptionName::PublicKey1
             | ConnectionOptionName::PublicKey2
             | ConnectionOptionName::Region
@@ -1002,9 +1008,11 @@ impl AstDisplay for ConnectionOptionName {
             ConnectionOptionName::Brokers => "BROKERS",
             ConnectionOptionName::Credential => "CREDENTIAL",
             ConnectionOptionName::Database => "DATABASE",
+            ConnectionOptionName::DatabaseRole => "DATABASE ROLE",
             ConnectionOptionName::Endpoint => "ENDPOINT",
             ConnectionOptionName::GcpConnection => "GCP CONNECTION",
             ConnectionOptionName::Host => "HOST",
+            ConnectionOptionName::Instance => "INSTANCE",
             ConnectionOptionName::Oauth2ServerUrl => "OAUTH2 SERVER URL",
             ConnectionOptionName::Password => "PASSWORD",
             ConnectionOptionName::Port => "PORT",
@@ -1012,6 +1020,7 @@ impl AstDisplay for ConnectionOptionName {
             ConnectionOptionName::ProgressTopicReplicationFactor => {
                 "PROGRESS TOPIC REPLICATION FACTOR"
             }
+            ConnectionOptionName::Project => "PROJECT",
             ConnectionOptionName::PublicKey1 => "PUBLIC KEY 1",
             ConnectionOptionName::PublicKey2 => "PUBLIC KEY 2",
             ConnectionOptionName::Region => "REGION",
@@ -1081,6 +1090,7 @@ pub enum CreateConnectionType {
     SqlServer,
     MySql,
     IcebergCatalog,
+    Spanner,
 }
 
 impl CreateConnectionType {
@@ -1097,6 +1107,7 @@ impl CreateConnectionType {
             Self::MySql => "mysql",
             Self::SqlServer => "sql-server",
             Self::IcebergCatalog => "iceberg-catalog",
+            Self::Spanner => "spanner",
         }
     }
 }
@@ -1136,6 +1147,9 @@ impl AstDisplay for CreateConnectionType {
             }
             Self::IcebergCatalog => {
                 f.write_str("ICEBERG CATALOG");
+            }
+            Self::Spanner => {
+                f.write_str("SPANNER");
             }
         }
     }
@@ -1543,6 +1557,43 @@ pub struct SqlServerConfigOption<T: AstInfo> {
 impl_display_for_with_option!(SqlServerConfigOption);
 impl_display_t!(SqlServerConfigOption);
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SpannerConfigOptionName {
+    /// The name of the change stream to read.
+    ChangeStream,
+}
+
+impl AstDisplay for SpannerConfigOptionName {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_str(match self {
+            SpannerConfigOptionName::ChangeStream => "CHANGE STREAM",
+        })
+    }
+}
+impl_display!(SpannerConfigOptionName);
+
+impl WithOptionName for SpannerConfigOptionName {
+    /// # WARNING
+    ///
+    /// Whenever implementing this trait consider very carefully whether or not
+    /// this value could contain sensitive user data. If you're uncertain, err
+    /// on the conservative side and return `true`.
+    fn redact_value(&self) -> bool {
+        match self {
+            SpannerConfigOptionName::ChangeStream => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// An option in a `{FROM|INTO} CONNECTION ...` statement.
+pub struct SpannerConfigOption<T: AstInfo> {
+    pub name: SpannerConfigOptionName,
+    pub value: Option<WithOptionValue<T>>,
+}
+impl_display_for_with_option!(SpannerConfigOption);
+impl_display_t!(SpannerConfigOption);
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CreateSourceConnection<T: AstInfo> {
     Kafka {
@@ -1560,6 +1611,10 @@ pub enum CreateSourceConnection<T: AstInfo> {
     MySql {
         connection: T::ItemName,
         options: Vec<MySqlConfigOption<T>>,
+    },
+    Spanner {
+        connection: T::ItemName,
+        options: Vec<SpannerConfigOption<T>>,
     },
     LoadGenerator {
         generator: LoadGenerator,
@@ -1599,6 +1654,18 @@ impl<T: AstInfo> AstDisplay for CreateSourceConnection<T> {
                 options,
             } => {
                 f.write_str("SQL SERVER CONNECTION ");
+                f.write_node(connection);
+                if !options.is_empty() {
+                    f.write_str(" (");
+                    f.write_node(&display::comma_separated(options));
+                    f.write_str(")");
+                }
+            }
+            CreateSourceConnection::Spanner {
+                connection,
+                options,
+            } => {
+                f.write_str("SPANNER CONNECTION ");
                 f.write_node(connection);
                 if !options.is_empty() {
                     f.write_str(" (");

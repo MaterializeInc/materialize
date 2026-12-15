@@ -1320,7 +1320,8 @@ impl Source {
                     // for users.
                     GenericSourceConnection::Postgres(_)
                     | GenericSourceConnection::MySql(_)
-                    | GenericSourceConnection::SqlServer(_) => 0,
+                    | GenericSourceConnection::SqlServer(_)
+                    | GenericSourceConnection::Spanner(_) => 0,
                     GenericSourceConnection::LoadGenerator(lg) => match lg.load_generator {
                         // Load generators that output data in their primary shard
                         LoadGenerator::Clock

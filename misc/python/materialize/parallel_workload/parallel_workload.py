@@ -167,6 +167,7 @@ def run(
         system_exe.execute("ALTER SYSTEM SET max_postgres_connections = 1000000")
         system_exe.execute("ALTER SYSTEM SET max_mysql_connections = 1000000")
         system_exe.execute("ALTER SYSTEM SET max_sql_server_connections = 1000000")
+        system_exe.execute("ALTER SYSTEM SET max_spanner_connections = 1000000")
         system_exe.execute("ALTER SYSTEM SET max_kafka_connections = 1000000")
         system_exe.execute("ALTER SYSTEM SET idle_in_transaction_session_timeout = 0")
         # Most queries should not fail because of privileges

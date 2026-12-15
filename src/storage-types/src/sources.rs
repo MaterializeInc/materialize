@@ -59,6 +59,7 @@ use crate::connections::inline::{
 use crate::controller::AlterError;
 use crate::errors::{DataflowError, ProtoDataflowError};
 use crate::instances::StorageInstanceId;
+use crate::sources::spanner::SpannerSourceExportDetails;
 use crate::sources::sql_server::SqlServerSourceExportDetails;
 
 pub mod casts;
@@ -68,6 +69,7 @@ pub mod kafka;
 pub mod load_generator;
 pub mod mysql;
 pub mod postgres;
+pub mod spanner;
 pub mod sql_server;
 
 pub use crate::sources::envelope::SourceEnvelope;
@@ -75,6 +77,7 @@ pub use crate::sources::kafka::KafkaSourceConnection;
 pub use crate::sources::load_generator::LoadGeneratorSourceConnection;
 pub use crate::sources::mysql::{MySqlSourceConnection, MySqlSourceExportDetails};
 pub use crate::sources::postgres::{PostgresSourceConnection, PostgresSourceExportDetails};
+pub use crate::sources::spanner::SpannerSourceConnection;
 pub use crate::sources::sql_server::{SqlServerSourceConnection, SqlServerSourceExtras};
 
 include!(concat!(env!("OUT_DIR"), "/mz_storage_types.sources.rs"));
@@ -622,6 +625,8 @@ impl<C: ConnectionAccess> SourceExportDataConfig<C> {
                     GenericSourceConnection::MySql(_) => false,
                     // SQL Server can produce retractions (deletes).
                     GenericSourceConnection::SqlServer(_) => false,
+                    // Spanner can produce retractions (deletes).
+                    GenericSourceConnection::Spanner(_) => false,
                     // Whether or not a Loadgen source can produce retractions varies.
                     GenericSourceConnection::LoadGenerator(g) => g.load_generator.is_monotonic(),
                     // Kafka exports with `None` envelope are append-only.
@@ -696,6 +701,7 @@ pub enum GenericSourceConnection<C: ConnectionAccess = InlinedConnection> {
     Postgres(PostgresSourceConnection<C>),
     MySql(MySqlSourceConnection<C>),
     SqlServer(SqlServerSourceConnection<C>),
+    Spanner(SpannerSourceConnection<C>),
     LoadGenerator(LoadGeneratorSourceConnection),
 }
 
@@ -723,6 +729,12 @@ impl<C: ConnectionAccess> From<SqlServerSourceConnection<C>> for GenericSourceCo
     }
 }
 
+impl<C: ConnectionAccess> From<SpannerSourceConnection<C>> for GenericSourceConnection<C> {
+    fn from(conn: SpannerSourceConnection<C>) -> Self {
+        Self::Spanner(conn)
+    }
+}
+
 impl<C: ConnectionAccess> From<LoadGeneratorSourceConnection> for GenericSourceConnection<C> {
     fn from(conn: LoadGeneratorSourceConnection) -> Self {
         Self::LoadGenerator(conn)
@@ -746,6 +758,9 @@ impl<R: ConnectionResolver> IntoInlineConnection<GenericSourceConnection, R>
             GenericSourceConnection::SqlServer(sql_server) => {
                 GenericSourceConnection::SqlServer(sql_server.into_inline_connection(r))
             }
+            GenericSourceConnection::Spanner(spanner) => {
+                GenericSourceConnection::Spanner(spanner.into_inline_connection(r))
+            }
             GenericSourceConnection::LoadGenerator(lg) => {
                 GenericSourceConnection::LoadGenerator(lg)
             }
@@ -760,6 +775,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             Self::Postgres(conn) => conn.name(),
             Self::MySql(conn) => conn.name(),
             Self::SqlServer(conn) => conn.name(),
+            Self::Spanner(conn) => conn.name(),
             Self::LoadGenerator(conn) => conn.name(),
         }
     }
@@ -770,6 +786,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             Self::Postgres(conn) => conn.external_reference(),
             Self::MySql(conn) => conn.external_reference(),
             Self::SqlServer(conn) => conn.external_reference(),
+            Self::Spanner(conn) => conn.external_reference(),
             Self::LoadGenerator(conn) => conn.external_reference(),
         }
     }
@@ -780,6 +797,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             Self::Postgres(conn) => conn.default_key_desc(),
             Self::MySql(conn) => conn.default_key_desc(),
             Self::SqlServer(conn) => conn.default_key_desc(),
+            Self::Spanner(conn) => conn.default_key_desc(),
             Self::LoadGenerator(conn) => conn.default_key_desc(),
         }
     }
@@ -790,6 +808,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             Self::Postgres(conn) => conn.default_value_desc(),
             Self::MySql(conn) => conn.default_value_desc(),
             Self::SqlServer(conn) => conn.default_value_desc(),
+            Self::Spanner(conn) => conn.default_value_desc(),
             Self::LoadGenerator(conn) => conn.default_value_desc(),
         }
     }
@@ -800,6 +819,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             Self::Postgres(conn) => conn.timestamp_desc(),
             Self::MySql(conn) => conn.timestamp_desc(),
             Self::SqlServer(conn) => conn.timestamp_desc(),
+            Self::Spanner(conn) => conn.timestamp_desc(),
             Self::LoadGenerator(conn) => conn.timestamp_desc(),
         }
     }
@@ -810,6 +830,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             Self::Postgres(conn) => conn.connection_id(),
             Self::MySql(conn) => conn.connection_id(),
             Self::SqlServer(conn) => conn.connection_id(),
+            Self::Spanner(conn) => conn.connection_id(),
             Self::LoadGenerator(conn) => conn.connection_id(),
         }
     }
@@ -820,6 +841,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             GenericSourceConnection::Postgres(conn) => conn.supports_read_only(),
             GenericSourceConnection::MySql(conn) => conn.supports_read_only(),
             GenericSourceConnection::SqlServer(conn) => conn.supports_read_only(),
+            GenericSourceConnection::Spanner(conn) => conn.supports_read_only(),
             GenericSourceConnection::LoadGenerator(conn) => conn.supports_read_only(),
         }
     }
@@ -830,6 +852,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             GenericSourceConnection::Postgres(conn) => conn.prefers_single_replica(),
             GenericSourceConnection::MySql(conn) => conn.prefers_single_replica(),
             GenericSourceConnection::SqlServer(conn) => conn.prefers_single_replica(),
+            GenericSourceConnection::Spanner(conn) => conn.prefers_single_replica(),
             GenericSourceConnection::LoadGenerator(conn) => conn.prefers_single_replica(),
         }
     }
@@ -844,6 +867,7 @@ impl<C: ConnectionAccess> crate::AlterCompatible for GenericSourceConnection<C> 
             (Self::Postgres(conn), Self::Postgres(other)) => conn.alter_compatible(id, other),
             (Self::MySql(conn), Self::MySql(other)) => conn.alter_compatible(id, other),
             (Self::SqlServer(conn), Self::SqlServer(other)) => conn.alter_compatible(id, other),
+            (Self::Spanner(conn), Self::Spanner(other)) => conn.alter_compatible(id, other),
             (Self::LoadGenerator(conn), Self::LoadGenerator(other)) => {
                 conn.alter_compatible(id, other)
             }
@@ -873,6 +897,7 @@ pub enum SourceExportDetails {
     Postgres(PostgresSourceExportDetails),
     MySql(MySqlSourceExportDetails),
     SqlServer(SqlServerSourceExportDetails),
+    Spanner(SpannerSourceExportDetails),
     LoadGenerator(LoadGeneratorSourceExportDetails),
 }
 
@@ -887,6 +912,7 @@ impl crate::AlterCompatible for SourceExportDetails {
             (Self::Postgres(s), Self::Postgres(o)) => s.alter_compatible(id, o),
             (Self::MySql(s), Self::MySql(o)) => s.alter_compatible(id, o),
             (Self::SqlServer(s), Self::SqlServer(o)) => s.alter_compatible(id, o),
+            (Self::Spanner(s), Self::Spanner(o)) => s.alter_compatible(id, o),
             (Self::LoadGenerator(s), Self::LoadGenerator(o)) => s.alter_compatible(id, o),
             _ => Err(AlterError { id }),
         };
@@ -931,6 +957,11 @@ pub enum SourceExportStatementDetails {
         table: mz_sql_server_util::desc::SqlServerTableDesc,
         capture_instance: Arc<str>,
         initial_lsn: mz_sql_server_util::cdc::Lsn,
+    },
+    Spanner {
+        table: mz_spanner_util::desc::SpannerTableDesc,
+        /// See [`SpannerSourceExportDetails::initial_ts`].
+        initial_ts: MzOffset,
     },
     LoadGenerator {
         output: LoadGeneratorOutput,
@@ -980,6 +1011,16 @@ impl RustType<ProtoSourceExportStatementDetails> for SourceExportStatementDetail
                     },
                 )),
             },
+            SourceExportStatementDetails::Spanner { table, initial_ts } => {
+                ProtoSourceExportStatementDetails {
+                    kind: Some(proto_source_export_statement_details::Kind::Spanner(
+                        spanner::ProtoSpannerSourceExportStatementDetails {
+                            table: Some(table.into_proto()),
+                            initial_ts: initial_ts.offset,
+                        },
+                    )),
+                }
+            }
             SourceExportStatementDetails::LoadGenerator { output } => {
                 ProtoSourceExportStatementDetails {
                     kind: Some(proto_source_export_statement_details::Kind::Loadgen(
@@ -1022,6 +1063,12 @@ impl RustType<ProtoSourceExportStatementDetails> for SourceExportStatementDetail
                 capture_instance: details.capture_instance.into(),
                 initial_lsn: mz_sql_server_util::cdc::Lsn::try_from(details.initial_lsn.as_slice())
                     .map_err(|e| TryFromProtoError::InvalidFieldError(e.to_string()))?,
+            },
+            Some(Kind::Spanner(details)) => SourceExportStatementDetails::Spanner {
+                table: details
+                    .table
+                    .into_rust_if_some("ProtoSpannerSourceExportStatementDetails::table")?,
+                initial_ts: MzOffset::from(details.initial_ts),
             },
             Some(Kind::Loadgen(details)) => SourceExportStatementDetails::LoadGenerator {
                 output: details
@@ -1204,6 +1251,16 @@ impl ExternalCatalogReference for mz_postgres_util::desc::PostgresTableDesc {
 
     fn item_name(&self) -> &str {
         &self.name
+    }
+}
+
+impl ExternalCatalogReference for &mz_spanner_util::desc::SpannerTableDesc {
+    fn schema_name(&self) -> &str {
+        self.reference_schema()
+    }
+
+    fn item_name(&self) -> &str {
+        &*self.name
     }
 }
 

@@ -1778,6 +1778,15 @@
       "dyncfg": false
     },
     {
+      "name": "enable_spanner_source",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Whether Spanner connections and CREATE SOURCE ... FROM SPANNER is allowed (Materialize).",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": false
+    },
+    {
       "name": "enable_statement_arrival_logging",
       "typeName": "boolean",
       "default": "off",
@@ -2501,6 +2510,15 @@
       "typeName": "unsigned integer",
       "default": "200",
       "description": "The maximum number of sources in the region, across all schemas (Materialize).",
+      "scope": "environment",
+      "userVisible": true,
+      "dyncfg": false
+    },
+    {
+      "name": "max_spanner_connections",
+      "typeName": "unsigned integer",
+      "default": "1000",
+      "description": "The maximum number of Spanner connections in the region, across all schemas (Materialize).",
       "scope": "environment",
       "userVisible": true,
       "dyncfg": false
@@ -3991,6 +4009,33 @@
       "dyncfg": false
     },
     {
+      "name": "spanner_source_heartbeat_interval",
+      "typeName": "duration",
+      "default": "1 s",
+      "description": "Interval at which idle Spanner change stream partitions report progress. Spanner accepts 100ms to 300s.",
+      "scope": "replica",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "spanner_source_read_stall_timeout",
+      "typeName": "duration",
+      "default": "5 min",
+      "description": "How long a Spanner read outside the change stream, such as a snapshot, may receive nothing before it fails and the source restarts.",
+      "scope": "replica",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "spanner_source_snapshot_progress_report_interval",
+      "typeName": "duration",
+      "default": "2 s",
+      "description": "Interval at which a running Spanner snapshot reports its progress.",
+      "scope": "replica",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "sql_server_cdc_cleanup_change_table",
       "typeName": "boolean",
       "default": "off",
@@ -4208,7 +4253,7 @@
       "name": "storage_persist_sink_description_lookahead",
       "typeName": "duration",
       "default": "10 s",
-      "description": "Determines how far past the remap upper the source persist sink will commit to a ceiling in order to group data into one batch and one description, and whether the Postgres and MySQL replication streams are read while a snapshot runs. Zero disables both, leaving every timestamp writing its own batch. Other values below the tick interval are clamped to the tick interval.",
+      "description": "Determines how far past the remap upper the source persist sink will commit to a ceiling in order to group data into one batch and one description, and whether the Postgres, MySQL and Spanner replication streams are read while a snapshot runs. Zero disables both, leaving every timestamp writing its own batch. Other values below the tick interval are clamped to the tick interval.",
       "scope": "environment",
       "userVisible": false,
       "dyncfg": true

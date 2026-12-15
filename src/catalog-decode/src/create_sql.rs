@@ -352,6 +352,7 @@ pub fn item_details(a: &str) -> Result<serde_json::Value, String> {
                 Postgres { connection, .. } => ("postgres", Some(connection)),
                 MySql { connection, .. } => ("mysql", Some(connection)),
                 SqlServer { connection, .. } => ("sql-server", Some(connection)),
+                Spanner { connection, .. } => ("spanner", Some(connection)),
                 LoadGenerator { .. } => ("load-generator", None),
             };
             info.insert("source_type", json!(source_type));

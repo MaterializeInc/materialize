@@ -44,6 +44,11 @@ pub(super) enum SourceReferenceClient<'a> {
         client: &'a mut mz_sql_server_util::Client,
         database: Arc<str>,
     },
+    Spanner {
+        client: &'a mz_spanner_util::config::Client,
+        database: &'a str,
+        change_stream: &'a mz_spanner_util::inspect::ChangeStreamDesc,
+    },
     Kafka {
         topic: &'a str,
     },
@@ -65,6 +70,10 @@ pub(super) enum ReferenceMetadata {
         database: Arc<str>,
         capture_instance: Arc<str>,
     },
+    Spanner {
+        table: mz_spanner_util::desc::SpannerTableDesc,
+        database: String,
+    },
     Kafka(String),
     LoadGenerator {
         name: String,
@@ -80,6 +89,7 @@ impl ReferenceMetadata {
             ReferenceMetadata::Postgres { table, .. } => Some(&table.namespace),
             ReferenceMetadata::MySql(table) => Some(&table.schema_name),
             ReferenceMetadata::SqlServer { table, .. } => Some(table.schema_name.as_ref()),
+            ReferenceMetadata::Spanner { table, .. } => Some(table.reference_schema()),
             ReferenceMetadata::Kafka(_) => None,
             ReferenceMetadata::LoadGenerator { namespace, .. } => Some(namespace),
         }
@@ -90,6 +100,7 @@ impl ReferenceMetadata {
             ReferenceMetadata::Postgres { table, .. } => &table.name,
             ReferenceMetadata::MySql(table) => &table.name,
             ReferenceMetadata::SqlServer { table, .. } => table.name.as_ref(),
+            ReferenceMetadata::Spanner { table, .. } => table.name.as_ref(),
             ReferenceMetadata::Kafka(topic) => topic,
             ReferenceMetadata::LoadGenerator { name, .. } => name,
         }
@@ -112,6 +123,13 @@ impl ReferenceMetadata {
     pub(super) fn sql_server_table(&self) -> Option<&mz_sql_server_util::desc::SqlServerTableDesc> {
         match self {
             ReferenceMetadata::SqlServer { table, .. } => Some(table),
+            _ => None,
+        }
+    }
+
+    pub(super) fn spanner_table(&self) -> Option<&mz_spanner_util::desc::SpannerTableDesc> {
+        match self {
+            ReferenceMetadata::Spanner { table, .. } => Some(table),
             _ => None,
         }
     }
@@ -162,6 +180,11 @@ impl ReferenceMetadata {
             } => Ok(UnresolvedItemName::qualified(&[
                 Ident::new(database.as_ref())?,
                 Ident::new(table.schema_name.as_ref())?,
+                Ident::new(table.name.as_ref())?,
+            ])),
+            ReferenceMetadata::Spanner { table, database } => Ok(UnresolvedItemName::qualified(&[
+                Ident::new(database)?,
+                Ident::new(table.reference_schema())?,
                 Ident::new(table.name.as_ref())?,
             ])),
             ReferenceMetadata::Kafka(topic) => {
@@ -305,6 +328,18 @@ impl<'a> SourceReferenceClient<'a> {
                     })
                     .collect::<Result<_, SqlServerError>>()?
             }
+            SourceReferenceClient::Spanner {
+                client,
+                database,
+                change_stream,
+            } => super::spanner::watched_tables(client, change_stream)
+                .await?
+                .into_iter()
+                .map(|table| ReferenceMetadata::Spanner {
+                    table,
+                    database: database.to_string(),
+                })
+                .collect(),
             SourceReferenceClient::Kafka { topic } => {
                 vec![ReferenceMetadata::Kafka(topic.to_string())]
             }
@@ -360,6 +395,9 @@ impl<'a> SourceReferenceClient<'a> {
             SourceReferenceClient::SqlServer { database, .. } => {
                 SourceReferenceResolver::new(&database, &reference_names)
             }
+            SourceReferenceClient::Spanner { database, .. } => {
+                SourceReferenceResolver::new(database, &reference_names)
+            }
             SourceReferenceClient::LoadGenerator { .. } => {
                 SourceReferenceResolver::new(LOAD_GENERATOR_DATABASE_NAME, &reference_names)
             }
@@ -408,6 +446,11 @@ impl RetrievedSourceReferences {
                             .into_iter()
                             .map(|c| c.name.to_string())
                             .collect(),
+                    },
+                    ReferenceMetadata::Spanner { table, .. } => SourceReference {
+                        name: table.name.to_string(),
+                        namespace: Some(table.reference_schema().to_string()),
+                        columns: table.columns.iter().map(|c| c.name.to_string()).collect(),
                     },
                     ReferenceMetadata::Kafka(topic) => SourceReference {
                         name: topic,

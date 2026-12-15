@@ -361,6 +361,10 @@ pub fn build_ingestion_dataflow(
                     storage_state,
                     base_source_config,
                 ),
+                // TODO: render Spanner sources.
+                GenericSourceConnection::Spanner(_) => {
+                    unimplemented!("Spanner sources are not rendered yet")
+                }
                 GenericSourceConnection::LoadGenerator(c) => crate::render::sources::render_source(
                     mz_scope,
                     root_scope,

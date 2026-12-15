@@ -34,3 +34,31 @@ CREATE SOURCE "no_such_table"
 CREATE SOURCE no_such_table IN CLUSTER cdc_cluster FROM SQL SERVER CONNECTION sql_server
 =>
 CreateSource(CreateSourceStatement { name: UnresolvedItemName([Ident("no_such_table")]), in_cluster: Some(Unresolved(Ident("cdc_cluster"))), col_names: [], connection: SqlServer { connection: Name(UnresolvedItemName([Ident("sql_server")])), options: [] }, include_metadata: [], format: None, envelope: None, if_not_exists: false, key_constraint: None, with_options: [], external_references: None, progress_subsource: None })
+
+parse-statement
+CREATE CONNECTION spanner_conn TO SPANNER (GCP CONNECTION gcp, PROJECT 'p', INSTANCE 'i', DATABASE 'd', DATABASE ROLE 'reader', ENDPOINT 'http://spanner:15000')
+----
+CREATE CONNECTION spanner_conn TO SPANNER (GCP CONNECTION = gcp, PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd', DATABASE ROLE = 'reader', ENDPOINT = 'http://spanner:15000')
+=>
+CreateConnection(CreateConnectionStatement { name: UnresolvedItemName([Ident("spanner_conn")]), connection_type: Spanner, if_not_exists: false, values: [ConnectionOption { name: GcpConnection, value: Some(Item(Name(UnresolvedItemName([Ident("gcp")])))) }, ConnectionOption { name: Project, value: Some(Value(String("p"))) }, ConnectionOption { name: Instance, value: Some(Value(String("i"))) }, ConnectionOption { name: Database, value: Some(Value(String("d"))) }, ConnectionOption { name: DatabaseRole, value: Some(Value(String("reader"))) }, ConnectionOption { name: Endpoint, value: Some(Value(String("http://spanner:15000"))) }], with_options: [] })
+
+parse-statement
+CREATE SOURCE s IN CLUSTER c FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM 'cs')
+----
+CREATE SOURCE s IN CLUSTER c FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM = 'cs')
+=>
+CreateSource(CreateSourceStatement { name: UnresolvedItemName([Ident("s")]), in_cluster: Some(Unresolved(Ident("c"))), col_names: [], connection: Spanner { connection: Name(UnresolvedItemName([Ident("spanner_conn")])), options: [SpannerConfigOption { name: ChangeStream, value: Some(Value(String("cs"))) }] }, include_metadata: [], format: None, envelope: None, if_not_exists: false, key_constraint: None, with_options: [], external_references: None, progress_subsource: None })
+
+parse-statement
+CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn
+----
+CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn
+=>
+CreateSource(CreateSourceStatement { name: UnresolvedItemName([Ident("s")]), in_cluster: None, col_names: [], connection: Spanner { connection: Name(UnresolvedItemName([Ident("spanner_conn")])), options: [] }, include_metadata: [], format: None, envelope: None, if_not_exists: false, key_constraint: None, with_options: [], external_references: None, progress_subsource: None })
+
+parse-statement
+CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn (STREAM 'cs')
+----
+error: Expected CHANGE, found STREAM
+CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn (STREAM 'cs')
+                                                      ^

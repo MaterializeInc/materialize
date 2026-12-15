@@ -84,6 +84,7 @@ Catalog
 Certificate
 Chain
 Chains
+Change
 Char
 Character
 Characteristics
@@ -380,6 +381,7 @@ Prioritize
 Privatelink
 Privileges
 Progress
+Project
 Projection
 Protobuf
 Protocol
@@ -465,6 +467,7 @@ Snapshot
 Some
 Source
 Sources
+Spanner
 Sql
 Ssh
 Ssl
@@ -474,6 +477,7 @@ Stdout
 Storage
 Storagectl
 Strategy
+Stream
 Strict
 String
 Strong

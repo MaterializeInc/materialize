@@ -2672,7 +2672,7 @@ impl<'a> Parser<'a> {
             _ => unreachable!(),
         };
         let connection_type = match self.expect_one_of_keywords(&[
-            AWS, GCP, KAFKA, CONFLUENT, POSTGRES, SSH, SQL, MYSQL, ICEBERG,
+            AWS, GCP, KAFKA, CONFLUENT, POSTGRES, SSH, SQL, MYSQL, ICEBERG, SPANNER,
         ])? {
             AWS => {
                 if self.parse_keyword(PRIVATELINK) {
@@ -2704,6 +2704,7 @@ impl<'a> Parser<'a> {
                 self.expect_keyword(CATALOG)?;
                 CreateConnectionType::IcebergCatalog
             }
+            SPANNER => CreateConnectionType::Spanner,
             _ => unreachable!(),
         };
         if expect_paren {
@@ -3021,9 +3022,11 @@ impl<'a> Parser<'a> {
                 ENDPOINT,
                 GCP,
                 HOST,
+                INSTANCE,
                 OAUTH2,
                 PASSWORD,
                 PORT,
+                PROJECT,
                 PUBLIC,
                 PROGRESS,
                 REGION,
@@ -3078,19 +3081,27 @@ impl<'a> Parser<'a> {
                     ConnectionOptionName::CatalogType
                 }
                 CREDENTIAL => ConnectionOptionName::Credential,
-                DATABASE => ConnectionOptionName::Database,
+                DATABASE => {
+                    if self.parse_keyword(ROLE) {
+                        ConnectionOptionName::DatabaseRole
+                    } else {
+                        ConnectionOptionName::Database
+                    }
+                }
                 ENDPOINT => ConnectionOptionName::Endpoint,
                 GCP => {
                     self.expect_keyword(CONNECTION)?;
                     ConnectionOptionName::GcpConnection
                 }
                 HOST => ConnectionOptionName::Host,
+                INSTANCE => ConnectionOptionName::Instance,
                 OAUTH2 => {
                     self.expect_keywords(&[SERVER, URL])?;
                     ConnectionOptionName::Oauth2ServerUrl
                 }
                 PASSWORD => ConnectionOptionName::Password,
                 PORT => ConnectionOptionName::Port,
+                PROJECT => ConnectionOptionName::Project,
                 PUBLIC => {
                     self.expect_keyword(KEY)?;
                     match self.next_token() {
@@ -3817,7 +3828,25 @@ impl<'a> Parser<'a> {
     fn parse_create_source_connection(
         &mut self,
     ) -> Result<CreateSourceConnection<Raw>, ParserError> {
-        match self.expect_one_of_keywords(&[KAFKA, POSTGRES, SQL, MYSQL, LOAD])? {
+        match self.expect_one_of_keywords(&[KAFKA, POSTGRES, SQL, MYSQL, SPANNER, LOAD])? {
+            SPANNER => {
+                self.expect_keyword(CONNECTION)?;
+                let connection = self.parse_raw_name()?;
+
+                let options = if self.consume_token(&Token::LParen) {
+                    let options =
+                        self.parse_comma_separated(Parser::parse_spanner_connection_option)?;
+                    self.expect_token(&Token::RParen)?;
+                    options
+                } else {
+                    vec![]
+                };
+
+                Ok(CreateSourceConnection::Spanner {
+                    connection,
+                    options,
+                })
+            }
             POSTGRES => {
                 self.expect_keyword(CONNECTION)?;
                 let connection = self.parse_raw_name()?;
@@ -4027,6 +4056,14 @@ impl<'a> Parser<'a> {
             }
             _ => unreachable!(),
         }
+    }
+
+    fn parse_spanner_connection_option(&mut self) -> Result<SpannerConfigOption<Raw>, ParserError> {
+        self.expect_keywords(&[CHANGE, STREAM])?;
+        Ok(SpannerConfigOption {
+            name: SpannerConfigOptionName::ChangeStream,
+            value: self.parse_optional_option_value()?,
+        })
     }
 
     fn parse_sql_server_connection_option(

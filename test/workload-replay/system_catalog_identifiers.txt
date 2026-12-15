@@ -1089,6 +1089,7 @@ mz_source_statuses
 mz_source_statuses_ind
 mz_source_status_history
 mz_source_status_history_ind
+mz_spanner_source_tables
 mz_sql_server_source_tables
 mz_sql_text
 mz_sql_text_redacted

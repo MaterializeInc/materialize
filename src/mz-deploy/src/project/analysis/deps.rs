@@ -477,6 +477,7 @@ fn extract_source_connection_dep(
         CreateSourceConnection::Kafka { connection, .. }
         | CreateSourceConnection::Postgres { connection, .. }
         | CreateSourceConnection::SqlServer { connection, .. }
+        | CreateSourceConnection::Spanner { connection, .. }
         | CreateSourceConnection::MySql { connection, .. } => {
             deps.insert(ObjectId::from_raw_item_name(
                 connection,

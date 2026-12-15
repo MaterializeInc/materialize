@@ -2649,7 +2649,8 @@ impl StorageController for Controller {
                     GenericSourceConnection::Kafka(_)
                     | GenericSourceConnection::Postgres(_)
                     | GenericSourceConnection::MySql(_)
-                    | GenericSourceConnection::SqlServer(_) => {
+                    | GenericSourceConnection::SqlServer(_)
+                    | GenericSourceConnection::Spanner(_) => {
                         (connection.clone(), *remap_collection_id)
                     }
 

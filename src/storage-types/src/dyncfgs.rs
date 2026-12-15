@@ -546,13 +546,13 @@ pub const SINK_ENSURE_TOPIC_CONFIG: Config<&'static str> = Config::new(
 /// it was opened for, so this wants to be at least one `timestamp_interval`. An update that outruns
 /// it writes a batch of its own instead, which costs a batch rather than correctness.
 ///
-/// Only applies to an export of a Postgres or MySQL source that is snapshotting in this dataflow
+/// Only applies to an export of a Postgres, MySQL or Spanner source that is snapshotting in this dataflow
 /// incarnation, and only until the frontier moves off the time its snapshot occupies. Zero disables
 /// committing ahead, leaving descriptions derived from the frontier alone and every timestamp
 /// writing its own batch.
 ///
-/// A nonzero value also switches the Postgres and MySQL snapshot operators to emitting their rewind
-/// requests as soon as the snapshot bound is known instead of after the copy completes, so the
+/// A nonzero value also switches the Postgres, MySQL and Spanner snapshot operators to emitting their
+/// rewind requests as soon as the snapshot bound is known instead of after the copy completes, so the
 /// replication stream is read while the snapshot runs, and lets each export's frontier advance
 /// once it has no snapshot data left to emit. Replication data received for an export that
 /// is still snapshotting is staged in the dataflow until its snapshot completes, which is the
@@ -563,8 +563,8 @@ pub const STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD: Config<Duration> = Config:
     "storage_persist_sink_description_lookahead",
     Duration::from_secs(10),
     "Determines how far past the remap upper the source persist sink will commit to a ceiling \
-    in order to group data into one batch and one description, and whether the Postgres and \
-    MySQL replication streams are read while a snapshot runs. Zero disables both, leaving every \
+    in order to group data into one batch and one description, and whether the Postgres, MySQL \
+    and Spanner replication streams are read while a snapshot runs. Zero disables both, leaving every \
     timestamp writing its own batch. Other values below the tick interval are clamped to the \
     tick interval.",
     ParameterScope::Environment,
@@ -641,6 +641,9 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&ENABLE_UPSERT_PAGED_SPILL)
         .add(&WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RETENTION_INTERVAL)
         .add(&WALLCLOCK_LAG_HISTORY_RETENTION_INTERVAL)
+        .add(&crate::sources::spanner::HEARTBEAT_INTERVAL)
+        .add(&crate::sources::spanner::SNAPSHOT_PROGRESS_REPORT_INTERVAL)
+        .add(&crate::sources::spanner::READ_STALL_TIMEOUT)
         .add(&crate::sources::sql_server::CDC_CLEANUP_CHANGE_TABLE)
         .add(&crate::sources::sql_server::CDC_CLEANUP_CHANGE_TABLE_MAX_DELETES)
         .add(&crate::sources::sql_server::MAX_LSN_WAIT)

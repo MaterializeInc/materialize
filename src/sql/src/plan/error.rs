@@ -45,7 +45,8 @@ use crate::plan::typeconv::CastContext;
 use crate::pure::error::{
     CsrPurificationError, GluePurificationError, IcebergSinkPurificationError,
     KafkaSinkPurificationError, KafkaSourcePurificationError, LoadGeneratorSourcePurificationError,
-    MySqlSourcePurificationError, PgSourcePurificationError, SqlServerSourcePurificationError,
+    MySqlSourcePurificationError, PgSourcePurificationError, SpannerSourcePurificationError,
+    SqlServerSourcePurificationError,
 };
 use crate::session::vars::VarError;
 
@@ -290,6 +291,10 @@ pub enum PlanError {
     GluePurification(GluePurificationError),
     MySqlSourcePurification(MySqlSourcePurificationError),
     SqlServerSourcePurificationError(SqlServerSourcePurificationError),
+    SpannerSourcePurificationError(SpannerSourcePurificationError),
+    SpannerConnectionErr {
+        cause: Arc<mz_spanner_util::SpannerError>,
+    },
     UseTablesForSources(String),
     MissingName(CatalogItemType),
     InvalidRefreshAt,
@@ -386,6 +391,7 @@ impl PlanError {
             Self::PgSourcePurification(e) => e.detail(),
             Self::MySqlSourcePurification(e) => e.detail(),
             Self::SqlServerSourcePurificationError(e) => e.detail(),
+            Self::SpannerSourcePurificationError(e) => e.detail(),
             Self::KafkaSourcePurification(e) => e.detail(),
             Self::LoadGeneratorSourcePurification(e) => e.detail(),
             Self::CsrPurification(e) => e.detail(),
@@ -495,6 +501,7 @@ impl PlanError {
             Self::PgSourcePurification(e) => e.hint(),
             Self::MySqlSourcePurification(e) => e.hint(),
             Self::SqlServerSourcePurificationError(e) => e.hint(),
+            Self::SpannerSourcePurificationError(e) => e.hint(),
             Self::KafkaSourcePurification(e) => e.hint(),
             Self::LoadGeneratorSourcePurification(e) => e.hint(),
             Self::CsrPurification(e) => e.hint(),
@@ -840,6 +847,10 @@ impl fmt::Display for PlanError {
             Self::GluePurification(e) => write!(f, "AWS GLUE SCHEMA REGISTRY validation: {}", e),
             Self::MySqlSourcePurification(e) => write!(f, "MYSQL source validation: {}", e),
             Self::SqlServerSourcePurificationError(e) => write!(f, "SQL SERVER source validation: {}", e),
+            Self::SpannerSourcePurificationError(e) => write!(f, "SPANNER source validation: {}", e),
+            Self::SpannerConnectionErr { cause } => {
+                write!(f, "failed to query Spanner: {}", cause.display_with_causes())
+            }
             Self::UseTablesForSources(command) => write!(f, "{command} not supported; use CREATE TABLE .. FROM SOURCE instead"),
             Self::MangedReplicaName(name) => {
                 write!(f, "{name} is reserved for replicas of managed clusters")
@@ -1070,6 +1081,18 @@ impl From<LoadGeneratorSourcePurificationError> for PlanError {
 impl From<MySqlSourcePurificationError> for PlanError {
     fn from(e: MySqlSourcePurificationError) -> Self {
         PlanError::MySqlSourcePurification(e)
+    }
+}
+
+impl From<SpannerSourcePurificationError> for PlanError {
+    fn from(e: SpannerSourcePurificationError) -> Self {
+        PlanError::SpannerSourcePurificationError(e)
+    }
+}
+
+impl From<mz_spanner_util::SpannerError> for PlanError {
+    fn from(e: mz_spanner_util::SpannerError) -> PlanError {
+        PlanError::SpannerConnectionErr { cause: Arc::new(e) }
     }
 }
 

@@ -757,6 +757,7 @@ mz_query_policy_rules          mz_catalog_server   ""
 mz_replacements                mz_catalog_server   ""
 mz_replica_system_parameters   mz_catalog_server   ""
 mz_source_references           mz_catalog_server   ""
+mz_spanner_source_tables       mz_catalog_server   ""
 mz_sql_server_source_tables    mz_catalog_server   ""
 
 # Check default sources, tables, and views in mz_introspection.

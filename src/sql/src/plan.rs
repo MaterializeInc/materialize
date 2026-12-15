@@ -60,6 +60,7 @@ use mz_ssh_util::keys::SshKeyPair;
 use mz_storage_types::connections::aws::AwsConnection;
 use mz_storage_types::connections::gcp::{GcpAuth, GcpConnection, GcpServiceAccountKeyTokenUri};
 use mz_storage_types::connections::inline::ReferencedConnection;
+use mz_storage_types::connections::spanner::SpannerConnection;
 use mz_storage_types::connections::{
     AwsPrivatelinkConnection, CsrConnection, GlueSchemaRegistryConnection,
     IcebergCatalogConnection, KafkaConnection, MySqlConnection, PostgresConnection,
@@ -1782,6 +1783,7 @@ pub enum ConnectionDetails {
     MySql(MySqlConnection<ReferencedConnection>),
     SqlServer(SqlServerConnectionDetails<ReferencedConnection>),
     IcebergCatalog(IcebergCatalogConnection<ReferencedConnection>),
+    Spanner(SpannerConnection<ReferencedConnection>),
 }
 
 impl ConnectionDetails {
@@ -1813,6 +1815,9 @@ impl ConnectionDetails {
             }
             ConnectionDetails::IcebergCatalog(c) => {
                 mz_storage_types::connections::Connection::IcebergCatalog(c.clone())
+            }
+            ConnectionDetails::Spanner(c) => {
+                mz_storage_types::connections::Connection::Spanner(c.clone())
             }
         }
     }

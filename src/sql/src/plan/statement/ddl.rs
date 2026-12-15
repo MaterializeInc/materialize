@@ -83,10 +83,11 @@ use mz_sql_parser::ast::{
     PostgresSinkConfigOption, ProtobufSchema, QualifiedReplica, RefreshAtOptionValue,
     RefreshEveryOptionValue, RefreshOptionValue, ReplicaDefinition, ReplicaOption,
     ReplicaOptionName, RoleAttribute, SetRoleVar, SourceErrorPolicy, SourceIncludeMetadata,
-    SqlServerConfigOption, SqlServerConfigOptionName, Statement, TableConstraint,
-    TableFromSourceColumns, TableFromSourceOption, TableFromSourceOptionName, TableOption,
-    TableOptionName, UnresolvedDatabaseName, UnresolvedItemName, UnresolvedObjectName,
-    UnresolvedSchemaName, Value, ViewDefinition, WithOptionValue,
+    SpannerConfigOption, SpannerConfigOptionName, SqlServerConfigOption, SqlServerConfigOptionName,
+    Statement, TableConstraint, TableFromSourceColumns, TableFromSourceOption,
+    TableFromSourceOptionName, TableOption, TableOptionName, UnresolvedDatabaseName,
+    UnresolvedItemName, UnresolvedObjectName, UnresolvedSchemaName, Value, ViewDefinition,
+    WithOptionValue,
 };
 use mz_sql_parser::ast::{
     AlterQueryPolicyStatement, CreateQueryPolicyStatement, QueryPolicyOption,
@@ -121,14 +122,15 @@ use mz_storage_types::sources::postgres::{
     PostgresSourceConnection, PostgresSourcePublicationDetails,
     ProtoPostgresSourcePublicationDetails,
 };
+use mz_storage_types::sources::spanner::SpannerSourceExportDetails;
 use mz_storage_types::sources::sql_server::{
     ProtoSqlServerSourceExtras, SqlServerSourceExportDetails,
 };
 use mz_storage_types::sources::{
     GenericSourceConnection, MySqlSourceExportDetails, PostgresSourceExportDetails,
     ProtoSourceExportStatementDetails, SourceConnection, SourceDesc, SourceExportDataConfig,
-    SourceExportDetails, SourceExportStatementDetails, SqlServerSourceConnection,
-    SqlServerSourceExtras, Timeline,
+    SourceExportDetails, SourceExportStatementDetails, SpannerSourceConnection,
+    SqlServerSourceConnection, SqlServerSourceExtras, Timeline,
 };
 use mz_storage_types::wire_format::WireFormat;
 use prost::Message;
@@ -585,6 +587,8 @@ generate_extracted_config!(
     (ExcludeColumns, Vec::<UnresolvedItemName>, Default(vec![]))
 );
 
+generate_extracted_config!(SpannerConfigOption, (ChangeStream, String));
+
 generate_extracted_config!(
     SqlServerConfigOption,
     (Details, String),
@@ -985,7 +989,8 @@ pub fn plan_create_source(
                 },
                 GenericSourceConnection::Postgres(_)
                 | GenericSourceConnection::MySql(_)
-                | GenericSourceConnection::SqlServer(_) => SourceExportDetails::None,
+                | GenericSourceConnection::SqlServer(_)
+                | GenericSourceConnection::Spanner(_) => SourceExportDetails::None,
             };
 
             let data_source = DataSourceDesc::OldSyntaxIngestion {
@@ -1096,6 +1101,12 @@ pub fn plan_generic_source_connection(
         } => {
             GenericSourceConnection::MySql(plan_mysql_source_connection(scx, connection, options)?)
         }
+        CreateSourceConnection::Spanner {
+            connection,
+            options,
+        } => GenericSourceConnection::Spanner(plan_spanner_source_connection(
+            scx, connection, options,
+        )?),
         CreateSourceConnection::LoadGenerator { generator, options } => {
             GenericSourceConnection::LoadGenerator(plan_load_generator_source_connection(
                 scx,
@@ -1168,6 +1179,30 @@ fn plan_mysql_source_connection(
         connection: connection_item.id(),
         connection_id: connection_item.id(),
         details,
+    })
+}
+
+fn plan_spanner_source_connection(
+    scx: &StatementContext<'_>,
+    connection: &ResolvedItemName,
+    options: &Vec<SpannerConfigOption<Aug>>,
+) -> Result<SpannerSourceConnection<ReferencedConnection>, PlanError> {
+    scx.require_feature_flag(&vars::ENABLE_SPANNER_SOURCE)?;
+    let connection_item = scx.get_item_by_resolved_name(connection)?;
+    match connection_item.connection()? {
+        Connection::Spanner(connection) => connection,
+        _ => sql_bail!(
+            "{} is not a Spanner connection",
+            scx.catalog.resolve_full_name(connection_item.name())
+        ),
+    };
+    let SpannerConfigOptionExtracted { change_stream, .. } = options.clone().try_into()?;
+    let change_stream =
+        change_stream.ok_or_else(|| sql_err!("CHANGE STREAM option is required"))?;
+    Ok(SpannerSourceConnection {
+        connection_id: connection_item.id(),
+        connection: connection_item.id(),
+        change_stream,
     })
 }
 
@@ -1684,6 +1719,14 @@ fn source_export_details(
             text_columns: into_strings(text_columns),
             exclude_columns: into_strings(exclude_columns),
         }),
+        SourceExportStatementDetails::Spanner { table, initial_ts } => {
+            SourceExportDetails::Spanner(SpannerSourceExportDetails {
+                table,
+                initial_ts,
+                text_columns: into_strings(text_columns),
+                exclude_columns: into_strings(exclude_columns),
+            })
+        }
         SourceExportStatementDetails::LoadGenerator { output } => {
             SourceExportDetails::LoadGenerator(LoadGeneratorSourceExportDetails { output })
         }
@@ -8045,6 +8088,7 @@ pub fn plan_alter_connection(
         Connection::MySql(_) => CreateConnectionType::MySql,
         Connection::SqlServer(_) => CreateConnectionType::SqlServer,
         Connection::IcebergCatalog(_) => CreateConnectionType::IcebergCatalog,
+        Connection::Spanner(_) => CreateConnectionType::Spanner,
     };
 
     // Collect all options irrespective of action taken on them.

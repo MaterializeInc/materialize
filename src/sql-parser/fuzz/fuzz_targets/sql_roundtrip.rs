@@ -1621,7 +1621,7 @@ impl<'a, 'u> Gen<'a, 'u> {
     }
 
     /// `CREATE SOURCE` over every connector kind (load generator, Kafka,
-    /// Postgres, MySQL, SQL Server), each with its full config-option space, and
+    /// Postgres, MySQL, SQL Server, Spanner), each with its full config-option space, and
     /// the source-level `WITH (…)` options.
     fn create_source(&mut self) {
         self.out.push_str("CREATE SOURCE ");
@@ -1633,7 +1633,7 @@ impl<'a, 'u> Gen<'a, 'u> {
             self.out.push_str(" IN CLUSTER ");
             self.ident();
         }
-        match self.pick(5) {
+        match self.pick(6) {
             0 => {
                 // Load generator, self-contained, needs no connection. Option
                 // and generator-kind validity is a planning concern, any pairing
@@ -1675,6 +1675,11 @@ impl<'a, 'u> Gen<'a, 'u> {
                 self.qualified_name();
                 self.config_option_list(option_names("MySqlConfigOptionName"), false);
                 self.for_tables();
+            }
+            4 => {
+                self.out.push_str(" FROM SPANNER CONNECTION ");
+                self.qualified_name();
+                self.config_option_list(option_names("SpannerConfigOptionName"), false);
             }
             _ => {
                 self.out.push_str(" FROM SQL SERVER CONNECTION ");

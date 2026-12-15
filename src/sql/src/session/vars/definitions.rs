@@ -520,6 +520,13 @@ pub static MAX_SQL_SERVER_CONNECTIONS: VarDefinition = VarDefinition::new(
     true,
 );
 
+pub static MAX_SPANNER_CONNECTIONS: VarDefinition = VarDefinition::new(
+    "max_spanner_connections",
+    value!(u32; 1000),
+    "The maximum number of Spanner connections in the region, across all schemas (Materialize).",
+    true,
+);
+
 pub static MAX_AWS_PRIVATELINK_CONNECTIONS: VarDefinition = VarDefinition::new(
     "max_aws_privatelink_connections",
     value!(u32; 0),
@@ -2213,6 +2220,12 @@ feature_flags!(
     {
         name: enable_postgres_sink,
         desc: "CREATE SINK INTO POSTGRES",
+        default: false,
+        enable_for_item_parsing: true,
+    },
+    {
+        name: enable_spanner_source,
+        desc: "Spanner connections and CREATE SOURCE ... FROM SPANNER",
         default: false,
         enable_for_item_parsing: true,
     },

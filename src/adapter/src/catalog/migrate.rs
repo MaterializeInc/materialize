@@ -394,13 +394,18 @@ fn rewrite_sources_to_tables(
                     }
                 });
             }
-            CreateSourceConnection::Kafka { .. } | CreateSourceConnection::LoadGenerator { .. } => {
-            }
+            CreateSourceConnection::Kafka { .. }
+            | CreateSourceConnection::Spanner { .. }
+            | CreateSourceConnection::LoadGenerator { .. } => {}
         }
 
         // Then, figure out the new statements for the progress and source.
         let (new_progress_name, new_progress_stmt, new_source_name, new_source_stmt) =
             match connection {
+                CreateSourceConnection::Spanner { .. } => {
+                    // Purification rejects a progress subsource for Spanner.
+                    anyhow::bail!("Spanner source {name} has a progress subsource")
+                }
                 connection @ (CreateSourceConnection::Postgres { .. }
                 | CreateSourceConnection::MySql { .. }
                 | CreateSourceConnection::SqlServer { .. }

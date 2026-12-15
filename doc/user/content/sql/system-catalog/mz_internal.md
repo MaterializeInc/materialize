@@ -964,6 +964,18 @@ subsource or table and the corresponding upstream SQL Server table being ingeste
 | `schema_name`       | [`text`]         | The schema of the upstream table being ingested. |
 | `table_name`        | [`text`]         | The name of the upstream table being ingested. |
 
+## `mz_spanner_source_tables`
+
+The `mz_spanner_source_tables` table contains the mapping between each Materialize
+table and the corresponding upstream Spanner table being ingested.
+
+<!-- RELATION_SPEC mz_internal.mz_spanner_source_tables -->
+| Field               | Type             | Meaning                                                                                                        |
+| ------------------- | ---------------- | --------                                                                                                       |
+| `id`                | [`text`]         | The ID of the table. Corresponds to [`mz_catalog.mz_tables.id`](../mz_catalog#mz_tables). |
+| `schema_name`       | [`text`]         | The schema of the upstream table being ingested. A table outside any named schema reports `default`. |
+| `table_name`        | [`text`]         | The name of the upstream table being ingested. |
+
 ## `mz_kafka_source_tables`
 
 The `mz_kafka_source_tables` table contains the mapping between each Materialize
