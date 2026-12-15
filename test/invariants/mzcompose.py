@@ -110,6 +110,8 @@ def materialized_service(image: str | None = None) -> Materialized:
             # ShardChurn evolves the schema of its scratch tables, so
             # compaction has to migrate batches written under both.
             "enable_alter_table_add_column": "true",
+            # view-zoo reads its indexes AS OF a timestamp in the past.
+            "enable_index_options": "true",
         },
         depends_on=["toxiproxy"],
     )

@@ -20,6 +20,7 @@ from materialize.invariants.scenarios.kafka_upsert import KafkaUpsert
 from materialize.invariants.scenarios.sink_roundtrip import SinkRoundtrip
 from materialize.invariants.scenarios.table_bank import TableBank
 from materialize.invariants.scenarios.txn_probe import TxnProbe
+from materialize.invariants.scenarios.view_zoo import ViewZoo
 from materialize.invariants.scenarios.webhook_set import WebhookSet
 
 SCENARIOS: dict[str, type[Scenario]] = {
@@ -28,6 +29,7 @@ SCENARIOS: dict[str, type[Scenario]] = {
         TableBank,
         TxnProbe,
         Graph,
+        ViewZoo,
         PgCdcBank,
         MySqlCdcBank,
         SqlServerCdcBank,

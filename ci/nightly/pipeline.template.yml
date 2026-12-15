@@ -2315,6 +2315,19 @@ steps:
               composition: invariants
               args: [--scenario=graph, --complexity=high, --runtime=1800]
 
+      - id: invariants-view-zoo
+        topics: [kafka, mysql, postgres, sql-server]
+        label: "Invariants (view-zoo)"
+        depends_on: build-aarch64
+        artifact_paths: [invariants-events.log]
+        timeout_in_minutes: 60
+        agents:
+          queue: hetzner-aarch64-16cpu-32gb
+        plugins:
+          - ./ci/plugins/mzcompose:
+              composition: invariants
+              args: [--scenario=view-zoo, --complexity=high, --runtime=1800]
+
       - id: invariants-pg-cdc-bank
         topics: [kafka, mysql, postgres, sql-server]
         label: "Invariants (pg-cdc-bank)"
