@@ -739,12 +739,19 @@ def sccache_env(rd: RepositoryDetails) -> dict[str, str]:
     # A failed compile may come from a bad cache entry, which a retry must
     # overwrite, see `request_sccache_recache`. Other retries, such as after a
     # lost agent or a registry failure, keep using the cache.
-    if (
+    #
+    # `CI_SCCACHE_RECACHE=1` overwrites an entry that compiles but is wrong. It
+    # only works on a build that still has images to build.
+    #
+    # NOTE: `meta-data exists` exits with 100 for a key that is not set. Any
+    # other failure, such as an API error, has to recache: with `== 0` it would
+    # read as "not set" and the retry would fetch the bad entry again.
+    if ui.env_is_truthy("CI_SCCACHE_RECACHE") or (
         int(os.getenv("BUILDKITE_RETRY_COUNT") or "0") > 0
         and subprocess.run(
             ["buildkite-agent", "meta-data", "exists", sccache_recache_key()]
         ).returncode
-        == 0
+        != 100
     ):
         env["SCCACHE_RECACHE"] = "1"
     return env
@@ -765,10 +772,17 @@ def request_sccache_recache() -> None:
 
 
 def warn_sccache(message: str) -> None:
-    """Print a warning about the cache and annotate the Buildkite build with it."""
+    """Print a warning about the cache and annotate the Buildkite build with it.
+
+    Never raises. A failed annotation must not fail a build that can fall back
+    to compiling without the cache.
+    """
     print(f"sccache: {message}")
     if buildkite.is_in_buildkite():
-        buildkite.add_annotation_raw("warning", f"sccache: {message}", "sccache")
+        try:
+            buildkite.add_annotation_raw("warning", f"sccache: {message}", "sccache")
+        except Exception as e:
+            print(f"Failed to annotate: {e}")
 
 
 def start_sccache(env: dict[str, str]) -> bool:
@@ -823,6 +837,17 @@ def report_sccache_stats(env: dict[str, str]) -> None:
         print(f"Failed to report the sccache stats: {e}")
 
 
+def glob_profile_dirs(rd: RepositoryDetails, pattern: str) -> list[Path]:
+    """Match `pattern` in each of Cargo's profile directories.
+
+    These are `target-xcompile/<profile>` for what Cargo builds for the host,
+    such as build scripts and proc macros, and
+    `target-xcompile/<triple>/<profile>` for the target.
+    """
+    target = rd.root / "target-xcompile"
+    return [*target.glob(f"*/{pattern}"), *target.glob(f"*/*/{pattern}")]
+
+
 def remove_incremental_state(rd: RepositoryDetails) -> None:
     """Delete rustc's incremental state, so that sccache uploads only what a
     compile from scratch produces.
@@ -831,8 +856,7 @@ def remove_incremental_state(rd: RepositoryDetails) -> None:
     rustc produce a bad rlib, which every later build with the same inputs
     would then fetch.
     """
-    target = rd.root / "target-xcompile"
-    for path in [*target.glob("*/incremental"), *target.glob("*/*/incremental")]:
+    for path in glob_profile_dirs(rd, "incremental"):
         shutil.rmtree(path)
 
 
@@ -844,8 +868,7 @@ def remove_profile_dirs(rd: RepositoryDetails) -> None:
     that the previous attempt fetched would be linked again, and never
     overwritten in the cache.
     """
-    target = rd.root / "target-xcompile"
-    for path in [*target.glob("*/.fingerprint"), *target.glob("*/*/.fingerprint")]:
+    for path in glob_profile_dirs(rd, ".fingerprint"):
         shutil.rmtree(path.parent)
 
 
@@ -858,11 +881,7 @@ def remove_sccache_cmake_caches(rd: RepositoryDetails) -> None:
     without a launcher takes the one from the environment on its next
     configure, so the switch to sccache needs no cleanup.
     """
-    target = rd.root / "target-xcompile"
-    for path in [
-        *target.glob("*/build/*/out/build/CMakeCache.txt"),
-        *target.glob("*/*/build/*/out/build/CMakeCache.txt"),
-    ]:
+    for path in glob_profile_dirs(rd, "build/*/out/build/CMakeCache.txt"):
         if "COMPILER_LAUNCHER:STRING=sccache" in path.read_text(errors="replace"):
             path.unlink()
 
@@ -1040,6 +1059,10 @@ class CargoBuild(CargoPreImage):
         ui.section(f"Common build for: {', '.join(bins | examples)}")
 
         sccache = sccache_env(rd)
+        # Decided before the fallback below. A recache attempt whose server
+        # fails to start would otherwise link the previous attempt's bad rlib
+        # again.
+        recache = "SCCACHE_RECACHE" in sccache
         if sccache and not start_sccache(sccache):
             sccache = {}
 
@@ -1051,7 +1074,7 @@ class CargoBuild(CargoPreImage):
             sccache,
         )
 
-        if "SCCACHE_RECACHE" in sccache:
+        if recache:
             remove_profile_dirs(rd)
         elif sccache:
             remove_incremental_state(rd)
@@ -1080,7 +1103,11 @@ class CargoBuild(CargoPreImage):
             if sccache:
                 report_sccache_stats(sccache)
                 # Builds of older revisions don't run this cleanup themselves.
-                remove_sccache_cmake_caches(rd)
+                # Must not raise, see `report_sccache_stats`.
+                try:
+                    remove_sccache_cmake_caches(rd)
+                except OSError as e:
+                    print(f"Failed to remove the sccache CMake caches: {e}")
         prep = {"cargo": json_output}
 
         return prep

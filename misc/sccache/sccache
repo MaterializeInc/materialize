@@ -16,6 +16,12 @@
 # These crates embed inputs that sccache doesn't hash, so a cache hit could
 # carry another commit's: the build SHA that `build_info!` reads from Git, and
 # the file names that `include_dir!` embeds.
+#
+# NOTE: A crate listed for its build SHA gets a different rlib on every commit.
+# sccache hashes the rlibs a crate depends on, so every crate downstream of it
+# misses the cache. Don't list one that much of the workspace depends on, such
+# as mz_persist_client. Have its binaries call `build_info!` themselves
+# instead, as persistcli does: sccache never caches binaries.
 case "${CARGO_CRATE_NAME:-}" in
     mz | mz_balancerd | mz_clusterd | mz_environmentd | mz_prof_http) exec "$@" ;;
 esac
