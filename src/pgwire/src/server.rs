@@ -231,7 +231,9 @@ impl Server {
                                 conn_id,
                                 secret_key,
                             }) => {
-                                adapter_client.cancel_request(conn_id, secret_key);
+                                // Clients send their next statement only once this socket
+                                // closes, so apply the cancel first or it can hit that statement.
+                                adapter_client.cancel_request(conn_id, secret_key).await;
                                 // For security, the client is not told whether the cancel
                                 // request succeeds or fails.
                                 return Ok(());
