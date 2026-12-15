@@ -310,11 +310,14 @@ export const buildFronteggTheme: ({
       fontFamily: AUTH_FONTS.body,
       ...AUTH_TEXT_RENDERING,
     },
-    // Frontegg's "Powered by" badge, under the card in the page's quiet
-    // text colour. The theme can only place and colour it; hiding it is
-    // Frontegg's white-label mode, set on the account.
+    // Frontegg's "Powered by" badge is not shown. The theme can only place
+    // and colour it, so it stays under the card, where it was, and is hidden
+    // there: not seen, not reached with Tab, and not read out. It keeps its
+    // room, so the card and the background stay where they are.
     poweredByPlacement: "page",
-    poweredByColor: AUTH_COLORS.textSubtle,
+    pageStyle: {
+      "& a[aria-label='powered by frontegg']": { visibility: "hidden" },
+    },
     // The card's foot: a full-width strip under a hairline, like the register
     // card's "Already have an account?" row.
     boxFooter: () => (

@@ -46,3 +46,18 @@ describe("getFronteggTheme sign-up link", () => {
     expect(goToSignup).toHaveBeenCalledOnce();
   });
 });
+
+describe("getFronteggTheme badge", () => {
+  it("hides Frontegg's badge without moving the card", () => {
+    const { loginBox } = getFronteggTheme({
+      requiresExternalRegistration: true,
+    });
+
+    // Hidden, not removed: it is not seen, reached with Tab or read out, and
+    // it keeps its room under the card.
+    expect(loginBox?.poweredByPlacement).toBe("page");
+    expect(loginBox?.pageStyle).toEqual({
+      "& a[aria-label='powered by frontegg']": { visibility: "hidden" },
+    });
+  });
+});

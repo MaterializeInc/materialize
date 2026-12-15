@@ -44,20 +44,19 @@ describe("AuthBackdropLayers", () => {
     );
   });
 
-  it("writes the keyframes that pieces share once", () => {
+  it("writes each piece's keyframes once", () => {
     const { container } = render(<AuthBackdropLayers animated />);
     const sheet = container.querySelector("style")?.textContent ?? "";
     const shared = new Set(
       authPageBackground.pieces.map(({ keyframes = "" }) => keyframes),
     );
 
-    expect(shared.size).toBeLessThan(authPageBackground.pieces.length);
     for (const keyframes of shared) {
       expect(sheet.split(keyframes)).toHaveLength(2);
     }
   });
 
-  it("draws the turning dots under what lies on the globe, and the other pieces over it", () => {
+  it("draws the turning dots under the globe's other pieces", () => {
     const { container } = render(<AuthBackdropLayers animated />);
     const globe = [
       ...(container.querySelector(".mz-auth-globe")?.children ?? []),
@@ -65,15 +64,11 @@ describe("AuthBackdropLayers", () => {
     const dots = authPageBackground.pieces.findIndex(
       ({ layer }) => layer === "dots",
     );
-    const over = globe.findIndex(
-      (layer) =>
-        (layer as HTMLElement).style.backgroundImage ===
-        authPageBackground.over,
-    );
 
-    expect(globe[over - 1].classList).toContain(`mz-auth-motion-${dots}`);
-    expect(globe.slice(over + 1).length).toBeGreaterThan(0);
-    for (const piece of globe.slice(over + 1)) {
+    expect(globe[0].classList).not.toContain("mz-auth-piece");
+    expect(globe[1].classList).toContain(`mz-auth-motion-${dots}`);
+    expect(globe.slice(2).length).toBeGreaterThan(0);
+    for (const piece of globe.slice(2)) {
       expect(piece.classList).toContain("mz-auth-piece");
     }
   });
@@ -194,64 +189,6 @@ describe("AuthBackdropLayers", () => {
       frames(6, 2000);
 
       expect(container.querySelector(".mz-auth-settling")).toBeNull();
-    });
-  });
-
-  describe("as the pointer moves", () => {
-    // A mouse pointer at a place in the window. jsdom's windows are 1024 by
-    // 768.
-    const pointerAt = (
-      clientX: number,
-      clientY: number,
-      pointerType: string,
-    ) => {
-      const event = new MouseEvent("pointermove", { clientX, clientY });
-      Object.defineProperty(event, "pointerType", { value: pointerType });
-      act(() => {
-        window.dispatchEvent(event);
-      });
-    };
-    const shifts = (container: HTMLElement) =>
-      [...container.querySelectorAll<HTMLElement>(".mz-auth-field")].map(
-        (layer) => layer.style.transform,
-      );
-
-    beforeEach(() => {
-      vi.spyOn(window, "requestAnimationFrame").mockImplementation(
-        (callback) => {
-          callback(0);
-          return 0;
-        },
-      );
-    });
-
-    afterEach(() => {
-      vi.restoreAllMocks();
-    });
-
-    it("shifts the two depths of the field the other way, the near one further", () => {
-      const { container } = render(<AuthBackdropLayers animated />);
-      expect(shifts(container)).toEqual(["", ""]);
-
-      pointerAt(window.innerWidth, window.innerHeight, "mouse");
-      const [far, near] = shifts(container).map((shift) =>
-        (shift.match(/-?[\d.]+/g) ?? []).map(Number),
-      );
-
-      expect(far[0]).toBeLessThan(0);
-      expect(near[0]).toBeLessThan(far[0]);
-      expect(near[1]).toBeLessThan(far[1]);
-    });
-
-    it("leaves the field alone for a finger, and on a page that does not move", () => {
-      const moving = render(<AuthBackdropLayers animated />);
-      pointerAt(10, 10, "touch");
-      expect(shifts(moving.container)).toEqual(["", ""]);
-      moving.unmount();
-
-      const still = render(<AuthBackdropLayers animated={false} />);
-      pointerAt(10, 10, "mouse");
-      expect(still.container.querySelector(".mz-auth-field")).toBeNull();
     });
   });
 

@@ -14,7 +14,6 @@ describe("authPageBackground", () => {
   it.each([
     ["the still page", authPageBackground.still],
     ["the page under what moves", authPageBackground.under],
-    ["what lies over the turning dots", authPageBackground.over],
     ...authPageBackground.pieces.flatMap(({ css, keyframes }, index) => [
       [`moving piece ${index}`, css],
       ...(keyframes ? [[`moving piece ${index}'s keyframes`, keyframes]] : []),
@@ -29,45 +28,31 @@ describe("authPageBackground", () => {
     expect(authPageBackground.under.endsWith(surface)).toBe(true);
   });
 
-  it("shows a view on the globe, not a write to the upstream database", () => {
-    // The text drawn in the background's SVGs, without their markup or their
-    // style sheets, which carry the inlined font.
-    const text = [
+  it("draws the globe and its dots, with no text, icons or panels on it", () => {
+    // The markup of the background's SVGs.
+    const markup = [
       ...authPageBackground.still.matchAll(
         /url\("data:image\/svg\+xml,([^"]*)"\)/g,
       ),
     ]
-      .map(([, svg]) =>
-        decodeURIComponent(svg)
-          .replace(/<style>[\s\S]*?<\/style>/g, "")
-          .replace(/<[^>]*>/g, ""),
-      )
+      .map(([, svg]) => decodeURIComponent(svg))
       .join(" ");
-    expect(text).not.toContain("base64");
-    expect(text).toMatch(/CREATE VIEW\s+order_stats\s+AS/);
-    expect(text).not.toContain("UPDATE");
+    expect(markup).toContain("<circle");
+    expect(markup).toContain("stroke-dasharray");
+    expect(markup).not.toMatch(/<text|<textPath|<rect|@font-face/);
   });
 
   it("leaves what moves out of the moving page and draws each thing on its own", () => {
     expect(authPageBackground.under).not.toEqual(authPageBackground.still);
     expect(authPageBackground.pieces.length).toBeGreaterThan(0);
-    // The tiles and the symbols are one image on the still page, and pieces
-    // on the moving one. The globe is one image on the still page, and two
-    // on the moving one, with its turning dots between them.
+    // The globe is one image on both pages, and on the moving one its rings
+    // of dots are a piece of their own.
     const images = (background: string) =>
       background.match(/url\("data:image\/svg\+xml,/g)?.length;
-    expect(images(authPageBackground.still)).toBe(2);
+    expect(images(authPageBackground.still)).toBe(1);
     expect(images(authPageBackground.under)).toBe(1);
-    expect(images(authPageBackground.over)).toBe(1);
-  });
-
-  it("draws the SQL and the panels over the turning dots, not under them", () => {
-    const drawn = (background: string) =>
-      [...background.matchAll(/url\("data:image\/svg\+xml,([^"]*)"\)/g)]
-        .map(([, svg]) => decodeURIComponent(svg))
-        .join(" ");
-    expect(drawn(authPageBackground.over)).toContain("<textPath");
-    expect(drawn(authPageBackground.under)).not.toContain("<textPath");
+    expect(authPageBackground.still).toContain("stroke-dasharray");
+    expect(authPageBackground.under).not.toContain("stroke-dasharray");
     expect(
       authPageBackground.pieces.filter(({ layer }) => layer === "dots"),
     ).toHaveLength(1);
@@ -81,7 +66,7 @@ describe("authPageBackground", () => {
         css.match(/animation:mz-auth-[a-z]+ ([^;,]*) infinite backwards/) ?? [];
       return timing ? [timing.replace(/ (linear|ease-[a-z-]+)/, "")] : [];
     });
-    expect(story.length).toBeGreaterThan(5);
+    expect(story.length).toBeGreaterThan(2);
     expect(new Set(story).size).toBe(1);
   });
 
