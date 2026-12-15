@@ -41,6 +41,13 @@ const MOTION_STYLES = [
   ),
 ].join("\n");
 
+// In forced colours, as with Windows' high-contrast themes, the browser
+// repaints the auth box in the system's colours but keeps background images,
+// so the dark drawing would sit under a light page. It is decoration, so it
+// goes. This rule comes last, so it wins over the ones above.
+const FORCED_COLORS_STYLES =
+  "@media (forced-colors: active) { .mz-auth-backdrop { display: none; } }";
+
 export interface AuthBackdropLayersProps {
   /** Whether the mark beside LIVE breathes. Only the sign-in page animates. */
   animated: boolean;
@@ -58,20 +65,27 @@ const AuthBackdropLayers = ({ animated }: AuthBackdropLayersProps) => {
   const still = (
     <div
       aria-hidden="true"
-      className={animated ? "mz-auth-still" : undefined}
+      className={`mz-auth-backdrop${animated ? " mz-auth-still" : ""}`}
       style={{ ...layerStyle, backgroundImage: authPageBackground.still }}
     />
   );
-  if (!animated) return still;
+  if (!animated) {
+    return (
+      <>
+        <style>{FORCED_COLORS_STYLES}</style>
+        {still}
+      </>
+    );
+  }
   // The page without the mark, and the mark in a thin band of its own, so
   // the browser only redraws that band as it breathes.
   return (
     <>
-      <style>{MOTION_STYLES}</style>
+      <style>{`${MOTION_STYLES}\n${FORCED_COLORS_STYLES}`}</style>
       {still}
       <div
         aria-hidden="true"
-        className="mz-auth-moving"
+        className="mz-auth-backdrop mz-auth-moving"
         style={{
           ...layerStyle,
           backgroundImage: authPageBackground.withoutLiveDot,
@@ -81,7 +95,7 @@ const AuthBackdropLayers = ({ animated }: AuthBackdropLayersProps) => {
         <div
           key={index}
           aria-hidden="true"
-          className={`mz-auth-moving mz-auth-motion-${index}`}
+          className={`mz-auth-backdrop mz-auth-moving mz-auth-motion-${index}`}
           style={{ ...layerStyle, inset: undefined }}
         />
       ))}

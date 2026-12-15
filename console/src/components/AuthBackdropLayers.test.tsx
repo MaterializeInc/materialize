@@ -18,7 +18,7 @@ describe("AuthBackdropLayers", () => {
   it("draws the still page alone when nothing moves", () => {
     const { container } = render(<AuthBackdropLayers animated={false} />);
 
-    expect(container.children).toHaveLength(1);
+    expect(container.querySelectorAll(".mz-auth-backdrop")).toHaveLength(1);
     expect(container.querySelector(".mz-auth-moving")).toBeNull();
   });
 
@@ -33,4 +33,21 @@ describe("AuthBackdropLayers", () => {
       "prefers-reduced-motion: reduce",
     );
   });
+
+  it.each([false, true])(
+    "hides every layer in forced colours (animated: %s)",
+    (animated) => {
+      const { container } = render(<AuthBackdropLayers animated={animated} />);
+      const layers = container.querySelectorAll("div[aria-hidden]");
+
+      expect(layers.length).toBeGreaterThan(0);
+      for (const layer of layers) {
+        expect(layer.classList.contains("mz-auth-backdrop")).toBe(true);
+      }
+      // The hiding rule is the sheet's last, so it wins over the others.
+      expect(container.querySelector("style")?.textContent).toMatch(
+        /@media \(forced-colors: active\) \{ \.mz-auth-backdrop \{ display: none; \} \}$/,
+      );
+    },
+  );
 });

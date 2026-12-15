@@ -67,6 +67,11 @@ const authButtonFocus = (background: string, shadow?: string) => ({
     borderColor: AUTH_COLORS.purple200,
     boxShadow: shadow ? `${authFocusRing}, ${shadow}` : authFocusRing,
   },
+  // In forced colours the browser drops the ring (a shadow), so the focus is
+  // an outline in the system's highlight colour instead.
+  "@media (forced-colors: active)": {
+    "&:focus-visible": { outline: "2px solid Highlight", outlineOffset: "2px" },
+  },
 });
 
 // Frontegg wraps button labels in a span that takes the body font, so the
@@ -287,15 +292,15 @@ export const buildFronteggTheme: ({
     palette: { error: { main: AUTH_COLORS.error } },
     // The message under a wrong field, a size up from Frontegg's and with a
     // little more room over it. Frontegg sets its size again for an error,
-    // from the form around it, so these need !important to win.
+    // from the form around it; the doubled class outranks that.
     components: {
       MuiFormHelperText: {
         styleOverrides: {
           root: {
-            "&.Mui-error": {
-              marginTop: "7px !important",
-              fontSize: "13px !important",
-              lineHeight: "18px !important",
+            "&&.Mui-error": {
+              marginTop: "7px",
+              fontSize: "13px",
+              lineHeight: "18px",
             },
           },
         },
@@ -305,10 +310,11 @@ export const buildFronteggTheme: ({
       fontFamily: AUTH_FONTS.body,
       ...AUTH_TEXT_RENDERING,
     },
-    // Frontegg's theme has no option to drop its "Powered by" badge, only to
-    // place and colour it, so it is moved out of the card and made invisible.
+    // Frontegg's "Powered by" badge, under the card in the page's quiet
+    // text colour. The theme can only place and colour it; hiding it is
+    // Frontegg's white-label mode, set on the account.
     poweredByPlacement: "page",
-    poweredByColor: "transparent",
+    poweredByColor: AUTH_COLORS.textSubtle,
     // The card's foot: a full-width strip under a hairline, like the register
     // card's "Already have an account?" row.
     boxFooter: () => (
@@ -348,18 +354,20 @@ export const buildFronteggTheme: ({
       ].join(", "),
       ...AUTH_TEXT_RENDERING,
       boxSizing: "border-box",
-      // Frontegg sets its own width, padding and margins on the box, so
-      // these need !important to win.
-      width: "468px !important",
+      // Frontegg sets its own width, padding and margins on the box. The
+      // doubled class outranks them.
+      "&&": {
+        width: "468px",
+        padding: "36px",
+        // Frontegg puts the box 32px under the logo's slot, which is 50px
+        // tall with 32px under it. This brings the box up close under the
+        // logo. Frontegg centres the logo and the box in the window.
+        marginTop: "-14px",
+      },
       // The frame is drawn 10px outside the card, so a card as wide as the
       // window clips it. 16px of page stays on each side. A container
       // already narrower than that, as on sign-in, keeps its own width.
       maxWidth: "min(100%, calc(100vw - 32px))",
-      padding: "36px !important",
-      // Frontegg puts the box 32px under the logo's slot, which is 50px
-      // tall with 32px under it. This brings the box up close under the
-      // logo. Frontegg centres the logo and the box in the window.
-      marginTop: "-14px !important",
       border: "1px solid transparent",
       borderRadius: "18px",
       boxShadow: `0 30px 60px -30px ${AUTH_COLORS.cardShadow}`,
@@ -378,11 +386,10 @@ export const buildFronteggTheme: ({
       backgroundClip: "text",
       color: "transparent",
       fontFamily: AUTH_FONTS.display,
-      fontSize: "34px !important",
       fontWeight: 400,
       lineHeight: 1.15,
       letterSpacing: "-0.03em",
-      margin: "0 0 8px !important",
+      "&&": { fontSize: "34px", margin: "0 0 8px" },
     },
     boxMessageStyle: {
       color: AUTH_COLORS.textMuted,
@@ -393,8 +400,7 @@ export const buildFronteggTheme: ({
       label: {
         // The label keeps its colour when the field is wrong: the field's
         // edge and the message under it say so.
-        color: `${AUTH_COLORS.textSubtle} !important`,
-        "& span": { color: `${AUTH_COLORS.textSubtle} !important` },
+        "&&, && span": { color: AUTH_COLORS.textSubtle },
         fontFamily: AUTH_FONTS.mono,
         fontSize: "12px",
         fontWeight: 400,
@@ -432,7 +438,7 @@ export const buildFronteggTheme: ({
       // A wrong value: a soft coral edge and ring in place of the lavender
       // ones. Frontegg's own red is far brighter than anything else here.
       error: {
-        borderColor: `${AUTH_COLORS.error} !important`,
+        "&&": { borderColor: AUTH_COLORS.error },
         boxShadow: `0 0 0 3px color-mix(in srgb, ${AUTH_COLORS.error} 16%, transparent)`,
       },
     },

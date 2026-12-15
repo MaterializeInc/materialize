@@ -10,16 +10,24 @@
 import { captureException } from "@sentry/react";
 import React from "react";
 
+import { loadOptionalChunk } from "~/utils/chunkLoadErrorHandler";
+
 import type { AuthBackdropLayersProps } from "./AuthBackdropLayers";
 
 // The images are large and built from code, so they are loaded only when an
 // auth page renders, not for every console user. If they fail to load or to
 // build, the page keeps its plain colour: the auth box must still render, and
 // an error here would otherwise reach the app's error boundary and replace it.
+// For the same reason it is loaded as an optional chunk: the app's
+// chunk-error handler would otherwise reload the page, which would fail again
+// and reload again.
 const AuthBackdropLayers = React.lazy<
   React.ComponentType<AuthBackdropLayersProps>
 >(() =>
-  import("./AuthBackdropLayers").catch((error: unknown) => {
+  loadOptionalChunk(
+    "AuthBackdropLayers",
+    () => import("./AuthBackdropLayers"),
+  ).catch((error: unknown) => {
     captureException(error);
     return { default: () => null };
   }),
