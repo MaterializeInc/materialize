@@ -185,6 +185,22 @@ def ws_connect(ws: websocket.WebSocket, host, port, user: str) -> tuple[int, int
     return (ws_conn_id, ws_secret_key)
 
 
+def untrack_dependent_views(exe: Executor, dropped: set[DBObject]) -> None:
+    """Untrack the views a CASCADE drop of `dropped` removed, and add them to
+    it. Caller must hold exe.db.lock."""
+    # Views read views, so the dependents are a fixpoint. A view left
+    # tracked here stays pickable for the rest of the run, and an action
+    # landing on it every time (CREATE REPLACEMENT for the only eligible
+    # materialized view) trips the broken-action check in print_stats.
+    while dependents := {
+        v
+        for v in exe.db.views
+        if v not in dropped and (v.base_object in dropped or v.base_object2 in dropped)
+    }:
+        dropped |= dependents
+    exe.db.views[:] = [v for v in exe.db.views if v not in dropped]
+
+
 def untrack_objects_in_schemas(exe: Executor, schemas: set[Schema]) -> None:
     """Untrack everything a CASCADE drop of the given schemas removed.
 
@@ -195,19 +211,8 @@ def untrack_objects_in_schemas(exe: Executor, schemas: set[Schema]) -> None:
         dropped: set[DBObject] = {
             obj for obj in exe.db.db_objects() if obj.schema in schemas
         }
-        # Views read views, so the dependents are a fixpoint. A view left
-        # tracked here stays pickable for the rest of the run, and an action
-        # landing on it every time (CREATE REPLACEMENT for the only eligible
-        # materialized view) trips the broken-action check in print_stats.
-        while dependents := {
-            v
-            for v in exe.db.views
-            if v not in dropped
-            and (v.base_object in dropped or v.base_object2 in dropped)
-        }:
-            dropped |= dependents
+        untrack_dependent_views(exe, dropped)
         exe.db.tables[:] = [t for t in exe.db.tables if t.schema not in schemas]
-        exe.db.views[:] = [v for v in exe.db.views if v not in dropped]
         # NOTE: Removed in place, like the lists above. DropIndexAction
         # discards from this set holding only the index's own lock, so
         # rebinding the attribute would resurrect an index that was dropped
@@ -3704,20 +3709,23 @@ class DropTableAction(Action):
                 # The shadow objects depend on the table and must go with it.
                 query += " CASCADE"
             exe.execute(query, http=Http.RANDOM)
+            dropped: set[DBObject] = {table}
             with exe.db.lock:
                 if table in exe.db.tables:
                     exe.db.tables.remove(table)
+                if correctness():
+                    untrack_dependent_views(exe, dropped)
                 dependents = [
                     sink
                     for sink in exe.db.kafka_sinks + exe.db.iceberg_sinks
-                    if sink.base_object is table
+                    if sink.base_object in dropped
                 ]
 
         # ALTER SINK holds sink.lock before locking its old input. Release
         # table.lock first, then check whether each in-flight ALTER succeeded.
         for sink in dependents:
             with sink.lock, exe.db.lock:
-                if sink.base_object is table:
+                if sink.base_object in dropped:
                     if isinstance(sink, KafkaSink):
                         if sink in exe.db.kafka_sinks:
                             exe.db.kafka_sinks.remove(sink)
@@ -4785,6 +4793,61 @@ class ShadowMvReplaceAction(Action):
         return True
 
 
+class ViewCheckAction(Action):
+    """Correctness mode: a materialized view must hold exactly the rows its
+    body returns. One statement reads both, so they share a timestamp and the
+    comparison holds under any concurrent write, without tracked state."""
+
+    def applicable(self, exe: Executor) -> bool:
+        return correctness()
+
+    def errors_to_ignore(self, exe: Executor) -> list[str]:
+        return [
+            'is not allowed from the "mz_catalog_server" cluster',
+        ] + super().errors_to_ignore(exe)
+
+    def run(self, exe: Executor) -> bool:
+        with exe.db.lock:
+            views = [view for view in exe.db.views if view.materialized]
+        if not views:
+            return False
+        view = self.rng.choice(views)
+        # A transaction left open by an earlier action pins its timedomain.
+        exe.commit(http=Http.NO)
+        # The catalog's definition follows renames. View.get_select embeds the
+        # names from creation time and stops resolving after a rename.
+        database, schema, name = (
+            n.replace("'", "''")
+            for n in (view.schema.db.name(), view.schema.name(), view.name())
+        )
+        rows = exe.execute(
+            "SELECT mv.definition FROM mz_materialized_views mv"
+            " JOIN mz_schemas s ON s.id = mv.schema_id"
+            " JOIN mz_databases d ON d.id = s.database_id"
+            f" WHERE d.name = '{database}' AND s.name = '{schema}'"
+            f" AND mv.name = '{name}'",
+            http=Http.NO,
+            fetch=True,
+        )
+        exe.commit(http=Http.NO)
+        if not rows:
+            return False
+        body = rows[0][0].rstrip(";")
+        rows = exe.execute(
+            "SELECT 'only in view', r::text FROM"
+            f" ((SELECT * FROM {view}) EXCEPT ALL ({body})) AS r"
+            " UNION ALL SELECT 'only in body', r::text FROM"
+            f" (({body}) EXCEPT ALL (SELECT * FROM {view})) AS r",
+            http=Http.NO,
+            fetch=True,
+        )
+        if rows:
+            raise AssertionError(
+                f"{view} disagrees with its body at the same timestamp: {rows}"
+            )
+        return True
+
+
 class DDLTransactionAction(Action):
     """Race concurrent catalog changes against CREATE TABLE deferred until COMMIT."""
 
@@ -5593,12 +5656,6 @@ class CreateViewAction(Action):
             "unknown cluster replica",
         ]
         return errors
-
-    def applicable(self, exe: Executor) -> bool:
-        # Correctness mode: random views are unverifiable (their bodies are
-        # arbitrary expressions) and would be CASCADE-dropped silently with
-        # their base table; the per-table shadow views cover view coverage.
-        return not correctness()
 
     def run(self, exe: Executor) -> bool:
         temp = self.rng.choice([True, False])
@@ -8446,6 +8503,7 @@ read_action_list = ActionList(
             100,
         ),
         (CopyToStdoutAction, 20),
+        (ViewCheckAction, 100),
         (ShowAction, 10),
         (SystemCatalogReadAction, 10),
         (ExplainFilterPushdownAction, 5),

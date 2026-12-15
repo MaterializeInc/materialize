@@ -520,7 +520,12 @@ class View(DBObject):
             for i, data_type in enumerate(self.data_types)
         ]
 
-        self.materialized = not self.temp and rng.choice([True, False])
+        # ViewCheckAction can only check materialized views with an immediate
+        # refresh. A plain view is inlined into the query that reads it, and a
+        # deferred refresh serves the body as of an earlier time.
+        self.materialized = not self.temp and (
+            correctness() or rng.choice([True, False])
+        )
 
         # (SQL, whether the view's shard seals during a run): a REFRESH AT view
         # seals once its last refresh has passed.
@@ -538,6 +543,9 @@ class View(DBObject):
             # the monotone, durable oracle into the future with it.
             ("AT mz_now()::string::int8 + 1000, REFRESH AT '3000-01-01'", False),
         ]
+        if correctness():
+            # ON COMMIT only, see `materialized` above.
+            refresh_options = refresh_options[:1]
         self.refresh, refresh_seals = (
             rng.choice(refresh_options) if self.materialized else (None, False)
         )
@@ -1762,12 +1770,7 @@ class Database:
         self.table_id = len(self.tables)
         self.incomplete_tables = {}
         self.views = []
-        # Correctness mode creates no views: their random expressions cannot be
-        # verified against the tracked rows, and a view depending on a table
-        # would be silently CASCADE-dropped with it, leaving a stale entry.
-        # NOTE: `correctness` here is the constructor argument, the module
-        # function of the same name is shadowed in this scope.
-        for i in range(0 if correctness else rng.randint(2, MAX_INITIAL_VIEWS)):
+        for i in range(rng.randint(2, MAX_INITIAL_VIEWS)):
             # Only use tables for now since LIMIT 1 and statement_timeout are
             # not effective yet at preventing long-running queries and OoMs.
             base_object = rng.choice(self.tables)
