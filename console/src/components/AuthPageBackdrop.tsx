@@ -24,13 +24,12 @@ import type { AuthBackdropLayersProps } from "./AuthBackdropLayers";
 const AuthBackdropLayers = React.lazy<
   React.ComponentType<AuthBackdropLayersProps>
 >(() =>
-  loadOptionalChunk(
-    "AuthBackdropLayers",
-    () => import("./AuthBackdropLayers"),
-  ).catch((error: unknown) => {
-    captureException(error);
-    return { default: () => null };
-  }),
+  loadOptionalChunk(() => import("./AuthBackdropLayers")).catch(
+    (error: unknown) => {
+      captureException(error);
+      return { default: () => null };
+    },
+  ),
 );
 
 /**

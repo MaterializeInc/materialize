@@ -12,33 +12,24 @@ import {
   loadOptionalChunk,
 } from "./chunkLoadErrorHandler";
 
-// Vite's loader dispatches this event for a failed import, then rejects it.
 type PreloadErrorEvent = Event & { payload: Error };
 
-const failToLoad = (message: string): PreloadErrorEvent => {
+// Vite's loader dispatches this event for a failed import, then rejects the
+// import with the same error.
+const failToLoad = (error: Error): PreloadErrorEvent => {
   const event = new Event("vite:preloadError", {
     cancelable: true,
   }) as PreloadErrorEvent;
-  event.payload = new TypeError(message);
+  event.payload = error;
   window.dispatchEvent(event);
   return event;
 };
 
-const CHROME_OPTIONAL =
-  "Failed to fetch dynamically imported module: https://console.materialize.com/assets/AuthBackdropLayers-D4JFTPC3.js";
-const CHROME_OTHER =
-  "Failed to fetch dynamically imported module: https://console.materialize.com/assets/ShellPage-a1B2c3.js";
-const SAFARI = "Importing a module script failed.";
+// Safari names no file, so failures can only be told apart by their objects.
+const safariError = () => new TypeError("Importing a module script failed.");
 
-// Fails while the optional chunk's load is in flight, as Vite's loader does.
-const failWhileLoadingOptional = async (message: string) => {
-  let event: PreloadErrorEvent | undefined;
-  await loadOptionalChunk("AuthBackdropLayers", async () => {
-    event = failToLoad(message);
-    throw event.payload;
-  }).catch(() => undefined);
-  return event;
-};
+// The handler decides a task after the event.
+const nextTask = () => new Promise((resolve) => setTimeout(resolve));
 
 describe("addChunkLoadErrorListener", () => {
   const reload = vi.fn();
@@ -56,33 +47,39 @@ describe("addChunkLoadErrorListener", () => {
     reload.mockClear();
   });
 
-  it("reloads the page when a chunk fails to load", () => {
-    failToLoad(CHROME_OTHER);
+  it("reloads the page when a chunk fails to load", async () => {
+    failToLoad(safariError());
+    await nextTask();
+
     expect(reload).toHaveBeenCalledOnce();
   });
 
-  it.each([
-    ["a browser that names the file", CHROME_OPTIONAL],
-    ["Safari, which names no file", SAFARI],
-  ])(
-    "leaves an optional chunk's failure to its importer in %s",
-    async (_, message) => {
-      const event = await failWhileLoadingOptional(message);
+  it("leaves an optional chunk's failure to its importer", async () => {
+    let event: PreloadErrorEvent | undefined;
+    await loadOptionalChunk(async () => {
+      event = failToLoad(safariError());
+      throw event.payload;
+    }).catch(() => undefined);
+    await nextTask();
 
-      expect(reload).not.toHaveBeenCalled();
-      // Not cancelled, so the import still rejects and the fallback runs.
-      expect(event?.defaultPrevented).toBe(false);
-    },
-  );
+    expect(reload).not.toHaveBeenCalled();
+    // Not cancelled, so the import still rejects and the fallback runs.
+    expect(event?.defaultPrevented).toBe(false);
+  });
 
   it("still reloads for another chunk while an optional one loads", async () => {
-    await failWhileLoadingOptional(CHROME_OTHER);
-    expect(reload).toHaveBeenCalledOnce();
-  });
+    let finishOptional = () => {};
+    const optional = loadOptionalChunk(
+      () =>
+        new Promise<void>((resolve) => {
+          finishOptional = resolve;
+        }),
+    );
+    failToLoad(safariError());
+    await nextTask();
+    finishOptional();
+    await optional;
 
-  it("reloads again once the optional chunk has loaded", async () => {
-    await loadOptionalChunk("AuthBackdropLayers", async () => "loaded");
-    failToLoad(SAFARI);
     expect(reload).toHaveBeenCalledOnce();
   });
 });
