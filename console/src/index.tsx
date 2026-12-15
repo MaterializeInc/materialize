@@ -22,10 +22,14 @@ import "~/sentry";
 import React from "react";
 import { createRoot } from "react-dom/client";
 
+import { restoreMicrosoftCodeVerifier } from "~/fronteggSocialLogin";
 import { App } from "~/platform/App";
 
 import { addChunkLoadErrorListener } from "./utils/chunkLoadErrorHandler";
 import { registerTruncationTitles } from "./utils/truncationTitles";
+
+// Before the app renders, so before Frontegg's login box reads it.
+restoreMicrosoftCodeVerifier();
 
 const rootEl = document.createElement("div");
 document.body.appendChild(rootEl);
