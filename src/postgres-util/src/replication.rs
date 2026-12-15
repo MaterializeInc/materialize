@@ -214,25 +214,23 @@ pub async fn drop_replication_slots(
     Ok(())
 }
 
-pub async fn get_timeline_id(client: &Client) -> Result<u64, PostgresError> {
-    if let Some(r) = simple_query_opt(
-        client,
-        crate::sql!("SELECT timeline_id FROM pg_control_checkpoint()"),
-    )
-    .await?
-    {
-        r.get("timeline_id")
+/// Returns the server's current timeline ID. Requires a replication connection.
+pub async fn get_timeline_id(replication_client: &Client) -> Result<u64, PostgresError> {
+    // NOTE: `pg_control_checkpoint()` reports the timeline of the last completed checkpoint,
+    // which trails a promotion by minutes.
+    if let Some(r) = simple_query_opt(replication_client, crate::sql!("IDENTIFY_SYSTEM")).await? {
+        r.get("timeline")
             .expect("Returns a row with a timeline ID")
             .parse::<u64>()
             .map_err(|err| {
                 PostgresError::Generic(anyhow::anyhow!(
-                    "Failed to parse timeline ID from pg_control_checkpoint(): {}",
+                    "Failed to parse timeline ID from IDENTIFY_SYSTEM: {}",
                     err
                 ))
             })
     } else {
         Err(PostgresError::Generic(anyhow::anyhow!(
-            "pg_control_checkpoint() did not return a result row"
+            "IDENTIFY_SYSTEM did not return a result row"
         )))
     }
 }
