@@ -1297,16 +1297,16 @@ mod dictionary {
         /// installs codecs directly, then drops the per-container stats gatherer.
         pub struct RowRowColPagedBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
-            R: Ord + Semigroup + Columnation + Columnar<Container: OrdContainer> + Clone + 'static,
+            T: Lattice + Timestamp + Columnar<Container: OrdContainer>,
+            R: Ord + Semigroup + Columnar<Container: OrdContainer> + Clone + 'static,
         {
             inner: OrdValBuilder<RowRowLayout<((Row, Row), T, R)>, ColumnBody<((Row, Row), T, R)>>,
         }
 
         impl<T, R> Builder for RowRowColPagedBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
-            R: Ord + Semigroup + Columnation + Columnar<Container: OrdContainer> + Clone + 'static,
+            T: Lattice + Timestamp + Columnar<Container: OrdContainer>,
+            R: Ord + Semigroup + Columnar<Container: OrdContainer> + Clone + 'static,
         {
             type Input = ColumnBody<((Row, Row), T, R)>;
             type Time = T;
@@ -1329,8 +1329,8 @@ mod dictionary {
 
         impl<T, R> Default for RowRowColPagedBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
-            R: Ord + Semigroup + Columnation + Columnar<Container: OrdContainer> + Clone + 'static,
+            T: Lattice + Timestamp + Columnar<Container: OrdContainer>,
+            R: Ord + Semigroup + Columnar<Container: OrdContainer> + Clone + 'static,
         {
             fn default() -> Self {
                 Self {
@@ -1341,8 +1341,8 @@ mod dictionary {
 
         impl<T, R> Sealer<ColumnBody<((Row, Row), T, R)>> for RowRowColPagedBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
-            R: Ord + Semigroup + Columnation + Columnar<Container: OrdContainer> + Clone + 'static,
+            T: Lattice + Timestamp + Columnar<Container: OrdContainer>,
+            R: Ord + Semigroup + Columnar<Container: OrdContainer> + Clone + 'static,
         {
             type Output = OrdValBatch<RowRowLayout<((Row, Row), T, R)>>;
 
@@ -1398,8 +1398,8 @@ mod dictionary {
 
         impl<T, R> ChainState for RowRowColPagedBuilder<T, R>
         where
-            T: Lattice + Timestamp + Columnation + Columnar<Container: OrdContainer>,
-            R: Ord + Semigroup + Columnation + Columnar<Container: OrdContainer> + Clone + 'static,
+            T: Lattice + Timestamp + Columnar<Container: OrdContainer>,
+            R: Ord + Semigroup + Columnar<Container: OrdContainer> + Clone + 'static,
         {
             type State = RowRowColPagedState;
 
