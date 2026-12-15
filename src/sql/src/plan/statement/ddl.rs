@@ -1638,6 +1638,60 @@ generate_extracted_config!(
     (Details, String)
 );
 
+/// Converts the details that purification wrote into a statement into export
+/// details, or `None` for Kafka, whose details depend on the rest of the statement.
+fn source_export_details(
+    scx: &StatementContext,
+    details: SourceExportStatementDetails,
+    text_columns: Vec<Ident>,
+    exclude_columns: Vec<Ident>,
+) -> Result<Option<SourceExportDetails>, PlanError> {
+    let into_strings = |columns: Vec<Ident>| columns.into_iter().map(|c| c.into_string()).collect();
+    let details = match details {
+        SourceExportStatementDetails::Postgres {
+            table,
+            cast_oid_full_range,
+            initial_lsn,
+        } => SourceExportDetails::Postgres(PostgresSourceExportDetails {
+            column_casts: crate::pure::postgres::generate_column_casts(
+                scx,
+                &table,
+                &text_columns,
+                cast_oid_full_range,
+            )?,
+            table,
+            initial_lsn,
+        }),
+        SourceExportStatementDetails::MySql {
+            table,
+            initial_gtid_set,
+            binlog_full_metadata,
+        } => SourceExportDetails::MySql(MySqlSourceExportDetails {
+            table,
+            initial_gtid_set,
+            text_columns: into_strings(text_columns),
+            exclude_columns: into_strings(exclude_columns),
+            binlog_full_metadata,
+        }),
+        SourceExportStatementDetails::SqlServer {
+            table,
+            capture_instance,
+            initial_lsn,
+        } => SourceExportDetails::SqlServer(SqlServerSourceExportDetails {
+            table,
+            capture_instance,
+            initial_lsn,
+            text_columns: into_strings(text_columns),
+            exclude_columns: into_strings(exclude_columns),
+        }),
+        SourceExportStatementDetails::LoadGenerator { output } => {
+            SourceExportDetails::LoadGenerator(LoadGeneratorSourceExportDetails { output })
+        }
+        SourceExportStatementDetails::Kafka {} => return Ok(None),
+    };
+    Ok(Some(details))
+}
+
 pub fn plan_create_subsource(
     scx: &StatementContext,
     stmt: CreateSubsourceStatement<Aug>,
@@ -1701,55 +1755,9 @@ pub fn plan_create_subsource(
             ProtoSourceExportStatementDetails::decode(&*details).map_err(|e| sql_err!("{}", e))?;
         let details =
             SourceExportStatementDetails::from_proto(details).map_err(|e| sql_err!("{}", e))?;
-        let details = match details {
-            SourceExportStatementDetails::Postgres {
-                table,
-                cast_oid_full_range,
-                initial_lsn,
-            } => SourceExportDetails::Postgres(PostgresSourceExportDetails {
-                column_casts: crate::pure::postgres::generate_column_casts(
-                    scx,
-                    &table,
-                    &text_columns,
-                    cast_oid_full_range,
-                )?,
-                table,
-                initial_lsn,
-            }),
-            SourceExportStatementDetails::MySql {
-                table,
-                initial_gtid_set,
-                binlog_full_metadata,
-            } => SourceExportDetails::MySql(MySqlSourceExportDetails {
-                table,
-                initial_gtid_set,
-                text_columns: text_columns.into_iter().map(|c| c.into_string()).collect(),
-                exclude_columns: exclude_columns
-                    .into_iter()
-                    .map(|c| c.into_string())
-                    .collect(),
-                binlog_full_metadata,
-            }),
-            SourceExportStatementDetails::SqlServer {
-                table,
-                capture_instance,
-                initial_lsn,
-            } => SourceExportDetails::SqlServer(SqlServerSourceExportDetails {
-                capture_instance,
-                table,
-                initial_lsn,
-                text_columns: text_columns.into_iter().map(|c| c.into_string()).collect(),
-                exclude_columns: exclude_columns
-                    .into_iter()
-                    .map(|c| c.into_string())
-                    .collect(),
-            }),
-            SourceExportStatementDetails::LoadGenerator { output } => {
-                SourceExportDetails::LoadGenerator(LoadGeneratorSourceExportDetails { output })
-            }
-            SourceExportStatementDetails::Kafka {} => {
-                bail_unsupported!("subsources cannot reference Kafka sources")
-            }
+        let details = match source_export_details(scx, details, text_columns, exclude_columns)? {
+            Some(details) => details,
+            None => bail_unsupported!("subsources cannot reference Kafka sources"),
         };
         DataSourceDesc::IngestionExport {
             ingestion_id,
@@ -1870,53 +1878,9 @@ pub fn plan_create_table_from_source(
         bail_unsupported!("INCLUDE metadata with non-Kafka source table");
     }
 
-    let details = match details {
-        SourceExportStatementDetails::Postgres {
-            table,
-            cast_oid_full_range,
-            initial_lsn,
-        } => SourceExportDetails::Postgres(PostgresSourceExportDetails {
-            column_casts: crate::pure::postgres::generate_column_casts(
-                scx,
-                &table,
-                &text_columns,
-                cast_oid_full_range,
-            )?,
-            table,
-            initial_lsn,
-        }),
-        SourceExportStatementDetails::MySql {
-            table,
-            initial_gtid_set,
-            binlog_full_metadata,
-        } => SourceExportDetails::MySql(MySqlSourceExportDetails {
-            table,
-            initial_gtid_set,
-            text_columns: text_columns.into_iter().map(|c| c.into_string()).collect(),
-            exclude_columns: exclude_columns
-                .into_iter()
-                .map(|c| c.into_string())
-                .collect(),
-            binlog_full_metadata,
-        }),
-        SourceExportStatementDetails::SqlServer {
-            table,
-            capture_instance,
-            initial_lsn,
-        } => SourceExportDetails::SqlServer(SqlServerSourceExportDetails {
-            table,
-            capture_instance,
-            initial_lsn,
-            text_columns: text_columns.into_iter().map(|c| c.into_string()).collect(),
-            exclude_columns: exclude_columns
-                .into_iter()
-                .map(|c| c.into_string())
-                .collect(),
-        }),
-        SourceExportStatementDetails::LoadGenerator { output } => {
-            SourceExportDetails::LoadGenerator(LoadGeneratorSourceExportDetails { output })
-        }
-        SourceExportStatementDetails::Kafka {} => {
+    let details = match source_export_details(scx, details, text_columns, exclude_columns)? {
+        Some(details) => details,
+        None => {
             if !include_metadata.is_empty()
                 && !matches!(
                     envelope,
