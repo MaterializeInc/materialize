@@ -273,6 +273,16 @@ read_frontier  mz_timestamp  The␠earliest␠timestamp␠at␠which␠the␠out
 write_frontier  mz_timestamp  The␠next␠timestamp␠at␠which␠the␠output␠may␠change.
 
 query TTT
+SELECT name, type, comment FROM objects WHERE schema = 'mz_internal' AND object = 'mz_gcp_connections' ORDER BY position
+----
+id  text  The␠ID␠of␠the␠connection.
+service_account_key_secret_id  text  The␠ID␠of␠the␠secret␠referenced␠by␠the␠`SERVICE␠ACCOUNT␠KEY`␠option,␠if␠set.
+workload_identity_provider  text  The␠resource␠name␠of␠the␠workload␠identity␠pool␠provider,␠if␠the␠connection␠uses␠workload␠identity␠federation.
+service_account  text  The␠value␠of␠the␠`SERVICE␠ACCOUNT`␠option,␠if␠set.
+subject  text  The␠AWS␠identity␠Materialize␠presents␠to␠the␠workload␠identity␠provider␠for␠this␠connection,␠if␠the␠connection␠uses␠workload␠identity␠federation.
+principal  text  The␠IAM␠principal␠to␠grant␠access␠to,␠if␠the␠connection␠uses␠workload␠identity␠federation.␠Assumes␠the␠provider␠maps␠`google.subject`␠to␠`assertion.arn`.
+
+query TTT
 SELECT name, type, comment FROM objects WHERE schema = 'mz_internal' AND object = 'mz_history_retention_strategies' ORDER BY position
 ----
 id  text  The␠ID␠of␠the␠object.
@@ -892,6 +902,7 @@ mz_console_cluster_utilization_overview
 mz_console_cluster_utilization_overview_24h
 mz_console_cluster_utilization_overview_3h
 mz_frontiers
+mz_gcp_connections
 mz_global_frontiers
 mz_history_retention_strategies
 mz_hydration_statuses

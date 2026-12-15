@@ -1247,6 +1247,7 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::Table(&MZ_EGRESS_IPS),
         Builtin::MaterializedView(&MZ_AWS_PRIVATELINK_CONNECTIONS),
         Builtin::MaterializedView(&MZ_AWS_CONNECTIONS),
+        Builtin::MaterializedView(&MZ_GCP_CONNECTIONS),
         Builtin::Table(&MZ_SUBSCRIPTIONS),
         Builtin::Table(&MZ_SESSIONS),
         Builtin::MaterializedView(&MZ_OVERRIDDEN_SYSTEM_PARAMETERS),

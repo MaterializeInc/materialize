@@ -701,6 +701,10 @@ impl Controller {
         let environment_id = self.connection_context().environment_id.clone();
         let aws_external_id_prefix = self.connection_context().aws_external_id_prefix.clone();
         let aws_connection_role_arn = self.connection_context().aws_connection_role_arn.clone();
+        let gcp_workload_identity_token_file = self
+            .connection_context()
+            .gcp_workload_identity_token_file
+            .clone();
         let persist_pubsub_url = self.persist_pubsub_url.clone();
         let secrets_args = self.secrets_args.to_flags();
 
@@ -802,6 +806,12 @@ impl Controller {
                         args.push(format!(
                             "--aws-connection-role-arn={}",
                             aws_connection_role_arn
+                        ));
+                    }
+                    if let Some(path) = &gcp_workload_identity_token_file {
+                        args.push(format!(
+                            "--gcp-workload-identity-token-file={}",
+                            path.display()
                         ));
                     }
                     if let Some(memory_limit) = location.allocation.memory_limit {

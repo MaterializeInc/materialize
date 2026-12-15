@@ -195,6 +195,14 @@
         "deprecated": false
       },
       {
+        "name": "gcpWorkloadIdentityAudience",
+        "type": "String",
+        "description": "The audience of a Kubernetes service account token that environmentd\nand clusterd present to Google Cloud for workload identity\nfederation. Set this to use GCP connections with\n`WORKLOAD IDENTITY PROVIDER`. The workload identity pool provider\nmust list this value among its allowed audiences.\n\nThe token is that of the environment's service account, so Google\nCloud sees the subject\n`system:serviceaccount:<namespace>:<service account name>`.",
+        "default": null,
+        "required": false,
+        "deprecated": false
+      },
+      {
         "name": "internalCertificateSpec",
         "type": "MaterializeCertSpec",
         "description": "The cert-manager Issuer or ClusterIssuer to use for database internal communication.\nThe `issuerRef` field is required.\nThis currently is only used for environmentd, but will eventually support clusterd.\nNot yet implemented.",

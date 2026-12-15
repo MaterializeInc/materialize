@@ -120,6 +120,13 @@ struct Args {
     #[clap(long, env = "AWS_CONNECTION_ROLE_ARN")]
     aws_connection_role_arn: Option<String>,
 
+    /// A file with an OIDC token that identifies this deployment to a GCP
+    /// workload identity provider, such as a projected Kubernetes service
+    /// account token. Without it, GCP connections that use workload identity
+    /// federation present the AWS connection role.
+    #[clap(long, env = "GCP_WORKLOAD_IDENTITY_TOKEN_FILE", value_name = "PATH")]
+    gcp_workload_identity_token_file: Option<PathBuf>,
+
     // === Secrets reader options. ===
     #[clap(flatten)]
     secrets: SecretsReaderCliArgs,
@@ -434,6 +441,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
         &args.tracing.startup_log_filter,
         args.aws_external_id_prefix,
         args.aws_connection_role_arn,
+        args.gcp_workload_identity_token_file,
         secrets_reader,
         None,
     );

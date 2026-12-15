@@ -3175,6 +3175,109 @@ WHERE
     }
 });
 
+// Like `MZ_AWS_CONNECTIONS`, for GCP connections. `subject` and `principal`
+// apply to workload identity connections and depend on the environment, so
+// they are rebuilt here from the plan-time context functions. Both are NULL on
+// an environment without an AWS connection role.
+pub static MZ_GCP_CONNECTIONS: LazyLock<BuiltinMaterializedView> = LazyLock::new(|| {
+    BuiltinMaterializedView {
+        name: "mz_gcp_connections",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::MV_MZ_GCP_CONNECTIONS_OID,
+        desc: RelationDesc::builder()
+            .with_column("id", SqlScalarType::String.nullable(false))
+            .with_column(
+                "service_account_key_secret_id",
+                SqlScalarType::String.nullable(true),
+            )
+            .with_column(
+                "workload_identity_provider",
+                SqlScalarType::String.nullable(true),
+            )
+            .with_column("service_account", SqlScalarType::String.nullable(true))
+            .with_column("subject", SqlScalarType::String.nullable(true))
+            .with_column("principal", SqlScalarType::String.nullable(true))
+            .with_key(vec![0])
+            .finish(),
+        column_comments: BTreeMap::from_iter([
+            ("id", "The ID of the connection."),
+            (
+                "service_account_key_secret_id",
+                "The ID of the secret referenced by the `SERVICE ACCOUNT KEY` option, if set.",
+            ),
+            (
+                "workload_identity_provider",
+                "The resource name of the workload identity pool provider, if the connection uses workload identity federation.",
+            ),
+            (
+                "service_account",
+                "The value of the `SERVICE ACCOUNT` option, if set.",
+            ),
+            (
+                "subject",
+                "The AWS identity Materialize presents to the workload identity provider for this connection, if the connection uses workload identity federation.",
+            ),
+            (
+                "principal",
+                "The IAM principal to grant access to, if the connection uses workload identity federation. Assumes the provider maps `google.subject` to `assertion.arn`.",
+            ),
+        ]),
+        // `subject` reproduces the ARN that AWS reports for the session that
+        // `ConnectionContext::aws_connection_role_session_name` names (in
+        // src/storage-types/src/connections.rs). Keep them in sync.
+        sql: "
+IN CLUSTER mz_catalog_server
+WITH (
+    ASSERT NOT NULL id
+) AS
+SELECT
+    id,
+    details->>'service_account_key_secret_id' AS service_account_key_secret_id,
+    details->>'workload_identity_provider' AS workload_identity_provider,
+    details->>'service_account' AS service_account,
+    subject,
+    'principal://iam.googleapis.com/'
+        || regexp_replace(details->>'workload_identity_provider', '/providers/[^/]+$', '')
+        || '/subject/' || subject AS principal
+FROM
+    mz_internal.mz_catalog_raw r,
+    LATERAL (
+        SELECT
+            mz_internal.parse_catalog_id(r.data->'key'->'gid'),
+            mz_internal.parse_connection_details(
+                r.data->'value'->'definition'->'V1'->>'create_sql')
+    ) AS d(id, details),
+    LATERAL (
+        -- An assumed role session of `arn:<partition>:iam::<account>:role/<path>/<name>`
+        -- is `arn:<partition>:sts::<account>:assumed-role/<name>/<session>`.
+        SELECT CASE WHEN details->>'auth_kind' = 'workload-identity'
+            THEN 'arn:' || split_part(mz_aws_connection_role_arn(), ':', 2)
+                || ':sts::' || split_part(mz_aws_connection_role_arn(), ':', 5)
+                || ':assumed-role/' || regexp_replace(mz_aws_connection_role_arn(), '^.*/', '')
+                || '/' || mz_environment_id() || '-' || id
+        END
+    ) AS s(subject)
+WHERE
+    r.data->>'kind' = 'Item' AND
+    mz_internal.parse_catalog_create_sql(
+        r.data->'value'->'definition'->'V1'->>'create_sql')->>'connection_type' = 'gcp'",
+        is_retained_metrics_object: false,
+        access: vec![PUBLIC_SELECT],
+        ontology: Some(Ontology {
+            entity_name: "gcp_connection",
+            description: "GCP connection configuration details",
+            links: &const {
+                [OntologyLink {
+                    name: "details_of",
+                    target: "connection",
+                    properties: LinkProperties::fk("id", "id", Cardinality::OneToOne),
+                }]
+            },
+            column_semantic_types: &[],
+        }),
+    }
+});
+
 pub static MZ_CLUSTER_REPLICA_METRICS_HISTORY: LazyLock<BuiltinSource> =
     LazyLock::new(|| BuiltinSource {
         name: "mz_cluster_replica_metrics_history",

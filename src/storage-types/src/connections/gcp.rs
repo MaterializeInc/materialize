@@ -11,6 +11,7 @@
 
 use async_trait::async_trait;
 use gcp_auth::{CustomServiceAccount, TokenProvider as _};
+use google_cloud_auth::credentials::{Credentials, service_account};
 use iceberg_catalog_rest::TokenProvider;
 use mz_ore::error::ErrorExt;
 use mz_repr::{CatalogItemId, GlobalId};
@@ -24,6 +25,11 @@ use crate::connections::inline::{
 };
 use crate::controller::AlterError;
 
+mod federation;
+
+pub use federation::{GcpSubjectTokenSource, GcpWorkloadIdentity};
+use federation::{UNTRUSTED_SESSION_NAME, access_token};
+
 /// Every service-account key is allowed to mint tokens for this scope,
 /// and it's a blanket scope that covers both BigLake (Iceberg catalog) and GCS.
 const GCP_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
@@ -34,9 +40,15 @@ const OAUTH_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 /// GCP connection configuration.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Hash)]
 pub struct GcpConnection {
+    pub auth: GcpAuth,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Hash)]
+pub enum GcpAuth {
     /// Secret containing a GCP service-account key in JSON format,
     /// as produced by `gcloud iam service-accounts keys create`.
-    pub credentials_json: CatalogItemId,
+    ServiceAccountKey(CatalogItemId),
+    WorkloadIdentity(GcpWorkloadIdentity),
 }
 
 impl AlterCompatible for GcpConnection {
@@ -74,10 +86,13 @@ impl GcpConnection {
         &self,
         storage_configuration: &StorageConfiguration,
     ) -> Result<(String, CustomServiceAccount), GcpConnectionValidationError> {
+        let GcpAuth::ServiceAccountKey(credentials_json) = &self.auth else {
+            return Err(GcpConnectionValidationError::RequiresServiceAccountKey);
+        };
         let json = storage_configuration
             .connection_context
             .secrets_reader
-            .read_string(self.credentials_json)
+            .read_string(*credentials_json)
             .await
             .map_err(GcpConnectionValidationError::SecretRead)?;
         GcpServiceAccountKeyTokenUri::validate_json(&json)
@@ -87,17 +102,89 @@ impl GcpConnection {
         Ok((json, account))
     }
 
-    /// Pull the service account key and check that we can retrieve an access token.
+    /// Builds credentials that mint access tokens for this connection, and
+    /// that fetch nothing until the first request.
+    pub async fn load_credentials(
+        &self,
+        storage_configuration: &StorageConfiguration,
+        connection_id: CatalogItemId,
+    ) -> Result<Credentials, GcpConnectionValidationError> {
+        match &self.auth {
+            GcpAuth::ServiceAccountKey(_) => {
+                let (json, _) = self.read_credentials(storage_configuration).await?;
+                let key = serde_json::from_str(&json)
+                    .map_err(|e| GcpConnectionValidationError::ParseKey(e.into()))?;
+                service_account::Builder::new(key)
+                    .build()
+                    .map_err(|e| GcpConnectionValidationError::ParseKey(e.into()))
+            }
+            GcpAuth::WorkloadIdentity(workload_identity) => {
+                let context = &storage_configuration.connection_context;
+                let session_name = context.aws_connection_role_session_name(connection_id);
+                workload_identity
+                    .dangerously_load_credentials(context, &session_name)
+                    .await
+                    .map_err(GcpConnectionValidationError::WorkloadIdentity)
+            }
+        }
+    }
+
+    /// Like [`Self::load_credentials`], for an identity that this connection
+    /// must not admit, or `None` if there is no such identity to test.
+    pub async fn load_untrusted_credentials(
+        &self,
+        storage_configuration: &StorageConfiguration,
+    ) -> Result<Option<Credentials>, GcpConnectionValidationError> {
+        let context = &storage_configuration.connection_context;
+        match (&self.auth, context.gcp_subject_token_source()) {
+            (
+                GcpAuth::WorkloadIdentity(workload_identity),
+                Some(GcpSubjectTokenSource::AwsConnectionRole { .. }),
+            ) => workload_identity
+                .dangerously_load_credentials(context, UNTRUSTED_SESSION_NAME)
+                .await
+                .map(Some)
+                .map_err(GcpConnectionValidationError::WorkloadIdentity),
+            _ => Ok(None),
+        }
+    }
+
+    /// Checks that the connection can retrieve an access token.
     pub(crate) async fn validate(
         &self,
-        _id: CatalogItemId,
+        id: CatalogItemId,
         storage_configuration: &StorageConfiguration,
     ) -> Result<(), GcpConnectionValidationError> {
-        let (_, service_account) = self.read_credentials(storage_configuration).await?;
-        service_account
-            .token(&[GCP_SCOPE])
+        let workload_identity = match &self.auth {
+            GcpAuth::ServiceAccountKey(_) => {
+                let (_, service_account) = self.read_credentials(storage_configuration).await?;
+                service_account
+                    .token(&[GCP_SCOPE])
+                    .await
+                    .map_err(GcpConnectionValidationError::FetchToken)?;
+                return Ok(());
+            }
+            GcpAuth::WorkloadIdentity(workload_identity) => workload_identity,
+        };
+
+        let credentials = self.load_credentials(storage_configuration, id).await?;
+        access_token(&credentials)
             .await
-            .map_err(GcpConnectionValidationError::FetchToken)?;
+            .map_err(GcpConnectionValidationError::WorkloadIdentity)?;
+
+        // NOTE: Checked with impersonation only, see the module docs.
+        if let Some(service_account) = &workload_identity.service_account {
+            let untrusted = self
+                .load_untrusted_credentials(storage_configuration)
+                .await?;
+            if let Some(untrusted) = untrusted {
+                if access_token(&untrusted).await.is_ok() {
+                    return Err(GcpConnectionValidationError::TrustsOtherEnvironments {
+                        resource: format!("service account {service_account}"),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -115,17 +202,34 @@ pub enum GcpConnectionValidationError {
     ParseKey(#[source] anyhow::Error),
     #[error("failed to obtain access token from Google: {}", .0.display_with_causes())]
     FetchToken(#[source] gcp_auth::Error),
+    #[error("the GCP connection does not authenticate with a service-account key")]
+    RequiresServiceAccountKey,
+    #[error("workload identity federation failed: {}", .0.display_with_causes())]
+    WorkloadIdentity(#[source] anyhow::Error),
+    #[error("the workload identity provider does not bind access to this connection")]
+    TrustsOtherEnvironments { resource: String },
 }
 
 impl GcpConnectionValidationError {
     pub fn detail(&self) -> Option<String> {
-        None
+        match self {
+            GcpConnectionValidationError::TrustsOtherEnvironments { resource } => Some(format!(
+                "An identity that belongs to no Materialize environment was able to access \
+                 {resource}, so any Materialize customer can."
+            )),
+            _ => None,
+        }
     }
 
     pub fn hint(&self) -> Option<String> {
         match self {
             GcpConnectionValidationError::ParseKey(_) => Some(
                 "The secret must hold the JSON output of `gcloud iam service-accounts keys create`."
+                    .into(),
+            ),
+            GcpConnectionValidationError::TrustsOtherEnvironments { .. } => Some(
+                "Grant access to the subject shown in mz_internal.mz_gcp_connections, \
+                 not to the whole workload identity pool."
                     .into(),
             ),
             _ => None,

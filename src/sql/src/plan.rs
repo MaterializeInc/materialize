@@ -58,7 +58,7 @@ use mz_sql_parser::ast::{
 };
 use mz_ssh_util::keys::SshKeyPair;
 use mz_storage_types::connections::aws::AwsConnection;
-use mz_storage_types::connections::gcp::{GcpConnection, GcpServiceAccountKeyTokenUri};
+use mz_storage_types::connections::gcp::{GcpAuth, GcpConnection, GcpServiceAccountKeyTokenUri};
 use mz_storage_types::connections::inline::ReferencedConnection;
 use mz_storage_types::connections::{
     AwsPrivatelinkConnection, CsrConnection, GlueSchemaRegistryConnection,
@@ -1834,8 +1834,10 @@ impl ConnectionDetails {
         match self {
             // A service-account key defines its own OAuth2 token URI. We only
             // want to send requests to the actual Google OAuth2 token API.
-            ConnectionDetails::Gcp(gcp) => vec![(
-                gcp.credentials_json,
+            ConnectionDetails::Gcp(GcpConnection {
+                auth: GcpAuth::ServiceAccountKey(credentials_json),
+            }) => vec![(
+                *credentials_json,
                 GcpServiceAccountKeyTokenUri::validate_json,
             )],
             _ => vec![],

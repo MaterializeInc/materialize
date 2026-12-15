@@ -1284,3 +1284,4 @@ SELECT oid, name FROM mz_objects WHERE id LIKE 's%' AND oid < 20000 ORDER BY oid
 17156  mz_functions_ind
 17157  mz_operators_ind
 17158  mz_webhook_url
+17159  mz_gcp_connections

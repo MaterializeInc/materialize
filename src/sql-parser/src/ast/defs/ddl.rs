@@ -922,6 +922,7 @@ pub enum ConnectionOptionName {
     Scope,
     SecretAccessKey,
     SecurityProtocol,
+    ServiceAccount,
     ServiceAccountKey,
     ServiceName,
     SshTunnel,
@@ -935,6 +936,7 @@ pub enum ConnectionOptionName {
     Url,
     User,
     Warehouse,
+    WorkloadIdentityProvider,
 }
 
 impl ConnectionOptionName {
@@ -975,13 +977,15 @@ impl ConnectionOptionName {
             | ConnectionOptionName::SaslMechanisms
             | ConnectionOptionName::Scope
             | ConnectionOptionName::SecurityProtocol
+            | ConnectionOptionName::ServiceAccount
             | ConnectionOptionName::ServiceName
             | ConnectionOptionName::SshTunnel
             | ConnectionOptionName::SslMode
             | ConnectionOptionName::CatalogType
             | ConnectionOptionName::StorageProvider
             | ConnectionOptionName::Url
-            | ConnectionOptionName::Warehouse => false,
+            | ConnectionOptionName::Warehouse
+            | ConnectionOptionName::WorkloadIdentityProvider => false,
         }
     }
 }
@@ -1020,6 +1024,7 @@ impl AstDisplay for ConnectionOptionName {
             ConnectionOptionName::Scope => "SCOPE",
             ConnectionOptionName::SecurityProtocol => "SECURITY PROTOCOL",
             ConnectionOptionName::SecretAccessKey => "SECRET ACCESS KEY",
+            ConnectionOptionName::ServiceAccount => "SERVICE ACCOUNT",
             ConnectionOptionName::ServiceAccountKey => "SERVICE ACCOUNT KEY",
             ConnectionOptionName::ServiceName => "SERVICE NAME",
             ConnectionOptionName::SshTunnel => "SSH TUNNEL",
@@ -1033,6 +1038,7 @@ impl AstDisplay for ConnectionOptionName {
             ConnectionOptionName::Url => "URL",
             ConnectionOptionName::User => "USER",
             ConnectionOptionName::Warehouse => "WAREHOUSE",
+            ConnectionOptionName::WorkloadIdentityProvider => "WORKLOAD IDENTITY PROVIDER",
         })
     }
 }

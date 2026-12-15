@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -359,6 +360,9 @@ pub struct ConnectionContext {
     /// Cached credentials for `AssumeRole` AWS connections, shared by every
     /// user of this context in the process.
     pub aws_credentials_cache: AwsCredentialsCache,
+    /// A file with an OIDC token that identifies this deployment to a GCP
+    /// workload identity provider.
+    pub gcp_workload_identity_token_file: Option<PathBuf>,
 }
 
 impl ConnectionContext {
@@ -368,12 +372,14 @@ impl ConnectionContext {
     /// provided by the operator of the Materialize service (i.e., via a CLI
     /// argument or environment variable) and not the end user of Materialize
     /// (e.g., via a configuration option in a SQL statement). See
-    /// [`AwsExternalIdPrefix`] for details.
+    /// [`AwsExternalIdPrefix`] for details. The same holds for
+    /// `gcp_workload_identity_token_file`, see [`gcp::GcpSubjectTokenSource`].
     pub fn from_cli_args(
         environment_id: String,
         startup_log_level: &CloneableEnvFilter,
         aws_external_id_prefix: Option<AwsExternalIdPrefix>,
         aws_connection_role_arn: Option<String>,
+        gcp_workload_identity_token_file: Option<PathBuf>,
         secrets_reader: Arc<dyn SecretsReader>,
         cloud_resource_reader: Option<Arc<dyn CloudResourceReader>>,
     ) -> ConnectionContext {
@@ -389,7 +395,25 @@ impl ConnectionContext {
             cloud_resource_reader,
             ssh_tunnel_manager: SshTunnelManager::default(),
             aws_credentials_cache: AwsCredentialsCache::default(),
+            gcp_workload_identity_token_file,
         }
+    }
+
+    /// The session name under which the AWS connection role is assumed on
+    /// behalf of a connection. It identifies the environment and the
+    /// connection, and no SQL user can choose it.
+    pub fn aws_connection_role_session_name(&self, connection_id: CatalogItemId) -> String {
+        format!("{}-{}", self.environment_id, connection_id)
+    }
+
+    /// The identity this deployment presents to a GCP workload identity
+    /// provider, if it has one. A token file takes precedence.
+    pub fn gcp_subject_token_source(&self) -> Option<gcp::GcpSubjectTokenSource> {
+        if let Some(path) = &self.gcp_workload_identity_token_file {
+            return Some(gcp::GcpSubjectTokenSource::File(path.clone()));
+        }
+        let role_arn = self.aws_connection_role_arn.clone()?;
+        Some(gcp::GcpSubjectTokenSource::AwsConnectionRole { role_arn })
     }
 
     /// Constructs a new connection context for usage in tests.
@@ -410,6 +434,7 @@ impl ConnectionContext {
             cloud_resource_reader: None,
             ssh_tunnel_manager: SshTunnelManager::default(),
             aws_credentials_cache: AwsCredentialsCache::default(),
+            gcp_workload_identity_token_file: None,
         }
     }
 }

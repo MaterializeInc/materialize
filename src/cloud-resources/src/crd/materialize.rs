@@ -439,6 +439,17 @@ pub mod v1alpha1 {
         /// next time their pods restart.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub additional_trust_bundle: Option<AdditionalTrustBundle>,
+        /// The audience of a Kubernetes service account token that environmentd
+        /// and clusterd present to Google Cloud for workload identity
+        /// federation. Set this to use GCP connections with
+        /// `WORKLOAD IDENTITY PROVIDER`. The workload identity pool provider
+        /// must list this value among its allowed audiences.
+        ///
+        /// The token is that of the environment's service account, so Google
+        /// Cloud sees the subject
+        /// `system:serviceaccount:<namespace>:<service account name>`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub gcp_workload_identity_audience: Option<String>,
 
         /// The configuration for generating an x509 certificate using cert-manager for balancerd
         /// to present to incoming connections.
@@ -1034,6 +1045,7 @@ pub mod v1alpha1 {
                     environment_id: value.spec.environment_id,
                     system_parameter_configmap_name: value.spec.system_parameter_configmap_name,
                     additional_trust_bundle: value.spec.additional_trust_bundle,
+                    gcp_workload_identity_audience: value.spec.gcp_workload_identity_audience,
                     balancerd_external_certificate_spec: value
                         .spec
                         .balancerd_external_certificate_spec,
@@ -1277,6 +1289,12 @@ pub mod v1alpha1 {
             with = "double_option",
             skip_serializing_if = "Option::is_none"
         )]
+        pub gcp_workload_identity_audience: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub balancerd_external_certificate_spec: PartialField,
         #[serde(
             default,
@@ -1398,6 +1416,7 @@ pub mod v1alpha1 {
                 environment_id,
                 system_parameter_configmap_name,
                 additional_trust_bundle,
+                gcp_workload_identity_audience,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -1438,6 +1457,7 @@ pub mod v1alpha1 {
                 environment_id: present(environment_id),
                 system_parameter_configmap_name: present_opt(system_parameter_configmap_name),
                 additional_trust_bundle: present_opt(additional_trust_bundle),
+                gcp_workload_identity_audience: present_opt(gcp_workload_identity_audience),
                 balancerd_external_certificate_spec: present_opt(
                     balancerd_external_certificate_spec,
                 ),
@@ -1527,6 +1547,7 @@ pub mod v1alpha1 {
                 environment_id,
                 system_parameter_configmap_name,
                 additional_trust_bundle,
+                gcp_workload_identity_audience,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -1570,6 +1591,7 @@ pub mod v1alpha1 {
                 environment_id,
                 system_parameter_configmap_name,
                 additional_trust_bundle,
+                gcp_workload_identity_audience,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -1822,6 +1844,17 @@ pub mod v1 {
         /// next time their pods restart.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub additional_trust_bundle: Option<AdditionalTrustBundle>,
+        /// The audience of a Kubernetes service account token that environmentd
+        /// and clusterd present to Google Cloud for workload identity
+        /// federation. Set this to use GCP connections with
+        /// `WORKLOAD IDENTITY PROVIDER`. The workload identity pool provider
+        /// must list this value among its allowed audiences.
+        ///
+        /// The token is that of the environment's service account, so Google
+        /// Cloud sees the subject
+        /// `system:serviceaccount:<namespace>:<service account name>`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub gcp_workload_identity_audience: Option<String>,
 
         /// The configuration for generating an x509 certificate using cert-manager for balancerd
         /// to present to incoming connections.
@@ -1888,6 +1921,7 @@ pub mod v1 {
                 environment_id: self.spec.environment_id,
                 system_parameter_configmap_name: self.spec.system_parameter_configmap_name.clone(),
                 additional_trust_bundle: self.spec.additional_trust_bundle.clone(),
+                gcp_workload_identity_audience: self.spec.gcp_workload_identity_audience.clone(),
                 balancerd_external_certificate_spec: None,
                 console_external_certificate_spec: None,
                 internal_certificate_spec: self.spec.internal_certificate_spec.clone(),
@@ -2375,6 +2409,7 @@ pub mod v1 {
                     environment_id: value.spec.environment_id,
                     system_parameter_configmap_name: value.spec.system_parameter_configmap_name,
                     additional_trust_bundle: value.spec.additional_trust_bundle,
+                    gcp_workload_identity_audience: value.spec.gcp_workload_identity_audience,
                     balancerd_external_certificate_spec: value
                         .spec
                         .balancerd_external_certificate_spec,
@@ -2623,6 +2658,12 @@ pub mod v1 {
             with = "double_option",
             skip_serializing_if = "Option::is_none"
         )]
+        pub gcp_workload_identity_audience: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub balancerd_external_certificate_spec: PartialField,
         #[serde(
             default,
@@ -2735,6 +2776,7 @@ pub mod v1 {
                 environment_id,
                 system_parameter_configmap_name,
                 additional_trust_bundle,
+                gcp_workload_identity_audience,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -2772,6 +2814,7 @@ pub mod v1 {
                 environment_id: present(environment_id),
                 system_parameter_configmap_name: present_opt(system_parameter_configmap_name),
                 additional_trust_bundle: present_opt(additional_trust_bundle),
+                gcp_workload_identity_audience: present_opt(gcp_workload_identity_audience),
                 balancerd_external_certificate_spec: present_opt(
                     balancerd_external_certificate_spec,
                 ),
@@ -2862,6 +2905,7 @@ pub mod v1 {
                 environment_id,
                 system_parameter_configmap_name,
                 additional_trust_bundle,
+                gcp_workload_identity_audience,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -2908,6 +2952,7 @@ pub mod v1 {
                 environment_id,
                 system_parameter_configmap_name,
                 additional_trust_bundle,
+                gcp_workload_identity_audience,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -3416,6 +3461,42 @@ mod tests {
         let v1 = super::convert_v1alpha1_to_v1(subset.clone()).unwrap();
         assert_eq!(v1["spec"], subset["spec"]);
         assert_eq!(super::convert_v1_to_v1alpha1(v1).unwrap(), subset);
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)]
+    fn gcp_workload_identity_audience_triggers_rollout_and_survives_conversion() {
+        let mut mz = super::v1::Materialize {
+            spec: super::v1::MaterializeSpec {
+                environmentd_image_ref: "materialize/environmentd:v26.0.0".to_owned(),
+                ..Default::default()
+            },
+            metadata: ObjectMeta::default(),
+            status: None,
+        };
+        let hash = mz.generate_rollout_hash();
+        // Omitting the unset field preserves hashes calculated by older operators.
+        assert!(
+            serde_json::to_value(&mz.spec)
+                .unwrap()
+                .get("gcpWorkloadIdentityAudience")
+                .is_none()
+        );
+
+        mz.spec.gcp_workload_identity_audience = Some("materialize".to_owned());
+        assert_ne!(mz.generate_rollout_hash(), hash);
+
+        let alpha = Materialize::from(mz.clone());
+        assert_eq!(
+            alpha.spec.gcp_workload_identity_audience,
+            mz.spec.gcp_workload_identity_audience
+        );
+        assert_eq!(
+            super::v1::Materialize::from(alpha)
+                .spec
+                .gcp_workload_identity_audience,
+            mz.spec.gcp_workload_identity_audience
+        );
     }
 
     #[mz_ore::test]
