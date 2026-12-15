@@ -153,8 +153,9 @@ output until reliably reproduced locally.
 
 After each iteration the benchmark samples resident anonymous memory in the `materialized` and `clusterd`
 containers. Each sample covers all processes in that container, including any replicas started inside it.
-The benchmark reads `anon` from cgroup v2's `memory.stat` or RSS from cgroup v1. This excludes file cache
-and kernel memory. The default regression threshold for `memory_mz` is 10%.
+The benchmark reads `anon` from cgroup v2's `memory.stat` or RSS from cgroup v1. This excludes file cache,
+file-backed mappings such as lgalloc regions in the scratch directory, and kernel memory.
+The default regression threshold for `memory_mz` is 10%.
 
 With memory sampling enabled, both instances disable transparent huge pages in jemalloc and set a
 one-second decay time for dirty pages. This limits how much freed memory affects the next sample.
