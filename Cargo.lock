@@ -8990,6 +8990,7 @@ dependencies = [
  "mz-storage-types",
  "mz-txn-wal",
  "prometheus",
+ "rand 0.10.5",
  "rdkafka",
  "serde",
  "serde_json",
