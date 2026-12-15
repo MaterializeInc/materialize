@@ -7012,6 +7012,7 @@ dependencies = [
  "chrono",
  "derivative",
  "differential-dataflow",
+ "fail",
  "futures",
  "mz-build-info",
  "mz-cluster-client",

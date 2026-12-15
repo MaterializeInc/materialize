@@ -15,6 +15,7 @@ bytesize.workspace = true
 chrono.workspace = true
 derivative.workspace = true
 differential-dataflow.workspace = true
+fail.workspace = true
 mz-build-info = { path = "../build-info" }
 mz-cluster-client = { path = "../cluster-client" }
 mz-compute-types = { path = "../compute-types" }
