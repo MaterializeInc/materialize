@@ -38,7 +38,7 @@ const AuthBackdropLayers = React.lazy<
  * `~/theme/fronteggTheme`.
  */
 export interface AuthPageBackdropProps {
-  /** Whether the mark beside LIVE breathes. Only the sign-in page animates. */
+  /** Whether the background moves. Only the sign-in page animates. */
   animated?: boolean;
 }
 

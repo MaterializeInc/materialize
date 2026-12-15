@@ -20,24 +20,24 @@ const layerStyle: React.CSSProperties = {
   pointerEvents: "none",
 };
 
-// Where each moving piece is and what moves in it, and the windows too small
-// for it: a piece goes with the panel it moves on. For a reader who asks for
-// less motion, at any moment, the still page shows in place of the moving one.
+// Where each moving piece is and how it moves, and the windows too small for
+// it: a piece goes with what it moves on. Pieces of a kind share their
+// keyframes, which are written out once. For a reader who asks for less
+// motion, at any moment, the still page shows in place of the moving one.
 const MOTION_STYLES = [
   ".mz-auth-still { display: none; }",
   "@media (prefers-reduced-motion: reduce) { .mz-auth-still { display: block; } .mz-auth-moving { display: none; } }",
-  ...authPageBackground.pieces.map(
-    ({ css, keyframes = "", minHeight, minWidth }, index) =>
-      [
-        `.mz-auth-motion-${index} { ${css}; }`,
-        keyframes,
-        minHeight
-          ? `@media (max-height: ${minHeight - 1}px) { .mz-auth-motion-${index} { display: none; } }`
-          : "",
-        minWidth
-          ? `@media (max-width: ${minWidth - 1}px) { .mz-auth-motion-${index} { display: none; } }`
-          : "",
-      ].join("\n"),
+  ...new Set(authPageBackground.pieces.map(({ keyframes = "" }) => keyframes)),
+  ...authPageBackground.pieces.map(({ css, minHeight, minWidth }, index) =>
+    [
+      `.mz-auth-motion-${index} { ${css}; }`,
+      minHeight
+        ? `@media (max-height: ${minHeight - 1}px) { .mz-auth-motion-${index} { display: none; } }`
+        : "",
+      minWidth
+        ? `@media (max-width: ${minWidth - 1}px) { .mz-auth-motion-${index} { display: none; } }`
+        : "",
+    ].join("\n"),
   ),
 ].join("\n");
 
@@ -49,14 +49,14 @@ const FORCED_COLORS_STYLES =
   "@media (forced-colors: active) { .mz-auth-backdrop { display: none; } }";
 
 export interface AuthBackdropLayersProps {
-  /** Whether the mark beside LIVE breathes. Only the sign-in page animates. */
+  /** Whether the background moves. Only the sign-in page animates. */
   animated: boolean;
 }
 
 /**
  * The background of an auth page, fixed to the window behind the auth box.
- * On sign-in the mark beside LIVE on the view breathes; everywhere else, and
- * for a reader who has asked for less motion, nothing moves.
+ * On sign-in a few things in it move, slowly; everywhere else, and for a
+ * reader who has asked for less motion, nothing moves.
  *
  * Loaded lazily by `AuthPageBackdrop`, so the console only builds these images
  * on the auth pages.
@@ -77,8 +77,8 @@ const AuthBackdropLayers = ({ animated }: AuthBackdropLayersProps) => {
       </>
     );
   }
-  // The page without the mark, and the mark in a thin band of its own, so
-  // the browser only redraws that band as it breathes.
+  // The page without the things that move, and each of those in a small box
+  // of its own, so the browser never draws the page again as they move.
   return (
     <>
       <style>{`${MOTION_STYLES}\n${FORCED_COLORS_STYLES}`}</style>
@@ -88,7 +88,7 @@ const AuthBackdropLayers = ({ animated }: AuthBackdropLayersProps) => {
         className="mz-auth-backdrop mz-auth-moving"
         style={{
           ...layerStyle,
-          backgroundImage: authPageBackground.withoutLiveDot,
+          backgroundImage: authPageBackground.withoutPieces,
         }}
       />
       {authPageBackground.pieces.map((_, index) => (

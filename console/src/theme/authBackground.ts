@@ -21,8 +21,10 @@ import { AUTH_COLORS } from "~/theme/authPage";
  * every x position is a percent of the page width plus a pixel offset, and
  * every y position is in pixels from the top or the bottom of the page.
  *
- * It is still. On the sign-in page one thing in it moves, the mark beside
- * LIVE on the view, for a reader who has not asked for less motion, see
+ * It is still. On the sign-in page a few things in it move, slowly, for a
+ * reader who has not asked for less motion: the tiles drift and the symbols
+ * twinkle, the edge of the globe breathes and a light runs along it, glows
+ * travel along its rings, and the mark beside LIVE breathes. See
  * `authPageBackground`.
  */
 
@@ -67,14 +69,17 @@ const ICONS = {
 type Icon = keyof typeof ICONS;
 
 /**
- * One thing that moves on the page, in a box of its own: a band across the
- * page, only as tall as the thing. A browser draws a moving image again on
- * every frame, and moving the whole background would mean drawing the whole
- * page again every frame.
+ * One thing that moves on the page, in a box of its own, only as big as the
+ * thing. A browser draws a moving image again on every frame, and moving the
+ * whole background would mean drawing the whole page again every frame. So
+ * each piece is drawn once, and its animation only changes the `transform`
+ * or the `opacity` of its box, which a browser does without drawing anything
+ * again.
  *
- * `css` is the declarations for the band. It is as wide as the page and sits
- * at whole pixels, so its image places things exactly as the background
- * does. `keyframes` is any animation the declarations name.
+ * `css` is the declarations for the box: where it is, the image in it, and
+ * its animation. `keyframes` is the animation the declarations name. Pieces
+ * of a kind share their keyframes and differ in the custom properties the
+ * keyframes read.
  */
 export type AuthMotionPiece = {
   css: string;
@@ -170,6 +175,16 @@ const horizonEdge = (centre: string, shape: GlobeShape) => {
 // The first ring sits this far inside the lit edge, the rest this far apart.
 const GLOBE_RING_INSET = 14;
 const GLOBE_RING_GAP = 16;
+// The radius of a ring, counted in from the lit edge, 0 is the outer one.
+const globeRingRadius = (shape: GlobeShape, ring: number) =>
+  shape.radius - GLOBE_RING_INSET - ring * GLOBE_RING_GAP;
+// How much fainter things get with depth: the rings fade towards the bottom
+// of the page, but not to nothing.
+const globeDepthFade = (shape: GlobeShape, ring: number) =>
+  0.14 + 0.86 * Math.max(0, 1 - ring / shape.rings) ** 1.5;
+// How strong a glow along a ring is.
+const globeGlowStrength = (shape: GlobeShape, ring: number) =>
+  0.4 + 0.5 * globeDepthFade(shape, ring);
 // The distance between dots along a ring.
 const GLOBE_DOT_SPACING = 14;
 const GLOBE_DOT_COLOUR = "#d4d4dc";
@@ -422,6 +437,19 @@ type GlobeLayout = {
   // ring, where the glow starts, how long it is (negative runs to the left),
   // and its colour.
   pulses: [number, number, number, string][];
+  // On a page that moves, glows that travel along a ring take the place of
+  // those: the ring, where the middle of the glow starts and where it ends,
+  // how long the glow is, its colour, how many seconds one round takes, and
+  // how far into its round it is when the page loads, as a share.
+  flows: {
+    ring: number;
+    from: number;
+    to: number;
+    length: number;
+    colour: string;
+    seconds: number;
+    startsAt: number;
+  }[];
   // The panels: which one, how far across its centre is, and how deep.
   panels: {
     kind: keyof typeof GLOBE_PANELS;
@@ -478,6 +506,49 @@ const GLOBE_LAYOUT: GlobeLayout = {
     [4, -250, 60, AMBER],
     [7, 470, -70, GREEN],
   ],
+  // Two on each side, one travelling towards the box and one away from it:
+  // a write and a read on the left, an updated view and Materialize's own
+  // work on the right. Each runs along a stretch of ring with no marks on
+  // it, clear of the SQL and the panels, and they keep different times, so
+  // they are never in step.
+  flows: [
+    {
+      ring: 11,
+      from: -590,
+      to: -250,
+      length: 96,
+      colour: AMBER,
+      seconds: 7,
+      startsAt: 0.1,
+    },
+    {
+      ring: 13,
+      from: -250,
+      to: -680,
+      length: 96,
+      colour: PINK,
+      seconds: 9,
+      startsAt: 0.55,
+    },
+    {
+      ring: 7,
+      from: 630,
+      to: 250,
+      length: 96,
+      colour: GREEN,
+      seconds: 8,
+      startsAt: 0.35,
+    },
+    {
+      ring: 9,
+      from: 250,
+      to: 620,
+      length: 96,
+      colour: LAVENDER,
+      seconds: 11,
+      startsAt: 0.8,
+    },
+  ],
   panels: [
     { kind: "chart", across: -740, depth: 150, scale: FORM_PANEL_SCALE },
     { kind: "terminal", across: -420, depth: 300, scale: FORM_PANEL_SCALE },
@@ -507,14 +578,14 @@ const GLOBE_PANEL_CONTENT_OPACITY = 0.8;
 const buildGlobeSvg = (
   centre: string,
   layout: GlobeLayout,
-  // Without the mark beside LIVE, where the page draws that mark itself, see
-  // `globeLiveDot`.
-  { liveDot = true }: { liveDot?: boolean } = {},
+  // On a page that moves, the globe is drawn without what moves on it: the
+  // mark beside LIVE and the glows along the rings. The page draws those
+  // itself, see `globeLiveDot` and `globeFlows`.
+  { moving = false }: { moving?: boolean } = {},
 ) => {
   const { left, right, shape } = layout;
   const centreDown = shape.radius;
-  const ringRadius = (ring: number) =>
-    shape.radius - GLOBE_RING_INSET - ring * GLOBE_RING_GAP;
+  const ringRadius = (ring: number) => globeRingRadius(shape, ring);
   // Every other ring is shifted by half a dot, so the dots do not line up in
   // spokes.
   const ringShift = (ring: number) => (ring % 2 ? 0.5 : 0);
@@ -536,10 +607,7 @@ const buildGlobeSvg = (
       Math.max(0, (side.reach - Math.abs(x)) / (side.reach - side.full)),
     );
   };
-  // How much fainter things get with depth: the rings fade towards the
-  // bottom of the page, but not to nothing.
-  const depthFade = (ring: number) =>
-    0.14 + 0.86 * Math.max(0, 1 - ring / shape.rings) ** 1.5;
+  const depthFade = (ring: number) => globeDepthFade(shape, ring);
 
   // Things with a `minHeight` get a class, and a media query hides the class
   // in a shorter window. A media query in an SVG background is measured
@@ -570,7 +638,7 @@ const buildGlobeSvg = (
       live?: LiveMark;
     } = GLOBE_PANELS[panel.kind];
     const { width, height, live } = definition;
-    const content = `${definition.content}${live && liveDot ? liveMarkup(live) : ""}`;
+    const content = `${definition.content}${live && !moving ? liveMarkup(live) : ""}`;
     const { x, y, angle, scale } = globePanelPlace(panel, shape);
     if (panel.minWidth) minWidths.add(panel.minWidth);
     panels += [
@@ -625,21 +693,24 @@ const buildGlobeSvg = (
     });
   }
 
-  // The glows run along a ring, bright at the leading end.
+  // The glows run along a ring, bright at the leading end. A page that moves
+  // leaves them out, but the marks keep out of their places all the same, so
+  // the marks are the same on both pages.
   let pulseGradients = "";
   let pulses = "";
   layout.pulses.forEach(([ring, across, length, colour], i) => {
     const radius = ringRadius(ring);
     const from = Math.asin(across / radius);
     const to = from + length / radius;
-    const [[x1, y1], [x2, y2]] = [pointAt(radius, from), pointAt(radius, to)];
-    pulseGradients += `<linearGradient id="pulse${i}" gradientUnits="userSpaceOnUse" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}"><stop stop-color="${colour}" stop-opacity="0"/><stop offset=".8" stop-color="${colour}"/><stop offset="1" stop-color="${colour}" stop-opacity="0"/></linearGradient>`;
-    pulses += `<path d="M${point(radius, from)}A${radius} ${radius} 0 0 ${length > 0 ? 1 : 0} ${point(radius, to)}" stroke="url(#pulse${i})" opacity="${(0.4 + 0.5 * depthFade(ring)).toFixed(2)}"/>`;
     keptClear.push({
       ring,
       from: Math.min(from, to) - 0.02,
       to: Math.max(from, to) + 0.02,
     });
+    if (moving) return;
+    const [[x1, y1], [x2, y2]] = [pointAt(radius, from), pointAt(radius, to)];
+    pulseGradients += `<linearGradient id="pulse${i}" gradientUnits="userSpaceOnUse" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}"><stop stop-color="${colour}" stop-opacity="0"/><stop offset=".8" stop-color="${colour}"/><stop offset="1" stop-color="${colour}" stop-opacity="0"/></linearGradient>`;
+    pulses += `<path d="M${point(radius, from)}A${radius} ${radius} 0 0 ${length > 0 ? 1 : 0} ${point(radius, to)}" stroke="url(#pulse${i})" opacity="${globeGlowStrength(shape, ring).toFixed(2)}"/>`;
   });
 
   // Whether a dot on a ring is somewhere marks keep out of.
@@ -794,8 +865,8 @@ const buildGlobeSvg = (
 };
 
 /**
- * The mark beside LIVE on the view, for a page that draws the globe without
- * it and lays the mark over it, breathing slowly. The view is kept up to date
+ * The mark beside LIVE on the view, for a page that moves: it draws the globe
+ * without the mark and lays the mark over it, breathing slowly. The view is kept up to date
  * all the time, and this is the one thing on the globe that says so.
  *
  * Its band is placed from the same line as the globe, with the mark painted
@@ -845,6 +916,172 @@ const globeLiveDot = (
       minWidth: Math.max(AUTH_WIDE_MIN_WIDTH_PX, panel.minWidth ?? 0),
     },
   ];
+};
+
+// Things that travel along a circle around the centre of the globe share one
+// animation: a round starts with the thing fading in at one place, it is
+// turned about the centre of the globe to another at an even speed, fading
+// out as it arrives, and it rests unseen for the remainder of the round.
+const TRAVEL_SHARE = 0.7;
+const TRAVEL_FADE_SHARE = 0.1;
+const TRAVEL_KEYFRAMES = `@keyframes mz-auth-travel{0%{opacity:0;transform:rotate(var(--mz-from))}${(TRAVEL_FADE_SHARE * 100).toFixed(0)}%,${((TRAVEL_SHARE - TRAVEL_FADE_SHARE) * 100).toFixed(0)}%{opacity:1}${(TRAVEL_SHARE * 100).toFixed(0)}%,100%{opacity:0;transform:rotate(var(--mz-to))}}`;
+/**
+ * A short arc that travels along a circle around the centre of the globe: a
+ * glow along a ring, or the light on the edge.
+ *
+ * The arc is drawn once, at the top of its circle, in a box just big enough
+ * for it. The box is then turned about the centre of the globe, far below it,
+ * which carries the arc along the circle without drawing it again.
+ */
+const globeTraveller = ({
+  centre,
+  shape,
+  radius,
+  length,
+  margin,
+  from,
+  to,
+  seconds,
+  startsAt,
+  stops,
+  strokes,
+}: {
+  centre: string;
+  shape: GlobeShape;
+  // The radius of the circle the arc is on, and how long the arc is.
+  radius: number;
+  length: number;
+  // The room around the arc in its box, for a glow wider than a line.
+  margin: number;
+  // Where the middle of the arc starts and ends, in pixels across from the
+  // top of the circle.
+  from: number;
+  to: number;
+  seconds: number;
+  startsAt: number;
+  // The colour along the arc, as gradient stops from its trailing end to its
+  // leading end, and the strokes the arc is drawn with, as SVG attributes.
+  stops: string;
+  strokes: string[];
+}): AuthMotionPiece => {
+  const half = length / 2 / radius;
+  const width = 2 * Math.ceil(radius * Math.sin(half) + margin);
+  const height = Math.ceil(radius * (1 - Math.cos(half)) + 2 * margin);
+  // In the box, the centre of the circle is under the middle of the box.
+  const end = (side: -1 | 1) =>
+    `${(width / 2 + side * radius * Math.sin(half)).toFixed(2)} ${(margin + radius * (1 - Math.cos(half))).toFixed(2)}`;
+  // The leading end is the one it travels towards.
+  const [tail, head] = to > from ? [end(-1), end(1)] : [end(1), end(-1)];
+  const [x1, y1, x2, y2] = [...tail.split(" "), ...head.split(" ")];
+  const svg = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">`,
+    `<defs><linearGradient id="along" gradientUnits="userSpaceOnUse" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}">${stops}</linearGradient></defs>`,
+    ...strokes.map(
+      (stroke) =>
+        `<path fill="none" stroke="url(#along)" stroke-linecap="round" d="M${end(-1)}A${radius} ${radius} 0 0 1 ${end(1)}" ${stroke}/>`,
+    ),
+    `</svg>`,
+  ].join("");
+  const turned = (across: number) =>
+    `${degrees(Math.asin(across / radius))}deg`;
+  // The top of the arc's circle is this far under the line the globe is
+  // drawn from.
+  const top = shape.radius - radius - globeLift(shape) - margin;
+  return {
+    css: [
+      `left:calc(${centre} - ${width / 2}px)`,
+      `top:calc(${DIVIDER_TOP_CSS} + ${+top.toFixed(2)}px)`,
+      `width:${width}px`,
+      `height:${height}px`,
+      `background-image:${svgBackground(svg)}`,
+      `transform-origin:${width / 2}px ${+(margin + radius).toFixed(2)}px`,
+      `--mz-from:${turned(from)}`,
+      `--mz-to:${turned(to)}`,
+      `opacity:0`,
+      `animation:mz-auth-travel ${seconds}s linear ${(-startsAt * seconds).toFixed(2)}s infinite`,
+    ].join(";"),
+    keyframes: TRAVEL_KEYFRAMES,
+  };
+};
+
+/**
+ * The glows that travel along the rings of a page that moves, in place of the
+ * still ones: bright at the leading end, like the glows on the lines of
+ * materialize.com.
+ */
+const globeFlows = (centre: string, layout: GlobeLayout): AuthMotionPiece[] =>
+  layout.flows.map(({ ring, colour, ...flow }) =>
+    globeTraveller({
+      ...flow,
+      centre,
+      shape: layout.shape,
+      radius: globeRingRadius(layout.shape, ring),
+      margin: 4,
+      stops: `<stop stop-color="${colour}" stop-opacity="0"/><stop offset=".8" stop-color="${colour}"/><stop offset="1" stop-color="${colour}" stop-opacity="0"/>`,
+      // A soft glow, and the line in it.
+      strokes: [
+        `stroke-width="6" opacity="${(0.2 * globeGlowStrength(layout.shape, ring)).toFixed(2)}"`,
+        `stroke-width="1.5" opacity="${globeGlowStrength(layout.shape, ring).toFixed(2)}"`,
+      ],
+    }),
+  );
+
+// The light on the edge of the globe: a stretch of the lit edge's hairline
+// that is brighter than the rest, with a soft glow around it. It crosses the
+// page from left to right, as far as the edge shows in a wide window, and
+// then rests.
+const EDGE_LIGHT = {
+  colour: "#ebe4ff",
+  length: 560,
+  reach: 1150,
+  seconds: 13,
+  startsAt: 0.15,
+};
+const globeEdgeLight = (centre: string, shape: GlobeShape): AuthMotionPiece =>
+  globeTraveller({
+    centre,
+    shape,
+    // The hairline is this far inside the circle, see `horizonEdge`.
+    radius: shape.radius - 1.68,
+    length: EDGE_LIGHT.length,
+    margin: 8,
+    from: -EDGE_LIGHT.reach,
+    to: EDGE_LIGHT.reach,
+    seconds: EDGE_LIGHT.seconds,
+    startsAt: EDGE_LIGHT.startsAt,
+    stops: `<stop stop-color="${EDGE_LIGHT.colour}" stop-opacity="0"/><stop offset=".5" stop-color="${EDGE_LIGHT.colour}"/><stop offset="1" stop-color="${EDGE_LIGHT.colour}" stop-opacity="0"/>`,
+    // The glow, and the hairline in it.
+    strokes: [
+      `stroke-width="14" opacity=".12"`,
+      `stroke-width="1.6" opacity=".9"`,
+    ],
+  });
+
+// The lit edge of the globe also breathes: a second, brighter copy of the
+// edge is laid over it in a band of its own, and comes and goes slowly. The
+// band starts this far above the top of the globe, for the glow outside the
+// edge, and is tall enough for the edge as it curves down to the sides of a
+// wide window.
+const EDGE_BREATH = { above: 130, height: 660, seconds: 6 };
+const globeEdgeBreath = (
+  centre: string,
+  shape: GlobeShape,
+): AuthMotionPiece => {
+  const { radius } = shape;
+  const at = (fromEdge: number) => `${+(radius + fromEdge).toFixed(2)}px`;
+  const top = `calc(${DIVIDER_TOP_CSS} - ${globeLift(shape) + EDGE_BREATH.above}px)`;
+  return {
+    css: [
+      `left:0`,
+      `right:0`,
+      `top:${top}`,
+      `height:${EDGE_BREATH.height}px`,
+      `background-image:radial-gradient(circle ${radius}px at ${centre} ${radius + EDGE_BREATH.above}px, rgba(170, 140, 255, 0) ${at(-70)}, rgba(170, 140, 255, 0.07) ${at(-12)}, rgba(226, 214, 255, 0.4) ${at(-1.68)}, rgba(150, 115, 255, 0.14) ${at(0)}, rgba(150, 115, 255, 0.05) ${at(36)}, transparent ${at(120)})`,
+      `opacity:0`,
+      `animation:mz-auth-breath ${EDGE_BREATH.seconds}s ease-in-out infinite`,
+    ].join(";"),
+    keyframes: `@keyframes mz-auth-breath{50%{opacity:1}}`,
+  };
 };
 
 // The top of the page, over the box: a soft light from above, so the top is
@@ -906,56 +1143,167 @@ const FIELD_MARKS: FieldMark[] = [
   ["infinity", 900, 90, GLOBE_DOT_COLOUR, 1.5, 0.14],
   ["sigma", 950, 520, GLOBE_DOT_COLOUR, 1.4, 0.12],
 ];
-const formField = () => {
-  const tiles = FIELD_TILES.map(([x, y, icon, size, opacity]) => {
-    const half = size / 2;
-    return [
-      `<g transform="translate(${x} ${y})" opacity="${opacity}">`,
-      `<rect x="${-half}" y="${-half}" width="${size}" height="${size}" rx="${(size * 0.28).toFixed(1)}" fill="url(#tileFill)" stroke="url(#tileEdge)"/>`,
-      iconMarkup(icon, size * TILE_ICON_SHARE, 0.8, ICON_STROKE),
-      `</g>`,
-    ].join("");
-  }).join("");
-  const marks = FIELD_MARKS.map(
-    ([mark, x, y, colour, scale, opacity]) =>
-      `<g transform="translate(${x} ${y})${mark in GLOBE_SHAPES ? ` scale(${scale})` : ""}" color="${colour}" opacity="${(opacity * FIELD_MARK_STRENGTH).toFixed(2)}">${globeMark(mark, scale)}</g>`,
-  ).join("");
+// Tiles are lit from the top, like the auth box.
+const FIELD_TILE_DEFS = [
+  `<linearGradient id="tileFill" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#1f1f25"/><stop offset="1" stop-color="#131317"/></linearGradient>`,
+  `<linearGradient id="tileEdge" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fff" stop-opacity=".28"/><stop offset="1" stop-color="#fff" stop-opacity=".08"/></linearGradient>`,
+].join("");
+const fieldTile = ([x, y, icon, size, opacity]: FieldTile) => {
+  const half = size / 2;
   return [
-    `<svg xmlns="http://www.w3.org/2000/svg">`,
-    `<style>@media (max-width:${AUTH_FIELD_MIN_WIDTH_PX - 1}px){.field{display:none}}</style><defs>`,
-    // Tiles are lit from the top, like the auth box.
-    `<linearGradient id="tileFill" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#1f1f25"/><stop offset="1" stop-color="#131317"/></linearGradient>`,
-    `<linearGradient id="tileEdge" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fff" stop-opacity=".28"/><stop offset="1" stop-color="#fff" stop-opacity=".08"/></linearGradient>`,
-    `</defs><svg class="field" x="50%" overflow="visible">${onDivider(`<g transform="translate(0 ${-FIELD_DIVIDER_TOP_PX})">${tiles}${marks}</g>`)}</svg></svg>`,
+    `<g transform="translate(${x} ${y})" opacity="${opacity}">`,
+    `<rect x="${-half}" y="${-half}" width="${size}" height="${size}" rx="${(size * 0.28).toFixed(1)}" fill="url(#tileFill)" stroke="url(#tileEdge)"/>`,
+    iconMarkup(icon, size * TILE_ICON_SHARE, 0.8, ICON_STROKE),
+    `</g>`,
   ].join("");
 };
+const fieldMark = ([mark, x, y, colour, scale, opacity]: FieldMark) =>
+  `<g transform="translate(${x} ${y})${mark in GLOBE_SHAPES ? ` scale(${scale})` : ""}" color="${colour}" opacity="${(opacity * FIELD_MARK_STRENGTH).toFixed(2)}">${globeMark(mark, scale)}</g>`;
+const formField = () =>
+  [
+    `<svg xmlns="http://www.w3.org/2000/svg">`,
+    `<style>@media (max-width:${AUTH_FIELD_MIN_WIDTH_PX - 1}px){.field{display:none}}</style><defs>${FIELD_TILE_DEFS}</defs>`,
+    `<svg class="field" x="50%" overflow="visible">${onDivider(`<g transform="translate(0 ${-FIELD_DIVIDER_TOP_PX})">${FIELD_TILES.map(fieldTile).join("")}${FIELD_MARKS.map(fieldMark).join("")}</g>`)}</svg></svg>`,
+  ].join("");
 const FORM_FIELD = svgBackground(formField());
+
+// On a page that moves, the field is not one image: each tile and each symbol
+// is a piece of its own, in the place the image has it. The tiles drift up
+// and down and tilt a little as they go, the stronger ones further, as nearer
+// things do. The symbols dim, then light up brighter than they are at rest,
+// and settle. Each keeps its own time, so no two move together.
+const FIELD_DRIFT = {
+  // How far a tile drifts either side of its place: this many pixels, and
+  // this many more for a tile at full strength. And how far it tilts either
+  // way, in degrees, in the same two parts.
+  rise: 4,
+  risePerStrength: 10,
+  tilt: 1.5,
+  tiltPerStrength: 5,
+  // The shortest and the longest time a tile takes to drift up and back
+  // down, in seconds.
+  seconds: [6, 11],
+};
+const FIELD_TWINKLE = {
+  // At its faintest a symbol has this share of its strength at rest, and at
+  // its brightest this many times that strength, or as much as it can have.
+  low: 0.3,
+  high: 2.4,
+  // The shortest and the longest time a symbol takes to dim, light up and
+  // settle.
+  seconds: [3, 6.5],
+};
+const FIELD_KEYFRAMES = {
+  drift: `@keyframes mz-auth-drift{0%,100%{transform:translateY(var(--mz-rise)) rotate(var(--mz-tilt))}50%{transform:translateY(calc(var(--mz-rise) * -1)) rotate(calc(var(--mz-tilt) * -1))}}`,
+  twinkle: `@keyframes mz-auth-twinkle{0%,100%{opacity:var(--mz-rest)}30%{opacity:var(--mz-low)}65%{opacity:1}}`,
+};
+// A number between two others for each thing in a list: far from its
+// neighbours', and the same on every load.
+const spread = (index: number, [from, to]: number[], step = 0.618) =>
+  from + ((index * step) % 1) * (to - from);
+// A piece of the field: a box around a point of the field, with what is drawn
+// around that point in it.
+const fieldPiece = (
+  x: number,
+  y: number,
+  size: number,
+  markup: string,
+  // The animation, how long one round of it takes, and what its keyframes
+  // read.
+  animation: keyof typeof FIELD_KEYFRAMES,
+  seconds: number,
+  reads: string,
+  index: number,
+): AuthMotionPiece => ({
+  css: [
+    `left:calc(50% + ${x - size / 2}px)`,
+    `top:calc(${DIVIDER_TOP_CSS} + ${y - FIELD_DIVIDER_TOP_PX - size / 2}px)`,
+    `width:${size}px`,
+    `height:${size}px`,
+    `background-image:${svgBackground(`<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="${-size / 2} ${-size / 2} ${size} ${size}">${markup}</svg>`)}`,
+    reads,
+    // Each starts part of the way through its round, so they are out of step
+    // from the first frame.
+    `animation:mz-auth-${animation} ${seconds.toFixed(1)}s ease-in-out ${(-spread(index, [0, seconds], 0.382)).toFixed(1)}s infinite`,
+  ].join(";"),
+  keyframes: FIELD_KEYFRAMES[animation],
+  minWidth: AUTH_FIELD_MIN_WIDTH_PX,
+});
+const fieldPieces = (): AuthMotionPiece[] => [
+  ...FIELD_TILES.map(([x, y, icon, size, opacity], index) =>
+    fieldPiece(
+      x,
+      y,
+      // Room for the tile's edge.
+      size + 6,
+      `<defs>${FIELD_TILE_DEFS}</defs>${fieldTile([0, 0, icon, size, opacity])}`,
+      "drift",
+      spread(index, FIELD_DRIFT.seconds),
+      [
+        `--mz-rise:${(FIELD_DRIFT.rise + FIELD_DRIFT.risePerStrength * opacity).toFixed(1)}px`,
+        // Every other tile tilts the other way first.
+        `--mz-tilt:${((index % 2 ? -1 : 1) * (FIELD_DRIFT.tilt + FIELD_DRIFT.tiltPerStrength * opacity)).toFixed(1)}deg`,
+      ].join(";"),
+      index,
+    ),
+  ),
+  ...FIELD_MARKS.map(([mark, x, y, colour, scale, opacity], index) => {
+    // The symbol is drawn at its brightest, and its box is dimmed to bring
+    // it down to its strength at rest. A box can be dimmed but not made
+    // brighter than what is drawn in it.
+    const brightest = Math.min(
+      1 / FIELD_MARK_STRENGTH,
+      opacity * FIELD_TWINKLE.high,
+    );
+    const rest = opacity / brightest;
+    return fieldPiece(
+      x,
+      y,
+      20,
+      fieldMark([mark, 0, 0, colour, scale, brightest]),
+      "twinkle",
+      spread(index, FIELD_TWINKLE.seconds),
+      [
+        `--mz-rest:${rest.toFixed(3)}`,
+        `--mz-low:${(rest * FIELD_TWINKLE.low).toFixed(3)}`,
+        `opacity:${rest.toFixed(3)}`,
+      ].join(";"),
+      index,
+    );
+  }),
+];
 
 // The page: the field of tiles either side of the box, and the horizon under
 // it. `still` is the whole page as one background. For a page that moves,
-// `withoutLiveDot` is the page without the mark beside LIVE, and `pieces` is
-// that mark on its own, which breathes.
+// `withoutPieces` is the page without the things that move, and `pieces` is
+// those things, each on its own.
 const centredPage = (layout: GlobeLayout) => {
-  const page = (liveDot: boolean) =>
+  const page = (moving: boolean) =>
     [
-      FORM_FIELD,
-      svgBackground(buildGlobeSvg("50%", layout, { liveDot })),
+      ...(moving ? [] : [FORM_FIELD]),
+      svgBackground(buildGlobeSvg("50%", layout, { moving })),
       horizonEdge("50%", layout.shape),
       FORM_TOP_LIGHT,
       `linear-gradient(${SURFACE}, ${SURFACE})`,
     ].join(", ");
   return {
-    still: page(true),
-    withoutLiveDot: page(false),
-    pieces: globeLiveDot("50%", layout),
+    still: page(false),
+    withoutPieces: page(true),
+    pieces: [
+      globeEdgeBreath("50%", layout.shape),
+      globeEdgeLight("50%", layout.shape),
+      ...globeFlows("50%", layout),
+      ...globeLiveDot("50%", layout),
+      ...fieldPieces(),
+    ],
   };
 };
 
 /**
  * The background of every auth page, built once. `still` is the whole page as
  * one background, for every page but sign-in and for a reader who has asked
- * for less motion. On sign-in the mark beside LIVE breathes: the page is drawn
- * from `withoutLiveDot` with `pieces` on top. See `AuthBackdropLayers`.
+ * for less motion. On sign-in a few things move: the page is drawn from
+ * `withoutPieces` with `pieces` on top. See `AuthBackdropLayers`.
  *
  * This module is only loaded on the auth pages, see `AuthPageBackdrop`.
  */

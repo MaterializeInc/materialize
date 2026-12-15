@@ -34,6 +34,17 @@ describe("AuthBackdropLayers", () => {
     );
   });
 
+  it("writes the keyframes that pieces share once", () => {
+    const { container } = render(<AuthBackdropLayers animated />);
+    const sheet = container.querySelector("style")?.textContent ?? "";
+    const shared = new Set(
+      authPageBackground.pieces.map(({ keyframes }) => keyframes),
+    );
+
+    expect(shared.size).toBeLessThan(authPageBackground.pieces.length);
+    expect(sheet.match(/@keyframes /g)).toHaveLength(shared.size);
+  });
+
   it.each([false, true])(
     "hides every layer in forced colours (animated: %s)",
     (animated) => {
