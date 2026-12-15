@@ -189,6 +189,10 @@ both when it itself is making those changes and when another writer applies
 changes. Adapters subscribe to catalog changes and derive implications the same
 way they derive them when writing down durable catalog changes.
 
+Note that we already have quite a bit of durable configuration state today.
+It's just that `environmentd` is the only component that knows how to interpret
+it, and then tells other components what to do.
+
 It's worth dwelling on this one! I think the catalog implications/subscriber
 work is a central part of how we achieve the decoupling that we want to do as
 part of mz.next.
@@ -298,6 +302,10 @@ adapters (via controllers) and clusters. Each component is responsible for its
 "side" of the contract. Adapters write down desired state, clusters enact it.
 But also clusters can actively participate, for example, by downgrading read
 holds that they require for their computation.
+
+As a for instance, the `AllowCompaction` commands that we send to clusters
+today are derived from read holds (and other state). With durable read holds we
+have made (part of) the state from which we derive these commands durable.
 
 ## Open Questions
 
