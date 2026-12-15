@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { Box, Button, Text, useTheme, VStack } from "@chakra-ui/react";
+import { Box, Button, HStack, Text, useTheme, VStack } from "@chakra-ui/react";
 import { createColumnHelper } from "@tanstack/react-table";
 import React from "react";
 import { Link } from "react-router-dom";
@@ -19,6 +19,7 @@ import { sortingFunctions } from "~/components/Table/tableColumnBuilders";
 import { TablePagination } from "~/components/Table/TablePagination";
 import { UniversalTable } from "~/components/Table/UniversalTable";
 import { useUniversalTable } from "~/components/Table/useUniversalTable";
+import TextLink from "~/components/TextLink";
 import { GlobeIcon } from "~/icons";
 import {
   MainContentContainer,
@@ -31,7 +32,10 @@ import {
   EmptyListWrapper,
   IconBox,
 } from "~/layouts/listPageComponents";
-import { BYOC_NEW_STACK_PATH } from "~/platform/routeHelpers";
+import {
+  BYOC_NEW_STACK_PATH,
+  byocStackGrantPath,
+} from "~/platform/routeHelpers";
 import { MaterializeTheme } from "~/theme";
 import { DATE_FORMAT, formatDate } from "~/utils/dateFormat";
 
@@ -89,8 +93,22 @@ const columns = [
     // The statuses have no meaningful order.
     enableSorting: false,
     cell: (info) => {
-      const pill = STATUS_PILLS[info.getValue()];
-      return <StatusPill status={pill.label} colorScheme={pill.colorScheme} />;
+      const status = info.getValue();
+      const pill = STATUS_PILLS[status];
+      return (
+        <HStack spacing="3">
+          <StatusPill status={pill.label} colorScheme={pill.colorScheme} />
+          {status === "awaitingGrant" && (
+            <TextLink
+              as={Link}
+              to={byocStackGrantPath(info.row.original.name)}
+              textStyle="text-small"
+            >
+              Continue setup
+            </TextLink>
+          )}
+        </HStack>
+      );
     },
   }),
   columnHelper.accessor("createdAt", {
