@@ -13,6 +13,7 @@ import json
 import os
 import threading
 import time
+import traceback
 import urllib.parse
 from collections.abc import Callable
 from textwrap import dedent
@@ -123,9 +124,10 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     APP_PASSWORD = os.environ["CANARY_LOADTEST_APP_PASSWORD"]
 
     parser.add_argument("--runtime", default=600, type=int, help="Runtime in seconds")
+    # A validation takes 15s, 26s at p99.9, which leaves over 30s for the outage.
     parser.add_argument(
         "--recovery-timeout",
-        default=30,
+        default=60,
         type=int,
         help="Maximum seconds after a connection error to complete a successful validation",
     )
@@ -278,6 +280,15 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
                     )
                     # collect, continue, and rethrow at the end
                     failures.append(TestFailureDetails(message=msg, details=None))
+        except Exception as e:
+            # Propagating would replace the failures collected so far and skip
+            # the open recovery window and the connection failure summary.
+            traceback.print_exc()
+            failures.extend(
+                c.extract_test_errors(
+                    e, f"{e.__class__.__module__}.{e.__class__.__name__}: {e}"
+                )
+            )
         finally:
             webhook_sender.stop()
 
