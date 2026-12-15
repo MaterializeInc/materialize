@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+#
+# scratch-gcp -- manipulate scratch VMs in Google Cloud
+
+set -euo pipefail
+
+self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+cd "$(dirname "$0")/.."
+
+. misc/shlib/shlib.bash
+
+usage() {
+    cat >&2 <<'EOF'
+usage: bin/scratch-gcp create CONFIG --service-account EMAIL [--zone ZONE]
+           [--machine-type TYPE] [--max-run-duration DURATION] [--git-rev REV]
+       bin/scratch-gcp ssh NAME|mine [COMMAND...]
+       bin/scratch-gcp push NAME|mine [--git-rev REV]
+       bin/scratch-gcp list
+       bin/scratch-gcp destroy NAME|mine
+
+Uses the gcloud default project. CONFIG is one of: persist-benchmarking.
+EOF
+    exit 1
+}
+
+# launched_by
+#
+# Outputs the active gcloud account, made valid as a label value.
+launched_by() {
+    local account
+    account=$(gcloud config get-value account 2>/dev/null)
+    [[ -n "$account" ]] || die "scratch-gcp: gcloud has no active account"
+    account=$(tr '[:upper:]' '[:lower:]' <<< "$account")
+    account=${account//[!a-z0-9_-]/-}
+    echo "${account:0:63}"
+}
+
+# resolve NAME|mine
+#
+# Sets the `name` and `zone` globals to your instance called NAME, or to your
+# only instance if NAME is `mine`.
+resolve() {
+    local filter matches
+    # Only your instances: `destroy` must not reach anyone else's, and `ssh` to
+    # an instance that accepts project-wide SSH keys makes gcloud add your key
+    # to the project's metadata.
+    filter="labels.launched-by=$(launched_by)"
+    if [[ "$1" != mine ]]; then
+        filter+=" AND name=$1"
+    fi
+    matches=$(gcloud compute instances list --filter="$filter" --format="value(name,zone.basename())")
+    [[ -n "$matches" ]] || die "scratch-gcp: no instance matches $1"
+    [[ "$matches" != *$'\n'* ]] || die "scratch-gcp: more than one instance matches $1:"$'\n'"$matches"
+    read -r name zone <<< "$matches"
+}
+
+# gssh [GCLOUD-SSH-FLAGS...]
+#
+# Runs `gcloud compute ssh` against the instance in the `name` and `zone`
+# globals, as the user misc/scratch/provision-gcp.bash sets up.
+gssh() {
+    gcloud compute ssh "ubuntu@$name" --zone="$zone" --quiet "$@"
+}
+
+# wait_for DESCRIPTION SECONDS COMMAND
+#
+# Runs COMMAND on the instance until it succeeds. Dies after SECONDS, showing
+# COMMAND's last output.
+wait_for() {
+    local deadline=$((SECONDS + $2)) output
+    echo "scratch-gcp> waiting for $1" >&2
+    until output=$(gssh --command="$3" --ssh-flag="-o ConnectTimeout=10" 2>&1); do
+        ((SECONDS < deadline)) || die "scratch-gcp: timed out waiting for $1:"$'\n'"$output"
+        sleep 5
+    done
+}
+
+# push_rev REV
+#
+# Pushes REV from the local repository to ~/materialize on the instance and
+# checks it out.
+push_rev() {
+    local rev
+    rev=$(git rev-parse --verify "$1^{commit}")
+    echo "scratch-gcp> pushing $rev" >&2
+    # gcloud does not take ssh's arguments. The simple variant makes git pass
+    # only the host and the remote command, which `_git-ssh` hands to gcloud.
+    SCRATCH_GCP_ZONE=$zone GIT_SSH_VARIANT=simple GIT_SSH_COMMAND="$(printf %q "$self") _git-ssh" \
+        git push --no-verify --force "ubuntu@$name:materialize/.git" "$rev:refs/heads/scratch"
+    gssh --command="cd materialize && git checkout --quiet --force $rev"
+}
+
+create() {
+    [[ $# -ge 1 ]] || usage
+    local config=$1
+    shift
+    local machine_type disk_gb
+    case "$config" in
+        # The counterpart of misc/scratch/persist-benchmarking.json.
+        persist-benchmarking) machine_type=n2-standard-32 disk_gb=200 ;;
+        *) die "scratch-gcp: unknown config $config" ;;
+    esac
+
+    # GCE deletes the VM after this long. 36h matches bin/scratch's default
+    # --max-age-days.
+    local max_run_duration=36h service_account="" rev=HEAD
+    zone=""
+    while [[ $# -gt 0 ]]; do
+        [[ $# -ge 2 ]] || usage
+        case "$1" in
+            --zone) zone=$2 ;;
+            --machine-type) machine_type=$2 ;;
+            --service-account) service_account=$2 ;;
+            --max-run-duration) max_run_duration=$2 ;;
+            --git-rev) rev=$2 ;;
+            *) usage ;;
+        esac
+        shift 2
+    done
+    # Without one, GCE attaches the project's default compute service account,
+    # whose access differs from project to project.
+    [[ -n "$service_account" ]] || die "scratch-gcp: pass --service-account"
+    if [[ -z "$zone" ]]; then
+        zone=$(gcloud config get-value compute/zone 2>/dev/null)
+        [[ -n "$zone" ]] || die "scratch-gcp: pass --zone or set gcloud's compute/zone"
+    fi
+    local me
+    me=$(launched_by)
+    name="$config-$(printf '%04x%04x' $RANDOM $RANDOM)"
+
+    # The default scopes make GCS read-only, so persist writes would fail.
+    # Following Google's recommendation, the scope allows every API and the
+    # service account's roles limit what the VM can do.
+    # Blocking project SSH keys makes `gcloud compute ssh` store its key on the
+    # instance, where it goes away with the instance.
+    local args=(
+        compute instances create "$name"
+        --zone="$zone"
+        --machine-type="$machine_type"
+        --image-family=ubuntu-2604-lts-amd64
+        --image-project=ubuntu-os-cloud
+        --boot-disk-size="${disk_gb}GB"
+        --service-account="$service_account"
+        --scopes=cloud-platform
+        --labels="launched-by=$me"
+        --max-run-duration="$max_run_duration"
+        --instance-termination-action=DELETE
+        --metadata=block-project-ssh-keys=TRUE
+        --metadata-from-file=startup-script=misc/scratch/provision-gcp.bash
+    )
+    run gcloud "${args[@]}"
+    # A failure from here on leaves the VM running until --max-run-duration.
+    trap 'echo "scratch-gcp> $name is still running. Delete it with: bin/scratch-gcp destroy $name" >&2' EXIT
+
+    wait_for SSH 300 true
+    echo "scratch-gcp> cloning materialize while provisioning runs" >&2
+    gssh --command="git clone --quiet https://github.com/MaterializeInc/materialize.git"
+    push_rev "$rev"
+    wait_for "provisioning (log: sudo journalctl -u google-startup-scripts)" 900 "test -f /opt/provision/done"
+    trap - EXIT
+    echo "scratch-gcp> created $name in $zone. Connect with: bin/scratch-gcp ssh $name" >&2
+}
+
+command_exists gcloud || die "scratch-gcp: gcloud is not installed"
+
+[[ $# -ge 1 ]] || usage
+cmd=$1
+shift
+case "$cmd" in
+    create)
+        create "$@"
+        ;;
+    ssh)
+        [[ $# -ge 1 ]] || usage
+        resolve "$1"
+        shift
+        if [[ $# -gt 0 ]]; then
+            gssh --command="$*"
+        else
+            gssh
+        fi
+        ;;
+    push)
+        [[ $# -eq 1 || ( $# -eq 3 && "$2" == --git-rev ) ]] || usage
+        resolve "$1"
+        push_rev "${3:-HEAD}"
+        ;;
+    list)
+        me=$(launched_by)
+        gcloud compute instances list --filter="labels.launched-by=$me" \
+            --format="table(name,zone.basename(),machineType.basename(),status,creationTimestamp)"
+        ;;
+    destroy)
+        [[ $# -eq 1 ]] || usage
+        resolve "$1"
+        run gcloud compute instances delete "$name" --zone="$zone"
+        ;;
+    _git-ssh)
+        # git calls this as `GIT_SSH_COMMAND HOST REMOTE-COMMAND`.
+        exec gcloud compute ssh "$1" --zone="${SCRATCH_GCP_ZONE:?}" --quiet --command="$2"
+        ;;
+    *)
+        usage
+        ;;
+esac
