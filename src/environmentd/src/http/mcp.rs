@@ -134,6 +134,8 @@ struct RawRequest {
     #[serde(default, deserialize_with = "present_id")]
     id: Option<serde_json::Value>,
     method: Option<serde_json::Value>,
+    /// `Some(Null)` for `"params": null`, which the notification check refuses.
+    #[serde(default, deserialize_with = "present_id")]
     params: Option<serde_json::Value>,
 }
 
