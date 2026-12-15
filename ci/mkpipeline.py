@@ -1012,32 +1012,32 @@ def permit_rerunning_successful_steps(pipeline: Any) -> None:
         )
 
 
-# Failures that are the infrastructure's fault rather than the step's, so every
-# step retries them regardless of what else it asks for.
+LIMIT_AUTOMATIC_RETRIES = 4
+
 SHARED_AUTOMATIC_RETRIES = [
     {
         "exit_status": -1,
         "signal_reason": "none",
-        "limit": 2,
+        "limit": LIMIT_AUTOMATIC_RETRIES,
     },
     {
         # The agent reports a job exiting 125 this way, which is what
         # `docker run` returns when it cannot pull the ci-builder image.
         "exit_status": -1,
         "signal_reason": "process_run_error",
-        "limit": 2,
+        "limit": LIMIT_AUTOMATIC_RETRIES,
     },
     {
         "signal_reason": "agent_stop",  # Stopped by OS
-        "limit": 2,
+        "limit": LIMIT_AUTOMATIC_RETRIES,
     },
     {
         "exit_status": 128,  # Temporary Github/GHCR/DockerHub connection issue
-        "limit": 2,
+        "limit": LIMIT_AUTOMATIC_RETRIES,
     },
     {
         "exit_status": 199,  # Rust ICE https://github.com/rust-lang/rust/issues/148581
-        "limit": 2,
+        "limit": LIMIT_AUTOMATIC_RETRIES,
     },
 ]
 
