@@ -19,9 +19,10 @@ const VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const successPage = (
   state: object | string,
   pathname = SOCIAL_LOGIN_SUCCESS_PATH,
+  code: string | null = "the-code",
 ) => {
   const search = new URLSearchParams({
-    code: "the-code",
+    ...(code === null ? {} : { code }),
     state: typeof state === "string" ? state : JSON.stringify(state),
   });
   return { pathname, search: `?${search}` };
@@ -67,6 +68,14 @@ describe("restoreMicrosoftCodeVerifier", () => {
       "a verifier RFC 7636 doesn't allow",
       successPage({ provider: "microsoft", codeVerifier: "too-short" }),
     ],
+    [
+      "a sign-in that was cancelled, with no code",
+      successPage(
+        { provider: "microsoft", codeVerifier: VERIFIER },
+        SOCIAL_LOGIN_SUCCESS_PATH,
+        null,
+      ),
+    ],
     ["a state that isn't JSON", successPage("not json")],
     ["no state", { pathname: SOCIAL_LOGIN_SUCCESS_PATH, search: "?code=x" }],
   ])("leaves storage alone for %s", (_, location) => {
@@ -77,7 +86,7 @@ describe("restoreMicrosoftCodeVerifier", () => {
     expect(storage.setItem).not.toHaveBeenCalled();
   });
 
-  it("doesn't throw when storage is unavailable", () => {
+  it("doesn't throw when writing to storage fails", () => {
     const storage = {
       setItem: vi.fn(() => {
         throw new Error("SecurityError");
@@ -90,5 +99,28 @@ describe("restoreMicrosoftCodeVerifier", () => {
         storage,
       ),
     ).not.toThrow();
+  });
+
+  describe("when the browser blocks site data", () => {
+    // Reading `window.localStorage` itself throws then.
+    beforeEach(() => {
+      vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+        throw new DOMException("Access is denied", "SecurityError");
+      });
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it.each([
+      ["on another page", { pathname: "/account/login", search: "" }],
+      [
+        "on the success page of a Microsoft sign-in",
+        successPage({ provider: "microsoft", codeVerifier: VERIFIER }),
+      ],
+    ])("doesn't throw %s", (_, location) => {
+      expect(() => restoreMicrosoftCodeVerifier(location)).not.toThrow();
+    });
   });
 });

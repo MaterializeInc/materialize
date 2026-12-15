@@ -39,17 +39,23 @@ const CODE_VERIFIER_PATTERN = /^[A-Za-z0-9\-._~]{43,128}$/;
  * `code_challenge`, without a `code_challenge_method`, which Microsoft reads
  * as the "plain" method.
  *
+ * It only does this when Microsoft sent back a `code`, which is when the
+ * login box reads and removes the verifier. A sign-in that was cancelled
+ * comes back with no `code`, and must not replace the verifier that a
+ * sign-in in another tab is waiting on.
+ *
  * Runs before the app renders, so before the login box loads.
  */
 export function restoreMicrosoftCodeVerifier(
   location: Pick<Location, "pathname" | "search"> = window.location,
-  storage: Pick<Storage, "setItem"> = window.localStorage,
+  storage?: Pick<Storage, "setItem">,
 ) {
   if (location.pathname !== SOCIAL_LOGIN_SUCCESS_PATH) {
     return;
   }
-  const state = new URLSearchParams(location.search).get("state");
-  if (!state) {
+  const params = new URLSearchParams(location.search);
+  const state = params.get("state");
+  if (!params.get("code") || !state) {
     return;
   }
   let parsed: unknown;
@@ -70,9 +76,13 @@ export function restoreMicrosoftCodeVerifier(
     return;
   }
   try {
-    storage.setItem(CODE_VERIFIER_STORAGE_KEY, codeVerifier);
+    // Even reading `window.localStorage` throws when the browser blocks
+    // site data, so it is read here, inside the `try`.
+    (storage ?? window.localStorage).setItem(
+      CODE_VERIFIER_STORAGE_KEY,
+      codeVerifier,
+    );
   } catch {
-    // Storage can be unavailable (for example in some private windows).
     // The sign-in then fails as it would have without this.
   }
 }
