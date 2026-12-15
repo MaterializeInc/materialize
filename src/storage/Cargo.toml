@@ -55,6 +55,7 @@ mz-rocksdb = { path = "../rocksdb" }
 mz-row-spine = { path = "../row-spine" }
 mz-service = { path = "../service" }
 mz-sql-parser = { path = "../sql-parser" }
+mz-spanner-util = { path = "../spanner-util" }
 mz-sql-server-util = { path = "../sql-server-util" }
 mz-ssh-util = { path = "../ssh-util" }
 mz-storage-client = { path = "../storage-client" }

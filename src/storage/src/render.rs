@@ -283,15 +283,17 @@ pub fn build_ingestion_dataflow(
                 Arc::new(Semaphore::new(Semaphore::MAX_PERMITS))
             };
 
-            // The ceiling has to end near where the frontier lands when the pin lifts. Postgres and
-            // MySQL read the replication stream during a snapshot whenever the lookahead is
-            // nonzero. The data they stage then tracks the remap upper. SQL Server ticks its remap
+            // The ceiling has to end near where the frontier lands when the pin lifts. Postgres,
+            // MySQL and Spanner read the replication stream during a snapshot whenever the lookahead
+            // is nonzero. The data they stage then tracks the remap upper. SQL Server ticks its remap
             // upper through a snapshot and replays it afterwards. A ceiling there would hold the
             // shard upper at the as_of for the whole replay.
             // TODO: include SQL Server once its snapshots run concurrently with CDC.
             let oltp_source = matches!(
                 connection,
-                GenericSourceConnection::Postgres(_) | GenericSourceConnection::MySql(_)
+                GenericSourceConnection::Postgres(_)
+                    | GenericSourceConnection::MySql(_)
+                    | GenericSourceConnection::Spanner(_)
             );
 
             let base_source_config = RawSourceCreationConfig {
@@ -361,10 +363,16 @@ pub fn build_ingestion_dataflow(
                     storage_state,
                     base_source_config,
                 ),
-                // TODO: render Spanner sources.
-                GenericSourceConnection::Spanner(_) => {
-                    unimplemented!("Spanner sources are not rendered yet")
-                }
+                GenericSourceConnection::Spanner(c) => crate::render::sources::render_source(
+                    mz_scope,
+                    root_scope,
+                    &debug_name,
+                    c,
+                    description.clone(),
+                    export_upper_streams,
+                    storage_state,
+                    base_source_config,
+                ),
                 GenericSourceConnection::LoadGenerator(c) => crate::render::sources::render_source(
                     mz_scope,
                     root_scope,

@@ -36,6 +36,7 @@ pub mod generator;
 mod kafka;
 mod mysql;
 mod postgres;
+mod spanner;
 mod sql_server;
 
 pub use kafka::KafkaSourceReader;
