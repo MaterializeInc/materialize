@@ -59,7 +59,7 @@ with the invariants never pausing.
 | `--scenario` | invariant |
 |---|---|
 | `table-bank` | conserved total across tables, MVs, indexes, temporal filters, `REFRESH EVERY`, a far-future refresh frontier, schema swaps, replacement MVs, `COPY TO`/`FROM` |
-| `view-zoo` | generated views (joins, aggregates, TopK, window functions, set operations, subqueries, recursion, temporal filters) over churning rows with awkward values and types, created and dropped while the rows change, each read at one timestamp through its recomputation, its materialized view, its index on each replica and its folded changes, which must all agree, and each followed by `SUBSCRIBE` and compared at the timestamps it reports complete |
+| `view-zoo` | generated views (joins, aggregates, TopK, window functions, set operations, subqueries, recursion, temporal filters) over churning rows with awkward values and types, created, dropped and replaced in place while the rows change, each read at one timestamp through its recomputation, its materialized view, its index on each replica and its folded changes, which must all agree, and each followed by `SUBSCRIBE` and compared at the timestamps it reports complete |
 | `pg-cdc-bank`, `mysql-cdc-bank`, `sqlserver-cdc-bank` | the same conserved total, written upstream and replicated in, plus upstream DDL and real-time recency |
 | `kafka-ledger` | append-only Kafka ledger sums to the produced total |
 | `kafka-upsert` | last value per key wins under retractions |

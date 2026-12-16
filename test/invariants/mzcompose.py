@@ -849,6 +849,8 @@ REPROS = {
     " response overwrites a newer compaction",
     "repro-alter-table-schema": "SQL-616 / PER-59: a kill inside ALTER TABLE"
     " ADD COLUMN leaves the catalog and the shard's schema out of step",
+    "repro-replacement-zombie": "SQL-733: a replica cut off from the controller"
+    " keeps writing a replaced materialized view's old definition",
 }
 
 
@@ -1915,6 +1917,90 @@ def repro_alter_table_schema(c, toxiproxy, ctx, log) -> None:
     log.log("repro", "not reproduced")
 
 
+def repro_replacement_zombie(c, toxiproxy, ctx, log) -> None:
+    """A replica the controller cannot reach keeps writing the old definition
+    of a materialized view after a replacement was applied to it.
+
+    SQL-733 puts the time a view shows its old definition after APPLY
+    REPLACEMENT returned at about two seconds. It lasts until the old dataflow
+    is gone from every replica, and a replica whose control connection is cut
+    does not hear that it was dropped. It keeps running it and still reaches
+    persist, so both dataflows correct the view's shard towards their own
+    definition for as long as the cut lasts. With the leg cut for 30 seconds,
+    59 of 60 reads returned the old definition's rows.
+
+    Cuts the control leg of the compute cluster's second replica, replaces a
+    view on the first one, and reads the view while rows are inserted.
+    """
+    from materialize.invariants.mz import MzClient
+
+    def set_compute2(enabled: bool) -> None:
+        for proxy in LEGS["clusterd-compute2"].proxies:
+            toxiproxy.set_enabled(proxy.name, enabled)
+
+    client = MzClient(ctx, "zombie")
+    for sql in [
+        "CREATE TABLE zombie_t (a int)",
+        "INSERT INTO zombie_t SELECT generate_series(1, 6)",
+        # Filtered like the replacement, or `a` would be nullable here alone
+        # and the replacement's schema would differ.
+        "CREATE MATERIALIZED VIEW zombie_mv IN CLUSTER compute AS"
+        " SELECT a FROM zombie_t WHERE a > 0",
+    ]:
+        client.query(sql, timeout=120)
+    wait_until(
+        lambda: client.query("SELECT count(*) FROM zombie_mv")[0][0] == 6,
+        120,
+        "the view to have its rows",
+    )
+    set_compute2(False)
+    try:
+        time.sleep(2)
+        client.query(
+            "CREATE REPLACEMENT MATERIALIZED VIEW zombie_rp FOR zombie_mv"
+            " IN CLUSTER compute AS SELECT a FROM zombie_t WHERE a > 3",
+            timeout=120,
+        )
+        wait_until(
+            lambda: client.query(
+                "SELECT h.hydrated FROM mz_internal.mz_hydration_statuses h"
+                " JOIN mz_catalog.mz_materialized_views v ON h.object_id = v.id"
+                " JOIN mz_catalog.mz_cluster_replicas r ON r.id = h.replica_id"
+                " WHERE v.name = 'zombie_rp' AND r.name = 'r1'"
+            )
+            == [(True,)],
+            120,
+            "the replacement to hydrate on the reachable replica",
+        )
+        client.query(
+            "ALTER MATERIALIZED VIEW zombie_mv APPLY REPLACEMENT zombie_rp", timeout=120
+        )
+        log.log("repro", "replacement applied, the view is now a > 3")
+        # Every read from here on is after the statement returned.
+        reads = []
+        for i in range(60):
+            client.query(f"INSERT INTO zombie_t VALUES ({100 + i})")
+            old_rows, ts = client.query(
+                "SELECT count(*) FILTER (WHERE a <= 3), mz_now()::text FROM zombie_mv"
+            )[0]
+            reads.append("old" if old_rows else "new")
+            log.log("repro", f"read {i} at {ts}: {reads[-1]} ({old_rows} rows a <= 3)")
+            time.sleep(0.5)
+    finally:
+        set_compute2(True)
+    time.sleep(15)
+    after = client.query("SELECT count(*) FILTER (WHERE a <= 3) FROM zombie_mv")[0][0]
+    log.log("repro", f"after the leg healed: {after} rows a <= 3")
+    client.reset()
+    if "old" in reads:
+        raise AssertionError(
+            f"REPRODUCED: after APPLY REPLACEMENT returned, {reads.count('old')}"
+            f" of {len(reads)} reads of the view had rows of its old definition:"
+            f" {' '.join(reads)}"
+        )
+    log.log("repro", f"not reproduced in {len(reads)} reads")
+
+
 REPRO_FUNCS = {
     "repro-blob-memory": repro_blob_memory,
     "repro-storage-memory": repro_storage_memory,
@@ -1925,4 +2011,5 @@ REPRO_FUNCS = {
     "repro-replacement-brick": repro_replacement_brick,
     "repro-alter-table-schema": repro_alter_table_schema,
     "repro-stale-merge-res": repro_stale_merge_res,
+    "repro-replacement-zombie": repro_replacement_zombie,
 }

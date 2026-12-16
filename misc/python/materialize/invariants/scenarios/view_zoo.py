@@ -36,12 +36,14 @@ be asked during a disruption. A replica the disruptor killed computes its
 answer from a compacted snapshot while its peer has maintained its own
 incrementally since the start, so their agreement is checked too.
 
-Two things vary over the run besides the rows. `ZooViewChurn` replaces views,
-so most of them take their first snapshot from tables that are being written
-and from replicas that may be down. `ViewTail` follows the changes of a view
-as they are reported and compares the state at timestamps reported complete,
-which a fold up to a timestamp chosen afterwards cannot tell from changes that
-were reported late.
+The views vary over the run as well as the rows. `ZooViewChurn` replaces
+views, so most of them take their first snapshot from tables that are being
+written and from replicas that may be down. `ZooReplace` changes the
+definition of a materialized view in place, after which it is compared with
+the definition it has at the timestamp read. `ViewTail` follows the changes of
+a view as they are reported and compares the state at timestamps reported
+complete, which a fold up to a timestamp chosen afterwards cannot tell from
+changes that were reported late.
 """
 
 import itertools
@@ -49,7 +51,7 @@ import random
 import threading
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 from materialize.invariants.checkers import SubscribeChecker
 from materialize.invariants.framework import (
@@ -82,6 +84,12 @@ SEED_ROWS = 150
 # A generated view larger than this over the seed rows is discarded: a join on
 # a column with few distinct values multiplies, and joins nest.
 MAX_ROWS = 5_000
+# The limit of a recursive view. A change to an edge is carried through every
+# iteration: a closure of 1,249 rows over a window function's running count
+# moved 13,000 records per write where the median view moves 25, and both
+# replicas fell behind for the rest of the run. The 42 other closures measured
+# had at most 256 rows and moved at most 650.
+MAX_CLOSURE_ROWS = 300
 # One reader that cannot answer must not stall the round for the others, nor
 # hold it until the timestamp it compares at is no longer retained.
 READ_TIMEOUT = 10.0
@@ -335,16 +343,17 @@ class ViewGenerator:
         self.rng = rng
         self.joins = 0
 
-    def view(self) -> tuple[str, str | None]:
+    def view(self) -> tuple[Rel, str | None]:
         """A definition, and how it can fail, see FALLIBLE."""
         if self.rng.random() < 0.15:
             a, b = self.rng.choice(TABLES), self.rng.choice(TABLES)
             sql, errors = self.rng.choice(FALLIBLE)
-            return sql.format(a=a, b=b), errors
+            # Without columns, so `ZooReplace` leaves it alone.
+            return Rel(sql.format(a=a, b=b), {}), errors
         self.joins = 0
         if self.rng.random() < 0.08:
-            return self.recursive().sql, None
-        return self.shape(2).sql, None
+            return self.recursive(), None
+        return self.shape(2), None
 
     def shape(self, depth: int) -> Rel:
         shapes = [
@@ -647,6 +656,10 @@ class ViewGenerator:
         return Rel(f"SELECT * FROM ({left.sql}) x WHERE {where}", left.cols)
 
 
+def max_rows(sql: str) -> int:
+    return MAX_CLOSURE_ROWS if "MUTUALLY RECURSIVE" in sql else MAX_ROWS
+
+
 def canonical(rows: list[tuple]) -> Counter:
     """Rows as a multiset that tells apart everything a client can.
 
@@ -657,14 +670,49 @@ def canonical(rows: list[tuple]) -> Counter:
     return Counter(tuple(map(repr, row)) for row in rows)
 
 
+@dataclass(frozen=True)
+class MvDef:
+    """The definition of `<name>_mv`, which `ZooReplace` changes in place.
+
+    One immutable value, since checkers read it while it is replaced.
+    """
+
+    sql: str
+    # The definition before the replacement, None if there was none.
+    old: str | None = None
+    # The view's write frontier before `APPLY REPLACEMENT` was sent, and a
+    # timestamp read after it was acknowledged, None until then.
+    frontier: int = 0
+    applied: int | None = None
+
+    def at(self, ts: int) -> list[str]:
+        """The definitions the view may have at `ts`."""
+        if self.old is None:
+            return [self.sql]
+        if ts < self.frontier:
+            return [self.old]
+        # TODO: Reenable `[self.sql]` for `ts > self.applied` when SQL-733 is
+        # fixed. After APPLY REPLACEMENT returned, the view still has the old
+        # definition's rows at some timestamps, for as long as a replica runs
+        # the old dataflow. A replica the controller cannot reach does so
+        # until it reconnects, see repro-replacement-zombie.
+        return [self.old, self.sql]
+
+
 @dataclass
 class View:
     """A generated definition, maintained as `<name>_mv` and `<name>_idx`."""
 
     name: str
+    # The definition of `<name>_idx` and, until it is replaced, of `<name>_mv`.
     sql: str
     # How it can fail, see FALLIBLE.
     errors: str | None
+    # The kind of each column, empty if unknown.
+    cols: dict[str, str]
+    mv: MvDef = field(init=False)
+    # While `ZooReplace` works on it, `ZooViewChurn` leaves it alone.
+    busy: bool = False
     # Rounds of the checker that compared this view, and how many of them saw
     # rows or an error.
     compared: int = 0
@@ -672,6 +720,9 @@ class View:
     errored: int = 0
     # Set once `ZooViewChurn` has put another view in its place.
     dropped: bool = False
+
+    def __post_init__(self) -> None:
+        self.mv = MvDef(self.sql)
 
     def ddl(self) -> list[str]:
         return [
@@ -684,38 +735,40 @@ class View:
 
     def readers(
         self, ts: int, rng: random.Random
-    ) -> list[tuple[str, str, str | None, str]]:
-        """Every path to this view's contents at `ts`, as
-        (label, cluster, replica, statement)."""
+    ) -> list[tuple[str, str, str | None, str, bool]]:
+        """Every path to this view's contents at `ts`, as (label, cluster,
+        replica, statement, whether it reads the materialized view)."""
         recompute = f"SELECT * FROM ({self.sql}) q AS OF {ts}"
         indexed = f"SELECT * FROM {self.name}_idx AS OF {ts}"
         readers = [
-            ("recomputed on quickstart", "quickstart", None, recompute),
+            ("recomputed on quickstart", "quickstart", None, recompute, False),
             (
                 "materialized view",
                 rng.choice(["quickstart", "compute"]),
                 None,
                 f"SELECT * FROM {self.name}_mv AS OF {ts}",
+                True,
             ),
-            ("index on r1", "compute", "r1", indexed),
-            ("index on r2", "compute", "r2", indexed),
+            ("index on r1", "compute", "r1", indexed, False),
+            ("index on r2", "compute", "r2", indexed, False),
         ]
         if not self.errors:
             # TODO: Reenable for fallible views when CPU-363 is fixed. A peek
             # against an index evaluates the query on rows that are absent at
             # its timestamp, so with an index on `t`, `SELECT v / den FROM t`
             # fails for a `den = 0` row that has already been deleted.
-            readers.append(("recomputed on compute", "compute", None, recompute))
+            readers.append(("recomputed on compute", "compute", None, recompute, False))
             # A change stream ends at its first error, so it cannot be folded
             # past one to a later state.
-            relation = rng.choice([f"{self.name}_mv", f"{self.name}_idx"])
+            suffix = rng.choice(["mv", "idx"])
             readers.append(
                 (
-                    f"changes of {relation} folded",
+                    f"changes of {self.name}_{suffix} folded",
                     "compute",
                     None,
-                    f"SUBSCRIBE (SELECT * FROM {relation})"
+                    f"SUBSCRIBE (SELECT * FROM {self.name}_{suffix})"
                     f" AS OF {ts - rng.randint(1, 5_000)} UP TO {ts + 1}",
+                    suffix == "mv",
                 )
             )
         return readers
@@ -746,7 +799,10 @@ class View:
         contract of every checker here: correct data or nothing.
         """
         answers: dict[str, Counter | str] = {}
-        for label, cluster, replica, sql in self.readers(ts, rng):
+        of_mv = set()
+        for label, cluster, replica, sql, mv in self.readers(ts, rng):
+            if mv:
+                of_mv.add(label)
             try:
                 client.query(f"SET cluster = {cluster}")
                 client.query(
@@ -776,6 +832,12 @@ class View:
                 answers[label] = Counter({row: n for row, n in folded.items() if n})
             else:
                 answers[label] = canonical(rows)
+        # Looked up after the reads: a replacement that one of them saw the
+        # rows of was recorded before it was applied.
+        defs = self.mv.at(ts)
+        if defs != [self.sql]:
+            replaced = {label: answers.pop(label) for label in of_mv & set(answers)}
+            self.compare_replaced(client, ts, defs, replaced, strict)
         if len(answers) < 2:
             raise TransientError(f"{self.name}: fewer than two paths answered")
         failed = [label for label, a in answers.items() if a == DIVISION_BY_ZERO]
@@ -800,6 +862,48 @@ class View:
                     f" Definition: {self.sql}"
                 )
         return DIVISION_BY_ZERO if failed else expected
+
+    def compare_replaced(
+        self,
+        client: MzClient,
+        ts: int,
+        defs: list[str],
+        answers: dict[str, Counter | str],
+        strict: bool,
+    ) -> None:
+        """Require that what `<name>_mv` returned at `ts` is the recomputation
+        of one of the definitions it may have there."""
+        if not answers:
+            return
+        client.query("SET cluster = quickstart")
+        client.query("RESET cluster_replica")
+        recomputed: list[Counter | str] = []
+        for sql in defs:
+            try:
+                rows = client.query(
+                    f"SELECT * FROM ({sql}) q AS OF {ts}", timeout=READ_TIMEOUT
+                )
+            except TransientError:
+                if strict:
+                    raise
+                return
+            except UnexpectedQueryError as e:
+                if "could not find a valid timestamp" not in str(e):
+                    raise
+                if strict:
+                    raise TransientError(f"{self.name}: {ts} not readable") from None
+                return
+            recomputed.append(canonical(rows))
+        for label, answer in answers.items():
+            if answer not in recomputed:
+                raise InvariantViolation(
+                    f"{self.name} at {ts}: {label} is none of the {len(defs)}"
+                    f" definitions it may have there."
+                    f" {label}: {describe(answer, recomputed[-1])}."
+                    f" Recomputed: {describe(recomputed[-1], answer)}."
+                    f" Definitions: {defs}. Replaced from {self.mv.frontier},"
+                    f" acknowledged by {self.mv.applied}"
+                )
 
 
 def read_timestamp(client: MzClient) -> int:
@@ -864,11 +968,14 @@ class Zoo:
         self.views: list[View] = []
         self.names = itertools.count()
         self.replaced = 0
-        # Held by the one worker that is replacing a view.
+        # Held by the one worker that is changing the views.
         self.churning = threading.Lock()
         self.next_churn = 0.0
         # Names whose objects may still exist.
         self.garbage: list[str] = []
+        self.next_replace = 0.0
+        self.replacement: Replacement | None = None
+        self.replacements = 0
 
     def fresh_name(self) -> str:
         return f"zoo_{next(self.names)}"
@@ -905,10 +1012,15 @@ class ZooViewChurn(Action):
         zoo.garbage = [name for name in zoo.garbage if not self.drop(name)]
         # A view leaves only after it was compared, so none is created and
         # dropped unchecked.
-        slots = [i for i, view in enumerate(zoo.views) if view.compared >= 2]
+        slots = [
+            i
+            for i, view in enumerate(zoo.views)
+            if view.compared >= 2 and not view.busy
+        ]
         if not slots:
             return None
-        sql, errors = self.generator.view()
+        rel, errors = self.generator.view()
+        sql = rel.sql
         try:
             count = int(
                 self.client.query(
@@ -919,9 +1031,9 @@ class ZooViewChurn(Action):
             if DIVISION_BY_ZERO in str(e):
                 return None
             raise
-        if not 0 < count <= MAX_ROWS:
+        if not 0 < count <= max_rows(sql):
             return None
-        view = View(zoo.fresh_name(), sql, errors)
+        view = View(zoo.fresh_name(), sql, errors, rel.cols)
         for ddl in view.ddl():
             outcome = self.client.write(ddl, timeout=120)
             if outcome != Outcome.COMMITTED:
@@ -940,10 +1052,174 @@ class ZooViewChurn(Action):
         return all(
             self.client.write(sql, timeout=120) == Outcome.COMMITTED
             for sql in [
-                f"DROP MATERIALIZED VIEW IF EXISTS {name}_mv",
+                f"DROP MATERIALIZED VIEW IF EXISTS {name}_mv CASCADE",
                 f"DROP VIEW IF EXISTS {name}_idx CASCADE",
             ]
         )
+
+    def close(self) -> None:
+        self.client.reset()
+
+
+# Why a replacement is rejected for a view it cannot be checked on. Its schema
+# includes nullability and keys, which the filter of `ZooReplace` can change,
+# and a view whose plan is a constant has a sealed shard.
+NOT_REPLACEABLE = [
+    "replacement schema differs from target schema",
+    "is sealed and thus cannot be replaced",
+]
+
+
+@dataclass
+class Replacement:
+    """One replacement of `ZooReplace`, from its creation to its outcome."""
+
+    view: View
+    name: str
+    sql: str
+    created: float
+    # created, then opened once `view.mv` allows for it, then applied.
+    state: str = "created"
+    # `APPLY REPLACEMENT` was sent and not answered.
+    maybe_applied: bool = False
+    # It may exist and is to be dropped unapplied.
+    abandoned: bool = False
+
+
+class ZooReplace(Action):
+    """Change the definition of one materialized view in place.
+
+    `CREATE REPLACEMENT MATERIALIZED VIEW` computes the new definition next
+    to the old one, and `APPLY REPLACEMENT` makes the view continue with it.
+    The new definition keeps some of the old one's rows, so the contents
+    change at the cutover, and at every timestamp the view's readers have to
+    see all of one definition's rows and none of the other's.
+    """
+
+    name = "zoo-replace"
+
+    def __init__(self, rng: random.Random, client: MzClient, zoo: Zoo) -> None:
+        super().__init__(rng)
+        self.client = client
+        self.zoo = zoo
+        self.generator = ViewGenerator(rng)
+
+    def run(self) -> Outcome | None:
+        zoo = self.zoo
+        if time.monotonic() < zoo.next_replace or not zoo.churning.acquire(False):
+            return None
+        try:
+            zoo.next_replace = time.monotonic() + self.rng.uniform(1.0, 4.0)
+            r = zoo.replacement
+            if r is None:
+                return self.create()
+            if r.abandoned:
+                outcome = self.client.write(
+                    f"DROP MATERIALIZED VIEW IF EXISTS {r.name}", timeout=120
+                )
+                if outcome == Outcome.COMMITTED:
+                    self.done(r)
+                return outcome
+            return self.apply(r)
+        finally:
+            zoo.churning.release()
+
+    def done(self, r: Replacement) -> None:
+        r.view.busy = False
+        self.zoo.replacement = None
+
+    def create(self) -> Outcome | None:
+        zoo = self.zoo
+        views = [
+            view
+            for view in zoo.views
+            # One replacement per view, which is all `MvDef` describes.
+            if view.cols and view.compared and view.mv.old is None
+        ]
+        if not views:
+            return None
+        view = self.rng.choice(views)
+        atom = self.generator.atom(Rel(view.sql, view.cols), "q")
+        # IS NOT TRUE keeps the columns the predicate reads nullable.
+        sql = f"SELECT * FROM ({view.sql}) q WHERE ({atom}) IS NOT TRUE"
+        r = Replacement(view, f"{view.name}_r{next(zoo.names)}", sql, time.monotonic())
+        view.busy = True
+        zoo.replacement = r
+        try:
+            outcome = self.client.write(
+                f"CREATE REPLACEMENT MATERIALIZED VIEW {r.name} FOR {view.name}_mv"
+                f" IN CLUSTER compute WITH ({RETAIN}) AS {sql}",
+                timeout=120,
+            )
+        except UnexpectedQueryError as e:
+            if not any(reason in str(e) for reason in NOT_REPLACEABLE):
+                raise
+            self.done(r)
+            return Outcome.FAILED
+        if outcome != Outcome.COMMITTED:
+            # The view cannot get another replacement while this one exists.
+            r.abandoned = True
+        return outcome
+
+    def apply(self, r: Replacement) -> Outcome | None:
+        view = r.view
+        if r.state == "created":
+            # The documented order, and without it after a while: a
+            # replacement that cannot hydrate must not hold up the others.
+            if time.monotonic() - r.created < 20 and not self.hydrated(r.name):
+                return None
+            frontier = self.frontier(view)
+            if frontier is None:
+                return None
+            # Before APPLY is sent, so that no reader gets the new
+            # definition's rows while this still names the old one alone.
+            view.mv = MvDef(r.sql, view.mv.sql, frontier)
+            r.state = "opened"
+            self.log(f"{r.name}: applying, {view.name}_mv is written up to {frontier}")
+        if r.state == "opened":
+            if r.maybe_applied and not self.exists(r.name):
+                outcome = Outcome.COMMITTED
+            else:
+                outcome = self.client.write(
+                    f"ALTER MATERIALIZED VIEW {view.name}_mv APPLY REPLACEMENT"
+                    f" {r.name}",
+                    timeout=60,
+                )
+            if outcome != Outcome.COMMITTED:
+                r.maybe_applied = True
+                return outcome
+            r.state = "applied"
+        view.mv = replace(view.mv, applied=read_timestamp(self.client))
+        self.log(f"{r.name}: applied by {view.mv.applied}: {r.sql}")
+        self.zoo.replacements += 1
+        self.done(r)
+        return Outcome.COMMITTED
+
+    def log(self, message: str) -> None:
+        self.client.ctx.log.log("replace", message, echo=False)
+
+    def hydrated(self, name: str) -> bool:
+        rows = self.client.query(
+            "SELECT bool_and(h.hydrated) FROM mz_internal.mz_hydration_statuses h"
+            " JOIN mz_catalog.mz_materialized_views v ON h.object_id = v.id"
+            f" WHERE v.name = '{name}'"
+        )
+        return bool(rows and rows[0][0])
+
+    def exists(self, name: str) -> bool:
+        rows = self.client.query(
+            f"SELECT count(*) FROM mz_catalog.mz_materialized_views"
+            f" WHERE name = '{name}'"
+        )
+        return int(rows[0][0]) > 0
+
+    def frontier(self, view: View) -> int | None:
+        rows = self.client.query(
+            "SELECT f.write_frontier::text FROM mz_internal.mz_frontiers f"
+            " JOIN mz_catalog.mz_materialized_views v ON f.object_id = v.id"
+            f" WHERE v.name = '{view.name}_mv'"
+        )
+        return int(rows[0][0]) if rows and rows[0][0] is not None else None
 
     def close(self) -> None:
         self.client.reset()
@@ -1040,6 +1316,8 @@ class ViewTail(SubscribeChecker):
         self.views = zoo.views
         self.reference = MzClient(ctx, f"{self.name}-reference")
         self.view: View | None = None
+        # Whether it follows the materialized view of `view`.
+        self.of_mv = False
         self.sql = ""
         self.retarget_at = 0.0
         self.validate_until = 0.0
@@ -1060,10 +1338,12 @@ class ViewTail(SubscribeChecker):
         views = [view for view in self.views if not view.errors]
         if views and self.rng.random() < 0.8:
             self.view = self.rng.choice(views)
-            relation = f"{self.view.name}_{self.rng.choice(['mv', 'idx'])}"
+            self.of_mv = self.rng.random() < 0.5
+            relation = f"{self.view.name}_{'mv' if self.of_mv else 'idx'}"
             self.sql = self.view.sql
         else:
             self.view = None
+            self.of_mv = False
             relation = self.rng.choice(TABLES)
             self.sql = f"SELECT * FROM {relation}"
         self.inner_query = f"SELECT * FROM {relation}"
@@ -1078,28 +1358,35 @@ class ViewTail(SubscribeChecker):
             super()._validate_snapshot(ts)
 
     def validate_state(self, state: dict[tuple, int], ts: int) -> None:
-        try:
-            self.reference.query("SET cluster = quickstart")
-            rows = self.reference.query(
-                f"SELECT * FROM ({self.sql}) q AS OF {ts}", timeout=READ_TIMEOUT
-            )
-        except (TransientError, UnexpectedQueryError) as e:
-            unreadable = "could not find a valid timestamp" in str(e)
-            if isinstance(e, UnexpectedQueryError) and not unreadable:
-                raise
-            # The round ends here and the rest of what it fetched is lost, so
-            # the stream cannot be continued.
-            self.recycle()
-            raise TransientError(f"{self.name}: no reference at {ts}: {e}") from None
-        expected = canonical(rows)
         got = Counter(state)
-        if got != expected:
-            dump_tables(self.ctx, self.reference, ts)
-            raise InvariantViolation(
-                f"{self.inner_query} at {ts}: its changes and its recomputation"
-                f" disagree. Changes: {describe(got, expected)}."
-                f" Recomputed: {describe(expected, got)}. Definition: {self.sql}"
-            )
+        # Looked up after the changes arrived, see `View.compare`.
+        defs = self.view.mv.at(ts) if self.view and self.of_mv else [self.sql]
+        expected: Counter = Counter()
+        for sql in defs:
+            try:
+                self.reference.query("SET cluster = quickstart")
+                rows = self.reference.query(
+                    f"SELECT * FROM ({sql}) q AS OF {ts}", timeout=READ_TIMEOUT
+                )
+            except (TransientError, UnexpectedQueryError) as e:
+                unreadable = "could not find a valid timestamp" in str(e)
+                if isinstance(e, UnexpectedQueryError) and not unreadable:
+                    raise
+                # The round ends here and the rest of what it fetched is lost,
+                # so the stream cannot be continued.
+                self.recycle()
+                raise TransientError(
+                    f"{self.name}: no reference at {ts}: {e}"
+                ) from None
+            expected = canonical(rows)
+            if got == expected:
+                return
+        dump_tables(self.ctx, self.reference, ts)
+        raise InvariantViolation(
+            f"{self.inner_query} at {ts}: its changes and its recomputation"
+            f" disagree. Changes: {describe(got, expected)}."
+            f" Recomputed: {describe(expected, got)}. Definitions: {defs}"
+        )
 
     def close(self) -> None:
         super().close()
@@ -1143,13 +1430,14 @@ class ViewZoo(Scenario):
         # Scaled like the writers, since every write updates every view.
         views = self.zoo.views
         while len(views) < 2 * self.ctx.complexity.workers:
-            sql, errors = generator.view()
+            rel, errors = generator.view()
+            sql = rel.sql
             # Over the seed rows, so the accepted views depend on the seed
             # alone. An empty view would pass every comparison vacuously.
             count = int(client.query(f"SELECT count(*) FROM ({sql}) q")[0][0])
-            if not 0 < count <= MAX_ROWS:
+            if not 0 < count <= max_rows(sql):
                 continue
-            view = View(self.zoo.fresh_name(), sql, errors)
+            view = View(self.zoo.fresh_name(), sql, errors, rel.cols)
             for ddl in view.ddl():
                 client.query(ddl, timeout=120)
             self.ctx.log.log("view", f"{view.name}: {sql}", echo=False)
@@ -1159,9 +1447,13 @@ class ViewZoo(Scenario):
     def make_worker(self, index: int, rng: random.Random) -> WorkerBundle:
         client = MzClient(self.ctx, f"worker-{index}")
         return WorkerBundle(
-            actions=[ZooChurn(rng, client), ZooViewChurn(rng, client, self.zoo)],
-            # The second one paces itself, see `Zoo.next_churn`.
-            weights=[9, 1],
+            actions=[
+                ZooChurn(rng, client),
+                ZooViewChurn(rng, client, self.zoo),
+                ZooReplace(rng, client, self.zoo),
+            ],
+            # The other two pace themselves, see `Zoo`.
+            weights=[8, 1, 1],
         )
 
     def checkers(self) -> list[Checker]:
@@ -1189,7 +1481,11 @@ class ViewZoo(Scenario):
         client.reset()
 
     def final_check(self) -> None:
-        self.ctx.log.log("stats", f"views replaced: {self.zoo.replaced}")
+        self.ctx.log.log(
+            "stats",
+            f"views replaced: {self.zoo.replaced}, definitions replaced:"
+            f" {self.zoo.replacements}",
+        )
         for view in self.zoo.views:
             self.ctx.log.log(
                 "stats",
