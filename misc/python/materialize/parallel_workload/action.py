@@ -4786,16 +4786,12 @@ class ViewCheckAction(Action):
             'is not allowed from the "mz_catalog_server" cluster',
         ] + super().errors_to_ignore(exe)
 
-    def run(self, exe: Executor) -> bool:
-        with exe.db.lock:
-            views = [view for view in exe.db.views if view.materialized]
-        if not views:
-            return False
-        view = self.rng.choice(views)
+    def definition(self, exe: Executor, view: View) -> str | None:
+        """The view's body as the catalog stores it, None if the view is gone.
+        It follows renames. View.get_select embeds the names from creation
+        time and stops resolving after a rename."""
         # A transaction left open by an earlier action pins its timedomain.
         exe.commit(http=Http.NO)
-        # The catalog's definition follows renames. View.get_select embeds the
-        # names from creation time and stops resolving after a rename.
         database, schema, name = (
             n.replace("'", "''")
             for n in (view.schema.db.name(), view.schema.name(), view.name())
@@ -4810,26 +4806,49 @@ class ViewCheckAction(Action):
             fetch=True,
         )
         exe.commit(http=Http.NO)
-        if not rows:
+        return rows[0][0].rstrip(";") if rows else None
+
+    def run(self, exe: Executor) -> bool:
+        with exe.db.lock:
+            views = [view for view in exe.db.views if view.materialized]
+        if not views:
             return False
-        body = rows[0][0].rstrip(";")
-        # NOTE: Not EXCEPT ALL. A constant erroring expression on its right
-        # side counts its errors negatively (SQL-1006), and the statement then
-        # fails with "saw retractions" in place of the evaluation error.
-        rows = exe.execute(
-            "SELECT r::text, sum(side) FROM"
-            f" (SELECT r, 1 AS side FROM (SELECT * FROM {view}) AS r"
-            f" UNION ALL SELECT r, -1 FROM ({body}) AS r) AS sides"
-            " GROUP BY r HAVING sum(side) <> 0",
-            http=Http.NO,
-            fetch=True,
-        )
-        if rows:
-            raise AssertionError(
-                f"{view} disagrees with its body at the same timestamp,"
-                f" rows with their surplus in the view: {rows}"
-            )
-        return True
+        view = self.rng.choice(views)
+        attempts = 3
+        while True:
+            body = self.definition(exe, view)
+            if body is None:
+                return False
+            try:
+                # NOTE: Not EXCEPT ALL. A constant erroring expression on its
+                # right side counts its errors negatively (SQL-1006), and the
+                # statement then fails with "saw retractions" in place of the
+                # evaluation error.
+                rows = exe.execute(
+                    "SELECT r::text, sum(side) FROM"
+                    f" (SELECT r, 1 AS side FROM (SELECT * FROM {view}) AS r"
+                    f" UNION ALL SELECT r, -1 FROM ({body}) AS r) AS sides"
+                    " GROUP BY r HAVING sum(side) <> 0",
+                    http=Http.NO,
+                    fetch=True,
+                )
+            except QueryError as e:
+                # The definition names its inputs by id. APPLY REPLACEMENT
+                # gives its target the replacement's id and rewrites the
+                # definitions reading it, so one applied since `body` was read
+                # leaves it naming a dead id. A definition that still does
+                # after rereading is a dangling reference in the catalog.
+                attempts -= 1
+                if "invalid id" not in e.msg or not attempts:
+                    raise
+                exe.rollback(http=Http.NO)
+                continue
+            if rows:
+                raise AssertionError(
+                    f"{view} disagrees with its body at the same timestamp,"
+                    f" rows with their surplus in the view: {rows}"
+                )
+            return True
 
 
 class DDLTransactionAction(Action):
