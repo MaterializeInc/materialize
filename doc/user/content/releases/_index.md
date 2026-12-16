@@ -79,13 +79,13 @@ The improvements also speed up restart time for `environmentd`. While this is ra
 ### Bug Fixes {#v26.55-bug-fixes}
 - Materialize Cloud now rejects any credential whose role does not grant database access, on every connection path, so a user holding only billing permissions can no longer run SQL with their Console session or with an app password created under an earlier role.
 - Fixed a WebSocket session continuing to run SQL with the privileges from its last successful refresh after the user lost database access; it now closes with an authentication-expired error, as `psql` connections already did.
-- Existing views and materialized views whose `FROM` clause calls `mod` or `pow` keep their pre-upgrade column binding, results, and column types, rather than silently changing or failing to plan on upgrade; re-creating such an object from its original SQL applies the corrected binding, which can change a column's type or make a column reference ambiguous.
 - Fixed a `FETCH` from a `SUBSCRIBE` cursor with no rows yet leaving the protocol messages that precede it, such as `BindComplete`, unsent until the first row arrived, a regression introduced in v26.54.0 that affected any read whose batch came back empty.
 - Fixed wrong results from filter pushdown when a `jsonb` key holds JSON null in every row of a part, which silently dropped matching rows from predicates such as `COALESCE(((j ->> 'k') = 'a')::int, 2) = 2`.
 - Fixed wrong results for queries served by an index on a cast, where contradictory equalities such as `s::int = 5 AND s::int::bigint = 0` were dropped instead of recognized as impossible.
 - Fixed Parquet exports silently writing the wrong number when rescaling a `numeric` value overflowed, which now reports an out-of-range error.
 - Fixed text `COPY FROM` rejecting the value `NULLABLE` under `NULL 'NULL'`, and fixed parallel `COPY FROM STDIN` splitting a row in two at a backslash-escaped newline that fell on a batch boundary.
 - Fixed a catalog-only function in `FROM`, such as `mod()`, silently reading a same-named column from an outer query, and fixed the cross joins that panicked in the same code path.
+- Views and materialized views created before this release keep their previous `mod` or `pow` binding, results, and column types, rather than silently changing or failing to plan on upgrade; re-creating such an object from its original SQL applies the corrected binding, which can change a column's type or make a column reference ambiguous.
 - Fixed planning failures for `CREATE SINK ... PARTITION BY` expressions that call a catalog-only function such as `mod()`.
 - Fixed a planner failure for whole-row `LATERAL` references across `RIGHT` and `FULL` joins.
 - Fixed `CREATE TEMPORARY TABLE` with the name of a built-in type or function, such as `int4`, breaking every cast to that type for the rest of the session.
