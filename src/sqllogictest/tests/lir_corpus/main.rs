@@ -33,49 +33,9 @@ use postgres::SimpleQueryMessage;
 use regex::Regex;
 use serde_json::Value;
 
-/// Enums whose variants the corpus need not reach. These are vocabularies
-/// carried inside plans, not plan structure.
-const EXEMPT_ENUMS: &[(&str, &str)] = &[
-    (
-        "AggregateFunc",
-        "functions, recorded by the builtin registry",
-    ),
-    ("BinaryFunc", "functions, recorded by the builtin registry"),
-    ("TableFunc", "functions, recorded by the builtin registry"),
-    ("UnaryFunc", "functions, recorded by the builtin registry"),
-    (
-        "VariadicFunc",
-        "functions, recorded by the builtin registry",
-    ),
-    ("DateTimeField", "a function payload"),
-    ("DateTimeFormatNode", "a function payload"),
-    ("DateTimeUnits", "a function payload"),
-    ("LagLeadType", "a function payload"),
-    ("MatcherImpl", "a function payload"),
-    ("OrdinalMode", "a function payload"),
-    ("Timezone", "a function payload"),
-    ("WindowFrameBound", "a function payload"),
-    ("WindowFrameUnits", "a function payload"),
-    ("ReprScalarType", "column types"),
-    ("SqlScalarType", "column types"),
-    ("CatalogItemId", "the namespaces of ids"),
-    ("GlobalId", "the namespaces of ids"),
-];
+use crate::exemptions::{EXEMPT_ENUMS, EXEMPT_VARIANTS};
 
-/// Variants the corpus cannot reach, of enums it must otherwise cover.
-const EXEMPT_VARIANTS: &[(&str, &str, &str)] = &[
-    (
-        "BasicPlan",
-        "Multiple",
-        "`ReduceReduction` (in `fixpoint_logical_02`) gives each basic aggregate a reduce of \
-         its own",
-    ),
-    (
-        "PinnedSinkKind",
-        "MetricSink",
-        "the coordinator pins no metric sink yet, so this exemption goes when it does",
-    ),
-];
+mod exemptions;
 
 /// The corpus directory, relative to the repository root.
 const CORPUS: &str = "test/sqllogictest/lir-corpus";
@@ -116,9 +76,21 @@ struct CorpusFile {
 }
 
 struct Query {
+    /// The query's position, as `file:line`.
+    location: String,
     sql: String,
     outcome: Outcome,
+    /// The variants named in `# should cover:` comments directly above the
+    /// query. Only diagnostics use them, see the corpus README.
+    should_cover: Vec<Variant>,
 }
+
+/// An LIR enum variant, as enum name and variant name.
+type Variant = (String, String);
+
+/// Starts a comment that names, comma-separated, the variants the query below
+/// it should cover.
+const SHOULD_COVER: &str = "# should cover:";
 
 /// What a corpus query returns.
 enum Outcome {
@@ -134,7 +106,11 @@ const ENABLE_DATUMS: &str = "ALTER SYSTEM SET enable_load_generator_datums = tru
 
 /// Parses a corpus file, panicking on anything outside the dialect.
 fn parse_corpus_file(name: &str, contents: &str) -> CorpusFile {
-    let mut parser = Parser::new(name, contents);
+    let path = format!("{CORPUS}/{name}.slt");
+    let mut parser = Parser::new(&path, contents);
+    let lines: Vec<_> = contents.lines().collect();
+    // Indexes of the lines with a `# should cover:` comment that a query owns.
+    let mut owned_claims = BTreeSet::new();
     let records = parser
         .parse_records()
         .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -225,9 +201,32 @@ fn parse_corpus_file(name: &str, contents: &str) -> CorpusFile {
                         Outcome::Error(pattern.to_owned())
                     }
                 };
+                // `location` is the query's first SQL line, below its header.
+                let header = location.line - 2;
+                assert!(
+                    lines[header].starts_with("query"),
+                    "{location}: the query header is on the line above"
+                );
+                let comments = (0..header).rev().take_while(|i| lines[*i].starts_with('#'));
+                let should_cover = comments
+                    .filter_map(|i| {
+                        let names = lines[i].strip_prefix(SHOULD_COVER)?;
+                        owned_claims.insert(i);
+                        Some(names)
+                    })
+                    .flat_map(|names| names.split(','))
+                    .map(|name| {
+                        let (e, v) = name.trim().split_once("::").unwrap_or_else(|| {
+                            panic!("{location}: `{name}` is not of the form Enum::Variant")
+                        });
+                        (e.to_owned(), v.to_owned())
+                    })
+                    .collect();
                 file.queries.push(Query {
+                    location: location.to_string(),
                     sql: sql.to_owned(),
                     outcome,
+                    should_cover,
                 });
             }
             Record::Simple {
@@ -240,8 +239,15 @@ fn parse_corpus_file(name: &str, contents: &str) -> CorpusFile {
                 conn == Some("mz_system") && user == Some("mz_system") && sql == ENABLE_DATUMS,
                 "{location}: the only simple record allowed is `{ENABLE_DATUMS}` as mz_system"
             ),
-            other => panic!("{name}: not in the corpus dialect: {other:?}"),
+            other => panic!("{path}: not in the corpus dialect: {other:?}"),
         }
+    }
+    for (i, line) in lines.iter().enumerate() {
+        assert!(
+            !line.starts_with(SHOULD_COVER) || owned_claims.contains(&i),
+            "{path}:{}: `{SHOULD_COVER}` comments sit directly above a query",
+            i + 1
+        );
     }
     file
 }
@@ -256,10 +262,33 @@ fn parse_one(location: &str, sql: &str) -> Statement<Raw> {
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function
 fn lir_corpus_dialect() {
+    let required = required_variants(&lir_schema());
+    let mut claimed = BTreeSet::new();
     for (name, contents) in corpus_files() {
         let file = parse_corpus_file(&name, &contents);
         assert!(!file.queries.is_empty(), "{name}: has queries");
+        for query in file.queries {
+            for variant in query.should_cover {
+                let (e, v) = &variant;
+                assert!(
+                    required.contains(&variant),
+                    "{}: {e}::{v} is not an LIR variant that the corpus must reach",
+                    query.location
+                );
+                claimed.insert(variant);
+            }
+        }
     }
+    let unclaimed: Vec<_> = required
+        .difference(&claimed)
+        .map(|(e, v)| format!("{e}::{v}"))
+        .collect();
+    assert!(
+        unclaimed.is_empty(),
+        "no query in {CORPUS} says that it should cover these LIR variants, so add a \
+         query that plans to each, with a `{SHOULD_COVER}` comment above it, or exempt a \
+         variant that the corpus cannot reach (see {CORPUS}/README.md): {unclaimed:#?}"
+    );
 }
 
 /// The LIR schema at the current `LIR_VERSION`: container name to format.
@@ -268,6 +297,40 @@ fn lir_schema() -> BTreeMap<String, Value> {
         "../compute-types/tests/snapshots/lir_v{LIR_VERSION}.json"
     ));
     serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
+}
+
+/// The variants of the LIR enums that the corpus must reach: all but the
+/// exempt ones.
+fn required_variants(schema: &BTreeMap<String, Value>) -> BTreeSet<Variant> {
+    let variants = |name: &str| schema.get(name).and_then(|format| format.get("ENUM"));
+    let exempt_enums: BTreeSet<_> = EXEMPT_ENUMS.iter().map(|(name, _)| *name).collect();
+    for name in &exempt_enums {
+        assert!(variants(name).is_some(), "exempt enum {name} exists");
+    }
+    for (name, variant, _) in EXEMPT_VARIANTS {
+        assert!(
+            variants(name).is_some_and(|variants| variants.get(*variant).is_some()),
+            "exempt variant {name}::{variant} exists"
+        );
+    }
+    let mut required = BTreeSet::new();
+    for name in schema.keys() {
+        let Some(variants) = variants(name) else {
+            continue;
+        };
+        if exempt_enums.contains(name.as_str()) {
+            continue;
+        }
+        for variant in variants.as_object().unwrap().keys() {
+            if !EXEMPT_VARIANTS
+                .iter()
+                .any(|(e, v, _)| e == name && v == variant)
+            {
+                required.insert((name.clone(), variant.clone()));
+            }
+        }
+    }
+    required
 }
 
 /// Walks a pin's JSON along the schema and records every enum variant in it.
@@ -440,6 +503,10 @@ fn lir_corpus_covers_lir() {
 
     // Each view's rows or error, keyed by schema-qualified name.
     let mut expected = BTreeMap::new();
+    // The locations of the queries that should cover each variant.
+    let mut should_cover: BTreeMap<Variant, Vec<String>> = BTreeMap::new();
+    // Each pinned item's schema-qualified name, keyed by global id.
+    let mut items = BTreeMap::new();
     {
         let server = harness.clone().start_blocking();
         // Each file runs in a schema of its own, so files can reuse names.
@@ -457,7 +524,14 @@ fn lir_corpus_covers_lir() {
                     .batch_execute(sql)
                     .unwrap_or_else(|e| panic!("{name}: {sql}: {e:?}"));
             }
-            for (i, Query { sql, outcome }) in file.queries.iter().enumerate() {
+            for (i, query) in file.queries.iter().enumerate() {
+                let Query { sql, outcome, .. } = query;
+                for variant in &query.should_cover {
+                    should_cover
+                        .entry(variant.clone())
+                        .or_default()
+                        .push(query.location.clone());
+                }
                 let view = format!("{name}.q{i}");
                 let columns = match outcome {
                     Outcome::Rows { columns } => *columns,
@@ -501,7 +575,7 @@ fn lir_corpus_covers_lir() {
         }
 
         let mut client = server.connect(postgres::NoTls).unwrap();
-        let items = client
+        let rows = client
             .query(
                 "SELECT s.name || '.' || o.name, g.global_id
                  FROM mz_objects o
@@ -511,13 +585,14 @@ fn lir_corpus_covers_lir() {
                 &[],
             )
             .unwrap();
-        assert!(!items.is_empty());
-        for item in items {
-            let (name, id): (String, String) = (item.get(0), item.get(1));
+        assert!(!rows.is_empty());
+        for row in rows {
+            let (name, id): (String, String) = (row.get(0), row.get(1));
             assert!(
                 pins_dir.path().join(format!("{id}.json")).exists(),
                 "{name} ({id}) has a pin"
             );
+            items.insert(id, name);
         }
         assert_eq!(fallbacks(&server), 0, "every pin was written");
     }
@@ -534,64 +609,47 @@ fn lir_corpus_covers_lir() {
         );
     }
 
+    // The items that reach each variant.
     let schema = lir_schema();
-    let mut walk = VariantWalk {
-        schema: &schema,
-        seen: BTreeSet::new(),
-    };
+    let mut reached: BTreeMap<Variant, BTreeSet<String>> = BTreeMap::new();
     for entry in fs::read_dir(pins_dir.path()).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|ext| ext == "json") {
+            let id = path.file_stem().unwrap().to_str().unwrap();
+            let item = items.get(id).cloned().unwrap_or_else(|| id.to_owned());
             let pin: Value = pinned::from_json(&fs::read(&path).unwrap())
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let mut walk = VariantWalk {
+                schema: &schema,
+                seen: BTreeSet::new(),
+            };
             walk.container("PinnedDataflow", &pin, &path.display().to_string());
-        }
-    }
-
-    let exempt_enums: BTreeSet<_> = EXEMPT_ENUMS.iter().map(|(name, _)| *name).collect();
-    for name in &exempt_enums {
-        assert!(
-            schema
-                .get(*name)
-                .is_some_and(|format| format.get("ENUM").is_some()),
-            "exempt enum {name} exists"
-        );
-    }
-    for (name, variant, _) in EXEMPT_VARIANTS {
-        assert!(
-            schema
-                .get(*name)
-                .and_then(|format| format.get("ENUM"))
-                .is_some_and(|variants| variants.get(*variant).is_some()),
-            "exempt variant {name}::{variant} exists"
-        );
-    }
-    let mut missing = vec![];
-    for (name, format) in &schema {
-        let Some(variants) = format.get("ENUM") else {
-            continue;
-        };
-        if exempt_enums.contains(name.as_str()) {
-            continue;
-        }
-        for variant in variants.as_object().unwrap().keys() {
-            let seen = walk.seen.contains(&(name.clone(), variant.clone()));
-            let exempt = EXEMPT_VARIANTS
-                .iter()
-                .any(|(e, v, _)| e == name && v == variant);
-            assert!(
-                !(seen && exempt),
-                "{name}::{variant} is exempt but the corpus reaches it, so remove the exemption"
-            );
-            if !seen && !exempt {
-                missing.push(format!("{name}::{variant}"));
+            for variant in walk.seen {
+                reached.entry(variant).or_default().insert(item.clone());
             }
         }
     }
+
+    for (name, variant, _) in EXEMPT_VARIANTS {
+        assert!(
+            !reached.contains_key(&(name.to_string(), variant.to_string())),
+            "{name}::{variant} is exempt but the corpus reaches it, so remove the exemption"
+        );
+    }
+    let missing: Vec<_> = required_variants(&schema)
+        .into_iter()
+        .filter(|variant| !reached.contains_key(variant))
+        .map(|variant| {
+            let claims = should_cover.get(&variant).map_or(String::new(), |queries| {
+                format!(", which {} should cover", queries.join(" and "))
+            });
+            format!("{}::{}{claims}", variant.0, variant.1)
+        })
+        .collect();
     assert!(
         missing.is_empty(),
-        "no query in {CORPUS} plans to these LIR variants, so add one that does, or exempt \
-         a variant that the corpus cannot reach in `EXEMPT_VARIANTS` with the reason \
-         (see {CORPUS}/README.md): {missing:#?}"
+        "the pins reach none of these LIR variants. If a planning change altered the queries \
+         that should cover one, change them, or add a query that plans to the variant. If no \
+         query can reach it any more, exempt it (see {CORPUS}/README.md): {missing:#?}"
     );
 }

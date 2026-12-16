@@ -1,11 +1,11 @@
 # LIR corpus
 
 These files reach every variant of every LIR enum, though not every combination
-of optional fields and flags. `src/sqllogictest/tests/lir_corpus.rs` wraps each
-query in a materialized view, pins its plan, restarts so the views run their
-pins, and fails when the pins miss a variant, naming it. A test can then replay
-the corpus against stored pins, for example across an upgrade, to check that a
-pinned plan still computes the same rows.
+of optional fields and flags. `src/sqllogictest/tests/lir_corpus/main.rs` wraps
+each query in a materialized view, pins its plan, restarts so the views run
+their pins, and fails when the pins miss a variant, naming it. A test can then
+replay the corpus against stored pins, for example across an upgrade, to check
+that a pinned plan still computes the same rows.
 
 The files are ordinary sqllogictest files and run with the rest of the suite.
 They keep to a restricted dialect, so that readers other than the sqllogictest
@@ -35,6 +35,23 @@ builtin relation or an unstable builtin is not pinned. The dialect check does
 not catch these, but the coverage test fails on them, since such an item has no
 pin.
 
-When a new plan variant appears, add a query here that plans to it. A variant
-that the corpus cannot reach goes in the exemptions in `lir_corpus.rs`, with the
-reason.
+A `# should cover: Enum::Variant, ...` comment directly above a query names
+the variants that it is there to reach. Every variant that the corpus must
+reach has at least one such query, which `lir_corpus_dialect` checks. The
+comments only point at queries: a query that stops reaching its variants fails
+nothing while another query reaches them. Most variants are reached by two
+queries of different shapes, so that one planning change rarely loses a
+variant. Write queries that force their variant by what they mean, not by how
+the optimizer happens to plan them today: read tables rather than literals,
+which constant folding absorbs, and use the SQL construct the variant
+implements.
+
+When the coverage test fails, it names the queries that should cover each lost
+variant. If a planning change altered them, change them, or add a query, so
+that the variant is reached again. `EXPLAIN PHYSICAL PLAN` shows a query's
+plan. A new variant needs a query and a `# should cover:` comment.
+
+A variant that no SQL can reach goes in
+`src/sqllogictest/tests/lir_corpus/exemptions.rs`, with the reason. As a last resort, a variant that SQL can reach but no corpus
+query yet does can go there with a `TODO` naming a Linear issue. The optimizer
+team owns that file, so an exemption needs their review.

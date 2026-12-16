@@ -15,6 +15,7 @@ CREATE TABLE edges (src int, dst int)
 statement ok
 INSERT INTO edges VALUES (1, 2), (2, 3), (3, 4), (5, 6)
 
+# should cover: LirRelationNode::LetRec
 query II rowsort
 WITH MUTUALLY RECURSIVE reach (src int, dst int) AS (
     SELECT src, dst FROM edges
@@ -31,9 +32,26 @@ SELECT src, dst FROM reach
 3  4
 5  6
 
+# should cover: LirRelationNode::Let, Id::Local
 query II rowsort
 WITH c AS (SELECT src, count(*) AS n FROM edges GROUP BY src)
 SELECT c1.src, c2.n FROM c AS c1 JOIN c AS c2 ON c1.src + 1 = c2.src
 ----
 1  1
 2  1
+
+# should cover: LirRelationNode::LetRec
+query II rowsort
+WITH MUTUALLY RECURSIVE
+    odd (src int, dst int) AS (
+        SELECT src, dst FROM edges
+        UNION
+        SELECT even.src, edges.dst FROM even JOIN edges ON even.dst = edges.src
+    ),
+    even (src int, dst int) AS (
+        SELECT odd.src, edges.dst FROM odd JOIN edges ON odd.dst = edges.src
+    )
+SELECT src, dst FROM even
+----
+1  3
+2  4

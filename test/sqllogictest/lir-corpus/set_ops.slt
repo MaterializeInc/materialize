@@ -21,6 +21,7 @@ INSERT INTO x VALUES (1), (2), (2), (3)
 statement ok
 INSERT INTO y VALUES (2), (3), (3), (4)
 
+# should cover: LirRelationNode::Union
 query I rowsort
 SELECT a FROM x UNION ALL SELECT a FROM y
 ----
@@ -33,17 +34,20 @@ SELECT a FROM x UNION ALL SELECT a FROM y
 3
 4
 
+# should cover: LirRelationNode::Threshold, ThresholdPlan::Basic, LirRelationNode::Negate
 query I rowsort
 SELECT a FROM x EXCEPT ALL SELECT a FROM y
 ----
 1
 2
 
+# should cover: LirRelationNode::Threshold, ThresholdPlan::Basic
 query I rowsort
 SELECT a FROM x EXCEPT SELECT a FROM y
 ----
 1
 
+# should cover: ThresholdPlan::Basic
 query I rowsort
 SELECT a FROM x INTERSECT SELECT a FROM y
 ----
