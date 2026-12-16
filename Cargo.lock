@@ -10526,6 +10526,7 @@ dependencies = [
  "differential-dataflow",
  "futures",
  "humantime",
+ "mz-build-info",
  "mz-dyncfg",
  "mz-http-util",
  "mz-orchestrator-tracing",
