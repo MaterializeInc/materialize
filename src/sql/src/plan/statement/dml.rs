@@ -482,7 +482,8 @@ pub fn describe_explain_analyze_cluster(
 
     let mut relation_desc = RelationDesc::builder()
         .with_column("object", SqlScalarType::String.nullable(false))
-        .with_column("global_id", SqlScalarType::String.nullable(false));
+        .with_column("global_id", SqlScalarType::String.nullable(false))
+        .with_column("part", SqlScalarType::String.nullable(false));
 
     if skew {
         relation_desc =
@@ -989,7 +990,7 @@ pub fn plan_explain_analyze_object(
         FROM      mz_introspection.mz_lir_mapping mlm
              JOIN {from} USING (lir_id)
              JOIN mz_introspection.mz_mappable_objects mo
-               ON (mlm.global_id = mo.global_id)
+               ON (mlm.global_id = mo.dataflow_object_id)
        WHERE     mo.name = {escaped explainee_name}
              AND {predicates}
        ORDER BY lir_id DESC
@@ -1132,7 +1133,9 @@ GROUP BY global_id, lir_id"#,
         }
     }
 
-    from.push("JOIN mz_introspection.mz_mappable_objects mo ON (mlm.global_id = mo.global_id)");
+    from.push(
+        "JOIN mz_introspection.mz_mappable_objects mo ON (mlm.global_id = mo.dataflow_object_id)",
+    );
 
     let ctes = if !ctes.is_empty() {
         format!(
@@ -1180,6 +1183,8 @@ pub fn plan_explain_analyze_cluster(
     _params: &Params,
 ) -> Result<Plan, PlanError> {
     // object string
+    // global_id string
+    // part string
     // worker_id uint64        (if           skew)
     // memory_ratio numeric    (if memory && skew)
     // worker_memory string    (if memory && skew)
@@ -1200,10 +1205,14 @@ pub fn plan_explain_analyze_cluster(
         FROM mz_introspection.mz_mappable_objects mo
              {from}
        WHERE {predicates}
-       ORDER BY {order_by}, mo.name DESC
+       ORDER BY {order_by}, mo.name DESC, mo.part DESC
     */
     let mut ctes = Vec::with_capacity(4); // max 2 per ExplainAnalyzeComputationProperty
-    let mut columns = vec!["mo.name AS object", "mo.global_id AS global_id"];
+    let mut columns = vec![
+        "mo.name AS object",
+        "mo.global_id AS global_id",
+        "mo.part AS part",
+    ];
     let mut from = vec!["mz_introspection.mz_mappable_objects mo"];
     let mut predicates = vec![];
     let mut order_by = vec![];
@@ -1307,8 +1316,10 @@ SELECT om.global_id AS global_id,
   FROM object_memory om
 GROUP BY om.global_id"#));
 
-                    from.push("LEFT JOIN object_memory om USING (global_id)");
-                    from.push("LEFT JOIN object_average_memory oam USING (global_id)");
+                    from.push(
+                        "LEFT JOIN object_memory om ON (om.global_id = mo.dataflow_object_id)",
+                    );
+                    from.push("LEFT JOIN object_average_memory oam ON (oam.global_id = mo.dataflow_object_id)");
 
                     columns.extend([
                         "om.max_operator_memory_ratio AS max_operator_memory_ratio",
@@ -1358,7 +1369,7 @@ GROUP BY pomt.global_id
 "#,
                     ));
 
-                    from.push("LEFT JOIN object_memory_totals omt USING (global_id)");
+                    from.push("LEFT JOIN object_memory_totals omt ON (omt.global_id = mo.dataflow_object_id)");
                     columns.extend([
                         "pg_size_pretty(omt.total_memory) AS total_memory",
                         "omt.total_records AS total_records",
@@ -1435,8 +1446,8 @@ SELECT oc.global_id AS global_id,
   FROM object_cpu oc
 GROUP BY oc.global_id"#,));
 
-                    from.push("LEFT JOIN object_cpu oc USING (global_id)");
-                    from.push("LEFT JOIN object_average_cpu oac USING (global_id)");
+                    from.push("LEFT JOIN object_cpu oc ON (oc.global_id = mo.dataflow_object_id)");
+                    from.push("LEFT JOIN object_average_cpu oac ON (oac.global_id = mo.dataflow_object_id)");
 
                     columns.extend([
                         "oc.max_operator_cpu_ratio AS max_operator_cpu_ratio",
@@ -1473,7 +1484,7 @@ GROUP BY poct.global_id
 "#,
                     ));
 
-                    from.push("LEFT JOIN object_cpu_totals oct USING (global_id)");
+                    from.push("LEFT JOIN object_cpu_totals oct ON (oct.global_id = mo.dataflow_object_id)");
                     columns
                         .push("oct.total_ns / 1000 * '1 microsecond'::interval AS total_elapsed");
                     order_by.extend(["total_elapsed DESC NULLS LAST"]);
@@ -1502,8 +1513,8 @@ GROUP BY poct.global_id
     } else {
         String::new()
     };
-    // add mo.name last, to break ties only
-    order_by.push("mo.name DESC");
+    // add mo.name and mo.part last, to break ties only
+    order_by.extend(["mo.name DESC", "mo.part DESC"]);
     let order_by = separated(", ", order_by);
     let query = format!(
         r#"{ctes}

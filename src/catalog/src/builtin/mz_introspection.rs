@@ -713,6 +713,8 @@ pub static MZ_MAPPABLE_OBJECTS: LazyLock<BuiltinView> = LazyLock::new(|| Builtin
     desc: RelationDesc::builder()
         .with_column("name", SqlScalarType::String.nullable(false))
         .with_column("global_id", SqlScalarType::String.nullable(false))
+        .with_column("part", SqlScalarType::String.nullable(false))
+        .with_column("dataflow_object_id", SqlScalarType::String.nullable(false))
         .finish(),
     column_comments: BTreeMap::from_iter([
         (
@@ -720,20 +722,46 @@ pub static MZ_MAPPABLE_OBJECTS: LazyLock<BuiltinView> = LazyLock::new(|| Builtin
             "The name of the object. This name is unquoted, and you might need to call `quote_ident` if you want to reference the name shown here.",
         ),
         ("global_id", "The global ID of the object."),
+        (
+            "part",
+            "The type of the part of the object's dataflow described by this row: `index`, `view`, or `materialized-view`.",
+        ),
+        (
+            "dataflow_object_id",
+            "The ID under which the part is built in the dataflow. Corresponds to `mz_lir_mapping.global_id`. Materialized views build under a transient ID, which changes on restart.",
+        ),
     ]),
+    // An index on a view builds the view and the index as separate parts.
+    // Materialized views build under a transient ID that has no catalog
+    // entry, so those parts fall back to the exported object.
     sql: "
-SELECT COALESCE(md.name || '.', '') || ms.name || '.' || mo.name AS name, mgi.global_id AS global_id
-FROM      mz_catalog.mz_objects mo
-          JOIN mz_introspection.mz_compute_exports mce ON (mo.id = mce.export_id)
-          JOIN mz_catalog.mz_schemas ms ON (mo.schema_id = ms.id)
+WITH named_objects AS (
+    SELECT mogi.global_id AS global_id,
+           COALESCE(md.name || '.', '') || ms.name || '.' || mo.name AS name,
+           mo.type AS type
+    FROM      mz_internal.mz_object_global_ids mogi
+              JOIN mz_catalog.mz_objects mo ON (mogi.id = mo.id)
+              JOIN mz_catalog.mz_schemas ms ON (mo.schema_id = ms.id)
+         LEFT JOIN mz_catalog.mz_databases md ON (ms.database_id = md.id)
+)
+SELECT export.name AS name,
+       mce.export_id AS global_id,
+       COALESCE(part.type, export.type) AS part,
+       mgi.global_id AS dataflow_object_id
+FROM      mz_introspection.mz_compute_exports mce
+          JOIN named_objects export ON (mce.export_id = export.global_id)
           JOIN mz_introspection.mz_dataflow_global_ids mgi ON (mce.dataflow_id = mgi.id)
-     LEFT JOIN mz_catalog.mz_databases md ON (ms.database_id = md.id);",
+     LEFT JOIN named_objects part ON (mgi.global_id = part.global_id);",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "mappable_object",
         description: "Objects that can be mapped to dataflow operators",
         links: &const { [] },
-        column_semantic_types: &[("global_id", SemanticType::GlobalId)],
+        column_semantic_types: &[
+            ("global_id", SemanticType::GlobalId),
+            ("part", SemanticType::ObjectType),
+            ("dataflow_object_id", SemanticType::GlobalId),
+        ],
     }),
 });
 

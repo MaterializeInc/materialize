@@ -592,17 +592,17 @@ CREATE MATERIALIZED VIEW w AS
 statement ok
 SELECT mz_unsafe.mz_sleep(8)
 
-query TTI rowsort
-SELECT name, global_id, COUNT(lir_id)
-FROM mz_introspection.mz_mappable_objects LEFT JOIN mz_introspection.mz_lir_mapping
-USING (global_id)
-GROUP BY name, global_id;
+query TTTI rowsort
+SELECT mo.name, mo.global_id, mo.part, COUNT(mlm.lir_id)
+FROM mz_introspection.mz_mappable_objects mo LEFT JOIN mz_introspection.mz_lir_mapping mlm
+ON (mlm.global_id = mo.dataflow_object_id)
+GROUP BY mo.name, mo.global_id, mo.part;
 ----
-materialize.public.v2_idx_x  u26  2
-materialize.public.v2_idx_x  u27  2
-materialize.public.v_idx_x  u28  5
-materialize.public.v_idx_x  u29  2
-materialize.public.w  t<id>  5
+materialize.public.v2_idx_x  u27  index  2
+materialize.public.v2_idx_x  u27  view  2
+materialize.public.v_idx_x  u29  index  2
+materialize.public.v_idx_x  u29  view  5
+materialize.public.w  u31  materialized-view  5
 
 # explain analyze SQL generation
 
@@ -647,7 +647,7 @@ FROM
         LEFT JOIN summary_memory AS sm USING(global_id, lir_id)
         JOIN
             mz_introspection.mz_mappable_objects AS mo
-            ON (mlm.global_id = mo.global_id)
+            ON (mlm.global_id = mo.dataflow_object_id)
 WHERE mo.name = 'materialize.public.w'
 ORDER BY mlm.lir_id DESC;
 EOF
@@ -712,7 +712,7 @@ FROM
         LEFT JOIN summary_cpu AS sc USING(global_id, lir_id)
         JOIN
             mz_introspection.mz_mappable_objects AS mo
-            ON (mlm.global_id = mo.global_id)
+            ON (mlm.global_id = mo.dataflow_object_id)
 WHERE mo.name = 'materialize.public.w'
 ORDER BY mlm.lir_id DESC;
 EOF
@@ -808,7 +808,7 @@ FROM
         LEFT JOIN summary_cpu AS sc USING(global_id, lir_id)
         JOIN
             mz_introspection.mz_mappable_objects AS mo
-            ON (mlm.global_id = mo.global_id)
+            ON (mlm.global_id = mo.dataflow_object_id)
 WHERE mo.name = 'materialize.public.w'
 ORDER BY mlm.lir_id DESC;
 EOF
@@ -947,7 +947,7 @@ FROM
         LEFT JOIN lir_cpu_per_worker AS pwc USING(global_id, lir_id)
         JOIN
             mz_introspection.mz_mappable_objects AS mo
-            ON (mlm.global_id = mo.global_id)
+            ON (mlm.global_id = mo.dataflow_object_id)
 WHERE
     mo.name = 'materialize.public.w'
         AND
@@ -1093,7 +1093,7 @@ FROM
         LEFT JOIN per_worker_memory AS pwm USING(global_id, lir_id)
         JOIN
             mz_introspection.mz_mappable_objects AS mo
-            ON (mlm.global_id = mo.global_id)
+            ON (mlm.global_id = mo.dataflow_object_id)
 WHERE
     mo.name = 'materialize.public.w'
         AND
@@ -1138,7 +1138,7 @@ FROM
             ON (megsa.dataflow_id = mdgi.id)
         JOIN
             mz_introspection.mz_mappable_objects AS mo
-            ON (mlm.global_id = mo.global_id)
+            ON (mlm.global_id = mo.dataflow_object_id)
 WHERE mo.name = 'materialize.public.v2_idx_x'
 ORDER BY mlm.lir_id DESC;
 EOF
@@ -1277,7 +1277,7 @@ FROM
         LEFT JOIN per_worker_memory AS pwm USING(global_id, lir_id)
         JOIN
             mz_introspection.mz_mappable_objects AS mo
-            ON (mlm.global_id = mo.global_id)
+            ON (mlm.global_id = mo.dataflow_object_id)
 WHERE
     mo.name = 'materialize.public.v2_idx_x'
         AND
@@ -1320,15 +1320,19 @@ WITH
 SELECT
     mo.name AS object,
     mo.global_id AS global_id,
+    mo.part AS part,
     pg_size_pretty(omt.total_memory) AS total_memory,
     omt.total_records AS total_records
 FROM
     mz_introspection.mz_mappable_objects AS mo
-        LEFT JOIN object_memory_totals AS omt USING(global_id)
+        LEFT JOIN
+            object_memory_totals AS omt
+            ON (omt.global_id = mo.dataflow_object_id)
 ORDER BY
     omt.total_memory DESC NULLS LAST,
     total_records DESC NULLS LAST,
-    mo.name DESC;
+    mo.name DESC,
+    mo.part DESC;
 EOF
 
 query T multiline
@@ -1412,18 +1416,24 @@ WITH
 SELECT
     mo.name AS object,
     mo.global_id AS global_id,
+    mo.part AS part,
     pg_size_pretty(omt.total_memory) AS total_memory,
     omt.total_records AS total_records,
     oct.total_ns / 1000 * '1 microsecond'::interval AS total_elapsed
 FROM
     mz_introspection.mz_mappable_objects AS mo
-        LEFT JOIN object_memory_totals AS omt USING(global_id)
-        LEFT JOIN object_cpu_totals AS oct USING(global_id)
+        LEFT JOIN
+            object_memory_totals AS omt
+            ON (omt.global_id = mo.dataflow_object_id)
+        LEFT JOIN
+            object_cpu_totals AS oct
+            ON (oct.global_id = mo.dataflow_object_id)
 ORDER BY
     omt.total_memory DESC NULLS LAST,
     total_records DESC NULLS LAST,
     total_elapsed DESC NULLS LAST,
-    mo.name DESC;
+    mo.name DESC,
+    mo.part DESC;
 EOF
 
 query T multiline
@@ -1638,6 +1648,7 @@ WITH
 SELECT
     mo.name AS object,
     mo.global_id AS global_id,
+    mo.part AS part,
     oc.worker_id AS worker_id,
     oc.max_operator_cpu_ratio AS max_operator_cpu_ratio,
     oc.worker_ns / 1000 * '1 microsecond'::interval AS worker_elapsed,
@@ -1653,10 +1664,14 @@ SELECT
     oam.total_records AS total_records
 FROM
     mz_introspection.mz_mappable_objects AS mo
-        LEFT JOIN object_cpu AS oc USING(global_id)
-        LEFT JOIN object_average_cpu AS oac USING(global_id)
-        LEFT JOIN object_memory AS om USING(global_id)
-        LEFT JOIN object_average_memory AS oam USING(global_id)
+        LEFT JOIN object_cpu AS oc ON (oc.global_id = mo.dataflow_object_id)
+        LEFT JOIN
+            object_average_cpu AS oac
+            ON (oac.global_id = mo.dataflow_object_id)
+        LEFT JOIN object_memory AS om ON (om.global_id = mo.dataflow_object_id)
+        LEFT JOIN
+            object_average_memory AS oam
+            ON (oam.global_id = mo.dataflow_object_id)
 WHERE
     (
         om.worker_id = oc.worker_id OR om.worker_id IS NULL
@@ -1671,7 +1686,8 @@ ORDER BY
     max_operator_records_ratio DESC NULLS LAST,
     om.worker_memory DESC NULLS LAST,
     worker_records DESC NULLS LAST,
-    mo.name DESC;
+    mo.name DESC,
+    mo.part DESC;
 EOF
 
 # exhaustive "statement ok" checking
@@ -1772,7 +1788,7 @@ SELECT mz_unsafe.mz_sleep(8)
 query I
 SELECT COUNT(*)
 FROM mz_introspection.mz_mappable_objects mo
-JOIN mz_introspection.mz_lir_mapping mlm USING (global_id)
+JOIN mz_introspection.mz_lir_mapping mlm ON (mlm.global_id = mo.dataflow_object_id)
 CROSS JOIN generate_series(mlm.operator_id_start::int8, (mlm.operator_id_end - 1)::int8) valid_id
 JOIN mz_introspection.mz_arrangement_sizes_per_worker mas ON (mas.operator_id = valid_id)
 WHERE mo.name = 'materialize.public.w2';
@@ -1784,7 +1800,7 @@ WHERE mo.name = 'materialize.public.w2';
 query B
 SELECT COUNT(*) > 0
 FROM mz_introspection.mz_mappable_objects mo
-JOIN mz_introspection.mz_lir_mapping mlm USING (global_id)
+JOIN mz_introspection.mz_lir_mapping mlm ON (mlm.global_id = mo.dataflow_object_id)
 CROSS JOIN generate_series(mlm.operator_id_start::int8, (mlm.operator_id_end - 1)::int8) valid_id
 JOIN mz_introspection.mz_scheduling_elapsed_per_worker mse ON (mse.id = valid_id)
 WHERE mo.name = 'materialize.public.w2';
@@ -1845,7 +1861,7 @@ JOIN mz_introspection.mz_arrangement_sizes_per_worker mas ON (mas.operator_id = 
 query B
 SELECT COUNT(*) > 0
 FROM mz_introspection.mz_mappable_objects mo
-JOIN mz_introspection.mz_lir_mapping mlm USING (global_id)
+JOIN mz_introspection.mz_lir_mapping mlm ON (mlm.global_id = mo.dataflow_object_id)
 CROSS JOIN generate_series(mlm.operator_id_start::int8, (mlm.operator_id_end - 1)::int8) valid_id
 JOIN mz_introspection.mz_scheduling_elapsed_per_worker mse ON (mse.id = valid_id)
 WHERE mo.name = 'materialize.public.w3';
@@ -1853,23 +1869,145 @@ WHERE mo.name = 'materialize.public.w3';
 false
 
 # single-property skew shows the object
-query TTIRTTTRIII
+query TTTIRTTTRIII
 EXPLAIN ANALYZE CLUSTER MEMORY WITH SKEW;
 ----
-materialize.public.w3  t<id>  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL
+materialize.public.w3  u33  materialized-view  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL
 
 # requesting both properties must show the same object; with the bug the
 # worker-id equality predicate drops it entirely
-query TTIRTTTRIIIRTTT
+query TTTIRTTTRIIIRTTT
 EXPLAIN ANALYZE CLUSTER MEMORY, CPU WITH SKEW;
 ----
-materialize.public.w3  t<id>  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL
+materialize.public.w3  u33  materialized-view  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL
 
 # same in the other property order
-query TTIRTTTRTTTRIII
+query TTTIRTTTRTTTRIII
 EXPLAIN ANALYZE CLUSTER CPU, MEMORY WITH SKEW;
 ----
-materialize.public.w3  t<id> NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL
+materialize.public.w3  u33  materialized-view  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL  NULL
 
 statement ok
 RESET cluster;
+
+# mz_mappable_objects and EXPLAIN ANALYZE CLUSTER report each object under the
+# global ID it is exported as, never the transient ID a materialized view's
+# dataflow builds under. Each row names the part of the dataflow it covers.
+
+statement ok
+CREATE CLUSTER mappable REPLICAS (r1 (SIZE 'scale=1,workers=1'));
+
+statement ok
+SET cluster = mappable;
+
+statement ok
+CREATE TABLE m (a INT NOT NULL, b INT);
+
+statement ok
+CREATE MATERIALIZED VIEW m_mv AS SELECT a, count(*) AS c FROM m GROUP BY a;
+
+statement ok
+CREATE VIEW m_v AS SELECT a, b FROM m WHERE b IS NOT NULL;
+
+statement ok
+CREATE INDEX m_v_idx ON m_v(a);
+
+# m_d is used by both m_d1 and m_d2, but inlining m_d1 into m_d2 leaves m_d
+# with one user, so m_d2_idx's dataflow builds only m_d2 and the index
+statement ok
+CREATE VIEW m_d AS SELECT a, b FROM m WHERE a > 0;
+
+statement ok
+CREATE VIEW m_d1 AS SELECT a FROM m_d WHERE b > 0;
+
+statement ok
+CREATE VIEW m_d2 AS SELECT m_d.a, m_d.b FROM m_d JOIN m_d1 ON m_d.a = m_d1.a;
+
+statement ok
+CREATE INDEX m_d2_idx ON m_d2(a);
+
+statement ok
+CREATE MATERIALIZED VIEW m_rmv AS SELECT a FROM m;
+
+statement ok
+CREATE REPLACEMENT MATERIALIZED VIEW m_rmv_r FOR m_rmv AS SELECT a FROM m WHERE a IS DISTINCT FROM 0;
+
+statement ok
+ALTER MATERIALIZED VIEW m_rmv APPLY REPLACEMENT m_rmv_r;
+
+# let the introspection sources update
+statement ok
+SELECT mz_unsafe.mz_sleep(8)
+
+# every global ID belongs to the object named in the row
+query TTB rowsort
+SELECT mo.name, mo.part, mo.name LIKE '%.' || o.name
+FROM mz_introspection.mz_mappable_objects mo
+JOIN mz_internal.mz_object_global_ids mogi ON (mo.global_id = mogi.global_id)
+JOIN mz_catalog.mz_objects o ON (mogi.id = o.id);
+----
+materialize.public.m_d2_idx  index  true
+materialize.public.m_d2_idx  view  true
+materialize.public.m_mv  materialized-view  true
+materialize.public.m_rmv  materialized-view  true
+materialize.public.m_v_idx  index  true
+materialize.public.m_v_idx  view  true
+
+# no row exposes a transient ID as the object's global ID
+query I
+SELECT count(*) FROM mz_introspection.mz_mappable_objects WHERE global_id LIKE 't%';
+----
+0
+
+# materialized views build under a transient ID, which is the key into
+# mz_lir_mapping
+query TB rowsort
+SELECT mo.name, bool_and(mo.dataflow_object_id LIKE 't%')
+FROM mz_introspection.mz_mappable_objects mo
+WHERE mo.part = 'materialized-view'
+GROUP BY mo.name;
+----
+materialize.public.m_mv  true
+materialize.public.m_rmv  true
+
+# a replaced materialized view has two global IDs but one dataflow, reported
+# under the global ID it exports
+query TI
+SELECT mo.name, count(*)
+FROM mz_introspection.mz_mappable_objects mo
+JOIN mz_introspection.mz_compute_exports mce ON (mo.global_id = mce.export_id)
+WHERE mo.name = 'materialize.public.m_rmv'
+GROUP BY mo.name;
+----
+materialize.public.m_rmv  1
+
+# every part has LIR operators
+query TTB rowsort
+SELECT mo.name, mo.part, count(mlm.lir_id) > 0
+FROM mz_introspection.mz_mappable_objects mo
+LEFT JOIN mz_introspection.mz_lir_mapping mlm ON (mlm.global_id = mo.dataflow_object_id)
+GROUP BY mo.name, mo.part;
+----
+materialize.public.m_d2_idx  index  true
+materialize.public.m_d2_idx  view  true
+materialize.public.m_mv  materialized-view  true
+materialize.public.m_rmv  materialized-view  true
+materialize.public.m_v_idx  index  true
+materialize.public.m_v_idx  view  true
+
+# EXPLAIN ANALYZE CLUSTER reports the same IDs and parts
+query TTTTT rowsort
+EXPLAIN ANALYZE CLUSTER MEMORY;
+----
+materialize.public.m_d2_idx  u41  index  NULL  NULL
+materialize.public.m_d2_idx  u41  view  NULL  NULL
+materialize.public.m_mv  u35  materialized-view  NULL  NULL
+materialize.public.m_rmv  u43  materialized-view  NULL  NULL
+materialize.public.m_v_idx  u37  index  NULL  NULL
+materialize.public.m_v_idx  u37  view  NULL  NULL
+
+statement ok
+RESET cluster;
+
+statement ok
+DROP CLUSTER mappable CASCADE;
