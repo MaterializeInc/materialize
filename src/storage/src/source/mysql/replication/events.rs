@@ -167,11 +167,11 @@ pub(super) async fn handle_query_event(
         (Some("drop"), Some(object @ ("table" | "database" | "schema"))) => {
             let dropped_tables = match object {
                 "table" => drop_table_identifiers(&current_schema, &query)?,
-                // NOTE: The binlog has no `DROP TABLE` for the tables of a dropped database.
+                // NOTE: The binlog has no `DROP TABLE` for the tables of a dropped database, and
+                // the event of the statement has that database as its schema.
                 _ => {
-                    let database = drop_database_identifier(&query)?;
                     let tables = ctx.table_info.keys();
-                    tables.filter(|t| t.0 == database).cloned().collect()
+                    tables.filter(|t| t.0 == current_schema).cloned().collect()
                 }
             };
 
@@ -307,31 +307,6 @@ fn drop_table_identifiers(
         .map(|name| table_ident_from_object_name(name, current_schema))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(table_identifiers)
-}
-
-/// Handles parsing the database name from "DROP {DATABASE | SCHEMA} [IF EXISTS] db".
-fn drop_database_identifier(query: &str) -> Result<String, TransientError> {
-    let invalid =
-        |msg| TransientError::Generic(anyhow::anyhow!("Invalid DDL query, {msg}, got: {query}"));
-
-    let parse_result = Parser::parse_sql(&DIALECT, query)
-        .map_err(|e| TransientError::Generic(anyhow::anyhow!(e)))?;
-    let stmt = parse_result
-        .iter()
-        .exactly_one()
-        .map_err(|_| invalid("expected only a single statement from the binlog"))?;
-
-    match stmt {
-        Statement::Drop {
-            object_type: ObjectType::Database | ObjectType::Schema,
-            names,
-            ..
-        } => match names.iter().exactly_one().map(|name| name.0.as_slice()) {
-            Ok([ObjectNamePart::Identifier(ident)]) => Ok(ident.value.clone()),
-            _ => Err(invalid("expected a single database name")),
-        },
-        _ => Err(invalid("expected DROP DATABASE statement")),
-    }
 }
 
 /// Handles RowsEvents from the MySQL replication stream. These events contain
@@ -681,22 +656,5 @@ mod tests {
             parse_drop("DROP TABLE \"customer\"", "shop").unwrap(),
             vec![table("shop", "customer")],
         );
-    }
-
-    #[mz_ore::test]
-    fn drop_database_and_schema_name_is_parsed() {
-        for query in [
-            "DROP DATABASE shop",
-            "drop schema if exists `shop`",
-            "DROP DATABASE IF EXISTS shop /* comment */",
-        ] {
-            assert_eq!(drop_database_identifier(query).unwrap(), "shop");
-        }
-    }
-
-    #[mz_ore::test]
-    fn drop_database_rejects_other_statements() {
-        assert!(drop_database_identifier("DROP TABLE shop").is_err());
-        assert!(drop_database_identifier("DROP DATABASE a.b").is_err());
     }
 }

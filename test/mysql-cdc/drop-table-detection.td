@@ -584,7 +584,8 @@ SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, ',ANSI_QUOTES', '');
 > DROP SOURCE mz_source CASCADE;
 
 # 13. `DROP DATABASE` drops every table of the database and logs no
-# `DROP TABLE`. Recreating the table must not revive the old one.
+# `DROP TABLE`. Recreating the table must not revive the old one. A name
+# that sqlparser rejects must not stop the source.
 
 $ mysql-execute name=mysql
 CREATE TABLE other.in_dropped_db (f1 INTEGER);
@@ -605,6 +606,7 @@ INSERT INTO db_keep VALUES (1);
 
 $ mysql-execute name=mysql
 DROP DATABASE other;
+DROP DATABASE IF EXISTS 0x_missing;
 CREATE DATABASE other;
 CREATE TABLE other.in_dropped_db (f1 INTEGER);
 INSERT INTO other.in_dropped_db VALUES (2);
