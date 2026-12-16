@@ -802,12 +802,25 @@ pub async fn dangerous_force_compaction_and_break_pushdown<K, V, T, D>(
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use mz_dyncfg::ConfigUpdates;
+    use mz_dyncfg::{ConfigSet, ConfigUpdates};
+    use mz_ore::metrics::MetricsRegistry;
+    use mz_ore::now::SYSTEM_TIME;
+    use mz_ore::url::SensitiveUrl;
     use mz_persist_types::ShardId;
+    use mz_persist_types::codec_impls::{StringSchema, UnitSchema};
 
+    use crate::cache::PersistClientCache;
+    use crate::cfg::all_dyncfgs;
+    use crate::cli::args::StateArgs;
+    use crate::internal::machine::Machine;
+    use crate::read::ReadHandle;
+    use crate::rpc::PubSubClientConnection;
     use crate::tests::new_test_client;
+    use crate::{BUILD_INFO, PersistConfig, PersistLocation};
 
     #[mz_persist_proc::test(tokio::test)]
     #[cfg_attr(miri, ignore)]
@@ -831,5 +844,120 @@ mod tests {
             let batches_after = machine.applier.all_batches().len();
             assert!(batches_after < 2, "{} vs {}", num_batches, batches_after);
         }
+    }
+
+    type TestMachine = Machine<String, (), u64, i64>;
+    type TestRead = ReadHandle<String, (), u64, i64>;
+
+    // force_compaction refuses to commit to state written by another version,
+    // so the shard is written with the real build info.
+    fn real_version_cfg() -> PersistConfig {
+        let configs = all_dyncfgs(ConfigSet::default());
+        PersistConfig::new(&BUILD_INFO, SYSTEM_TIME.clone(), configs)
+    }
+
+    /// A shard with more than one fueled merge request, or `None` if external
+    /// consensus is not configured. force_compaction opens its own stores from
+    /// the URIs, and a `mem://` open is always a new empty store without the
+    /// test's shard.
+    async fn unmerged_shard() -> Option<(StateArgs, TestMachine, TestRead, tempfile::TempDir)> {
+        let Ok(url) = std::env::var("MZ_PERSIST_EXTERNAL_STORAGE_TEST_POSTGRES_URL") else {
+            assert!(!mz_ore::env::is_var_truthy("CI"), "CI must run this test");
+            return None;
+        };
+        // The consensus tests of mz-persist assert on every key in the default schema.
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let consensus_uri = format!("{url}{sep}options=--search_path=consensus");
+        let blob_dir = tempfile::tempdir().unwrap();
+        let state = StateArgs {
+            shard_id: ShardId::new().to_string(),
+            consensus_uri: SensitiveUrl::from_str(&consensus_uri).unwrap(),
+            blob_uri: SensitiveUrl::from_str(&format!("file://{}", blob_dir.path().display()))
+                .unwrap(),
+        };
+
+        let mut cache =
+            PersistClientCache::new(real_version_cfg(), &MetricsRegistry::new(), |_, _| {
+                PubSubClientConnection::noop()
+            });
+        cache.cfg.compaction_enabled = false;
+        let location = PersistLocation {
+            blob_uri: state.blob_uri.clone(),
+            consensus_uri: state.consensus_uri.clone(),
+        };
+        let client = cache.open(location).await.unwrap();
+        let (mut write, read) = client.expect_open(state.shard_id()).await;
+        for idx in 0..20u64 {
+            let () = write
+                .expect_compare_and_append(&[((idx.to_string(), ()), idx, 1)], idx, idx + 1)
+                .await;
+        }
+        let machine = write.machine.clone();
+        assert!(machine.applier.all_fueled_merge_reqs().len() > 1);
+        Some((state, machine, read, blob_dir))
+    }
+
+    async fn assert_compacted(machine: &TestMachine, read: &mut TestRead, batches_before: usize) {
+        machine.applier.fetch_and_update_state(None).await;
+        assert!(machine.applier.all_batches().len() < batches_before);
+
+        let mut expected: Vec<_> = (0..20u64).map(|x| ((x.to_string(), ()), 19, 1)).collect();
+        expected.sort();
+        let mut actual = read.expect_snapshot_and_fetch(19).await;
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+
+    #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+    #[cfg_attr(miri, ignore)]
+    async fn force_compaction_persistcli() {
+        let Some((state, machine, mut read, _blob_dir)) = unmerged_shard().await else {
+            return;
+        };
+        let batches_before = machine.applier.all_batches().len();
+        let command = super::Command::ForceCompaction(super::ForceCompactionArgs {
+            state,
+            compaction_memory_bound_bytes: 0,
+        });
+        super::run(super::AdminArgs {
+            command,
+            commit: true,
+            expected_version: None,
+        })
+        .await
+        .unwrap();
+
+        assert_compacted(&machine, &mut read, batches_before).await;
+        let (schema_id, _, _) = machine.latest_schema().unwrap();
+        for batch in machine.applier.all_batches() {
+            for run_meta in &batch.run_meta {
+                assert_eq!(run_meta.schema, Some(schema_id), "{batch:?}");
+            }
+        }
+    }
+
+    // How testdrive calls force_compaction, with the real schemas of the shard.
+    #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+    #[cfg_attr(miri, ignore)]
+    async fn force_compaction_real_schema_multiple_reqs() {
+        let Some((state, machine, mut read, _blob_dir)) = unmerged_shard().await else {
+            return;
+        };
+        let batches_before = machine.applier.all_batches().len();
+        super::force_compaction::<String, (), u64, i64>(
+            real_version_cfg(),
+            &MetricsRegistry::new(),
+            machine.shard_id(),
+            &state.consensus_uri,
+            &state.blob_uri,
+            Arc::new(StringSchema),
+            Arc::new(UnitSchema),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_compacted(&machine, &mut read, batches_before).await;
     }
 }
