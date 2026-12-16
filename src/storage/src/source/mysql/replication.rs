@@ -48,7 +48,7 @@ use differential_dataflow::AsCollection;
 use futures::{FutureExt, StreamExt};
 use itertools::Itertools;
 use mysql_async::prelude::Queryable;
-use mysql_async::{BinlogStream, BinlogStreamRequest, GnoInterval, Sid};
+use mysql_async::{BinlogStream, BinlogStreamRequest};
 use mz_ore::future::InTask;
 use mz_ssh_util::tunnel_manager::ManagedSshTunnelHandle;
 use timely::PartialOrder;
@@ -69,7 +69,9 @@ use mz_repr::GlobalId;
 use mz_storage_types::dyncfgs::STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD;
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::MySqlSourceConnection;
-use mz_storage_types::sources::mysql::{GtidPartition, GtidState, gtid_set_frontier};
+use mz_storage_types::sources::mysql::{
+    GtidPartition, GtidState, frontier_gtid_set, gtid_set_frontier,
+};
 use mz_timely_util::builder_async::{
     Event as AsyncEvent, OperatorBuilder as AsyncOperatorBuilder, PressOnDropButton,
 };
@@ -523,31 +525,7 @@ async fn raw_stream(
 
     // To start the stream we need to provide a GTID set of the transactions that we've 'seen'
     // and the server will send us all transactions that have been committed after that point.
-    // NOTE: The 'Gno' intervals in this transaction-set use an open set [start, end)
-    // interval, which is different than the closed-set [start, end] form returned by the
-    // @gtid_executed system variable. So the intervals we construct in this GTID set
-    // end with the value of the transaction-id that we want to start replication at,
-    // which happens to be the same as the definition of a frontier value.
-    // https://dev.mysql.com/doc/refman/8.0/en/replication-options-gtids.html#sysvar_gtid_executed
-    // https://dev.mysql.com/doc/dev/mysql-server/latest/classGtid__set.html#ab46da5ceeae0198b90f209b0a8be2a24
-    let seen_gtids = resume_upper
-        .iter()
-        .flat_map(|partition| match partition.timestamp() {
-            GtidState::Absent => None,
-            GtidState::Active(frontier_time) => {
-                let part_uuid = partition
-                    .interval()
-                    .singleton()
-                    .expect("Non-absent paritions will be singletons");
-                // NOTE: Since we enforce replica_preserve_commit_order=ON we can start the interval at 1
-                // since we know that all transactions with a lower transaction id were monotonic
-                Some(
-                    Sid::new(*part_uuid.as_bytes())
-                        .with_interval(GnoInterval::new(1, frontier_time.get())),
-                )
-            }
-        })
-        .collect::<Vec<_>>();
+    let seen_gtids = frontier_gtid_set(resume_upper);
 
     // Request that the stream provide us with a heartbeat message when no other messages have
     // been sent. This isn't strictly necessary, but is a lightweight additional general

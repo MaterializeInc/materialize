@@ -14,6 +14,7 @@ use std::io;
 use std::num::NonZeroU64;
 use std::sync::LazyLock;
 
+use mysql_async::{GnoInterval, Sid};
 use mz_proto::{RustType, TryFromProtoError};
 use mz_repr::CatalogItemId;
 use mz_repr::GlobalId;
@@ -497,6 +498,35 @@ pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>,
     Ok(partitions)
 }
 
+/// Returns the GTID set of the transactions before `frontier`, as a replication request takes it.
+pub fn frontier_gtid_set(frontier: &Antichain<GtidPartition>) -> Vec<Sid<'static>> {
+    // NOTE: The 'Gno' intervals in this transaction-set use an open set [start, end)
+    // interval, which is different than the closed-set [start, end] form returned by the
+    // @gtid_executed system variable. So the intervals we construct in this GTID set
+    // end with the value of the transaction-id that we want to start replication at,
+    // which happens to be the same as the definition of a frontier value.
+    // https://dev.mysql.com/doc/refman/8.0/en/replication-options-gtids.html#sysvar_gtid_executed
+    // https://dev.mysql.com/doc/dev/mysql-server/latest/classGtid__set.html#ab46da5ceeae0198b90f209b0a8be2a24
+    frontier
+        .iter()
+        .flat_map(|partition| match partition.timestamp() {
+            GtidState::Absent => None,
+            GtidState::Active(frontier_time) => {
+                let part_uuid = partition
+                    .interval()
+                    .singleton()
+                    .expect("Non-absent paritions will be singletons");
+                // NOTE: Since we enforce replica_preserve_commit_order=ON we can start the interval at 1
+                // since we know that all transactions with a lower transaction id were monotonic
+                Some(
+                    Sid::new(*part_uuid.as_bytes())
+                        .with_interval(GnoInterval::new(1, frontier_time.get())),
+                )
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -547,6 +577,15 @@ mod tests {
                 ),
             ]),
         )
+    }
+
+    #[mz_ore::test]
+    fn test_frontier_gtid_set() {
+        let gtid_set_str =
+            "14c1b43a-eb64-11eb-8a9a-0242ac130002:1,3e11fa47-71ca-11e1-9e33-c80aa9429562:1-19";
+        let sids = frontier_gtid_set(&gtid_set_frontier(gtid_set_str).unwrap());
+        let sids = sids.iter().map(|sid| sid.to_string()).collect::<Vec<_>>();
+        assert_eq!(sids.join(","), gtid_set_str);
     }
 
     #[mz_ore::test]
