@@ -549,7 +549,10 @@ async fn raw_stream(
     // To start the stream we need to provide a GTID set of the transactions that we've 'seen'
     // and the server will send us all transactions that have been committed after that point.
     let executed_gtid_set = query_sys_var(&mut conn, "global.gtid_executed").await?;
-    let seen_gtids = frontier_gtid_set(resume_upper, &executed_gtid_set)?;
+    let seen_gtids = match frontier_gtid_set(resume_upper, &executed_gtid_set)? {
+        Ok(seen_gtids) => seen_gtids,
+        Err(err) => return Ok(Err(DefiniteError::UnsupportedGtidState(err))),
+    };
 
     // Request that the stream provide us with a heartbeat message when no other messages have
     // been sent. This isn't strictly necessary, but is a lightweight additional general

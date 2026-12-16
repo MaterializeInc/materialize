@@ -525,11 +525,12 @@ pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>,
 /// Returns the GTID set of the transactions before `frontier`, as a replication request takes it.
 ///
 /// The partition of a tagged GTID does not hold its UUID and tag (see [`gtid_source_id`]), so they
-/// are looked up in `executed_gtid_set`, the server's `@@gtid_executed`.
+/// are looked up in `executed_gtid_set`, the server's `@@gtid_executed`. The inner error is a GTID
+/// set that the source cannot replicate from.
 pub fn frontier_gtid_set(
     frontier: &Antichain<GtidPartition>,
     executed_gtid_set: &str,
-) -> Result<Vec<Sid<'static>>, io::Error> {
+) -> Result<Result<Vec<Sid<'static>>, String>, io::Error> {
     let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
     let mut server_sids = BTreeMap::new();
     for (uuid, tag, _) in parse_gtid_set(executed_gtid_set)? {
@@ -539,7 +540,7 @@ pub fn frontier_gtid_set(
             sid = sid.with_tag(tag.try_into().map_err(io::Error::other)?);
         }
         if server_sids.insert(source_id, sid).is_some() {
-            return Err(invalid(format!(
+            return Ok(Err(format!(
                 "two GTIDs of the MySQL server share the partition {source_id}"
             )));
         }
@@ -580,7 +581,8 @@ pub fn frontier_gtid_set(
                 ))
             }
         })
-        .collect()
+        .collect::<Result<_, _>>()
+        .map(Ok)
 }
 
 #[cfg(test)]
@@ -638,7 +640,7 @@ mod tests {
     #[mz_ore::test]
     fn test_frontier_gtid_set() {
         let gtid_set = |frontier: &Antichain<GtidPartition>, executed: &str| {
-            let mut sids = frontier_gtid_set(frontier, executed)?;
+            let mut sids = frontier_gtid_set(frontier, executed)?.unwrap();
             sids.sort_by_key(|sid| sid.to_string());
             Ok::<_, io::Error>(sids.iter().map(|sid| sid.to_string()).collect::<Vec<_>>())
         };
@@ -660,7 +662,8 @@ mod tests {
         assert_err!(gtid_set(&frontier, &format!("{v5_uuid}:1,{uuid}:1-19")));
         // The server has an untagged GTID with the partition of the tag as its UUID.
         let partition = gtid_source_id(Uuid::parse_str(uuid).unwrap(), Some("alpha"));
-        assert_err!(gtid_set(&frontier, &format!("{executed},{partition}:1")));
+        let shared = frontier_gtid_set(&frontier, &format!("{executed},{partition}:1"));
+        assert_err!(shared.unwrap());
     }
 
     #[mz_ore::test]
