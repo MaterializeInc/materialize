@@ -28,20 +28,15 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 
 <red>*Materialize Cloud only*</red>
 
-Materialized views that spill to disk now hydrate in up to 75% less time. In our tests, first hydration took 35% to 58% less time, and rehydration took 62% to 75% less time.
-
 ![Hydration times for materialized views that do not fit in memory, old versus new: first hydration on an M.1-1.5xlarge cluster drops from 11.6–14.4 minutes to 6.1–7.6 minutes, 35% to 58% less time, and rehydration on an M.1-medium cluster drops from 38.0–52.8 minutes to 13.1–14.6 minutes, 62% to 75% less time](/images/releases/v2655_mv_hydration.png)
 
 Materialize is now better at spilling materialized views to disk. Previously, Materialize relied on the operating system to decide what stayed in memory and what went to disk. Materialize now uses its own buffer pool, the same one [upsert sources use](#v26.48-upsert-hydration), and handles this itself. This means fewer swap stalls for materialized views that spill heavily to disk, so small clusters are more viable than before.
 
-We ran our performance tests on Materialize Cloud, with materialized views over the TPC-H `lineitem` table at scale factor 150, about 900 million rows, that did not fit in their cluster's memory. We measured how long a view took to hydrate when it was created (first hydration) and when its replica restarted (rehydration). Each range below spans our fastest and slowest test runs.
-
-- **First hydration, on an M.1-1.5xlarge cluster**: Hydration time dropped from 12–14 minutes to 6–8 minutes.
-- **Rehydration, on an M.1-medium cluster**: Hydration time dropped from 38–53 minutes to 13–15 minutes.
+We ran our performance tests on Materialize Cloud, with materialized views over the TPC-H `lineitem` table at scale factor 150, about 900 million rows, that did not fit in their cluster's memory. We measured how long a view took to hydrate when it was created (first hydration) and when its replica restarted (rehydration).
 
 The improvements are most impactful for materialized views that spill heavily to disk. Materialized views that fit in memory hydrate in about the same time as before.
 
-The buffer pool now also adapts its memory budget. It uses memory that the rest of the cluster is not using, and gives it back when the cluster needs it. As a result, clusters with upsert sources may report higher memory usage than before, because more of the source's state stays uncompressed in memory while there is room for it. In our tests, an upsert source whose data compresses well used 5% to 14% more memory and disk at its peak.
+The buffer pool now also adapts its memory budget. It uses memory that the rest of the cluster is not using, and gives it back when the cluster needs it. As a result, clusters with upsert sources may occasionally report higher memory usage than before. In our tests, an upsert source whose data compresses well used 5% to 14% more memory at peak.
 
 This change is rolling out to all Materialize Cloud environments and applies to all existing and new clusters. It will be enabled by default in Materialize Self-Managed in the coming weeks.
 
@@ -51,7 +46,7 @@ This change is rolling out to all Materialize Cloud environments and applies to 
 - **Faster joins on `IS NOT DISTINCT FROM`**: These joins are now planned as equi-joins rather than as a cross join with a filter, which took a 100,000-row join on a nullable key from 59 s to 1.2 s of CPU; as a result an erroring join key is now reported even when the other input is empty, matching how joins on `=` already behaved.
 - **Faster redeploys of unchanged comments**: `mz-deploy apply` now reads an object's live comments and sends only the `COMMENT` statements that change one, and the server returns early from a `COMMENT ON` that sets the comment an object already has, which took re-applying an unchanged 100-table project from 116 s to 26 s; an unchanged `COMMENT` no longer writes an event to `mz_audit_events`.
 - **Faster Iceberg sinks**: The Iceberg sink now buffers up to 1,024 rows or 8 MiB into a shared record batch instead of writing one batch per row, which made the Iceberg sink feature benchmark 2.0 times faster.
-- **Shorter restarts for environments with a large audit log**: Catalog startup now skips the stored data that holds only audit-log entries, which in most production environments is the large majority of the catalog, shortening restarts and zero-downtime upgrade downtime.
+- **Faster version upgrades**: When a zero-downtime upgrade cuts over to the new version, `environmentd` no longer reads the catalog's audit log, which makes up 96% to over 99% of the catalog in environments with a large audit log. In a test with 9.7 million audit-log entries, catalog startup dropped from 45.8 s to 3.2 s. For the largest environment we measured, we estimate this takes about 30 s off a 99 s cutover. The impact is strongest in environments that have created, changed, or dropped a large number of objects, because the audit log records each of these changes. This also shortens other restarts of `environmentd`. On Materialize Self-Managed, you can see the shorter cutover when you follow an upgrade on the [Materialize Upgrade dashboard](#v26.44.1-operational-dashboards). On Materialize Cloud, Materialize runs version upgrades for you, so the benefit is not directly observable, but it should result in improved performance during version upgrades.
 - **Lower memory for idle connections**: A connection now releases read and write buffers of 1 MiB or more once it is ready for its next query, so 200 pooled connections that had each fetched one 2.2 MB `jsonb` document went from holding 800 MiB of `environmentd` memory to no measurable growth.
 - **Faster environment creation**: The operator now polls every second during an environment's first rollout instead of waiting 5 to 10 seconds between checks, which took the median time from applying a `Materialize` resource to it reporting `UpToDate` from 8.1 s to 3.3 s in a local measurement; upgrade rollouts poll as before.
 - **A more responsive Console Object Explorer**: Expanding or collapsing a node no longer rebuilds the whole object tree, which took one click from 50 ms to 0.016 ms of state-update time on a catalog of 10,000 objects in 50 schemas.
