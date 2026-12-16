@@ -8,13 +8,16 @@
 // by the Apache License, Version 2.0.
 
 import { QueryKey } from "@tanstack/react-query";
-import { InferResult, sql, SqlBool } from "kysely";
+import { InferResult, sql } from "kysely";
 
 import { extractEnvironmentVersion } from "~/api/buildQueryKeySchema";
-import { escapedLiteral as lit, executeSqlV2 } from "~/api/materialize";
+import { executeSqlV2 } from "~/api/materialize";
 
 import { queryBuilder } from "./db";
-import { buildFirstReplicaSourceStatisticsTable } from "./expressionBuilders";
+import {
+  buildFirstReplicaSourceStatisticsTable,
+  buildIdListQuery,
+} from "./expressionBuilders";
 
 export type WorkflowGraphNodesParams = {
   objectIds: string[];
@@ -36,6 +39,7 @@ export function buildWorkflowGraphNodesQuery({
       .with("objects", (qb) =>
         qb
           .selectFrom("mz_objects as o")
+          .innerJoin(buildIdListQuery(objectIds).as("ids"), "ids.id", "o.id")
           .innerJoin("mz_schemas as sc", "sc.id", "o.schema_id")
           .innerJoin("mz_databases as d", "d.id", "sc.database_id")
           .innerJoin("mz_object_lifetimes as ol", (join) =>
@@ -43,9 +47,6 @@ export function buildWorkflowGraphNodesQuery({
               .onRef("ol.id", "=", "o.id")
               .on("ol.event_type", "=", "create")
               .on((eb) => eb("ol.object_type", "=", eb.ref("o.type"))),
-          )
-          .where(
-            sql<SqlBool>`o.id in (${sql.join(objectIds.map((id) => lit(id)))})`,
           )
           .select([
             "o.id",

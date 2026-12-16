@@ -10,6 +10,8 @@
 import { QueryKey } from "@tanstack/react-query";
 import { InferResult } from "kysely";
 
+import { buildIdListQuery } from "~/api/materialize/expressionBuilders";
+
 import { executeSqlV2, queryBuilder } from "..";
 
 type NonRunningSourcesQueryParams = {
@@ -23,6 +25,7 @@ export function buildNonRunningSourcesQuery({
   objectIds,
 }: NonRunningSourcesQueryParams) {
   return queryBuilder
+    .with("ids", () => buildIdListQuery(objectIds))
     .selectFrom("mz_sources as sources")
     .innerJoin("mz_source_statuses as ss", "ss.id", "sources.id")
     .innerJoin(
@@ -35,12 +38,12 @@ export function buildNonRunningSourcesQuery({
     .where("ss.status", "!=", "running")
     .where((eb) =>
       eb.or([
-        eb("sources.id", "in", objectIds),
+        eb("sources.id", "in", (qb) => qb.selectFrom("ids").select("ids.id")),
         // Get sources that are upstream of the current object ids
         eb("sources.id", "in", (qb) =>
           qb
             .selectFrom("mz_object_transitive_dependencies as deps")
-            .where("deps.object_id", "in", objectIds)
+            .innerJoin("ids", "ids.id", "deps.object_id")
             .select("deps.referenced_object_id"),
         ),
       ]),
