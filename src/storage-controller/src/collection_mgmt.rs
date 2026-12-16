@@ -1544,7 +1544,7 @@ async fn partially_truncate_metrics_history(
     let mut updates = builder.finish(Antichain::from_elem(new_upper_ts)).await?;
     let mut batches = vec![&mut updates];
 
-    write_handle
+    let res = write_handle
         .compare_and_append_batch(
             batches.as_mut_slice(),
             Antichain::from_elem(old_upper_ts),
@@ -1552,8 +1552,20 @@ async fn partially_truncate_metrics_history(
             true,
         )
         .await
-        .expect("valid usage")
-        .map_err(|e| anyhow!("appending retractions: {e:?}"))
+        .expect("valid usage");
+    if let Err(err) = res {
+        // Another writer advanced the upper since we read it. A fenced-out
+        // environmentd keeps ticking the upper until it notices the fence.
+        // The next restart truncates again.
+        //
+        // NOTE: Like `partially_truncate_status_history`, this leaks the
+        // blobs of the unused batch.
+        info!(
+            %id, ?old_upper_ts, current_upper = ?err.current,
+            "failed to append partial truncation",
+        );
+    }
+    Ok(())
 }
 
 /// Effectively truncates the status history shard based on its retention policy.
