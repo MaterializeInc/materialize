@@ -24,7 +24,7 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 *Released to Materialize Cloud: 2026-12-17* <br>
 *Released to Materialize Self-Managed: 2026-12-18* <br>
 
-### Up to 75% faster hydration times for materialized views which spill to disk {#v26.55-mv-hydration}
+### Up to 4x faster hydration for materialized views that spill to disk {#v26.55-mv-hydration}
 
 <red>*Materialize Cloud only*</red>
 
@@ -40,11 +40,11 @@ The buffer pool now also adapts its memory budget. It uses memory that the rest 
 
 This change is rolling out to all Materialize Cloud environments and applies to all existing and new clusters. It will be enabled by default in Materialize Self-Managed in the coming weeks.
 
-### Significantly faster version upgrades {#v26.55-faster-upgrades}
+### Faster version upgrades {#v26.55-faster-upgrades}
 
 Version upgrades now cut over faster from the old generation to a new generation.
 
-We've done this by removing the need for `environmentd` to read through the catalog's audit-log. The impact is strongest in environments that have created, changed, or dropped a large number of objects, because the audit log records each of these changes. In our tests, we were able to speed up upgrades by 32% for a large environment.
+We've done this by removing the need for `environmentd` to read through the catalog's audit-log. The impact is strongest in environments that have created, changed, or dropped a large number of objects, because the audit log records each of these changes. We estimate that upgrades are about 32% faster for a large environment.
 
 - **Materialize Self-Managed**: You can see the shorter cutover when you follow an upgrade on the [Materialize Upgrade dashboard](#v26.44.1-operational-dashboards).
 - **Materialize Cloud**: Materialize runs version upgrades for you, so the benefit is not directly observable, but it should result in improved performance during version upgrades.
