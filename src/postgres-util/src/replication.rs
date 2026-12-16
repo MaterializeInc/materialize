@@ -10,7 +10,7 @@
 use std::str::FromStr;
 
 use tokio_postgres::{
-    Client,
+    Client, SimpleQueryRow,
     types::{Oid, PgLsn},
 };
 
@@ -216,23 +216,40 @@ pub async fn drop_replication_slots(
 
 /// Returns the server's current timeline ID. Requires a replication connection.
 pub async fn get_timeline_id(replication_client: &Client) -> Result<u64, PostgresError> {
-    // NOTE: `pg_control_checkpoint()` reports the timeline of the last completed checkpoint,
-    // which trails a promotion by minutes.
-    if let Some(r) = simple_query_opt(replication_client, crate::sql!("IDENTIFY_SYSTEM")).await? {
-        r.get("timeline")
-            .expect("Returns a row with a timeline ID")
-            .parse::<u64>()
-            .map_err(|err| {
-                PostgresError::Generic(anyhow::anyhow!(
-                    "Failed to parse timeline ID from IDENTIFY_SYSTEM: {}",
-                    err
-                ))
-            })
+    let row = simple_query_opt(replication_client, crate::sql!("IDENTIFY_SYSTEM")).await?;
+    parse_timeline_id(row, "timeline")
+}
+
+/// Returns the server's timeline ID over a regular connection.
+pub async fn get_timeline_id_sql(
+    client: &Client,
+    is_physical_standby: bool,
+) -> Result<u64, PostgresError> {
+    let query = if is_physical_standby {
+        // NOTE: A standby rejects WAL control functions, and this value trails an upstream
+        // promotion until the standby's next restartpoint.
+        crate::sql!("SELECT timeline_id FROM pg_control_checkpoint()")
     } else {
-        Err(PostgresError::Generic(anyhow::anyhow!(
-            "IDENTIFY_SYSTEM did not return a result row"
-        )))
-    }
+        // The first eight hex digits of a WAL file name are its timeline ID.
+        crate::sql!(
+            "SELECT ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::bigint
+                AS timeline_id"
+        )
+    };
+    let row = simple_query_opt(client, query).await?;
+    parse_timeline_id(row, "timeline_id")
+}
+
+fn parse_timeline_id(row: Option<SimpleQueryRow>, column: &str) -> Result<u64, PostgresError> {
+    let row = row.ok_or_else(|| {
+        PostgresError::Generic(anyhow::anyhow!("timeline ID query returned no row"))
+    })?;
+    row.get(column)
+        .expect("Returns a row with a timeline ID")
+        .parse::<u64>()
+        .map_err(|err| {
+            PostgresError::Generic(anyhow::anyhow!("Failed to parse timeline ID: {}", err))
+        })
 }
 
 pub async fn fetch_max_lsn(

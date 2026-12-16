@@ -1173,16 +1173,8 @@ async fn execute_create_source_preparation(
 
             // Record the active replication timeline_id to allow detection of a future upstream
             // point-in-time-recovery that will put the source into an error state.
-            let replication_client = connection
-                .config(
-                    &storage_configuration.connection_context.secrets_reader,
-                    storage_configuration,
-                    InTask::No,
-                )
-                .await?
-                .connect_replication(&storage_configuration.connection_context.ssh_tunnel_manager)
-                .await?;
-            let timeline_id = mz_postgres_util::get_timeline_id(&replication_client).await?;
+            let timeline_id =
+                mz_postgres_util::get_timeline_id_sql(&client, is_physical_replica).await?;
 
             // Remove any old detail references
             options.retain(|PgConfigOption { name, .. }| name != &PgConfigOptionName::Details);
