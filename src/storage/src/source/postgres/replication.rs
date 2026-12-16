@@ -1395,7 +1395,7 @@ async fn ensure_replication_timeline_id(
     expected_timeline_id: &u64,
     config_set: &ConfigSet,
 ) -> Result<Result<(), DefiniteError>, TransientError> {
-    let timeline_id = mz_postgres_util::get_timeline_id(replication_client).await?;
+    let timeline_id = mz_postgres_util::get_replication_timeline_id(replication_client).await?;
     if timeline_id == *expected_timeline_id {
         Ok(Ok(()))
     } else {
