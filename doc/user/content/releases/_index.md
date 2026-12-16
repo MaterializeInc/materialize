@@ -49,7 +49,7 @@ We've done this by removing the need for `environmentd` to read through the cata
 - **Materialize Self-Managed**: You can see the shorter cutover when you follow an upgrade on the [Materialize Upgrade dashboard](#v26.44.1-operational-dashboards).
 - **Materialize Cloud**: Materialize runs version upgrades for you, and the cutover during each scheduled upgrade is now shorter.
 
-The improvements also speed up restart time for `environmentd`. While this is rarely a concern on Materialize Cloud, it means faster disaster recovery for Materialize Self-Managed.
+The improvements also speed up restarts of `environmentd`, so an environment recovers faster after a node failure or another unplanned restart. On Materialize Cloud, Materialize manages `environmentd` and handles these restarts for you. On Materialize Self-Managed, this means faster disaster recovery.
 
 ### Improvements {#v26.55-improvements}
 - **Lower CPU for multi-process clusters**: Data exchanged between the processes of a multi-process cluster replica is now encoded as byte strings instead of one byte at a time, which cut `clusterd` CPU by 10-12% on reduce, top-k, and materialized view sink workloads, 13% on a Kafka sink, and 17-18% on `COPY FROM` of CSV and Parquet.
