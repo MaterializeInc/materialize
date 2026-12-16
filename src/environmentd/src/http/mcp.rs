@@ -422,17 +422,18 @@ where
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
-/// MCP request ids are strings or numbers. Any other id, `null` included, gets
-/// `-32600` with no id in the reply.
+/// MCP request ids are strings or integers. Any other id, `null` and fractions
+/// included, gets `-32600` with no id in the reply.
 fn is_valid_request_id(id: &serde_json::Value) -> bool {
-    matches!(
-        id,
-        serde_json::Value::String(_) | serde_json::Value::Number(_)
-    )
+    match id {
+        serde_json::Value::String(_) => true,
+        serde_json::Value::Number(n) => n.is_i64() || n.is_u64(),
+        _ => false,
+    }
 }
 
 fn invalid_id() -> McpRequestError {
-    McpRequestError::InvalidRequest("id must be a string or a number".into())
+    McpRequestError::InvalidRequest("id must be a string or an integer".into())
 }
 
 /// MCP method variants with their associated parameters.
@@ -4259,5 +4260,16 @@ mod tests {
             .check("tools/list", ToolName::NotToolsCall)
             .expect_err("non-ASCII Mcp-Method");
         assert_eq!(err.error_code(), error_codes::HEADER_MISMATCH);
+    }
+
+    #[mz_ore::test]
+    fn request_ids_are_strings_or_integers() {
+        let parse = |id: &str| serde_json::from_str::<serde_json::Value>(id).expect("valid JSON");
+        for id in ["1", "0", "-7", "18446744073709551615", r#""abc""#, r#""""#] {
+            assert!(is_valid_request_id(&parse(id)), "{id} is a valid id");
+        }
+        for id in ["1.5", "1e3", "1.0", "null", "true", "[]", "{}"] {
+            assert!(!is_valid_request_id(&parse(id)), "{id} is not a valid id");
+        }
     }
 }
