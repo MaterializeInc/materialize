@@ -15,6 +15,8 @@ export interface UiPreview {
    * `flexibleDeploymentFlags`. See `useUiPreview`.
    */
   selfManagedOptIn?: boolean;
+  /** Starts users on the new UI. The toggle then offers the way back. */
+  defaultOptIn?: boolean;
 }
 
 /**
@@ -34,6 +36,7 @@ export const UI_PREVIEWS = {
     ldFlag: "cluster-details-page-cns-173",
     label: "Cluster details redesign",
     selfManagedOptIn: true,
+    defaultOptIn: true,
   },
 } as const satisfies Record<string, UiPreview>;
 

@@ -23,11 +23,16 @@ export const uiPreviewCollapsedStorageKey = (key: UiPreviewKey) =>
 
 // Per-browser opt-ins. The LaunchDarkly flag only controls whether a preview
 // is offered, so it can be pulled for everyone at once.
-const optInAtomFamily = atomFamily((key: UiPreviewKey) =>
-  atomWithStorage(uiPreviewOptInStorageKey(key), false, undefined, {
-    getOnInit: true,
-  }),
-);
+const optInAtomFamily = atomFamily((key: UiPreviewKey) => {
+  const preview: UiPreview = UI_PREVIEWS[key];
+  // The default only applies until the user toggles, a stored choice wins.
+  return atomWithStorage(
+    uiPreviewOptInStorageKey(key),
+    preview.defaultOptIn === true,
+    undefined,
+    { getOnInit: true },
+  );
+});
 
 // Collapse lasts for the tab session only, the full pill returns next visit.
 const collapsedAtomFamily = atomFamily((key: UiPreviewKey) =>

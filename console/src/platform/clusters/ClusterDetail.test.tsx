@@ -435,7 +435,26 @@ describe("ClusterDetail redesign preview", () => {
     });
   });
 
-  describe("when not opted in", () => {
+  it("shows the redesigned page by default when the flag is on", async () => {
+    flags[redesignFlag] = true;
+    await renderClusterDetail("/u1/default");
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "default" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: /Show classic cluster details page/ }),
+    ).toBeVisible();
+  });
+
+  describe("when opted out", () => {
+    beforeEach(() => {
+      localStorage.setItem(
+        uiPreviewOptInStorageKey("clusterDetailsRedesign"),
+        "false",
+      );
+    });
+
     it("offers the preview on the classic page when the flag is on", async () => {
       flags[redesignFlag] = true;
       await renderClusterDetail("/u1/default");
