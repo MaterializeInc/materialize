@@ -4455,6 +4455,44 @@ def workflow_test_profile_fetch(c: Composition) -> None:
     )
 
 
+def workflow_test_cpu_profile_caught_panic(c: Composition) -> None:
+    """
+    Regression test for CPU-371: a CPU profile sample taken while libgcc
+    unwound a caught panic crashed environmentd.
+    """
+
+    c.up("materialized")
+    # Every caught optimizer panic logs an error with a backtrace.
+    c.sql(
+        "ALTER SYSTEM SET log_filter = 'mz_transform=off,info'",
+        port=6877,
+        user="mz_system",
+    )
+    c.sql("SET unsafe_failpoints = 'optimize_dataflow=panic'")
+    profile = PropagatingThread(
+        target=lambda: requests.post(
+            f"http://localhost:{c.port('materialized', 6878)}/prof/cpu",
+            json={"seconds": 120, "hz": 1_000_000},
+        ).raise_for_status()
+    )
+
+    def panic_loop() -> None:
+        cursor = c.sql_cursor()
+        while profile.is_alive():
+            try:
+                cursor.execute("SELECT 1")
+                raise AssertionError("the optimizer did not panic")
+            except InternalError_ as e:
+                assert "unexpected panic during query optimization" in str(e), e
+
+    profile.start()
+    loops = [PropagatingThread(target=panic_loop) for _ in range(8)]
+    for loop in loops:
+        loop.start()
+    for thread in [*loops, profile]:
+        thread.join()
+
+
 def workflow_test_incident_70(c: Composition) -> None:
     """
     Test incident-70.
