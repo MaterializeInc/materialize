@@ -24,7 +24,7 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 *Released to Materialize Cloud: 2026-12-17* <br>
 *Released to Materialize Self-Managed: 2026-12-18* <br>
 
-### Improved hydration times for materialized views that spill to disk {#v26.55-mv-hydration}
+### Up to 75% faster hydration times for materialized views which spill to disk {#v26.55-mv-hydration}
 
 <red>*Materialize Cloud only*</red>
 
@@ -32,7 +32,7 @@ Materialized views that spill to disk now hydrate faster. In our tests, first hy
 
 ![Hydration times for materialized views that do not fit in memory, old versus new: first hydration on an M.1-1.5xlarge cluster drops from 11.6–14.4 minutes to 6.1–7.6 minutes, 35% to 58% less time, and rehydration on an M.1-medium cluster drops from 38.0–52.8 minutes to 13.1–14.6 minutes, 62% to 75% less time](/images/releases/v2655_mv_hydration.png)
 
-While a materialized view hydrates, Materialize holds the updates it has computed but not yet written to storage. For a large view, these can take as much space as the view itself. Previously, they lived in memory, and when they outgrew the cluster, the operating system swapped them to disk, which slowed everything else on the cluster. Materialize now keeps them in the same buffer pool that [upsert sources use](#v26.48-upsert-hydration), which keeps hot data in memory and writes the rest to disk in an order Materialize controls. This means fewer swap stalls on clusters whose materialized views spill heavily to disk, so smaller clusters can now handle larger views.
+Materialize is now better at spilling materialized views to disk. Previously, Materialize relied on the operating system to decide what stayed in memory and what went to disk. Materialize now uses its own buffer pool, the same one [upsert sources use](#v26.48-upsert-hydration), and handles this itself. This means fewer swap stalls for materialized views that spill heavily to disk, so small clusters are more viable than before.
 
 We ran our performance tests on Materialize Cloud, with materialized views over the TPC-H `lineitem` table at scale factor 150, about 900 million rows, that did not fit in their cluster's memory. We measured how long a view took to hydrate when it was created (first hydration) and when its replica restarted (rehydration). Each range below spans our fastest and slowest test runs.
 
