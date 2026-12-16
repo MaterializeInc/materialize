@@ -484,11 +484,15 @@ Issue a SQL query to get started. Need help?
     }
 
     /// Cancels the query currently running on the specified connection.
-    pub fn cancel_request(&self, conn_id: ConnectionIdType, secret_key: u32) {
+    /// Returns once the coordinator has applied the cancellation.
+    pub async fn cancel_request(&self, conn_id: ConnectionIdType, secret_key: u32) {
+        let (tx, rx) = oneshot::channel();
         self.send(Command::CancelRequest {
             conn_id,
             secret_key,
+            tx,
         });
+        let _ = rx.await;
     }
 
     /// Executes a single SQL statement that returns rows as the

@@ -330,10 +330,10 @@ mcp-developer
 {"jsonrpc":"2.0","id":null,"method":"tools/list"}
 ----
 200 OK
-{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: id must be a string or a number","data":{"error_type":"InvalidRequest"}}}
+{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: id must be a string or an integer","data":{"error_type":"InvalidRequest"}}}
 
 mcp-developer
 {"jsonrpc":"2.0","id":{"a":1},"method":"tools/list"}
 ----
 200 OK
-{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: id must be a string or a number","data":{"error_type":"InvalidRequest"}}}
+{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: id must be a string or an integer","data":{"error_type":"InvalidRequest"}}}

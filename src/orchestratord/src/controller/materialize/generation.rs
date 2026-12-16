@@ -1811,6 +1811,7 @@ struct SkipCatchupError {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
     use std::time::Duration;
 
     use k8s_openapi::api::core::v1::{HTTPGetAction, Probe, TCPSocketAction};
@@ -1819,10 +1820,13 @@ mod tests {
     use kube::api::ObjectMeta;
     use mz_cloud_resources::crd::materialize::v1alpha1::{Materialize, MaterializeSpec};
     use mz_cloud_resources::crd::materialize::{AdditionalTrustBundle, TrustBundleKeyRef};
+    use mz_server_core::listeners::{AuthenticatorKind, v26_32_0};
 
     use super::{
-        additional_trust_bundle_args, environmentd_probe, retry_delay, validate_probe_handlers,
+        Resources, additional_trust_bundle_args, environmentd_probe, retry_delay,
+        validate_probe_handlers,
     };
+    use crate::controller::materialize::Config;
 
     fn base() -> Probe {
         Probe {
@@ -1845,6 +1849,65 @@ mod tests {
                 (Duration::from_secs(5)..Duration::from_secs(10)).contains(&delay),
                 "generation {generation} retried after {delay:?}"
             );
+        }
+    }
+
+    #[mz_ore::test]
+    fn environmentd_probes_target_bound_sql_ports() {
+        let config = Config {
+            environmentd_sql_port: 7875,
+            environmentd_internal_sql_port: 7877,
+            ..Default::default()
+        };
+        let mut mz = Materialize::new("test", MaterializeSpec::default());
+        mz.metadata.namespace = Some("test".into());
+        mz.metadata.uid = Some("test".into());
+        mz.status = Some(mz.status());
+
+        let current = concat!("v", env!("CARGO_PKG_VERSION"));
+        for (version, auth) in [
+            (current, AuthenticatorKind::None),
+            (current, AuthenticatorKind::Frontegg),
+            (current, AuthenticatorKind::Password),
+            (current, AuthenticatorKind::Sasl),
+            (current, AuthenticatorKind::Oidc),
+            ("v0.146.0", AuthenticatorKind::None),
+        ] {
+            mz.spec.environmentd_image_ref = format!("environmentd:{version}");
+            mz.spec.authenticator_kind = auth;
+            let resources = Resources::new(&config, &mz, 1).unwrap();
+            let spec = resources.environmentd_statefulset.spec.unwrap();
+            let container = &spec.template.spec.unwrap().containers[0];
+            let args = container.args.as_ref().unwrap();
+
+            let sql_ports: Vec<_> = if args
+                .iter()
+                .any(|arg| arg.starts_with("--listeners-config-path="))
+            {
+                let data = resources.connection_info.listeners_configmap.data.unwrap();
+                let listeners: v26_32_0::ListenersConfig =
+                    serde_json::from_str(&data["listeners.json"]).unwrap();
+                listeners.sql.values().map(|l| l.addr.port()).collect()
+            } else {
+                args.iter()
+                    .filter_map(|arg| arg.split_once('='))
+                    .filter(|(flag, _)| {
+                        matches!(*flag, "--sql-listen-addr" | "--internal-sql-listen-addr")
+                    })
+                    .map(|(_, addr)| addr.parse::<SocketAddr>().unwrap().port())
+                    .collect()
+            };
+
+            for probe in [&container.liveness_probe, &container.readiness_probe] {
+                let probe = probe.as_ref().unwrap();
+                let port = &probe.tcp_socket.as_ref().unwrap().port;
+                assert!(
+                    sql_ports
+                        .iter()
+                        .any(|&p| *port == IntOrString::Int(p.into())),
+                    "{version} {auth:?} probes {port:?} but binds SQL on {sql_ports:?}"
+                );
+            }
         }
     }
 

@@ -359,23 +359,23 @@ pub(crate) struct BackgroundTask {
 
 /// Best-effort cancellation of the in-progress query on the connection
 /// `cancel_token` was derived from. Opens a fresh connection to send the cancel
-/// request. Cancellation is inherently racy and the caller aborts the task
-/// regardless, so failures are logged rather than propagated.
-async fn cancel_background_query(cancel_token: &CancelToken, url: &str, timeout: Duration) {
+/// request. Cancellation is inherently racy and callers go on regardless, so
+/// failures are logged rather than propagated.
+pub(crate) async fn cancel_query(cancel_token: &CancelToken, url: &str, timeout: Duration) {
     let tls = match tokio_postgres::Config::from_str(url)
         .map_err(anyhow::Error::from)
         .and_then(|config| make_tls_rustls(&config).map_err(anyhow::Error::from))
     {
         Ok(tls) => tls,
         Err(e) => {
-            tracing::warn!("could not build TLS connector to cancel background query: {e}");
+            tracing::warn!("could not build TLS connector to cancel query: {e}");
             return;
         }
     };
     match tokio::time::timeout(timeout, cancel_token.cancel_query(tls)).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::warn!("cancel request for background query failed: {e}"),
-        Err(_) => tracing::warn!("cancel request for background query timed out"),
+        Ok(Err(e)) => tracing::warn!("cancel request failed: {e}"),
+        Err(_) => tracing::warn!("cancel request timed out"),
     }
 }
 
@@ -570,7 +570,7 @@ impl State {
                     // Aborting `handle` alone leaves the query running on the
                     // server. Cancel it first so it cannot overlap consistency
                     // checks or later files, then abort and reap the task.
-                    cancel_background_query(&cancel_token, &url, self.default_timeout).await;
+                    cancel_query(&cancel_token, &url, self.default_timeout).await;
                     handle.abort_and_wait().await;
                     errors.push(anyhow!(
                         "background query did not complete before the end of the file: {desc}"
@@ -1198,8 +1198,9 @@ pub async fn create_state(
         })
         .await?;
 
-    let pgconn_task =
-        task::spawn(|| "pgconn_task", pgconn).map(|join| join.context("running SQL connection"));
+    let pgconn_task = task::spawn(|| "pgconn_task", pgconn)
+        .abort_on_drop()
+        .map(|join| join.context("running SQL connection"));
 
     let materialize_state =
         create_materialize_state(&config, materialize_catalog_config, pgclient).await?;

@@ -1589,6 +1589,15 @@
       "dyncfg": false
     },
     {
+      "name": "enable_postgres_sink",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Whether CREATE SINK INTO POSTGRES is allowed (Materialize).",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": false
+    },
+    {
       "name": "enable_postgres_source_failover",
       "typeName": "boolean",
       "default": "off",

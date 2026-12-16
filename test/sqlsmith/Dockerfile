@@ -28,9 +28,9 @@ RUN apt-get update && TZ=UTC DEBIAN_FRONTEND=noninteractive apt-get install -y -
 ADD https://api.github.com/repos/MaterializeInc/sqlsmith/git/refs/heads/master version.json
 
 # Build SQLsmith
-RUN git clone --single-branch --branch=master https://github.com/MaterializeInc/sqlsmith \
+RUN git clone --single-branch --branch=materialize https://github.com/MaterializeInc/sqlsmith \
     && cd sqlsmith \
-    && git checkout fe4d2b0c2575dfe5d81b930d35ed703e6842d109 \
+    && git checkout 0aacefdeeec26e4ed8e63856527e5e9c9fe86103 \
     && rm -rf .git \
     && cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=c++ . \
     && cmake --build . -j `nproc`

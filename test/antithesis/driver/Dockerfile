@@ -9,7 +9,7 @@
 
 MZFROM jobs
 
-FROM python:3.15-slim-trixie@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
+FROM python:3.15-slim-trixie@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
 
 COPY --from=0 /usr/local/bin/persistcli /usr/local/bin/persistcli
 ARG ANTITHESIS
@@ -18,7 +18,7 @@ RUN if [ -n "$ANTITHESIS" ]; then mkdir /symbols && ln -s /usr/local/bin/persist
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
-COPY --from=registry.k8s.io/kubectl:v1.37.3@sha256:82f06779a0dcd86225ffdb96c005418b9716093a39907a5ecf686d7a22e6b788 /bin/kubectl /usr/local/bin/
+COPY --from=registry.k8s.io/kubectl:v1.37.4@sha256:ffa73f706fa1bd37dee6b5300670334b0275a8754ac263f7623b1ff51e219c21 /bin/kubectl /usr/local/bin/
 
 # Antithesis catalogs the assertions of the Python sources in this directory.
 COPY driver.py persist_audit.py /opt/antithesis/catalog/

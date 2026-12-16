@@ -172,7 +172,6 @@ impl Context {
             balancer.external_certificate_secret_name(),
             None,
             CertificatePrivateKeyAlgorithm::Ecdsa,
-            Some(384),
         )
     }
 

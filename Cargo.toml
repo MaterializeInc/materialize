@@ -340,6 +340,7 @@ columnation = "0.1.2"
 compact_bytes = "0.2.1"
 compile-time-run = "0.2.12"
 console-subscriber = "0.5.0"
+const-hex = "1.20.0"
 core_affinity = "0.8.3"
 crc32c = "0.6.8"
 crc32fast = "1.5.0"
@@ -370,7 +371,7 @@ encoding = "0.2.0"
 enum-iterator = "2.1.0"
 enum-kinds = "0.5.1"
 fail = { version = "0.5.1", features = ["failpoints"] }
-fancy-regex = "0.20.0"
+fancy-regex = "0.21.0"
 flate2 = "1.1.9"
 frontegg = { version = "0.9.0", default-features = false }
 futures = "0.3.32"
@@ -530,9 +531,10 @@ serde-aux = "4.7.0"
 serde-reflection = "0.7.0"
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["serialize"] }
 serde_bytes = "0.11.19"
-serde_json = { version = "1.0.150", features = ["raw_value"] }
+serde_json = { version = "1.0.150", features = ["raw_value", "unbounded_depth"] }
 serde_plain = "1.0.2"
 serde_repr = "0.1.20"
+serde_stacker = "0.1.14"
 serde_urlencoded = "0.7.1"
 sha1 = "0.11.0"
 sha2 = "0.11.0"
@@ -543,6 +545,9 @@ smallvec = "1.15.1"
 snap = "1.1.1"
 socket2 = "0.6.3"
 sqlparser = "0.64.0"
+# Held back: 0.7 moves to `cipher` 0.5 and `signature` 3, duplicating crates
+# that `rsa`, `jsonwebtoken` and iceberg's `aes-gcm` still pull at the
+# previous version.
 ssh-key = "0.6.7"
 stacker = "0.1.24"
 static_assertions = "1.1"
@@ -558,6 +563,8 @@ tempfile = "3.27.0"
 termcolor = "1.4.1"
 thiserror = "2.0.18"
 tiberius = { version = "0.12", default-features = false, features = ["chrono", "native-tls", "sql-browser-tokio", "tds73"] }
+# Held back: jemalloc_pprof 0.9.0 requires 0.7. Bump both together once a
+# jemalloc_pprof release on 0.8 is out (polarsignals/rust-jemalloc-pprof#42).
 tikv-jemalloc-ctl = { version = "0.7", features = ["stats", "use_std"] }
 tikv-jemallocator = { version = "0.7", features = ["background_threads", "profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
 time = "0.3.17"

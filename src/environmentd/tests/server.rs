@@ -34,7 +34,7 @@ use jsonwebtoken::{DecodingKey, EncodingKey};
 use mz_adapter::session::SessionConfig;
 use mz_auth::password::Password;
 use mz_auth::{Authenticated, AuthenticatorKind};
-use mz_compute_types::plan::pinned::PinnedDataflow;
+use mz_compute_types::plan::pinned::{self, PinnedDataflow};
 use mz_environmentd::test_util::{self, Ca, KAFKA_ADDRS, PostgresErrorExt, make_pg_tls};
 use mz_environmentd::{WebSocketAuth, WebSocketResponse};
 use mz_frontegg_auth::{
@@ -2263,8 +2263,16 @@ async fn test_max_connections_limits() {
     let metrics_registry = MetricsRegistry::new();
 
     let tenant_id = Uuid::new_v4();
-    let regular_user = UserConfig::generate(tenant_id.clone(), "user@_.com", Vec::new());
-    let admin_user = UserConfig::generate(tenant_id.clone(), "admin@_.com", vec!["mzadmin".into()]);
+    let regular_user = UserConfig::generate(
+        tenant_id.clone(),
+        "user@_.com",
+        vec!["MaterializePlatform".into()],
+    );
+    let admin_user = UserConfig::generate(
+        tenant_id.clone(),
+        "admin@_.com",
+        vec!["MaterializePlatformAdmin".into()],
+    );
     let users = BTreeMap::from([
         (regular_user.email.clone(), regular_user.clone()),
         (admin_user.email.clone(), admin_user.clone()),
@@ -2297,7 +2305,6 @@ async fn test_max_connections_limits() {
             decoding_key: DecodingKey::from_rsa_pem(&ca.pkey.public_key_to_pem().unwrap()).unwrap(),
             tenant_id: Some(tenant_id),
             now: SYSTEM_TIME.clone(),
-            admin_role: "mzadmin".to_string(),
             refresh_drop_lru_size: DEFAULT_REFRESH_DROP_LRU_CACHE_SIZE,
             refresh_drop_factor: DEFAULT_REFRESH_DROP_FACTOR,
         },
@@ -5615,7 +5622,7 @@ async fn test_cert_reloading() {
         description: None,
         created_at: Utc::now(),
     }];
-    let roles = Vec::new();
+    let roles = vec!["MaterializePlatform".to_string()];
     let users = BTreeMap::from([(
         email.clone(),
         UserConfig {
@@ -5660,7 +5667,6 @@ async fn test_cert_reloading() {
             decoding_key: DecodingKey::from_rsa_pem(&ca.pkey.public_key_to_pem().unwrap()).unwrap(),
             tenant_id: Some(tenant_id),
             now: SYSTEM_TIME.clone(),
-            admin_role: "mzadmin".to_string(),
             refresh_drop_lru_size: DEFAULT_REFRESH_DROP_LRU_CACHE_SIZE,
             refresh_drop_factor: DEFAULT_REFRESH_DROP_FACTOR,
         },
@@ -9204,6 +9210,7 @@ fn test_pinned_plans_dir() {
         for statement in [
             "CREATE TABLE t1 (a int)",
             "CREATE TABLE t2 (a int)",
+            "CREATE TABLE t3 (a int)",
             "INSERT INTO t1 VALUES (1), (2)",
             "INSERT INTO t2 VALUES (2)",
             &format!("CREATE MATERIALIZED VIEW mv AS {join}"),
@@ -9215,6 +9222,13 @@ fn test_pinned_plans_dir() {
             "CREATE MATERIALIZED VIEW unstable_mv AS \
              SELECT mz_catalog.has_role(NULL::oid, 1::oid, 'USAGE')",
             "CREATE INDEX t1_a ON t1 (a)",
+            // A chain this long nests the pin far deeper than `serde_json`
+            // reads by default. It reads a table of its own so that no other
+            // plan here imports it.
+            &format!(
+                "CREATE INDEX deep_idx ON t3 (({}))",
+                vec!["a"; 500].join(" + ")
+            ),
         ] {
             client.batch_execute(statement).unwrap();
         }
@@ -9223,6 +9237,11 @@ fn test_pinned_plans_dir() {
         let control = global_id(&mut client, "control");
         assert!(pin_file(&mv).exists(), "creating {mv} pinned it");
         assert!(pin_file(&idx).exists(), "creating {idx} pinned it");
+        let deep_idx = global_id(&mut client, "deep_idx");
+        assert!(
+            pin_file(&deep_idx).exists(),
+            "creating {deep_idx} pinned it"
+        );
         // Refused pins do not count as fallbacks, which the assertion below
         // checks.
         for (name, refusal) in [
@@ -9270,9 +9289,8 @@ fn test_pinned_plans_dir() {
     );
     assert_eq!(fallbacks(&server), 1, "only the control fell back");
     let t1_a = global_id(&mut client, "t1_a");
-    let repinned: PinnedDataflow =
-        serde_json::from_slice(&std::fs::read(pin_file(&control)).unwrap())
-            .expect("the control's unreadable pin was replaced by a loadable one");
+    let repinned: PinnedDataflow = pinned::from_json(&std::fs::read(pin_file(&control)).unwrap())
+        .expect("the control's unreadable pin was replaced by a loadable one");
     assert!(
         repinned
             .sink_exports

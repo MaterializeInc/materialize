@@ -17,6 +17,8 @@ export const disabledFlexibleDeploymentFlags: Record<string, boolean> = {
   "support-page-cns-147": false,
   // The ticket form needs the Cloud global API's ticket endpoints.
   "support-ticket-form-cns-201": false,
+  // BYOC stacks are a Cloud global API feature.
+  "byoc-setup-cdx-22": false,
 };
 
 export const flexibleDeploymentFlags = new Proxy(

@@ -32,6 +32,13 @@ export type Region =
   | { regionInfo?: null; regionState: "disabled" };
 export type RegionInfo = NonNullable<Region["regionInfo"]>;
 export type RegionRequest = components["schemas"]["RegionRequest"];
+/** A BYOC stack: the customer's cluster. Not one of the console's own stacks. */
+export type ByocStack = components["schemas"]["StackResponse"];
+export type ByocStacks = components["schemas"]["Paginated_StackResponse"];
+export type CreateByocStackRequest =
+  components["schemas"]["CreateStackRequest"];
+/** The outputs of the customer's GCP grant module. */
+export type ByocStackGrant = components["schemas"]["GcpGrantRequest"];
 export type CreditBlock = components["schemas"]["CreditBlock"];
 export type CostBreakdownAccount =
   components["schemas"]["CostBreakdownAccount"];
@@ -198,6 +205,62 @@ export async function getRegion(
     await readRegionBody(response),
     response,
   );
+}
+
+export async function listByocStacks(
+  requestOptions: OpenApiRequestOptions = {},
+) {
+  const { headers, ...options } = requestOptions;
+  const { data, response } = await getClient().GET("/api/stack", {
+    signal: requestOptions?.signal,
+    headers,
+    ...options,
+  });
+  return handleOpenApiResponseWithBody(data, response);
+}
+
+export async function getByocStack(
+  name: string,
+  requestOptions: OpenApiRequestOptions = {},
+) {
+  const { headers, ...options } = requestOptions;
+  const { data, response } = await getClient().GET("/api/stack/{name}", {
+    params: { path: { name } },
+    signal: requestOptions?.signal,
+    headers,
+    ...options,
+  });
+  return handleOpenApiResponseWithBody(data, response);
+}
+
+export async function createByocStack(
+  body: CreateByocStackRequest,
+  requestOptions: OpenApiRequestOptions = {},
+) {
+  const { headers, ...options } = requestOptions;
+  const { data, response } = await getClient().POST("/api/stack", {
+    body,
+    signal: requestOptions?.signal,
+    headers,
+    ...options,
+  });
+  return handleOpenApiResponseWithBody(data, response);
+}
+
+export async function grantByocStack(
+  name: string,
+  grant: ByocStackGrant,
+  requestOptions: OpenApiRequestOptions = {},
+) {
+  const { headers, ...options } = requestOptions;
+  const { data, response } = await getClient().POST("/api/stack/{name}/grant", {
+    params: { path: { name } },
+    body: grant,
+    signal: requestOptions?.signal,
+    headers,
+    ...options,
+  });
+  return handleOpenApiResponseWithBody(data, response);
 }
 
 export async function getCredits(requestOptions: OpenApiRequestOptions = {}) {

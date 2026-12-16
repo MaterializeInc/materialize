@@ -994,59 +994,75 @@ impl<E: OptimizableExpr> MapFilterProject<E> {
     /// );
     /// ```
     pub fn optimize(&mut self) {
-        // Track sizes and iterate as long as they decrease.
-        let mut prev_size = None;
-        let mut self_size = usize::MAX;
-        // Continue as long as strict improvements occur.
-        while prev_size.map(|p| self_size < p).unwrap_or(true) {
-            // Lock in current size.
-            prev_size = Some(self_size);
+        if self.is_identity() {
+            return;
+        }
 
-            // We have an annoying pattern of mapping literals that already exist as columns (by filters).
-            // Try to identify this pattern, of a map that introduces an expression equated to a prior column,
-            // and then replace the mapped expression by a column reference.
-            //
-            // We think this is due to `LiteralLifting`, and we might investigate removing the introduciton in
-            // the first place. The tell-tale that we see when we fix is a diff that look likes
-            //
-            // - Project (#0, #2)
-            // -   Filter (#1 = 1)
-            // -     Map (1)
-            // -       Get l0
-            // + Filter (#1 = 1)
-            // +   Get l0
-            //
-            for (index, expr) in self.expressions.iter_mut().enumerate() {
-                // If `expr` matches a filter equating it to a column < index + input_arity, rewrite it
-                for (_, predicate) in self.predicates.iter() {
-                    if let Some(col) =
-                        E::equality_column_alias(predicate, expr, index + self.input_arity)
-                    {
-                        *expr = col;
-                    }
+        // A pass that changes nothing has reached a fixpoint, so no further pass is needed.
+        let before = self.clone();
+        self.optimize_pass();
+        if *self == before {
+            return;
+        }
+
+        // Make one more pass, and then continue as long as strict improvements occur.
+        let mut size = self.size();
+        loop {
+            self.optimize_pass();
+            let new_size = self.size();
+            if new_size >= size {
+                break;
+            }
+            size = new_size;
+        }
+    }
+
+    /// One pass of the optimizations of [`Self::optimize`].
+    fn optimize_pass(&mut self) {
+        // We have an annoying pattern of mapping literals that already exist as columns (by filters).
+        // Try to identify this pattern, of a map that introduces an expression equated to a prior column,
+        // and then replace the mapped expression by a column reference.
+        //
+        // We think this is due to `LiteralLifting`, and we might investigate removing the introduciton in
+        // the first place. The tell-tale that we see when we fix is a diff that look likes
+        //
+        // - Project (#0, #2)
+        // -   Filter (#1 = 1)
+        // -     Map (1)
+        // -       Get l0
+        // + Filter (#1 = 1)
+        // +   Get l0
+        //
+        for (index, expr) in self.expressions.iter_mut().enumerate() {
+            // If `expr` matches a filter equating it to a column < index + input_arity, rewrite it
+            for (_, predicate) in self.predicates.iter() {
+                if let Some(col) =
+                    E::equality_column_alias(predicate, expr, index + self.input_arity)
+                {
+                    *expr = col;
                 }
             }
-
-            // Optimization memoizes individual `ScalarExpr` expressions that
-            // are sure to be evaluated, canonicalizes references to the first
-            // occurrence of each, inlines expressions that have a reference
-            // count of one, and then removes any expressions that are not
-            // referenced.
-            self.memoize_expressions();
-            self.predicates.sort();
-            self.predicates.dedup();
-            self.inline_expressions();
-            self.remove_undemanded();
-
-            // Re-build `self` from parts to restore evaluation order invariants.
-            let (map, filter, project) = self.as_map_filter_project();
-            *self = Self::new(self.input_arity)
-                .map(map)
-                .filter(filter)
-                .project(project);
-
-            self_size = self.size();
         }
+
+        // Optimization memoizes individual `ScalarExpr` expressions that
+        // are sure to be evaluated, canonicalizes references to the first
+        // occurrence of each, inlines expressions that have a reference
+        // count of one, and then removes any expressions that are not
+        // referenced.
+        self.memoize_expressions();
+        self.predicates.sort();
+        self.predicates.dedup();
+        self.inline_expressions();
+        self.remove_undemanded();
+
+        // Re-build `self` from parts to restore evaluation order invariants.
+        let map = std::mem::take(&mut self.expressions);
+        let filter = std::mem::take(&mut self.predicates);
+        let project = std::mem::take(&mut self.projection);
+        *self = Self::new(self.input_arity)
+            .map(map)
+            .filter(filter.into_iter().map(|(_support, predicate)| predicate))
+            .project(project);
     }
 
     /// Total expression sizes across all expressions.
