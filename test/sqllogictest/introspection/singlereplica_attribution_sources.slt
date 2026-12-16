@@ -2006,10 +2006,11 @@ materialize.public.m_rmv  u43  materialized-view  NULL  NULL
 materialize.public.m_v_idx  u37  index  NULL  NULL
 materialize.public.m_v_idx  u37  view  NULL  NULL
 
-# EXPLAIN ANALYZE on a replaced materialized view reports the current plan.
+# EXPLAIN ANALYZE on a replaced materialized view filters on the
+# replacement's global ID. Filtering on the retired global ID returns no rows.
 # NOTE: right after APPLY REPLACEMENT, compute still reports the retired
 # export under the same name until its next logging update. This test runs
-# after that window, so it does not reproduce it.
+# after that window, so it does not reproduce mixing the two plans.
 query TTT
 EXPLAIN ANALYZE MEMORY FOR MATERIALIZED VIEW m_rmv;
 ----
