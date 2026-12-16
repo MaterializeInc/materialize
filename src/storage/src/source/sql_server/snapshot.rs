@@ -10,14 +10,16 @@
 //! Renders the operator that copies the initial snapshot of SQL Server tables.
 //!
 //! A leader worker locks every table to snapshot at once and broadcasts the snapshot [`Lsn`]
-//! over a feedback edge. Each worker reads the tables of the capture instances it is responsible
-//! for, in a transaction it begins while the leader holds the locks, so that every table is read
-//! as of that one [`Lsn`]. The leader releases the locks once every worker has begun its
-//! transaction. Each worker emits its rows at [`Lsn::minimum`] and sends a [`RewindRequest`] per
-//! export it reads, which tells the replication operator to retract the changes the snapshot
-//! already contains.
+//! over a feedback edge. It locks only once every worker has signalled, over a second feedback
+//! edge, that it is connected and ready to begin its transaction. Each worker reads the tables of
+//! the capture instances it is responsible for, in a transaction it begins while the leader holds
+//! the locks, so that every table is read as of that one [`Lsn`]. The leader releases the locks
+//! once every worker has begun its transaction. Each worker emits its rows at [`Lsn::minimum`]
+//! and sends a [`RewindRequest`] per export it reads, which tells the replication operator to
+//! retract the changes the snapshot already contains.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -73,6 +75,7 @@ pub(crate) fn render<'scope>(
     let mut builder = AsyncOperatorBuilder::new(op_name, scope.clone());
 
     let (feedback_handle, feedback_data) = scope.feedback(Default::default());
+    let (ready_feedback_handle, ready_feedback) = scope.feedback(Default::default());
 
     // One data output port per source export, in output index order. With concurrent
     // replication each port is held at the minimum only while this operator still has snapshot
@@ -96,6 +99,11 @@ pub(crate) fn render<'scope>(
     let mut snapshot_input = builder.new_disconnected_input(feedback_data, Pipeline);
     snapshot.broadcast().connect_loop(feedback_handle);
 
+    // Carries no data. Its frontier is empty once every worker has dropped its ready capability.
+    let (_, ready) = builder.new_output::<CapacityContainerBuilder<Vec<Infallible>>>();
+    let mut ready_input = builder.new_disconnected_input(ready_feedback, Pipeline);
+    ready.connect_loop(ready_feedback_handle);
+
     let is_snapshot_leader = config.responsible_for(SNAPSHOT_LEADER);
 
     // Read at render time, matching the value the persist sink reads in the same dataflow build.
@@ -110,8 +118,12 @@ pub(crate) fn render<'scope>(
         let busy_signal = Arc::clone(&config.busy_signal);
         Box::pin(SignaledFuture::new(busy_signal, async move {
             let (data_cap_sets, caps) = caps.split_at_mut(export_count);
-            let [rewind_cap_set, definite_error_cap_set, snapshot_cap_set]: &mut [_; 3] =
-                caps.try_into().unwrap();
+            let [
+                rewind_cap_set,
+                definite_error_cap_set,
+                snapshot_cap_set,
+                ready_cap_set,
+            ]: &mut [_; 4] = caps.try_into().unwrap();
             let mut data_outputs = SharedFuel::new(data_outputs);
             let worker_id = config.worker_id;
 
@@ -189,8 +201,12 @@ pub(crate) fn render<'scope>(
                 release_data_ports(data_cap_sets, keep);
             }
 
-            // Returning releases this worker's snapshot capability, which the leader waits on
-            // before releasing the table locks.
+            if !is_snapshot_leader {
+                failpoint_pause("sql_server_snapshot_ready_pause", "").await;
+            }
+
+            // Returning releases this worker's ready and snapshot capabilities. The leader waits
+            // on the first before it locks the tables and on the second before it releases them.
             if reader_instances.is_empty() && !is_snapshot_leader {
                 return Ok(());
             }
@@ -205,8 +221,6 @@ pub(crate) fn render<'scope>(
                 .await?;
             let mut client = mz_sql_server_util::Client::connect(connection_config).await?;
 
-            // These queries run before the leader locks the tables, which keeps them out of the
-            // window in which upstream writers are blocked.
             // TODO (maz): we can avoid this query by using SourceOutputInfo
             let reader_tables = mz_sql_server_util::inspect::get_tables_for_capture_instance(
                 &mut client,
@@ -241,6 +255,13 @@ pub(crate) fn render<'scope>(
                     export_stat.set_snapshot_records_staged(0);
                 }
             }
+
+            // Everything above is out of the window in which upstream writers are blocked. All
+            // that is left for this worker to do in that window is to begin its transaction.
+            //
+            // NOTE: A worker that fails above keeps its ready capability, see `build_fallible`.
+            // The leader then never locks, and waits until the dataflow restarts.
+            *ready_cap_set = CapabilitySet::new();
 
             // The leader locks every table that any worker snapshots and broadcasts the
             // snapshot LSN. A transient error on the leader leaves the other workers waiting for
@@ -288,6 +309,7 @@ pub(crate) fn render<'scope>(
                 tracing::info!(%config.worker_id, "timely-{worker_id} upstream is ready");
 
                 let fence_client = fence_client.insert(client.new_connection().await?);
+                while ready_input.next().await.is_some() {}
                 let locked = fence.insert(
                     SnapshotFence::acquire(
                         fence_client,
@@ -400,7 +422,7 @@ pub(crate) fn render<'scope>(
                             );
                         });
 
-                sql_server_snapshot_failpoint_pause(&table.name).await;
+                failpoint_pause("sql_server_snapshot_pause", &table.name).await;
 
                 // TODO(sql_server3): filter columns to only select columns required for Source.
                 let mut snapshot = std::pin::pin!(snapshot_txn.read_table(table));
@@ -508,19 +530,22 @@ fn ensure_tables_found<'a>(
     }
 }
 
-/// Test-only pause point, run before the operator reads any rows of `table`. Configuring the
-/// failpoint as `sql_server_snapshot_pause=return(<table name>)` holds the snapshot of that table
-/// until the failpoint is deactivated. `return(<table name>:<millis>)` holds it for that many
-/// milliseconds instead. The snapshot then completes in the same dataflow incarnation.
-async fn sql_server_snapshot_failpoint_pause(table: &str) {
+/// Test-only pause point. Configuring the failpoint `name` as `return(<target>)` holds the
+/// caller until the failpoint is deactivated. `return(<target>:<millis>)` holds it for that many
+/// milliseconds instead, after which the snapshot continues in the same dataflow incarnation.
+///
+/// `sql_server_snapshot_pause` runs before the operator reads any rows of a table, with the table
+/// name as its target. `sql_server_snapshot_ready_pause` runs on every worker but the leader
+/// before it signals that it is ready, with an empty target.
+async fn failpoint_pause(name: &str, target: &str) {
     let held_since = Instant::now();
     loop {
-        let held = fail::eval("sql_server_snapshot_pause", |payload| {
-            let (paused_table, millis) = payload
+        let held = fail::eval(name, |payload| {
+            let (paused_target, millis) = payload
                 .as_deref()
                 .map(|p| p.split_once(':').unwrap_or((p, "")))
                 .unwrap_or_default();
-            paused_table == table
+            paused_target == target
                 && millis.parse::<u64>().map_or(true, |millis| {
                     held_since.elapsed() < Duration::from_millis(millis)
                 })
