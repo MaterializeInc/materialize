@@ -582,3 +582,39 @@ $ mysql-execute name=mysql
 SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, ',ANSI_QUOTES', '');
 
 > DROP SOURCE mz_source CASCADE;
+
+# 13. `DROP DATABASE` drops every table of the database and logs no
+# `DROP TABLE`. Recreating the table must not revive the old one.
+
+$ mysql-execute name=mysql
+CREATE TABLE other.in_dropped_db (f1 INTEGER);
+INSERT INTO other.in_dropped_db VALUES (1);
+CREATE TABLE db_keep (f1 INTEGER);
+INSERT INTO db_keep VALUES (1);
+
+> BEGIN
+> CREATE SOURCE mz_source FROM MYSQL CONNECTION mysql_conn;
+> CREATE TABLE in_dropped_db FROM SOURCE mz_source (REFERENCE other.in_dropped_db);
+> CREATE TABLE db_keep FROM SOURCE mz_source (REFERENCE public.db_keep);
+> COMMIT
+
+> SELECT * FROM in_dropped_db;
+1
+> SELECT * FROM db_keep;
+1
+
+$ mysql-execute name=mysql
+DROP DATABASE other;
+CREATE DATABASE other;
+CREATE TABLE other.in_dropped_db (f1 INTEGER);
+INSERT INTO other.in_dropped_db VALUES (2);
+INSERT INTO db_keep VALUES (2);
+
+! SELECT * FROM in_dropped_db;
+contains:table was dropped
+
+> SELECT * FROM db_keep;
+1
+2
+
+> DROP SOURCE mz_source CASCADE;
