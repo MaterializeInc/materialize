@@ -11,6 +11,7 @@
 
 use std::any::Any;
 use std::fmt::Debug;
+use std::pin::pin;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,6 +24,7 @@ use mz_dyncfg::{Config, ConfigSet, ParameterScope};
 use mz_ore::metrics::MetricsRegistry;
 use mz_ore::now::SYSTEM_TIME;
 use mz_ore::url::SensitiveUrl;
+use mz_persist::indexed::encoding::{BatchColumnarFormat, BlobTraceUpdates};
 use mz_persist::location::{Blob, Consensus, ExternalError};
 use mz_persist_types::{Codec, Codec64};
 use prometheus::proto::{MetricFamily, MetricType};
@@ -40,7 +42,7 @@ use crate::internal::compact::{CompactConfig, CompactReq, Compactor};
 use crate::internal::encoding::Schemas;
 use crate::internal::gc::{GarbageCollector, GcReq};
 use crate::internal::machine::Machine;
-use crate::internal::state::EncodedSchemas;
+use crate::internal::state::{BatchPart, EncodedSchemas};
 use crate::internal::trace::FueledMergeRes;
 use crate::rpc::{NoopPubSubSender, PubSubSender};
 use crate::stats::STATS_COLLECTION_ENABLED;
@@ -156,6 +158,7 @@ pub async fn run(command: AdminArgs) -> Result<(), anyhow::Error> {
                 &args.state.consensus_uri,
                 &args.state.blob_uri,
                 registered_schemas,
+                true,
                 command.commit,
                 expected_version,
             )
@@ -425,6 +428,7 @@ where
         consensus_uri,
         blob_uri,
         |_, _| Ok(schemas.clone()),
+        false,
         commit,
         expected_version,
     )
@@ -464,6 +468,39 @@ fn registered_schemas(
     })
 }
 
+/// Errors if a part of `req` may hold only codec-encoded data. Compacting
+/// such a part re-encodes every value, which takes the shard's real types.
+async fn ensure_structured_inputs<T>(
+    req: &CompactReq<T>,
+    blob: &dyn Blob,
+    metrics: &Metrics,
+) -> Result<(), anyhow::Error>
+where
+    T: Timestamp + Lattice + Codec64 + Sync,
+{
+    for run_part in req.inputs.iter().flat_map(|x| &x.batch.parts) {
+        let mut parts = pin!(run_part.part_stream(req.shard_id, blob, metrics));
+        while let Some(part) = parts.try_next().await? {
+            let codec_only = match &*part {
+                // A part without a format predates structured writes, so it holds only codec data.
+                BatchPart::Hollow(x) => matches!(x.format, None | Some(BatchColumnarFormat::Row)),
+                BatchPart::Inline { updates, .. } => matches!(
+                    updates.decode::<T>(&metrics.columnar)?.updates,
+                    BlobTraceUpdates::Row(_)
+                ),
+            };
+            if codec_only {
+                bail!(
+                    "part {} holds only codec data, which persistcli cannot convert to columns \
+                     without the shard's key and value types",
+                    part.printable_name()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn force_compaction_with<K, V, T, D>(
     cfg: PersistConfig,
     metrics_registry: &MetricsRegistry,
@@ -471,6 +508,7 @@ async fn force_compaction_with<K, V, T, D>(
     consensus_uri: &SensitiveUrl,
     blob_uri: &SensitiveUrl,
     schemas: impl Fn(&Machine<K, V, T, D>, &CompactReq<T>) -> Result<Schemas<K, V>, anyhow::Error>,
+    structured_inputs_only: bool,
     commit: bool,
     expected_version: Option<Version>,
 ) -> Result<(), anyhow::Error>
@@ -535,6 +573,9 @@ where
                 req.desc.upper().elements(),
                 req.desc.since().elements(),
             );
+            if structured_inputs_only {
+                ensure_structured_inputs(&req, &*blob, &metrics).await?;
+            }
             let schemas = schemas(&machine, &req)?;
             if !commit {
                 info!("skipping compaction because --commit is not set");
@@ -880,6 +921,8 @@ mod tests {
     use mz_ore::metrics::MetricsRegistry;
     use mz_ore::now::SYSTEM_TIME;
     use mz_ore::url::SensitiveUrl;
+    use mz_persist::indexed::encoding::BatchColumnarFormat;
+    use mz_persist::mem::{MemBlob, MemBlobConfig};
     use mz_persist_types::ShardId;
     use mz_persist_types::codec_impls::{StringSchema, UnitSchema};
     use mz_persist_types::schema::SchemaId;
@@ -888,8 +931,12 @@ mod tests {
     use crate::cache::PersistClientCache;
     use crate::cfg::all_dyncfgs;
     use crate::cli::args::StateArgs;
+    use crate::internal::compact::CompactReq;
     use crate::internal::machine::Machine;
+    use crate::internal::metrics::Metrics;
+    use crate::internal::state::tests::hollow;
     use crate::internal::state::{BatchPart, HollowBatch, RunPart};
+    use crate::internal::trace::{IdHollowBatch, SpineId};
     use crate::read::ReadHandle;
     use crate::rpc::PubSubClientConnection;
     use crate::schema::CaESchema;
@@ -1195,5 +1242,33 @@ mod tests {
         .unwrap();
 
         assert_compacted(&machine, &mut read, batches_before).await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)]
+    async fn ensure_structured_inputs() {
+        let cfg = PersistConfig::new_for_tests();
+        let metrics = Metrics::new(&cfg, &MetricsRegistry::new());
+        let blob = MemBlob::open(MemBlobConfig::default());
+        for (format, ok) in [
+            (BatchColumnarFormat::Structured, true),
+            (BatchColumnarFormat::Row, false),
+        ] {
+            let mut batch = hollow(0u64, 1, &["part"], 1);
+            let RunPart::Single(BatchPart::Hollow(part)) = &mut batch.parts[0] else {
+                panic!("unexpected part: {batch:?}");
+            };
+            part.format = Some(format);
+            let req = CompactReq {
+                shard_id: ShardId::new(),
+                desc: batch.desc.clone(),
+                inputs: vec![IdHollowBatch {
+                    id: SpineId(0, 1),
+                    batch: Arc::new(batch),
+                }],
+            };
+            let res = super::ensure_structured_inputs(&req, &blob, &metrics).await;
+            assert_eq!(res.is_ok(), ok, "{format:?}: {res:?}");
+        }
     }
 }
