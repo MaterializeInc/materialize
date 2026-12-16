@@ -793,6 +793,9 @@ impl AbstractFunc {
 
                 if let Some(field_spec) = nested_spec {
                     if stringify {
+                        // Stringification maps a JSON null to SQL NULL.
+                        let nullable =
+                            field_spec.nullable || field_spec.values.may_contain(Datum::JsonNull);
                         // We only preserve value-range information when stringification
                         // is a noop. (Common in real queries.)
                         let values = match field_spec.values {
@@ -804,6 +807,7 @@ impl AbstractFunc {
                         };
                         ResultSpec {
                             values,
+                            nullable,
                             ..field_spec
                         }
                     } else {

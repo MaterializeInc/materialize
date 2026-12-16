@@ -64,7 +64,9 @@ pub mod teleport;
 pub const CONTROLLER_NAME: &str = "materialize";
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(derivative::Derivative), derivative(Default))]
 pub struct Config {
+    #[cfg_attr(test, derivative(Default(value = "CloudProvider::Local")))]
     pub cloud_provider: CloudProvider,
     pub region: String,
     pub create_balancers: bool,
@@ -117,6 +119,10 @@ pub struct Config {
     pub clusterd_tolerations: Option<Vec<Toleration>>,
     /// The name of a `PriorityClass` to assign to clusterd pods, if any.
     pub clusterd_priority_class_name: Option<String>,
+    #[cfg_attr(
+        test,
+        derivative(Default(value = "KubernetesImagePullPolicy::IfNotPresent"))
+    )]
     pub image_pull_policy: KubernetesImagePullPolicy,
     pub network_policies_internal_enabled: bool,
     pub network_policies_ingress_enabled: bool,

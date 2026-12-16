@@ -31,35 +31,39 @@ If these complain about `METADATA_BACKEND_URL`, then use `bin/cargo-test` instea
 `bin/cargo-test` sets `METADATA_BACKEND_URL` from its `--postgres` argument,
 which defaults to `MZDEV_POSTGRES` or else the local CockroachDB, and
 overwrites any value already in the environment. To run against another
-metadata store, pass `--postgres` or set `MZDEV_POSTGRES`. It also sets
-`RUST_MIN_STACK=8388608`, which some tests need to avoid stack overflows.
-CI's cargo-test step sets 4194304. A bare `cargo test` or `cargo nextest run`
-sets neither, so export it yourself.
+metadata store, pass `--postgres` or set `MZDEV_POSTGRES`.
+Both `cargo test` and `cargo nextest run` use the `RUST_MIN_STACK` default
+from `.cargo/config.toml` unless you set it in the environment.
 When using `-p`, our packages typically have an `mz-` suffix, e.g., `mz-adapter`.
 Rewrite datadriven test expectations with `REWRITE=1 cargo test ...`.
 Do not manually update `*.snap` files.
 Use `cargo test` followed by `cargo insta accept` to update snapshot files.
 
-### Scalar function registry
+### Function registry
 
-`cargo test -p mz-compute-types --test func_registry` snapshots every
-`UnaryFunc`, `BinaryFunc`, and `VariadicFunc` variant's properties and
-`#[sqlfunc]` body fingerprint into `src/compute-types/tests/snapshots/`. It
-fails when a variant is added or removed, when a recorded property changes,
-and when a `#[sqlfunc]` declaration or body changes. It records nothing for
-the bodies of hand-written variants, so a change to one of those passes.
+`cargo test -p mz-catalog --test builtin_registry` snapshots every
+`UnaryFunc`, `BinaryFunc`, `VariadicFunc`, `AggregateFunc`, and `TableFunc`
+variant's properties and `#[sqlfunc]` body fingerprint into
+`src/catalog/tests/snapshots/`. It fails when a variant is added or removed,
+when a recorded property changes, and when a `#[sqlfunc]` declaration or body
+changes. It records nothing for the bodies of hand-written variants, which
+include every `AggregateFunc` and `TableFunc` variant, so a change to one of
+those passes. It also records the SQL of SQL-defined builtin functions in
+the source half.
 Removals and property changes to a shipped `LIR_VERSION` require a bump
 **before** regenerating, because a rewrite at the old version silently
 overwrites that version's digest. See the mz-commit skill for the decision
 procedure. Then regenerate with
-`REWRITE=1 cargo test -p mz-compute-types --test func_registry` and review the
+`REWRITE=1 cargo test -p mz-catalog --test builtin_registry` and review the
 JSON diff. Never edit those files by hand. A new variant whose payload carries
 data needs a `Sample` in `src/expr/src/scalar/func/registry.rs`, and the panic
 names the function to add it to.
 
-The sibling `--test lir_schema` snapshots the serde schema of the whole LIR
-plan into `lir_v{LIR_VERSION}.json` and fails on shape changes anywhere under
-`src/compute-types/src/plan`, including `*Func` payloads. Regenerate with
+`cargo test -p mz-compute-types --test lir_schema` snapshots the serde schema
+of the whole LIR plan into
+`src/compute-types/tests/snapshots/lir_v{LIR_VERSION}.json` and fails on shape
+changes anywhere under `src/compute-types/src/plan`, including `*Func`
+payloads. Regenerate with
 `REWRITE=1 cargo test -p mz-compute-types --test lir_schema`.
 
 Some tests require access to a metadata store.

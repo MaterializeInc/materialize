@@ -157,7 +157,7 @@ the PR that taught it. Add to this file when a triage teaches something new.
 | `@codemirror-toolkit/react`, `@lezer/*` | 0.7 replaced the context API. `useViewEffect` reruns when its setup changes identity. Keep one `@lezer/highlight` copy, guarded by `CommandBlock/theme.test.ts` (#39610, #40629) |
 | `@babel/core` | 8 failed the console build. `@emotion/babel-plugin` 11 and jotai's Babel preset depend on Babel 7, and Babel 8 needs Node 22.18 (#40632, held in #40648) |
 | `@dagrejs/dagre`, `@dagrejs/graphlib` | dagre 3 bundles types and changes node order within a rank in most graphs. graphlib 4 keeps nodes in plain objects, so node ids must not be user-controlled names (#39685, #40647) |
-| `@frontegg/*` | Minors changed signup and auth types. Typecheck, then try login on the preview (#40341, #40394, #40580) |
+| `@frontegg/*` | Minors changed signup and auth types. Typecheck, then try login on the preview (#40341, #40394, #40580). The login box loads from Frontegg's CDN at the `@frontegg/js` version, and `console/src/fronteggRoutes.ts` copies its redirect check. Signed out, sign in from `/a` (expect the home page, not an empty one) and from `/access` (expect `/access/app-passwords`) (#41488) |
 | `framer-motion` | Imported directly and a Chakra 2 peer. Don't accept a replacement with `motion` (#40621, #40648) |
 | `@hookform/resolvers` | 7.0 broke only the typebox resolver. We import only `/zod` (#40454) |
 | `js-yaml` | Only a `resolutions` security floor. 5 breaks Redocly behind `yarn gen:api` (#40634, held below 5 in #40648) |

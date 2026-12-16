@@ -21,11 +21,12 @@ fi
 cd doc/user
 
 # Build main docs to public/
-hugo --gc --environment preview --baseURL "/materialize/$BUILDKITE_PULL_REQUEST"
+try hugo --gc --environment preview --baseURL "/materialize/$BUILDKITE_PULL_REQUEST"
 
 # Build skill docs to public/markdown-docs/. --environment preview makes their
 # absolute links point at preview.materialize.com, like the HTML build above.
-hugo --config config.toml,config.skill.toml --gc --environment preview --baseURL "/materialize/$BUILDKITE_PULL_REQUEST" --disableKinds 404,sitemap,robotsTXT,taxonomy
+try hugo --config config.toml,config.skill.toml --gc --environment preview --baseURL "/materialize/$BUILDKITE_PULL_REQUEST" --disableKinds 404,sitemap,robotsTXT,taxonomy
+try_status_report  # Before deploying
 
 cat > config.deployment.toml <<EOF
 [[deployment.targets]]

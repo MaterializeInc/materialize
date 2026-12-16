@@ -17,10 +17,11 @@ import re
 import time
 from datetime import UTC, datetime, timedelta
 from textwrap import dedent
-from threading import Thread
+from threading import Event, Thread
 
 import psycopg
 import pymysql
+import requests
 from psycopg.errors import OperationalError
 from psycopg.sql import SQL, Identifier
 
@@ -28,7 +29,11 @@ from materialize import buildkite
 from materialize.docker import mz_image
 from materialize.mz_version import MzVersion
 from materialize.mzcompose import get_default_system_parameters, sanitizer_enabled
-from materialize.mzcompose.composition import Composition, Service
+from materialize.mzcompose.composition import (
+    Composition,
+    Service,
+    WorkflowArgumentParser,
+)
 from materialize.mzcompose.service import Service as DockerService
 from materialize.mzcompose.services.kafka import Kafka
 from materialize.mzcompose.services.materialized import (
@@ -77,7 +82,7 @@ SERVICES = [
         name="hydration-flags",
         config={
             # renovate: datasource=docker depName=python versioning=docker
-            "image": "python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e",
+            "image": "python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d",
             "volumes": ["./mock_hydration_flags.py:/app/server.py"],
             "command": ["python3", "-u", "/app/server.py"],
             "healthcheck": {
@@ -207,7 +212,8 @@ USE test;
 
 def workflow_default(c: Composition) -> None:
     def process(name: str) -> None:
-        if name == "default":
+        # `catalog-server-huge-catalog` takes long enough for a CI step of its own.
+        if name in ["default", "catalog-server-huge-catalog"]:
             return
         with c.test_case(name):
             c.workflow(name)
@@ -2134,6 +2140,354 @@ def check_new_builtins_survive_promotion(
             ), f"global ids changed across promotion for {name}: {ids} -> {leader_ids}"
 
 
+HUGE_CATALOG_FROM_VERSION = "v26.51.1"
+
+
+def catalog_server_hydration(
+    c: Composition, service: str
+) -> dict[str, tuple[float, float] | None]:
+    """When each dataflow on the catalog server's replica in `service` hydrated,
+    in seconds since the epoch, and how many seconds that took. None for one
+    that has not hydrated."""
+    cursor = c.sql_cursor(service=service, user="mz_system", port=6877)
+    cursor.execute("SET cluster = mz_catalog_server")
+    cursor.execute("SET cluster_replica = r1")
+    cursor.execute("""
+        SELECT
+            d.name,
+            bool_or(h.hydrated_at IS NULL),
+            extract(epoch FROM max(h.hydrated_at))::float8,
+            extract(epoch FROM max(h.hydrated_at - h.installed_at))::float8
+        FROM mz_introspection.mz_compute_hydration_times_per_worker h
+        JOIN mz_introspection.mz_compute_exports e ON e.export_id = h.export_id
+        JOIN mz_introspection.mz_dataflows d ON d.id = e.dataflow_id
+        WHERE h.export_id NOT LIKE 't%'
+        GROUP BY d.name
+        """)
+    return {
+        name: None if unhydrated else (hydrated_at, seconds)
+        for name, unhydrated, hydrated_at, seconds in cursor.fetchall()
+    }
+
+
+def ready_to_promote_at(c: Composition, service: str) -> float:
+    """When `service` last announced that it is ready to promote, in seconds
+    since the epoch."""
+    logs = c.invoke("logs", service, capture=True, silent=True).stdout
+    times = re.findall(
+        r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z +INFO .*announced as ready to promote",
+        logs,
+    )
+    assert times, f"{service} never announced that it is ready to promote"
+    seconds, fraction = times[-1]
+    return datetime.fromisoformat(seconds).replace(tzinfo=UTC).timestamp() + float(
+        fraction or 0
+    )
+
+
+def seed_huge_catalog(c: Composition, scale: float) -> dict[str, int]:
+    """Grow the catalog on `mz_old` in the dimensions where production
+    catalogs are largest: the audit log, sink and source status history,
+    columns and comments, objects with frontiers, and dependencies. Returns
+    the minimum sizes that the catalog reached."""
+    tables = int(1000 * scale)
+    sinks = int(200 * scale)
+    sources = int(50 * scale)
+    status_toggles = int(100 * scale)
+    audit_events = int(2_000_000 * scale)
+
+    conn = c.sql_connection(service="mz_old", user="mz_system", port=6877)
+    cursor = conn.cursor()
+
+    def query(sql: str) -> list[tuple]:
+        cursor.execute(sql.encode())
+        return cursor.fetchall() if cursor.description else []
+
+    for limit in [
+        "max_tables",
+        "max_sinks",
+        "max_sources",
+        "max_materialized_views",
+        "max_objects_per_schema",
+    ]:
+        query(f"ALTER SYSTEM SET {limit} = 100000")
+    query("CREATE CLUSTER compute SIZE 'scale=1,workers=1', REPLICATION FACTOR 1")
+    query("CREATE CLUSTER storage SIZE 'scale=1,workers=1', REPLICATION FACTOR 1")
+
+    start = time.time()
+    columns = ", ".join(
+        f"c{i} {'bigint' if i % 3 == 0 else 'text'}" for i in range(100)
+    )
+    for i in range(tables):
+        query(f"CREATE TABLE wide_{i} ({columns})")
+        query(f"COMMENT ON TABLE wide_{i} IS 'wide table {i}'")
+        if i % 10 == 0:
+            query(f"CREATE VIEW wide_{i}_v AS SELECT c0, c1 FROM wide_{i}")
+            query(f"CREATE INDEX wide_{i}_v_idx IN CLUSTER compute ON wide_{i}_v (c0)")
+        if i % 50 == 0:
+            query(
+                f"CREATE MATERIALIZED VIEW wide_{i}_mv IN CLUSTER compute AS "
+                f"SELECT c0, count(*) FROM wide_{i} GROUP BY c0"
+            )
+    print(f"Created {tables} tables in {time.time() - start:.0f}s")
+
+    # Every toggle of the storage cluster's replication factor adds statuses to
+    # the history of each sink and source on it.
+    start = time.time()
+    query(
+        "CREATE CONNECTION kafka TO KAFKA (BROKER 'kafka:9092', SECURITY PROTOCOL PLAINTEXT)"
+    )
+    query("CREATE TABLE sink_input (a int)")
+    query("INSERT INTO sink_input VALUES (1)")
+    for i in range(sinks):
+        query(
+            f"CREATE SINK sink_{i} IN CLUSTER storage FROM sink_input "
+            f"INTO KAFKA CONNECTION kafka (TOPIC 'huge-catalog-sink-{i}') "
+            "FORMAT JSON ENVELOPE DEBEZIUM"
+        )
+    for i in range(sources):
+        query(
+            f"CREATE SOURCE counter_{i} IN CLUSTER storage "
+            "FROM LOAD GENERATOR COUNTER (TICK INTERVAL '1s')"
+        )
+        query(f"CREATE TABLE counter_{i}_t FROM SOURCE counter_{i}")
+
+    def await_running_sinks(expected: int) -> None:
+        for _ in range(600):
+            running = query("""
+                SELECT count(*)
+                FROM mz_internal.mz_sink_statuses s
+                JOIN mz_sinks k ON k.id = s.id
+                JOIN mz_clusters c ON c.id = k.cluster_id
+                WHERE c.name = 'storage' AND s.status = 'running'
+                """)[0][0]
+            if running == expected:
+                return
+            time.sleep(0.5)
+        raise RuntimeError(f"{running} sinks running, expected {expected}")
+
+    await_running_sinks(sinks)
+    for _ in range(status_toggles):
+        query("ALTER CLUSTER storage SET (REPLICATION FACTOR 0)")
+        await_running_sinks(0)
+        query("ALTER CLUSTER storage SET (REPLICATION FACTOR 1)")
+        await_running_sinks(sinks)
+    print(
+        f"Created {sinks} sinks and {sources} sources and toggled their cluster "
+        f"{status_toggles} times in {time.time() - start:.0f}s"
+    )
+
+    # Audit events of short-lived tables and replicas, as a deployment tool
+    # that recreates objects leaves behind. Injected, because generating this
+    # many through DDL would take hours.
+    start = time.time()
+    url = f"http://127.0.0.1:{c.port('mz_old', 6878)}/api/catalog/inject-audit-events"
+    batch: list[dict] = []
+    for i in range(audit_events // 4):
+        item = {
+            "id": f"u{1_000_000 + i}",
+            "database": "materialize",
+            "schema": "public",
+            "item": f"churn_{i}",
+        }
+        replica = {
+            "cluster_id": "u1",
+            "cluster_name": "quickstart",
+            "replica_id": f"u{1_000_000 + i}",
+            "replica_name": f"churn_{i}",
+            "reason": "manual",
+        }
+        batch += [
+            {
+                "event_type": event_type,
+                "object_type": "table",
+                "details": {"IdFullNameV1": item},
+                "user": "deployer",
+            }
+            for event_type in ["create", "drop"]
+        ]
+        batch += [
+            {
+                "event_type": "create",
+                "object_type": "cluster-replica",
+                "details": {
+                    "CreateClusterReplicaV4": {
+                        **replica,
+                        "logical_size": "scale=1,workers=1",
+                        "billed_as": None,
+                        "internal": False,
+                    }
+                },
+                "user": "deployer",
+            },
+            {
+                "event_type": "drop",
+                "object_type": "cluster-replica",
+                "details": {"DropClusterReplicaV3": replica},
+                "user": "deployer",
+            },
+        ]
+        # The endpoint refuses bodies over its size limit.
+        if len(batch) >= 20_000:
+            requests.post(url, json=batch, timeout=600).raise_for_status()
+            batch = []
+    if batch:
+        requests.post(url, json=batch, timeout=600).raise_for_status()
+    print(f"Injected {audit_events} audit events in {time.time() - start:.0f}s")
+
+    return {
+        "audit events": audit_events,
+        "sink status history": 3 * sinks * status_toggles,
+        "source status history": sources * status_toggles,
+        "user columns": 100 * tables,
+        "comments": tables,
+    }
+
+
+def catalog_sizes(c: Composition, service: str) -> dict[str, int]:
+    cursor = c.sql_cursor(service=service, user="mz_system", port=6877)
+    # A read of a collection that never hydrates blocks forever.
+    cursor.execute("SET statement_timeout = '120s'")
+    cursor.execute("""
+        SELECT 'audit events', count(*) FROM mz_audit_events
+        UNION ALL SELECT 'sink status history', count(*) FROM mz_internal.mz_sink_status_history
+        UNION ALL SELECT 'source status history', count(*) FROM mz_internal.mz_source_status_history
+        UNION ALL SELECT 'user columns', count(*) FROM mz_columns WHERE id LIKE 'u%'
+        UNION ALL SELECT 'comments', count(*) FROM mz_internal.mz_comments
+        """)
+    return dict(cursor.fetchall())
+
+
+def workflow_catalog_server_huge_catalog(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    parser.add_argument(
+        "--scale",
+        type=float,
+        default=1.0,
+        help="multiplies the size of the seeded catalog",
+    )
+    args = parser.parse_args()
+
+    c.down(destroy_volumes=True)
+    with c.override(
+        Materialized(
+            name="mz_old",
+            image=mz_image("materialized", HUGE_CATALOG_FROM_VERSION),
+            sanity_restart=False,
+            deploy_generation=0,
+            system_parameter_defaults=get_default_system_parameters(
+                version=MzVersion.parse_mz(HUGE_CATALOG_FROM_VERSION)
+            ),
+            external_metadata_store=True,
+        ),
+        Materialized(
+            name="mz_new",
+            sanity_restart=False,
+            deploy_generation=1,
+            system_parameter_defaults=SYSTEM_PARAMETER_DEFAULTS,
+            restart="on-failure",
+            external_metadata_store=True,
+            healthcheck=LEADER_STATUS_HEALTHCHECK,
+        ),
+    ):
+        c.up("kafka", "mz_old")
+        minimums = seed_huge_catalog(c, args.scale)
+
+        def check_sizes(service: str, minimums: dict[str, int]) -> dict[str, int]:
+            sizes = catalog_sizes(c, service)
+            print(f"Catalog sizes in {service}: {sizes}")
+            small = {k: v for k, v in sizes.items() if v < minimums[k]}
+            assert not small, f"{service} has less than {minimums}: {small}"
+            return sizes
+
+        old_sizes = check_sizes("mz_old", minimums)
+
+        replaced = ["mz_audit_events", "mz_comments", "mz_default_privileges"]
+
+        def shard_ids(service: str) -> dict[str, str]:
+            ids = c.sql_query(
+                f"""
+                SELECT name, id FROM mz_materialized_views
+                WHERE id LIKE 's%'
+                AND name IN ({", ".join(f"'{name}'" for name in replaced)})
+                """,
+                service=service,
+                reuse_connection=False,
+            )
+            assert len(ids) == len(replaced), f"{service} has {ids}"
+            return {name: get_persist_shard_id(c, id, service) for name, id in ids}
+
+        old_shards = shard_ids("mz_old")
+
+        start = time.time()
+        c.up("mz_new")
+        c.await_mz_deployment_status(DeploymentStatus.READY_TO_PROMOTE, "mz_new")
+        ready_at = ready_to_promote_at(c, "mz_new")
+
+        hydration = catalog_server_hydration(c, "mz_new")
+        # Builtin materialized views are left out, because one that folds to a
+        # constant has no dataflow, such as `mz_aws_privatelink_connections`
+        # without an AWS context.
+        expected = {
+            f"Dataflow: {schema}.{name}"
+            for schema, name in c.sql_query(
+                "SELECT schema_name, name FROM mz_internal.mz_builtin_indexes",
+                service="mz_new",
+                reuse_connection=False,
+            )
+        }
+        slowest = sorted(
+            (h[1], name) for name, h in hydration.items() if h is not None
+        )[-5:]
+        print(
+            f"Ready to promote after {ready_at - start:.0f}s, the catalog server "
+            f"hydrated {len(hydration)} dataflows, the slowest in seconds: {slowest}"
+        )
+        unhydrated = sorted(
+            name
+            for name in expected | hydration.keys()
+            if (h := hydration.get(name)) is None or h[0] > ready_at
+        )
+        assert (
+            not unhydrated
+        ), f"catalog server dataflows not hydrated at ReadyToPromote: {unhydrated}"
+
+        # Reading what the workflow seeded off the new generation's catalog
+        # server shows that it hydrated over all of it. All of these only grow
+        # on the leader.
+        check_sizes("mz_new", old_sizes)
+
+        c.promote_mz("mz_new", retire_mz_service="mz_old")
+        c.await_mz_deployment_status(DeploymentStatus.IS_LEADER, "mz_new")
+
+        reused, rebuilt = await_reconciliation_metrics(c, "mz_new")
+        assert reused > 0
+        assert (
+            rebuilt == 0
+        ), f"{rebuilt} catalog server dataflows have been replaced, expected all to be reused"
+
+        # A dataflow that came back under other global ids, or on a restarted
+        # replica, would hydrate again without counting as replaced.
+        promoted = catalog_server_hydration(c, "mz_new")
+        changed = sorted(
+            name
+            for name in hydration.keys() | promoted.keys()
+            if name not in hydration
+            or name not in promoted
+            or hydration[name] != promoted[name]
+        )
+        assert (
+            not changed
+        ), f"catalog server dataflows hydrated again after promotion: {changed}"
+
+        new_shards = shard_ids("mz_new")
+        for name, old_shard in old_shards.items():
+            assert (
+                new_shards[name] != old_shard
+            ), f"upgrading from {HUGE_CATALOG_FROM_VERSION} keeps the shard of {name}, pin an older release"
+
+
 def workflow_builtin_views_drop_shards(c: Composition) -> None:
     """
     Verify that a builtin table or materialized view that became a view keeps
@@ -3092,6 +3446,7 @@ def workflow_ddl(c: Composition) -> None:
         > CREATE TABLE t4 (a INT);
         """))
 
+    c.await_mz_deployment_status(DeploymentStatus.READY_TO_PROMOTE, "mz_new")
     with c.override(
         Testdrive(
             materialize_url="postgres://materialize@mz_new:6875",
@@ -3156,7 +3511,6 @@ def workflow_ddl(c: Composition) -> None:
             <TIMESTAMP> 1 2 a
             """))
 
-        c.await_mz_deployment_status(DeploymentStatus.READY_TO_PROMOTE, "mz_new")
         # mz_old runs without a restart policy, so its container exits once
         # the fence stops environmentd. The loop below asserts exactly that.
         c.promote_mz("mz_new", retire_mz_service=None)
@@ -4345,3 +4699,89 @@ def workflow_system_replica_id_collision(c: Composition) -> None:
             time.time() < deadline
         ), f"mz_new runs {ids}, expected one id other than {old_id}"
         time.sleep(1)
+
+
+def workflow_expression_cache_open_during_leader_writes(c: Composition) -> None:
+    """Verify that mz_new opens the expression cache while mz_old keeps writing to it."""
+    c.down(destroy_volumes=True)
+    c.up("mz_old")
+    c.sql(
+        "ALTER SYSTEM SET enable_drop_in_use_index = true",
+        service="mz_old",
+        port=6877,
+        user="mz_system",
+    )
+    # mv's cached plan imports t_idx, so dropping t_idx leaves a stale entry for mz_new's open.
+    # Its 200 columns make the entry larger than persist inlines (persist_inline_writes_single_max_bytes),
+    # so an open that removed it would write it to blob on every attempt.
+    columns = ", ".join(f"a + {i} AS c{i}" for i in range(200))
+    c.sql(
+        f"""
+        CREATE TABLE t (a int);
+        CREATE INDEX t_idx ON t (a);
+        CREATE MATERIALIZED VIEW mv AS SELECT {columns} FROM t;
+        DROP INDEX t_idx;
+        """,
+        service="mz_old",
+    )
+
+    stop = Event()
+    writes = [0]
+    errors: list[Exception] = []
+
+    def write_expression_cache() -> None:
+        try:
+            cursor = c.sql_cursor(service="mz_old")
+            while not stop.is_set():
+                # Replacing a view appends its invalidation to the expression cache shard, an empty
+                # one for a temporary view, which advances the shard's upper. Temporary items do not
+                # make mz_new restart for DDL.
+                cursor.execute(b"CREATE OR REPLACE TEMPORARY VIEW churn AS SELECT 1")
+                writes[0] += 1
+        except Exception as e:
+            errors.append(e)
+
+    writer = Thread(target=write_expression_cache)
+    writer.start()
+    try:
+        with c.override(
+            Materialized(
+                name="mz_new",
+                sanity_restart=False,
+                deploy_generation=1,
+                system_parameter_defaults=SYSTEM_PARAMETER_DEFAULTS,
+                restart="on-failure",
+                external_metadata_store=True,
+                default_replication_factor=2,
+                # Slow blob writes, like S3 PUTs, widen the race for an open that writes: mz_old
+                # advances the upper between mz_new reading it and mz_new's compare_and_append.
+                environment_extra=["FAILPOINTS=fileblob_set_sync=sleep(500)"],
+            )
+        ):
+            writes_before_boot = writes[0]
+            c.up("mz_new", wait=False)
+            deadline = time.time() + 180
+            while True:
+                try:
+                    c.sql("SELECT 1", service="mz_new", reuse_connection=False)
+                    break
+                except (OperationalError, CommandFailureCausedUIError):
+                    assert (
+                        time.time() < deadline
+                    ), "mz_new did not boot while mz_old was writing to the expression cache"
+                    time.sleep(1)
+            assert (
+                writes[0] > writes_before_boot
+            ), "mz_old did not write the expression cache during mz_new's boot"
+            logs = c.invoke("logs", "mz_new", capture=True).stdout
+            assert (
+                "Unable to open expression cache" not in logs
+            ), "mz_new panicked in a boot"
+            assert re.search(
+                r"reconciled the expression cache .*read_only=true.*removed_dropped_index_import=[1-9]",
+                logs,
+            ), "mz_new's read-only open did not see mv's stale entry"
+    finally:
+        stop.set()
+        writer.join()
+    assert not errors, f"the writer on mz_old failed: {errors}"

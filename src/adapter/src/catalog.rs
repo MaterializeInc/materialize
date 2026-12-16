@@ -1473,11 +1473,6 @@ impl Catalog {
         self.state.default_privileges.iter()
     }
 
-    pub fn pack_item_update(&self, id: CatalogItemId, diff: Diff) -> Vec<BuiltinTableUpdate> {
-        self.state
-            .resolve_builtin_table_updates(self.state.pack_item_update(id, diff))
-    }
-
     pub fn pack_storage_usage_update(
         &self,
         event: VersionedStorageUsage,
@@ -3972,7 +3967,7 @@ mod tests {
 
         // Execute the function as much as possible, ensuring no panics occur, but
         // otherwise ignoring eval errors. We also do various other checks.
-        let res = (op.0)(&ecx, scalars, &imp.params, vec![]);
+        let res = (op.build)(&ecx, scalars, &imp.params, vec![]);
         if let Ok(hir) = res {
             let uneliminated_result_row = {
                 if let HirScalarExpr::CallUnary { func, .. } = &hir

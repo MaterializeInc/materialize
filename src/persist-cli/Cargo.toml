@@ -26,6 +26,7 @@ clap = { workspace = true, features = ["env"] }
 differential-dataflow.workspace = true
 futures.workspace = true
 humantime.workspace = true
+mz-build-info = { path = "../build-info" }
 mz-dyncfg = { path = "../dyncfg" }
 mz-http-util = { path = "../http-util" }
 mz-orchestrator-tracing = { path = "../orchestrator-tracing" }

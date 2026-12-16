@@ -9,6 +9,8 @@
 
 // Global indexes
 export const SELECT_MENU_Z_INDEX = 10;
+// Below Chakra modals (1400), so the shell's own modals open above it.
+export const QUAKE_CONSOLE_Z_INDEX = 1300;
 export const MODAL_TOOLTIP_Z_INDEX = 1401;
 export const DEVTOOL_BUTTONS_Z_INDEX = 2000;
 export const STATUS_PAGE_WIDGET_Z_INDEX = 9999;

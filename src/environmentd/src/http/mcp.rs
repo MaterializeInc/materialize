@@ -69,7 +69,7 @@ use tracing::{debug, warn};
 
 use crate::http::AuthedClient;
 use crate::http::mcp_metrics::{McpCallStatus, McpMetrics, ToolCallGuard};
-use crate::http::sql::{SqlRequest, SqlResponse, SqlResult, execute_request};
+use crate::http::sql::{SqlError, SqlRequest, SqlResponse, SqlResult, execute_request};
 
 // To add a tool: a `ToolsCallParams` variant and its `route_name` arm, an entry in
 // `handle_tools_list`, a `handle_tools_call` arm, and a mention in each route's
@@ -134,6 +134,8 @@ struct RawRequest {
     #[serde(default, deserialize_with = "present_id")]
     id: Option<serde_json::Value>,
     method: Option<serde_json::Value>,
+    /// `Some(Null)` for `"params": null`, which the notification check refuses.
+    #[serde(default, deserialize_with = "present_id")]
     params: Option<serde_json::Value>,
 }
 
@@ -335,7 +337,9 @@ enum McpRequestError {
     MethodNotFound(String),
     #[error("Tool not found: {0}")]
     ToolNotFound(String),
-    #[error("Data product not found: {0}")]
+    #[error(
+        "Data product not found: {0}. It may not exist, or your role may lack the privileges to read it."
+    )]
     DataProductNotFound(String),
     #[error("Query validation failed: {0}")]
     QueryValidationFailed(String),
@@ -418,17 +422,18 @@ where
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
-/// MCP request ids are strings or numbers. Any other id, `null` included, gets
-/// `-32600` with no id in the reply.
+/// MCP request ids are strings or integers. Any other id, `null` and fractions
+/// included, gets `-32600` with no id in the reply.
 fn is_valid_request_id(id: &serde_json::Value) -> bool {
-    matches!(
-        id,
-        serde_json::Value::String(_) | serde_json::Value::Number(_)
-    )
+    match id {
+        serde_json::Value::String(_) => true,
+        serde_json::Value::Number(n) => n.is_i64() || n.is_u64(),
+        _ => false,
+    }
 }
 
 fn invalid_id() -> McpRequestError {
-    McpRequestError::InvalidRequest("id must be a string or a number".into())
+    McpRequestError::InvalidRequest("id must be a string or an integer".into())
 }
 
 /// MCP method variants with their associated parameters.
@@ -437,10 +442,10 @@ fn invalid_id() -> McpRequestError {
 enum McpMethod {
     #[serde(rename = "initialize")]
     Initialize(#[allow(dead_code)] InitializeParams),
-    /// `params` is accepted and ignored: clients may attach `_meta`, and a unit
-    /// variant would fail the whole request with a non-JSON-RPC 422.
+    /// Not a unit variant: clients attach `params`, and a unit variant would fail
+    /// the whole request with a non-JSON-RPC 422.
     #[serde(rename = "tools/list")]
-    ToolsList(#[allow(dead_code)] Option<serde_json::Value>),
+    ToolsList(Option<ToolsListParams>),
     #[serde(rename = "tools/call")]
     ToolsCall(#[serde(deserialize_with = "deserialize_tools_call")] ToolsCallParams),
     /// Keepalive, and the post-initialize acknowledgement. Named so their
@@ -470,6 +475,15 @@ impl std::fmt::Display for McpMethod {
             McpMethod::Unknown => write!(f, "unknown"),
         }
     }
+}
+
+/// The client's `tools/list` params. Unknown fields such as `_meta` are ignored.
+#[derive(Debug, Deserialize)]
+struct ToolsListParams {
+    /// Any type is accepted, since the server never issues a cursor and so any
+    /// non-null cursor is invalid. A `String` would make a numeric cursor fail
+    /// the parse, which revisions before 2026-07-28 answer with a 422.
+    cursor: Option<serde::de::IgnoredAny>,
 }
 
 /// The client's `initialize` params. Deserialized so a malformed request fails,
@@ -1207,8 +1221,23 @@ async fn handle_mcp_request(
     // any other status as a response to parse and close on the empty body.
     if is_notification {
         // 2026-07-28 refuses a notification it cannot accept with a 400.
-        if protocol.is_modern() && request.jsonrpc != JSONRPC_VERSION {
-            let err = McpRequestError::InvalidRequest("not a JSON-RPC 2.0 request".into());
+        let refusal = if !protocol.is_modern() {
+            None
+        } else if request.jsonrpc != JSONRPC_VERSION {
+            Some(McpRequestError::InvalidRequest(
+                "not a JSON-RPC 2.0 request".into(),
+            ))
+        } else if RawRequest::parse(&body)
+            .and_then(|raw| raw.params)
+            .is_some_and(|params| !params.is_object())
+        {
+            Some(McpRequestError::InvalidParams(
+                "params must be an object".into(),
+            ))
+        } else {
+            None
+        };
+        if let Some(err) = refusal {
             record_request(McpCallStatus::Error(err.error_type()));
             let response = McpResponse::error(None, err.into());
             return (StatusCode::BAD_REQUEST, Json(response)).into_response();
@@ -1428,8 +1457,15 @@ async fn handle_mcp_method(
                 read_data_product_tool_enabled,
             )
         }
-        McpMethod::ToolsList(_) => {
+        McpMethod::ToolsList(params) => {
             debug!(endpoint = %endpoint_type, "Processing tools/list");
+            if protocol.is_modern()
+                && params
+                    .as_ref()
+                    .is_some_and(|params| params.cursor.is_some())
+            {
+                return Err(McpRequestError::InvalidParams("invalid cursor".into()));
+            }
             handle_tools_list(
                 endpoint_type,
                 query_tool_enabled,
@@ -1983,7 +2019,7 @@ fn select_single_rows(
                 rows = Some(r);
             }
             SqlResult::Err { error, .. } => {
-                return Err(McpRequestError::QueryExecutionFailed(error.message));
+                return Err(McpRequestError::QueryExecutionFailed(sql_error_text(error)));
             }
             SqlResult::Ok { .. } => continue,
         }
@@ -1992,6 +2028,19 @@ fn select_single_rows(
     rows.ok_or_else(|| {
         McpRequestError::QueryExecutionFailed("Query did not return any results".to_string())
     })
+}
+
+/// The error's message with its DETAIL line, as psql prints it. The detail often
+/// names what to fix, such as the privilege a role lacks.
+// NOTE: The HINT is left out. Hints are written for pgwire sessions, for example
+// "Use `SET cluster_replica = ...`", which the MCP tools refuse to run.
+fn sql_error_text(error: SqlError) -> String {
+    let mut text = error.message;
+    if let Some(detail) = error.detail {
+        text.push_str("\nDETAIL: ");
+        text.push_str(&detail);
+    }
+    text
 }
 
 /// Serialize rows to JSON and enforce the response size cap.
@@ -2733,6 +2782,29 @@ mod tests {
         let err = select_single_rows(vec![ok_result(), err_result("boom")]).unwrap_err();
         match err {
             McpRequestError::QueryExecutionFailed(msg) => assert_eq!(msg, "boom"),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[mz_ore::test]
+    fn test_select_single_rows_keeps_detail_drops_hint() {
+        let error = SqlResult::Err {
+            error: SqlError {
+                message: "permission denied for TABLE \"t\"".to_string(),
+                code: "42501".to_string(),
+                detail: Some("The 'r' role needs SELECT privileges on TABLE \"t\"".to_string()),
+                hint: Some("Ask an administrator.".to_string()),
+                position: None,
+            },
+            notices: vec![],
+        };
+        let err = select_single_rows(vec![error]).unwrap_err();
+        match err {
+            McpRequestError::QueryExecutionFailed(msg) => assert_eq!(
+                msg,
+                "permission denied for TABLE \"t\"\n\
+                 DETAIL: The 'r' role needs SELECT privileges on TABLE \"t\""
+            ),
             other => panic!("unexpected error: {other:?}"),
         }
     }
@@ -3604,6 +3676,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":null}"#,
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"progressToken":0}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":1}}"#,
         ] {
             let req: McpRequest = serde_json::from_str(body)
                 .unwrap_or_else(|e| panic!("tools/list must deserialize: {body}: {e}"));
@@ -4187,5 +4260,16 @@ mod tests {
             .check("tools/list", ToolName::NotToolsCall)
             .expect_err("non-ASCII Mcp-Method");
         assert_eq!(err.error_code(), error_codes::HEADER_MISMATCH);
+    }
+
+    #[mz_ore::test]
+    fn request_ids_are_strings_or_integers() {
+        let parse = |id: &str| serde_json::from_str::<serde_json::Value>(id).expect("valid JSON");
+        for id in ["1", "0", "-7", "18446744073709551615", r#""abc""#, r#""""#] {
+            assert!(is_valid_request_id(&parse(id)), "{id} is a valid id");
+        }
+        for id in ["1.5", "1e3", "1.0", "null", "true", "[]", "{}"] {
+            assert!(!is_valid_request_id(&parse(id)), "{id} is not a valid id");
+        }
     }
 }

@@ -38,7 +38,7 @@ mcp-unified
 {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_data_product_details","arguments":{"name":"\"materialize\".\"public\".\"missing\""}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"Data product not found: \"materialize\".\"public\".\"missing\""}],"isError":true}}
+{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"Data product not found: \"materialize\".\"public\".\"missing\". It may not exist, or your role may lack the privileges to read it."}],"isError":true}}
 
 # Without a cluster, query runs on the session's default cluster.
 mcp-unified

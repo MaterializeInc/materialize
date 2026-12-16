@@ -1500,26 +1500,17 @@ impl CatalogState {
             // by mz_internal.mz_catalog_raw, so cluster rows do not produce
             // builtin table updates here.
             StateUpdateKind::Cluster(_) => Vec::new(),
-            StateUpdateKind::IntrospectionSourceIndex(introspection_source_index) => {
-                self.pack_item_update(introspection_source_index.item_id, diff)
-            }
             // mz_cluster_replicas is a MaterializedView backed by
             // mz_internal.mz_catalog_raw.
             StateUpdateKind::ClusterReplica(_) => Vec::new(),
             StateUpdateKind::ClusterReplicaSize(size) => {
                 Self::pack_replica_size_update(&size.name, &size.allocation, diff)
             }
-            StateUpdateKind::SystemObjectMapping(system_object_mapping) => {
-                // Runtime-alterable system objects have real entries in the
-                // items collection and so get handled through the normal
-                // `StateUpdateKind::Item`.`
-                if !system_object_mapping.unique_identifier.runtime_alterable() {
-                    self.pack_item_update(system_object_mapping.unique_identifier.catalog_id, diff)
-                } else {
-                    vec![]
-                }
-            }
-            StateUpdateKind::Item(item) => self.pack_item_update(item.id, diff),
+            // The item relations are derived from the catalog, so items do
+            // not produce builtin table updates here.
+            StateUpdateKind::IntrospectionSourceIndex(_)
+            | StateUpdateKind::SystemObjectMapping(_)
+            | StateUpdateKind::Item(_) => Vec::new(),
             StateUpdateKind::Comment(_) => Vec::new(),
             StateUpdateKind::SourceReferences(_) => Vec::new(),
             // mz_audit_events is a MaterializedView backed by
@@ -1746,8 +1737,7 @@ impl CatalogState {
         builtin_views: Vec<(&'static BuiltinView, CatalogItemId, GlobalId)>,
         retractions: &mut InProgressRetractions,
         local_expression_cache: &mut LocalExpressionCache,
-    ) -> Vec<BuiltinTableUpdate<&'static BuiltinTable>> {
-        let mut builtin_table_updates = Vec::with_capacity(builtin_views.len());
+    ) {
         let (updates, additions): (Vec<_>, Vec<_>) =
             builtin_views
                 .into_iter()
@@ -1763,9 +1753,7 @@ impl CatalogState {
             // was parsed, planned, and optimized using the compiled in definition, not the
             // definition from a previous version. So we can just stick the old entry back into the
             // catalog.
-            let item_id = entry.id();
             state.insert_entry(entry);
-            builtin_table_updates.extend(state.pack_item_update(item_id, Diff::ONE));
         }
 
         let mut handles = Vec::new();
@@ -1784,7 +1772,6 @@ impl CatalogState {
             .into_iter()
             .map(|(view, item_id, gid)| (item_id, (view, gid)))
             .collect();
-        let item_ids: Vec<_> = views.keys().copied().collect();
 
         let mut ready: VecDeque<CatalogItemId> = views.keys().cloned().collect();
         while !handles.is_empty() || !ready.is_empty() || !awaiting_all.is_empty() {
@@ -1966,15 +1953,6 @@ impl CatalogState {
         );
         assert!(awaiting_all.is_empty());
         assert!(views.is_empty());
-
-        // Generate a builtin table update for all the new views.
-        builtin_table_updates.extend(
-            item_ids
-                .into_iter()
-                .flat_map(|id| state.pack_item_update(id, Diff::ONE)),
-        );
-
-        builtin_table_updates
     }
 
     /// Associates a name, `CatalogItemId`, and entry.
@@ -2186,6 +2164,7 @@ impl CatalogState {
             ),
             conn_id: None,
             resolved_ids: [(log_item_id, log_global_id)].into_iter().collect(),
+            function_body_ids: ResolvedIds::empty(),
             cluster_id,
             is_retained_metrics_object: false,
             custom_logical_compaction_window: None,
@@ -2554,7 +2533,7 @@ impl ApplyState {
             Self::BuiltinViewAdditions(builtin_view_additions) => {
                 let restore = Arc::clone(&state.system_configuration);
                 Arc::make_mut(&mut state.system_configuration).enable_for_item_parsing();
-                let builtin_table_updates = CatalogState::parse_builtin_views(
+                CatalogState::parse_builtin_views(
                     state,
                     builtin_view_additions,
                     retractions,
@@ -2562,7 +2541,7 @@ impl ApplyState {
                 )
                 .await;
                 state.system_configuration = restore;
-                (builtin_table_updates, Vec::new())
+                (Vec::new(), Vec::new())
             }
             Self::Items(updates) => state.with_enable_for_item_parsing(|state| {
                 state

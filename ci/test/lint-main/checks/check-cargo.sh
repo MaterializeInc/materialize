@@ -22,7 +22,7 @@ if ! cargo about --version > /dev/null 2>&1; then
   echo "hint: install it with: cargo install cargo-about"
 fi
 
-if ! cargo --list | grep --quiet deplint; then
+if ! grep --quiet deplint < <(cargo --list); then
   echo "lint: cargo-deplint is not installed"
   echo "hint: install it with: cargo install cargo-deplint"
 fi

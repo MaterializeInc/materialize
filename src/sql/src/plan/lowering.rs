@@ -44,6 +44,7 @@ use mz_expr::func::variadic;
 use mz_expr::visit::Visit;
 use mz_expr::{AccessStrategy, AggregateFunc, Columns, MirRelationExpr, MirScalarExpr, func};
 use mz_ore::collections::CollectionExt;
+use mz_ore::soft_panic_or_log;
 use mz_ore::stack::maybe_grow;
 use mz_repr::*;
 
@@ -1195,7 +1196,8 @@ impl HirScalarExpr {
                          _subquery_map: &Option<&_>,
                          order_by_mir: Vec<MirScalarExpr>,
                          original_row_record,
-                         original_row_record_type: SqlScalarType| {
+                         original_row_record_type: SqlScalarType,
+                         _mir_aggr_func: &mut AggregateFunc| {
                             let agg_input = MirScalarExpr::call_variadic(
                                 variadic::ListCreate {
                                     elem_type: original_row_record_type.clone(),
@@ -1241,7 +1243,8 @@ impl HirScalarExpr {
                          subquery_map: &Option<&_>,
                          order_by_mir: Vec<MirScalarExpr>,
                          original_row_record,
-                         original_row_record_type| {
+                         original_row_record_type,
+                         mir_aggr_func: &mut AggregateFunc| {
                             // Creates [((OriginalRow, EncodedArgs), OrderByExprs...)]
 
                             // Compute the encoded args for all rows
@@ -1253,6 +1256,11 @@ impl HirScalarExpr {
                                 subquery_map,
                                 context,
                             )?;
+                            let mir_encoded_args = Self::hoist_constant_window_args(
+                                mir_aggr_func,
+                                mir_encoded_args,
+                                &get_inner.typ().column_types,
+                            );
                             let mir_encoded_args_type = mir_encoded_args
                                 .sql_typ(&get_inner.sql_typ().column_types)
                                 .scalar_type;
@@ -1260,7 +1268,8 @@ impl HirScalarExpr {
                             // Build a new record that has two fields:
                             // 1. the original row in a record
                             // 2. the encoded args (which can be either a single value, or a record
-                            //    if the window function has multiple arguments, such as `lag`)
+                            //    if the window function has multiple arguments, such as a `lag`
+                            //    whose `offset` and `default` are not hoisted)
                             let fn_input_record_fields: Box<[_]> =
                                 [original_row_record_type, mir_encoded_args_type]
                                     .iter()
@@ -1367,6 +1376,82 @@ impl HirScalarExpr {
         })
     }
 
+    /// Hoists the constant `offset` and `default` of each `lag`/`lead` in `mir_aggr_func`, a fused
+    /// call's constituents included, into its `constant_args`, see
+    /// [`mz_expr::ConstantLagLeadArgs`]. Returns the arguments that stay encoded per row.
+    ///
+    /// `column_types` are the types of the columns that `encoded_args` refers to.
+    fn hoist_constant_window_args(
+        mir_aggr_func: &mut AggregateFunc,
+        encoded_args: MirScalarExpr,
+        column_types: &[ReprColumnType],
+    ) -> MirScalarExpr {
+        match mir_aggr_func {
+            AggregateFunc::LagLead { constant_args, .. } => {
+                let (value, offset, default) = match &encoded_args {
+                    MirScalarExpr::CallVariadic {
+                        func: mz_expr::VariadicFunc::RecordCreate(_),
+                        exprs,
+                    } if exprs.len() == 3 => (&exprs[0], &exprs[1], &exprs[2]),
+                    _ => {
+                        soft_panic_or_log!("lag/lead arguments are not a 3-field record");
+                        return encoded_args;
+                    }
+                };
+                // Judge the arguments after `reduce`, so that a literal the planner wrapped in a
+                // cast (a default coerced to the value's type) or a constant expression counts.
+                // An argument that reduces to an error stays per row, so the error is raised only
+                // when the input has rows.
+                let mut offset = offset.clone();
+                offset.reduce(column_types);
+                let mut default = default.clone();
+                default.reduce(column_types);
+                let hoisted = match (offset.as_literal(), default.as_literal()) {
+                    (Some(Ok(offset)), Some(Ok(default_datum))) => {
+                        mz_expr::ConstantLagLeadArgs::new(
+                            offset,
+                            default_datum,
+                            default.typ(column_types).scalar_type,
+                        )
+                    }
+                    _ => None,
+                };
+                match hoisted {
+                    Some(hoisted) => {
+                        *constant_args = Some(hoisted);
+                        value.clone()
+                    }
+                    None => encoded_args,
+                }
+            }
+            // Fusion (`transform_hir::fuse_window_functions`) builds the arguments of a fused call
+            // as a record with one field per constituent call, so each field is hoisted against its
+            // own function.
+            AggregateFunc::FusedValueWindowFunc { funcs, .. } => match encoded_args {
+                MirScalarExpr::CallVariadic {
+                    func: mz_expr::VariadicFunc::RecordCreate(record_create),
+                    exprs,
+                } if exprs.len() == funcs.len() => MirScalarExpr::CallVariadic {
+                    func: mz_expr::VariadicFunc::RecordCreate(record_create),
+                    exprs: exprs
+                        .into_iter()
+                        .zip_eq(funcs.iter_mut())
+                        .map(|(expr, func)| {
+                            Self::hoist_constant_window_args(func, expr, column_types)
+                        })
+                        .collect(),
+                },
+                encoded_args => {
+                    soft_panic_or_log!(
+                        "fused window function arguments are not a record with one field per call"
+                    );
+                    encoded_args
+                }
+            },
+            _ => encoded_args,
+        }
+    }
+
     fn window_func_applied_to<F>(
         id_gen: &mut mz_ore::id_gen::IdGen,
         col_map: &ColumnMap,
@@ -1375,7 +1460,7 @@ impl HirScalarExpr {
         subquery_map: &Option<&BTreeMap<HirScalarExpr, usize>>,
         partition_by: Vec<HirScalarExpr>,
         order_by: Vec<HirScalarExpr>,
-        mir_aggr_func: AggregateFunc,
+        mut mir_aggr_func: AggregateFunc,
         lower_args: F,
         context: &Context,
     ) -> Result<MirScalarExpr, PlanError>
@@ -1389,6 +1474,7 @@ impl HirScalarExpr {
             Vec<MirScalarExpr>,
             MirScalarExpr,
             SqlScalarType,
+            &mut AggregateFunc,
         ) -> Result<(MirScalarExpr, SqlColumnType), PlanError>,
     {
         // Example MIRs for a window function (specifically, a window aggregation):
@@ -1517,6 +1603,7 @@ impl HirScalarExpr {
                         order_by_mir,
                         original_row_record,
                         original_row_record_type,
+                        &mut mir_aggr_func,
                     )?;
 
                     let aggregate = mz_expr::AggregateExpr {

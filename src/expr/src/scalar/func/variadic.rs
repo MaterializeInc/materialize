@@ -37,6 +37,7 @@ use mz_repr::{
     OutputDatumType, Row, RowArena, SqlColumnType, SqlScalarType, Variadic,
 };
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::func::{
     CaseLiteral, array_create_scalar, build_regex, check_build_fits_budget,
@@ -1620,6 +1621,35 @@ fn concat_ws(
     Ok(buf)
 }
 
+/// Returns the URL that accepts events for the webhook source `database.schema.name`, or
+/// `None` if `host` does not form a URL.
+///
+/// Each name becomes one percent-encoded path segment.
+pub fn webhook_source_url(host: &str, database: &str, schema: &str, name: &str) -> Option<Url> {
+    let mut url = Url::parse(&format!("https://{host}/api/webhook")).ok()?;
+    url.path_segments_mut()
+        .ok()?
+        .push(database)
+        .push(schema)
+        .push(name);
+    Some(url)
+}
+
+#[sqlfunc]
+fn mz_webhook_url(
+    host: &str,
+    database: &str,
+    schema: &str,
+    name: &str,
+) -> Result<String, EvalError> {
+    match webhook_source_url(host, database, schema, name) {
+        Some(url) => Ok(url.into()),
+        None => Err(EvalError::InvalidParameterValue(
+            format!("invalid webhook host: {host}").into(),
+        )),
+    }
+}
+
 #[sqlfunc]
 fn translate(
     string: &str,
@@ -1889,6 +1919,7 @@ derive_variadic! {
     MakeAclItem(MakeAclItem),
     MakeMzAclItem(MakeMzAclItem),
     Translate(Translate),
+    MzWebhookUrl(MzWebhookUrl),
     ArrayPosition(ArrayPosition),
     ArrayFill(ArrayFill),
     StringToArray(StringToArray),

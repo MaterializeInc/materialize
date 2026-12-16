@@ -27,7 +27,10 @@ pub use schemas::{get_schemas, publication_info};
 #[cfg(feature = "tunnel")]
 pub mod tunnel;
 #[cfg(feature = "tunnel")]
-pub use tunnel::{Client, Config, DEFAULT_SNAPSHOT_STATEMENT_TIMEOUT, TunnelConfig};
+pub use tunnel::{
+    Client, Config, DEFAULT_SNAPSHOT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+    DEFAULT_SNAPSHOT_STATEMENT_TIMEOUT, TunnelConfig,
+};
 
 pub mod query;
 pub use mz_ore::sql;

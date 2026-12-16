@@ -492,11 +492,7 @@ pub fn plan(
         );
     }
 
-    // Return the plan along with any resolved IDs accumulated from sql_impl
-    // function bodies. These are kept separate from the main resolved_ids
-    // because they are implementation details of the functions, not real
-    // dependencies of the statement. They should only be used for the
-    // restrict_to_user_objects RBAC check.
+    // See `StatementContext::sql_impl_resolved_ids` for who reads these.
     let sql_impl_ids = scx
         .sql_impl_resolved_ids
         .lock()
@@ -564,8 +560,9 @@ pub struct StatementContext<'a> {
     /// Accumulates resolved IDs from SQL-implemented function bodies (`sql_impl_func`,
     /// `sql_impl_table_func`). These are kept separate from the statement's main
     /// `resolved_ids` because they are implementation details of the functions, not
-    /// real dependencies of the statement. They are only used for the
-    /// `restrict_to_user_objects` RBAC check.
+    /// real dependencies of the statement. The `restrict_to_user_objects` RBAC
+    /// check reads them, and so does plan pinning, which must see what the
+    /// inlined bodies reference.
     ///
     /// Uses `Arc<Mutex<_>>` so that cloned `StatementContext`s (as in `sql_impl`)
     /// share the same underlying storage. `Arc` (vs `Rc`) is needed because

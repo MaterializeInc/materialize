@@ -24,7 +24,7 @@ colorama==0.4.6
     # via dbt-common
 daff==1.4.2
     # via dbt-core
-dbt-adapters==1.24.6
+dbt-adapters==1.25.0
     # via
     #   dbt-core
     #   dbt-materialize
@@ -41,7 +41,7 @@ dbt-core==1.12.8
     #   dbt-materialize
     #   dbt-postgres
     #   dbt-tests-adapter
-dbt-core-experimental-parser==2.0.11
+dbt-core-experimental-parser==2.0.15
     # via dbt-core
 dbt-extractor==0.6.0
     # via dbt-core
@@ -60,7 +60,7 @@ deepdiff==8.6.2
     # via dbt-common
 freezegun==1.5.5
     # via dbt-tests-adapter
-idna==3.20
+idna==3.21
     # via requests
 importlib-metadata==10.2.0
     # via metricflow
@@ -101,7 +101,7 @@ msgpack==1.2.4
     # via mashumaro
 networkx==3.7
     # via dbt-core
-opentelemetry-api==1.45.3
+opentelemetry-api==1.46.1
     # via
     #   dbt-common
     #   dbt-core
@@ -148,7 +148,7 @@ python-dateutil==2.9.0.post0
     #   metricflow
 python-dotenv==1.2.4
     # via dbt-core
-python-slugify==9.2.0
+python-slugify==9.2.1
     # via agate
 pytimeparse==1.1.10
     # via agate
@@ -181,7 +181,7 @@ six==1.17.0
     # via python-dateutil
 snowplow-tracker==1.1.0
     # via dbt-core
-sqlglot==30.36.0
+sqlglot==30.39.0
     # via metricflow
 sqlparse==0.6.1
     # via dbt-core

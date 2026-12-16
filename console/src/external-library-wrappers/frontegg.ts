@@ -24,12 +24,14 @@ export {
   type FronteggThemeOptions,
   useAuth,
   useAuthActions,
+  useAuthRoutes,
   useAuthUser,
   useAuthUserOrNull,
   useIsAuthenticated,
 } from "@frontegg/react";
 export {
   type AuthActions,
+  type AuthPageRoutes,
   type AuthState,
   type User,
   UserVerifiedOriginTypes,

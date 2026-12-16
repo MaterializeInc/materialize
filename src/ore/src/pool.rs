@@ -243,7 +243,7 @@ pub struct ChunkHints {
 
 /// Number of depth bands the eviction queues are split into; depths at or
 /// beyond the last band share it.
-const DEPTH_BANDS: usize = 4;
+pub const DEPTH_BANDS: usize = 4;
 
 /// The eviction-queue band for a chunk of `depth`.
 fn band(depth: u8) -> usize {
@@ -255,6 +255,38 @@ fn band(depth: u8) -> usize {
 /// RSS target reserves it too.
 fn insert_slack(budget: u64) -> u64 {
     budget / 8
+}
+
+/// The most bytes warm free slots may hold under `budget`: an eighth of it,
+/// clamped at 1 GiB. The fraction sizes fault amortization at small budgets;
+/// the clamp keeps large budgets from parking gigabytes of idle warm slots no
+/// fault rate could justify.
+fn warm_cap(budget: u64) -> u64 {
+    (budget / 8).min(WARM_CAP_MAX)
+}
+
+const WARM_CAP_MAX: u64 = 1 << 30;
+
+/// The most bytes the pool's slots hold under `budget`: the budget, the slack
+/// insertions may reserve above it while enforcement catches up, and the warm
+/// cap. The RSS target holds all three ahead of the compressed tier, whose
+/// capacity is what remains.
+pub fn budget_footprint(budget: u64) -> u64 {
+    budget + insert_slack(budget) + warm_cap(budget)
+}
+
+/// The largest budget whose [`budget_footprint`] fits in `bytes`.
+pub fn budget_with_footprint_within(bytes: u64) -> u64 {
+    // A budget of 8k + j bytes, j < 8, has a slack of k and, below the warm
+    // cap's clamp, a warm cap of k.
+    if bytes <= 10 * WARM_CAP_MAX {
+        let k = bytes / 10;
+        8 * k + (bytes - 10 * k).min(7)
+    } else {
+        let rest = bytes - WARM_CAP_MAX;
+        let k = rest / 9;
+        8 * k + (rest - 9 * k).min(7)
+    }
 }
 
 /// Residency state of a chunk.
@@ -303,6 +335,11 @@ pub struct PoolStats {
     pub evictions_cheap: u64,
     /// Compressed bytes written into extents.
     pub extent_bytes_written: u64,
+    /// `extent_bytes_written` split by the depth band of the chunk written.
+    pub extent_bytes_written_by_band: [u64; DEPTH_BANDS],
+    /// Compressed bytes of extents read back while their chunk was evicted,
+    /// by the chunk's depth band.
+    pub extent_bytes_read_by_band: [u64; DEPTH_BANDS],
     /// Evictions handed to spill threads.
     pub spill_scheduled: u64,
     /// Compressions cancelled because the chunk was freed while queued or
@@ -311,6 +348,15 @@ pub struct PoolStats {
     pub spill_cancelled: u64,
     /// Entries currently queued for or being processed by spill threads.
     pub spill_in_flight: u64,
+    /// The evictions among `spill_in_flight`. The rest is eager backing,
+    /// which idle spill threads take on.
+    pub spill_evictions_in_flight: u64,
+    /// Spill threads taking evictions: those spawned, or zero while
+    /// evictions run inline.
+    pub spill_threads: u64,
+    /// Uncompressed bytes of chunks that spill threads evicted, releasing
+    /// their resident form.
+    pub spill_evicted_bytes: u64,
     /// Inserts that fell back to the heap because their size class had no
     /// free slot (the live set outgrew the class reservation). Heap-backed
     /// chunks behave like oversize ones: always resident, never paged.
@@ -324,6 +370,10 @@ pub struct PoolStats {
     pub live_chunks: u64,
     /// Uncompressed bytes of currently resident chunks (including oversize).
     pub resident_bytes: u64,
+    /// The part of `resident_bytes` held as typed bodies, which live on the
+    /// global allocator's heap and not in the pool's own mappings. Counted
+    /// at serialized size, which approximates the body's heap footprint.
+    pub typed_resident_bytes: u64,
     /// Uncompressed bytes of live oversize chunks.
     pub oversize_bytes: u64,
     /// Class bytes of free slots currently kept warm (pages resident for
@@ -423,6 +473,7 @@ struct Counters {
     inserts: AtomicU64,
     spill_scheduled: AtomicU64,
     spill_cancelled: AtomicU64,
+    spill_evicted_bytes: AtomicU64,
     slot_exhausted_fallbacks: AtomicU64,
     oversize_payloads: AtomicU64,
     frees: AtomicU64,
@@ -430,7 +481,10 @@ struct Counters {
     evictions_compress: AtomicU64,
     evictions_cheap: AtomicU64,
     extent_bytes_written: AtomicU64,
+    extent_bytes_written_by_band: [AtomicU64; DEPTH_BANDS],
+    extent_bytes_read_by_band: [AtomicU64; DEPTH_BANDS],
     resident_bytes: AtomicU64,
+    typed_resident_bytes: AtomicU64,
     oversize_bytes: AtomicU64,
     warm_bytes: AtomicU64,
     warm_reuses: AtomicU64,
@@ -588,6 +642,8 @@ struct Spill {
     threads: AtomicU64,
     /// Queued plus currently-processing entries; `quiesce` waits on zero.
     in_flight: AtomicU64,
+    /// The evictions among `in_flight`, leaving out eager backing.
+    evictions_in_flight: AtomicU64,
     /// Lifecycle: production spill threads are immortal (the pool is a
     /// process singleton) and never set `stop`, but Miri rejects a test
     /// binary exiting with live threads, so tests stop and join them.
@@ -1057,6 +1113,10 @@ impl Pool {
             None,
         );
         meta.state().typed = Some(body);
+        inner
+            .counters
+            .typed_resident_bytes
+            .fetch_add(u64::cast_from(len_bytes), Ordering::Relaxed);
         let meta = Arc::new(meta);
         inner.live_chunks.fetch_add(1, Ordering::Relaxed);
         inner
@@ -1151,7 +1211,16 @@ impl Pool {
             evictions_compress: c.evictions_compress.load(Ordering::Relaxed),
             evictions_cheap: c.evictions_cheap.load(Ordering::Relaxed),
             extent_bytes_written: c.extent_bytes_written.load(Ordering::Relaxed),
+            extent_bytes_written_by_band: c
+                .extent_bytes_written_by_band
+                .each_ref()
+                .map(|b| b.load(Ordering::Relaxed)),
+            extent_bytes_read_by_band: c
+                .extent_bytes_read_by_band
+                .each_ref()
+                .map(|b| b.load(Ordering::Relaxed)),
             resident_bytes: c.resident_bytes.load(Ordering::Relaxed),
+            typed_resident_bytes: c.typed_resident_bytes.load(Ordering::Relaxed),
             oversize_bytes: c.oversize_bytes.load(Ordering::Relaxed),
             warm_bytes: c.warm_bytes.load(Ordering::Relaxed),
             warm_reuses: c.warm_reuses.load(Ordering::Relaxed),
@@ -1167,6 +1236,13 @@ impl Pool {
             spill_scheduled: c.spill_scheduled.load(Ordering::Relaxed),
             spill_cancelled: c.spill_cancelled.load(Ordering::Relaxed),
             spill_in_flight: self.0.spill.in_flight.load(Ordering::Relaxed),
+            spill_evictions_in_flight: self.0.spill.evictions_in_flight.load(Ordering::Relaxed),
+            spill_threads: if self.0.spill.enabled.load(Ordering::Relaxed) {
+                self.0.spill.threads.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+            spill_evicted_bytes: c.spill_evicted_bytes.load(Ordering::Relaxed),
             slot_exhausted_fallbacks: c.slot_exhausted_fallbacks.load(Ordering::Relaxed),
             oversize_payloads: c.oversize_payloads.load(Ordering::Relaxed),
             live_chunks: self.0.live_chunks.load(Ordering::Relaxed),
@@ -1338,9 +1414,12 @@ impl PoolInner {
     /// compressed-bytes counter, the compressed-tier accounting, and the
     /// state's extent field.
     fn commit_extent(&self, meta: &Arc<ChunkMeta>, state: &mut ChunkState, extent: Extent) {
+        let written = u64::cast_from(extent.comp_len());
         self.counters
             .extent_bytes_written
-            .fetch_add(u64::cast_from(extent.comp_len()), Ordering::Relaxed);
+            .fetch_add(written, Ordering::Relaxed);
+        self.counters.extent_bytes_written_by_band[band(meta.depth)]
+            .fetch_add(written, Ordering::Relaxed);
         // A heap-fallback extent is born permanently capped and counts as
         // unreclaimable from the start.
         self.note_extent_resident(meta, extent.alloc_size(), !extent.pageout_capped());
@@ -1590,8 +1669,20 @@ impl PoolInner {
             .spill_scheduled
             .fetch_add(1, Ordering::Relaxed);
         self.spill.in_flight.fetch_add(1, Ordering::Relaxed);
+        self.spill
+            .evictions_in_flight
+            .fetch_add(1, Ordering::Relaxed);
         self.spill_queue().push_back(meta);
         self.spill.cv.notify_one();
+    }
+
+    /// Performs an eviction popped from the spill queue.
+    fn spill_evict(&self, meta: &Arc<ChunkMeta>) {
+        self.spill_process(meta, SpillKind::Evict);
+        self.spill
+            .evictions_in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+        self.spill.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Spill-thread main loop. The thread owns an `Arc<PoolInner>`, so the
@@ -1610,8 +1701,7 @@ impl PoolInner {
             self.spill_file_upkeep();
             let popped = self.spill_queue().pop_front();
             if let Some(meta) = popped {
-                self.spill_process(&meta, SpillKind::Evict);
-                self.spill.in_flight.fetch_sub(1, Ordering::Relaxed);
+                self.spill_evict(&meta);
                 continue;
             }
             if self.spill.eager.load(Ordering::Relaxed) && self.back_one() {
@@ -1824,6 +1914,9 @@ impl PoolInner {
                 self.counters
                     .evictions_compress
                     .fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .spill_evicted_bytes
+                    .fetch_add(u64::cast_from(meta.len_bytes()), Ordering::Relaxed);
                 self.release_resident(meta, &mut state);
                 state.residency = Residency::Evicted;
             }
@@ -1842,9 +1935,13 @@ impl PoolInner {
             self.release_slot(meta, state);
         } else if let Some(body) = state.typed.take() {
             drop(body);
+            let len_bytes = u64::cast_from(meta.len_bytes());
             self.counters
                 .resident_bytes
-                .fetch_sub(u64::cast_from(meta.len_bytes()), Ordering::Relaxed);
+                .fetch_sub(len_bytes, Ordering::Relaxed);
+            self.counters
+                .typed_resident_bytes
+                .fetch_sub(len_bytes, Ordering::Relaxed);
         }
     }
 
@@ -1881,12 +1978,8 @@ impl PoolInner {
             .fetch_sub(u64::cast_from(meta.len_bytes()), Ordering::Relaxed);
     }
 
-    /// The warm pool's byte ceiling: an eighth of the budget, clamped at an
-    /// absolute maximum. The fraction sizes fault amortization at small
-    /// budgets; the clamp keeps large budgets from parking gigabytes of idle
-    /// warm slots no fault rate could justify.
     fn warm_cap(&self) -> u64 {
-        (self.budget_bytes.load(Ordering::Relaxed) / 8).min(1 << 30)
+        warm_cap(self.budget_bytes.load(Ordering::Relaxed))
     }
 
     /// Cools warm free slots until `warm_bytes` falls to the warm cap. A
@@ -2866,6 +2959,8 @@ impl ChunkHandle {
                     None
                 };
                 let extent = state.extent.as_mut().expect("evicted chunk has an extent");
+                meta.pool.counters.extent_bytes_read_by_band[band(meta.depth)]
+                    .fetch_add(u64::cast_from(extent.comp_len()), Ordering::Relaxed);
                 if extent.file_bytes().is_some() && extent.note_file_read() {
                     meta.pool
                         .counters
@@ -3050,9 +3145,13 @@ impl ChunkHandle {
                 | Residency::Oversize => None,
             };
             if body.is_some() {
+                let len_bytes = u64::cast_from(self.meta.len_bytes());
                 pool.counters
                     .resident_bytes
-                    .fetch_sub(u64::cast_from(self.meta.len_bytes()), Ordering::Relaxed);
+                    .fetch_sub(len_bytes, Ordering::Relaxed);
+                pool.counters
+                    .typed_resident_bytes
+                    .fetch_sub(len_bytes, Ordering::Relaxed);
                 // Mark the chunk dead before the lock drops. Eager backing
                 // otherwise sees an `UnbackedResident` chunk with no body,
                 // moves it to `WriteInFlight`, and the spill thread panics
@@ -3645,6 +3744,30 @@ mod tests {
         drop(idle);
         drop(handle);
         assert_eq!(pool.stats().resident_bytes, 0);
+    }
+
+    #[mz_ore::test]
+    fn extent_traffic_is_counted_by_depth_band() {
+        let pool = test_pool(256 << 20);
+        let shallow = insert_at_depth(&pool, 0, &mut payload(SMALL, 3));
+        let deep = insert_at_depth(&pool, 7, &mut payload(SMALL, 4));
+        pool.evict(&shallow);
+        pool.evict(&deep);
+        let _ = read(&deep);
+        let stats = pool.stats();
+        let written = stats.extent_bytes_written_by_band;
+        assert!(written[0] > 0, "{written:?}");
+        assert_eq!(written[1] + written[2], 0, "{written:?}");
+        assert!(
+            written[DEPTH_BANDS - 1] > 0,
+            "depth 7 shares the last band: {written:?}"
+        );
+        assert_eq!(written.iter().sum::<u64>(), stats.extent_bytes_written);
+        assert_eq!(
+            stats.extent_bytes_read_by_band,
+            [0, 0, 0, written[DEPTH_BANDS - 1]],
+            "only the deep chunk was read back, whole"
+        );
     }
 
     /// Reading an evicted chunk decompresses its extent straight into the
@@ -4755,6 +4878,61 @@ mod tests {
         pool.join_spill_threads();
     }
 
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // too slow
+    fn spill_threads_count_the_bytes_they_evict() {
+        let pool = test_pool(usize::MAX);
+        assert_eq!(pool.stats().spill_threads, 0, "none spawned yet");
+        pool.set_spill_threads(2);
+        assert_eq!(pool.stats().spill_threads, 2);
+        let handle = insert(&pool, &mut payload(SMALL, 1));
+        pool.evict(&handle);
+        pool.quiesce_spill();
+        let stats = pool.stats();
+        assert_eq!(stats.evictions_compress, 1);
+        assert_eq!(
+            stats.spill_evicted_bytes,
+            u64::cast_from(SMALL * WORD_BYTES),
+            "uncompressed bytes, not the extent's"
+        );
+        pool.set_spill_threads(0);
+        assert_eq!(pool.stats().spill_threads, 0, "evictions run inline");
+        pool.join_spill_threads();
+    }
+
+    #[mz_ore::test]
+    fn evictions_in_flight_leave_out_eager_backing() {
+        let pool = test_pool(usize::MAX);
+        pool.enable_spill_without_threads();
+        let _backed = insert(&pool, &mut payload(SMALL, 1));
+        let evicted = insert(&pool, &mut payload(SMALL, 2));
+        pool.evict(&evicted);
+        let in_flight = |pool: &Pool| {
+            let stats = pool.stats();
+            (stats.spill_in_flight, stats.spill_evictions_in_flight)
+        };
+        assert_eq!(in_flight(&pool), (1, 1), "the queued eviction");
+        assert!(pool.back_step(), "backs the other chunk");
+        assert_eq!(in_flight(&pool), (1, 1));
+        assert!(pool.spill_step());
+        assert_eq!(in_flight(&pool), (0, 0));
+
+        let pool = test_pool(usize::MAX);
+        pool.set_rss_target(usize::MAX / 2);
+        pool.set_spill_threads(2);
+        pool.set_eager_backing(true);
+        let _chunks: Vec<_> = (0..64)
+            .map(|i| insert(&pool, &mut payload(SMALL, i)))
+            .collect();
+        while pool.stats().eager_backs < 64 {
+            assert_eq!(pool.stats().spill_evictions_in_flight, 0);
+            std::thread::yield_now();
+        }
+        pool.set_eager_backing(false);
+        pool.quiesce_spill();
+        pool.join_spill_threads();
+    }
+
     /// Races the `WriteInFlight` protocol in its true concurrent form:
     /// spill threads compress slots without the state lock while owner
     /// threads copy the same chunks out under it and drop chunks mid-flight
@@ -5035,6 +5213,22 @@ mod tests {
     }
 
     #[mz_ore::test]
+    fn typed_resident_bytes_track_typed_bodies() {
+        let pool = test_pool(usize::MAX);
+        let small = u64::cast_from(SMALL * WORD_BYTES);
+        let typed = insert_typed(&pool, payload(SMALL, 807));
+        let taken = insert_typed(&pool, payload(SMALL, 808));
+        let slotted = insert(&pool, &mut payload(SMALL, 809));
+        let stats = pool.stats();
+        assert_eq!(stats.resident_bytes, 3 * small);
+        assert_eq!(stats.typed_resident_bytes, 2 * small, "slots are not typed");
+        let _body = taken.take_typed().expect("resident and unqueued");
+        pool.evict(&typed);
+        drop(slotted);
+        assert_eq!(pool.stats().typed_resident_bytes, 0);
+    }
+
+    #[mz_ore::test]
     fn typed_spill_freed_while_queued_is_elided() {
         let pool = test_pool(usize::MAX);
         pool.enable_spill_without_threads();
@@ -5082,6 +5276,38 @@ mod tests {
         assert_eq!(handle.residency(), Residency::Oversize);
         assert!(!handle.is_typed());
         assert_eq!(read(&handle), orig);
+    }
+
+    #[mz_ore::test]
+    fn budget_with_footprint_within_is_the_largest_that_fits() {
+        let gib = 1_u64 << 30;
+        let edges = [
+            0,
+            1,
+            7,
+            8,
+            9,
+            10,
+            19,
+            20,
+            100 << 20,
+            10 * gib - 1,
+            10 * gib,
+            10 * gib + 1,
+            10 * gib + 9,
+        ];
+        for bytes in edges.into_iter().chain((0..2_000).map(|i| i * 7_919_993)) {
+            let budget = budget_with_footprint_within(bytes);
+            assert!(
+                budget_footprint(budget) <= bytes,
+                "{budget} overfills {bytes}"
+            );
+            assert!(
+                budget_footprint(budget + 1) > bytes,
+                "{} also fits in {bytes}",
+                budget + 1
+            );
+        }
     }
 }
 

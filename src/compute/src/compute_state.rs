@@ -464,8 +464,8 @@ impl ComputeState {
         {
             use mz_storage_types::dyncfgs::{ENABLE_UPSERT_PAGED_SPILL, ENABLE_UPSERT_V2};
             use mz_timely_util::pool_config::{
-                ExtentBackend, PoolPagerConfig, apply_pool_config, global_pool_peek,
-                spill_threads_for_workers,
+                AdaptiveBudget, ExtentBackend, PoolPagerConfig, apply_pool_config,
+                global_pool_peek, spill_threads_for_workers,
             };
 
             let compute_spill = ENABLE_COLUMN_PAGED_BATCHER_SPILL.get(config);
@@ -502,6 +502,23 @@ impl ComputeState {
                 // headroom, which legally collapses the tier. Every backing
                 // write then pages out immediately, the pre-tier behavior.
                 let rss_target = of_ram(COLUMN_PAGED_BATCHER_POOL_RSS_TARGET_FRACTION.get(config));
+                // The adaptive budget grows into `target × RAM − heap`, and the
+                // heap it reads is this process's alone. Without a cgroup limit
+                // RAM is the host's, so it would grow into memory that other
+                // processes on the host use.
+                let cgroup_limited = mz_ore::memory::cgroup_memory_limit_bytes().is_some();
+                let adaptive_enabled = COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET.get(config);
+                if adaptive_enabled && !cgroup_limited {
+                    debug!(
+                        "adaptive pool budget: no cgroup memory limit, keeping the static budget"
+                    );
+                }
+                let adaptive = (adaptive_enabled && cgroup_limited).then(|| AdaptiveBudget {
+                    ram_bytes: ram,
+                    target_fraction: COLUMN_PAGED_BATCHER_ADAPTIVE_TARGET_FRACTION.get(config),
+                    ceiling_fraction: COLUMN_PAGED_BATCHER_ADAPTIVE_CEILING_FRACTION.get(config),
+                    shed_window: COLUMN_PAGED_BATCHER_ADAPTIVE_SHED_WINDOW.get(config),
+                });
 
                 // The file store lives in its own subdirectory so its files
                 // cannot collide with other scratch users. It sizes itself to
@@ -523,6 +540,7 @@ impl ComputeState {
                         spill_threads,
                         eager_backing,
                         rss_target_bytes: rss_target,
+                        adaptive,
                         file_release_interval: COLUMN_PAGED_BATCHER_FILE_RELEASE_INTERVAL
                             .get(config),
                         file_release_bytes: COLUMN_PAGED_BATCHER_FILE_RELEASE_BYTES.get(config),
@@ -540,6 +558,7 @@ impl ComputeState {
                         spill_threads,
                         eager_backing,
                         rss_target_bytes = rss_target,
+                        adaptive = ?adaptive,
                         "chunk spill: applying buffer-pool config",
                     );
                 } else {

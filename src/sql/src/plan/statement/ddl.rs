@@ -80,13 +80,13 @@ use mz_sql_parser::ast::{
     MaterializedViewOptionName, MySqlConfigOption, MySqlConfigOptionName, NetworkPolicyOption,
     NetworkPolicyOptionName, NetworkPolicyRuleDefinition, NetworkPolicyRuleOption,
     NetworkPolicyRuleOptionName, OnHydrationOptionValue, PgConfigOption, PgConfigOptionName,
-    ProtobufSchema, QualifiedReplica, RefreshAtOptionValue, RefreshEveryOptionValue,
-    RefreshOptionValue, ReplicaDefinition, ReplicaOption, ReplicaOptionName, RoleAttribute,
-    SetRoleVar, SourceErrorPolicy, SourceIncludeMetadata, SqlServerConfigOption,
-    SqlServerConfigOptionName, Statement, TableConstraint, TableFromSourceColumns,
-    TableFromSourceOption, TableFromSourceOptionName, TableOption, TableOptionName,
-    UnresolvedDatabaseName, UnresolvedItemName, UnresolvedObjectName, UnresolvedSchemaName, Value,
-    ViewDefinition, WithOptionValue,
+    PostgresSinkConfigOption, ProtobufSchema, QualifiedReplica, RefreshAtOptionValue,
+    RefreshEveryOptionValue, RefreshOptionValue, ReplicaDefinition, ReplicaOption,
+    ReplicaOptionName, RoleAttribute, SetRoleVar, SourceErrorPolicy, SourceIncludeMetadata,
+    SqlServerConfigOption, SqlServerConfigOptionName, Statement, TableConstraint,
+    TableFromSourceColumns, TableFromSourceOption, TableFromSourceOptionName, TableOption,
+    TableOptionName, UnresolvedDatabaseName, UnresolvedItemName, UnresolvedObjectName,
+    UnresolvedSchemaName, Value, ViewDefinition, WithOptionValue,
 };
 use mz_sql_parser::ast::{
     AlterQueryPolicyStatement, CreateQueryPolicyStatement, QueryPolicyOption,
@@ -98,7 +98,7 @@ use mz_storage_types::connections::inline::ReferencedConnection;
 use mz_storage_types::connections::{Connection, KafkaTopicOptions};
 use mz_storage_types::sinks::{
     IcebergSinkConnection, KafkaIdStyle, KafkaSinkConnection, KafkaSinkFormat, KafkaSinkFormatType,
-    SinkEnvelope, StorageSinkConnection, iceberg_type_overrides,
+    PostgresSinkConnection, SinkEnvelope, StorageSinkConnection, iceberg_type_overrides,
 };
 use mz_storage_types::sources::encoding::{
     AvroEncoding, ColumnSpec, CsvEncoding, DataEncoding, ProtobufEncoding, RegexEncoding,
@@ -175,11 +175,12 @@ use crate::plan::{
     TableDataSource, Type, VariableValue, View, WebhookBodyFormat, WebhookHeaderFilters,
     WebhookHeaders, WebhookValidation, literal, plan_utils, query, transform_ast,
 };
+use crate::postgres::PostgresSinkConfigOptionExtracted;
 use crate::session::vars::{
     self, ENABLE_AUTO_SCALING_STRATEGY, ENABLE_CLUSTER_SCHEDULE_REFRESH,
     ENABLE_COLLECTION_PARTITION_BY, ENABLE_CREATE_TABLE_FROM_SOURCE, ENABLE_KAFKA_SINK_HEADERS,
-    ENABLE_METRIC_SINK, ENABLE_REFRESH_EVERY_MVS, ENABLE_REPLICA_TARGETED_MATERIALIZED_VIEWS,
-    VarInput,
+    ENABLE_METRIC_SINK, ENABLE_POSTGRES_SINK, ENABLE_REFRESH_EVERY_MVS,
+    ENABLE_REPLICA_TARGETED_MATERIALIZED_VIEWS, VarInput,
 };
 use crate::{names, parse};
 
@@ -662,6 +663,8 @@ pub fn plan_create_webhook_source(
     ];
     let mut column_names = vec!["body".to_string()];
 
+    // The webhook handler keys request headers by their lowercase name, see
+    // `http::HeaderName::as_str`, so lowercase the names we match against.
     let mut headers = WebhookHeaders::default();
 
     // Include a `headers` column, possibly filtered.
@@ -677,10 +680,11 @@ pub fn plan_create_webhook_source(
 
         let (allow, block): (BTreeSet<_>, BTreeSet<_>) =
             filters.into_iter().partition_map(|filter| {
+                let name = filter.header_name.to_ascii_lowercase();
                 if filter.block {
-                    itertools::Either::Right(filter.header_name)
+                    itertools::Either::Right(name)
                 } else {
-                    itertools::Either::Left(filter.header_name)
+                    itertools::Either::Left(name)
                 }
             });
         headers.header_column = Some(WebhookHeaderFilters { allow, block });
@@ -705,9 +709,10 @@ pub fn plan_create_webhook_source(
             column_names.len() - 1,
             "header column names and types don't match"
         );
-        headers
-            .mapped_headers
-            .insert(column_idx, (header.header_name, header.use_bytes));
+        headers.mapped_headers.insert(
+            column_idx,
+            (header.header_name.to_ascii_lowercase(), header.use_bytes),
+        );
     }
 
     // Validate our columns.
@@ -3350,6 +3355,16 @@ fn plan_sink(
         (CreateSinkConnection::Iceberg { .. }, Some(_), _) => {
             sql_bail!("ENVELOPE is not supported for Iceberg sinks, use MODE instead")
         }
+        // Postgres sinks have no envelope. They mirror the collection into the
+        // target table, and the KEY clause alone decides whether that table is
+        // keyed. The value stored here is inert for them.
+        (CreateSinkConnection::Postgres { .. }, None, None) => SinkEnvelope::Upsert,
+        (CreateSinkConnection::Postgres { .. }, Some(_), _) => {
+            sql_bail!("ENVELOPE is not supported for Postgres sinks")
+        }
+        (CreateSinkConnection::Postgres { .. }, _, Some(_)) => {
+            sql_bail!("MODE is not supported for Postgres sinks")
+        }
     };
 
     let from_name = &from;
@@ -3386,7 +3401,8 @@ fn plan_sink(
         .ok_or_else(|| sql_err!("item does not have a relation description"))?;
     let key_indices = match &connection {
         CreateSinkConnection::Kafka { key: Some(key), .. }
-        | CreateSinkConnection::Iceberg { key: Some(key), .. } => {
+        | CreateSinkConnection::Iceberg { key: Some(key), .. }
+        | CreateSinkConnection::Postgres { key: Some(key), .. } => {
             let key_columns = key
                 .key_columns
                 .clone()
@@ -3505,7 +3521,8 @@ fn plan_sink(
             Some(indices)
         }
         CreateSinkConnection::Kafka { key: None, .. }
-        | CreateSinkConnection::Iceberg { key: None, .. } => None,
+        | CreateSinkConnection::Iceberg { key: None, .. }
+        | CreateSinkConnection::Postgres { key: None, .. } => None,
     };
 
     if key_indices.is_some() && envelope == SinkEnvelope::Append {
@@ -3582,7 +3599,12 @@ fn plan_sink(
         (RelationDesc::new(typ, names), key_indices)
     });
 
-    if key_desc_and_indices.is_none() && envelope == SinkEnvelope::Upsert {
+    // Postgres sinks are exempt: having no envelope, they have nothing that
+    // demands a key. Without one the target table holds a bag of rows whose
+    // multiplicities the sink maintains exactly.
+    let requires_key = envelope == SinkEnvelope::Upsert
+        && !matches!(connection, CreateSinkConnection::Postgres { .. });
+    if key_desc_and_indices.is_none() && requires_key {
         return Err(PlanError::UpsertSinkWithoutKey);
     }
 
@@ -3626,6 +3648,17 @@ fn plan_sink(
             key_desc_and_indices,
             commit_interval,
             &desc,
+        )?,
+        CreateSinkConnection::Postgres {
+            connection,
+            options,
+            ..
+        } => postgres_sink_builder(
+            scx,
+            connection,
+            options,
+            relation_key_indices,
+            key_desc_and_indices,
         )?,
     };
 
@@ -3864,6 +3897,47 @@ fn iceberg_sink_builder(
         storage_connection: storage_connection_id,
         table,
         namespace,
+        relation_key_indices,
+        key_desc_and_indices,
+    }))
+}
+
+fn postgres_sink_builder(
+    scx: &StatementContext,
+    connection: ResolvedItemName,
+    options: Vec<PostgresSinkConfigOption<Aug>>,
+    relation_key_indices: Option<Vec<usize>>,
+    key_desc_and_indices: Option<(RelationDesc, Vec<usize>)>,
+) -> Result<StorageSinkConnection<ReferencedConnection>, PlanError> {
+    scx.require_feature_flag(&ENABLE_POSTGRES_SINK)?;
+
+    let connection_item = scx.get_item_by_resolved_name(&connection)?;
+    let connection_id = connection_item.id();
+    if !matches!(connection_item.connection()?, Connection::Postgres(_)) {
+        sql_bail!(
+            "{} is not a postgres connection",
+            scx.catalog
+                .resolve_full_name(connection_item.name())
+                .to_string()
+                .quoted()
+        );
+    };
+
+    let PostgresSinkConfigOptionExtracted {
+        schema,
+        table,
+        seen: _,
+    }: PostgresSinkConfigOptionExtracted = options.try_into()?;
+
+    let Some(table) = table else {
+        sql_bail!("Postgres sink must specify TABLE");
+    };
+
+    Ok(StorageSinkConnection::Postgres(PostgresSinkConnection {
+        connection_id,
+        connection: connection_id,
+        schema,
+        table,
         relation_key_indices,
         key_desc_and_indices,
     }))
@@ -4187,8 +4261,8 @@ fn kafka_sink_builder(
         format => bail_unsupported!(format!("sink format {:?}", format)),
     };
 
-    let partition_by = match &partition_by {
-        Some(partition_by) => {
+    let partition_by = match partition_by {
+        Some(mut partition_by) => {
             let mut scope = Scope::from_source(None, value_desc.iter_names());
 
             match envelope {
@@ -4222,7 +4296,13 @@ fn kafka_sink_builder(
                 allow_parameters: false,
                 allow_windows: false,
             };
-            let expr = plan_expr(ecx, partition_by)?.cast_to(
+            // Bare identifiers stay column references, even those that name a
+            // keyword function such as `current_timestamp`. A sink can
+            // partition by a column of such a name. Planning that as the
+            // function fails, which panics at boot when the catalog replans
+            // the sink.
+            transform_ast::transform_without_keywords(scx, &mut partition_by)?;
+            let expr = plan_expr(ecx, &partition_by)?.cast_to(
                 ecx,
                 CastContext::Assignment,
                 &SqlScalarType::UInt64,

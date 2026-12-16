@@ -171,6 +171,8 @@ def run_parallel(
             failed.append(t.name)
         if t.output and (not t.success or verbose):
             print(t.output)
+        if not t.success and buildkite.is_in_buildkite():
+            print(f"🚨 Failed: {t.name}")  # For ci-annotate-errors, like `try`
 
     spinner.stop()
 

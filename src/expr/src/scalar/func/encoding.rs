@@ -193,7 +193,7 @@ struct HexFormat;
 
 impl Format for HexFormat {
     fn encode(&self, bytes: &[u8]) -> String {
-        hex::encode(bytes)
+        const_hex::encode(bytes)
     }
 
     fn decode(&self, s: &str) -> Result<Vec<u8>, EvalError> {

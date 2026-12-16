@@ -28,6 +28,7 @@ import { clearListItemHeights } from "./heightByListItem";
 import HistorySearchModal from "./HistorySearchModal";
 import PlanInsightsDrawer from "./plan-insights/PlanInsightsDrawer";
 import RunCommandButton from "./RunCommandButton";
+import { PageTheme } from "./scopedTheme";
 import ShellHeader from "./ShellHeader";
 import ShellPrompt from "./ShellPrompt";
 import ShellVirtualizedList from "./ShellVirtualizedList";
@@ -56,7 +57,13 @@ function shouldNavigateNext(event: EditorEvent) {
   return event.cursor.line === event.state.lineCount;
 }
 
-const Shell = () => {
+type ShellProps = {
+  /** "dropdown" drops the header and tutorial, for embedding outside the Shell page. */
+  variant?: "page" | "dropdown";
+};
+
+const Shell = ({ variant = "page" }: ShellProps) => {
+  const isPage = variant === "page";
   const [shellState, setShellState] = useAtom(shellStateAtom);
 
   const {
@@ -300,11 +307,11 @@ const Shell = () => {
       "shell tutorial"
       `}
       gridTemplateRows="auto minmax(0,1fr)"
-      gridTemplateColumns={`minmax(0,1fr) ${shellState.tutorialVisible ? TUTORIAL_WIDTH : 0}`}
+      gridTemplateColumns={`minmax(0,1fr) ${isPage && shellState.tutorialVisible ? TUTORIAL_WIDTH : 0}`}
       width="100%"
       data-testid="shell"
     >
-      <ShellHeader runCommand={runCommand} />
+      {isPage && <ShellHeader runCommand={runCommand} />}
       <GridItem area="shell" position="relative">
         <VStack height="100%" width="100%" spacing={0}>
           <ShellVirtualizedList
@@ -316,7 +323,7 @@ const Shell = () => {
           <ShellPrompt
             flexGrow="0"
             flexShrink="0"
-            minHeight="32"
+            minHeight={isPage ? "32" : "20"}
             maxHeight="720"
             width="100%"
             onCommandBlockKeyDown={handlePromptInput}
@@ -336,24 +343,26 @@ const Shell = () => {
           right="3"
         />
       </GridItem>
-      {shellState.tutorialVisible && (
+      {isPage && shellState.tutorialVisible && (
         <Tutorial
           runCommand={(command) =>
             runCommand(command, { trackingMethod: "tutorial" })
           }
         />
       )}
-      <HistorySearchModal
-        isOpen={isHistoryOpen}
-        onClose={onHistoryClose}
-        onSelect={(command) => {
-          onHistoryClose();
-          setPrompt(command, dispatchReplacePrompt);
-        }}
-        finalFocusRef={shellPromptRef}
-      />
+      <PageTheme>
+        <HistorySearchModal
+          isOpen={isHistoryOpen}
+          onClose={onHistoryClose}
+          onSelect={(command) => {
+            onHistoryClose();
+            setPrompt(command, dispatchReplacePrompt);
+          }}
+          finalFocusRef={shellPromptRef}
+        />
+        <PlanInsightsDrawer />
+      </PageTheme>
       {shellState.crtEnabled && <Audio />}
-      <PlanInsightsDrawer />
     </Grid>
   );
 };

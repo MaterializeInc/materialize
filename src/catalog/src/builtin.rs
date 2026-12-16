@@ -1255,7 +1255,7 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::MaterializedView(&MZ_DEFAULT_PRIVILEGES),
         Builtin::MaterializedView(&MZ_SYSTEM_PRIVILEGES),
         Builtin::MaterializedView(&MZ_COMMENTS),
-        Builtin::Table(&MZ_WEBHOOKS_SOURCES),
+        Builtin::View(&MZ_WEBHOOKS_SOURCES),
         Builtin::MaterializedView(&MZ_METRIC_SINKS),
         Builtin::MaterializedView(&MZ_HISTORY_RETENTION_STRATEGIES),
         Builtin::MaterializedView(&MZ_MATERIALIZED_VIEWS),

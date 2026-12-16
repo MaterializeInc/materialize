@@ -110,3 +110,32 @@ $ webhook-append database=materialize schema=prod name=events content-type=appli
 > SELECT body, headers -> 'app' FROM prod.events;
 "{\"id\":100}" orders
 "{\"id\":200}" payments
+
+# The same cutover with webhook tables. After the swap each URL must reach the
+# table that now carries that name.
+> CREATE SCHEMA blue;
+> CREATE SCHEMA green;
+> CREATE TABLE blue.hook FROM WEBHOOK BODY FORMAT TEXT;
+> CREATE TABLE green.hook FROM WEBHOOK BODY FORMAT TEXT;
+
+$ webhook-append database=materialize schema=blue name=hook
+blue-before
+
+$ webhook-append database=materialize schema=green name=hook
+green-before
+
+> ALTER SCHEMA blue SWAP WITH green;
+
+$ webhook-append database=materialize schema=blue name=hook
+blue-after
+
+$ webhook-append database=materialize schema=green name=hook
+green-after
+
+> SELECT * FROM blue.hook;
+green-before
+blue-after
+
+> SELECT * FROM green.hook;
+blue-before
+green-after

@@ -334,6 +334,19 @@ request_missing_some_mapped_headers
 request_1 "{content-type=>text/example,x-id=>a,x-timestamp=>100}" 100 a
 request_missing_some_mapped_headers "{x-random=>foo}" <null> <null>
 
+# Header names in the source definition match request headers case-insensitively.
+
+> CREATE SOURCE webhook_text_mixed_case_headers IN CLUSTER webhook_cluster FROM WEBHOOK
+  BODY FORMAT TEXT
+  INCLUDE HEADER 'X-Event-Type' AS event_type
+  INCLUDE HEADERS (NOT 'Accept', NOT 'Content-Length', NOT 'Host', NOT 'X-Request-Id')
+
+$ webhook-append name=webhook_text_mixed_case_headers x-event-type=push x-request-id=abc
+mixed_case
+
+> SELECT body, headers::text, event_type FROM webhook_text_mixed_case_headers
+mixed_case "{x-event-type=>push}" push
+
 > CREATE SOURCE webhook_with_time_based_rejection IN CLUSTER webhook_cluster FROM WEBHOOK
   BODY FORMAT TEXT
   CHECK (

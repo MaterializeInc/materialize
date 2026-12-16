@@ -202,8 +202,9 @@ else
   cd materialize-terraform-self-managed
   BRANCH="bump-helm-chart-$BUILDKITE_TAG"
   git checkout -b "$BRANCH"
-  sed -i "s/\".*\"\(.*\) # META: helm-chart version/\"$BUILDKITE_TAG\"\\1 # META: helm-chart version/" aws/modules/operator/variables.tf azure/modules/operator/variables.tf gcp/modules/operator/variables.tf
-  sed -i "s/\".*\"\(.*\) # META: mz version/\"$BUILDKITE_TAG\"\\1 # META: mz version/" kubernetes/modules/materialize-instance/variables.tf
+  # Found by marker, not by path, so that a newly marked file is not missed.
+  mapfile -t BUMPED_FILES < <(git grep -l "# META: \(helm-chart\|mz\) version")
+  sed -i "s/\".*\"\(.*\) # META: \(helm-chart\|mz\) version/\"$BUILDKITE_TAG\"\\1 # META: \\2 version/" "${BUMPED_FILES[@]}"
   # Deliberately no terraform-docs run here: the module READMEs are generated
   # by the "regenerate-docs" label on the PR below, using the terraform-docs
   # version that repository pins in its own CI. Generating them with the
@@ -211,7 +212,7 @@ else
   # two pins drift apart.
   git config user.email "noreply@materialize.com"
   git config user.name "Buildkite"
-  git add aws/modules/operator/variables.tf azure/modules/operator/variables.tf gcp/modules/operator/variables.tf kubernetes/modules/materialize-instance/variables.tf
+  git add "${BUMPED_FILES[@]}"
   git commit -m "Bump to helm-chart $BUILDKITE_TAG"
   git --no-pager diff HEAD~
   run_if_not_dry git push --force origin "$BRANCH"
