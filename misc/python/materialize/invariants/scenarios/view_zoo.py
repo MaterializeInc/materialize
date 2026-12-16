@@ -15,8 +15,8 @@ generator builds views out of joins, aggregates, TopK, window functions, set
 operations, subqueries, recursion and temporal filters, over two tables whose
 rows are inserted, updated and deleted and whose values are the awkward ones:
 NULL keys, negative zero, NaN, the infinities, padded and empty strings,
-duplicate rows, and rows that make an expression fail until they are deleted
-again.
+nested and empty lists, arrays, maps, ranges and JSON, duplicate rows, and
+rows that make an expression fail until they are deleted again.
 
 The oracle is the view itself. At one explicit timestamp the same relation is
 read through every path that maintains or computes it, and all of them must
@@ -35,12 +35,23 @@ That holds at every timestamp and for every outcome of every write, so it can
 be asked during a disruption. A replica the disruptor killed computes its
 answer from a compacted snapshot while its peer has maintained its own
 incrementally since the start, so their agreement is checked too.
+
+Two things vary over the run besides the rows. `ZooViewChurn` replaces views,
+so most of them take their first snapshot from tables that are being written
+and from replicas that may be down. `ViewTail` follows the changes of a view
+as they are reported and compares the state at timestamps reported complete,
+which a fold up to a timestamp chosen afterwards cannot tell from changes that
+were reported late.
 """
 
+import itertools
 import random
+import threading
+import time
 from collections import Counter
 from dataclasses import dataclass
 
+from materialize.invariants.checkers import SubscribeChecker
 from materialize.invariants.framework import (
     CONVERGE_TIMEOUT,
     SEED_RANGE,
@@ -77,19 +88,41 @@ READ_TIMEOUT = 10.0
 
 # What a column can be compared with. OPAQUE with nothing.
 INT, FLOAT, NUM, TEXT, CHAR = "int", "float", "num", "text", "char"
-BOOL, OPAQUE = "bool", "opaque"
+BOOL, OPAQUE, DATE = "bool", "opaque", "date"
+# Kinds that only have predicates and scalar expressions of their own.
+JSON, LIST, RANGE, INTERVAL = "json", "list", "range", "interval"
+UINT, BYTES, ARRAY, MAP = "uint", "bytes", "array", "map"
 # Kinds whose equal values are indistinguishable, so ordering by all selected
 # columns leaves ties only between identical rows and the result of a LIMIT or
 # a window function is one multiset. Not floats: 0 and -0 compare equal and
 # print differently, so which of the two a LIMIT keeps or a max returns is
 # unspecified.
-ORDERABLE = {INT, NUM, TEXT, CHAR, BOOL}
+ORDERABLE = {INT, NUM, TEXT, CHAR, BOOL, DATE}
 COMPARABLE = ORDERABLE | {FLOAT}
 
-BASE_COLS = {"k": INT, "g": INT, "v": INT, "f": FLOAT, "n": NUM, "s": TEXT, "c": CHAR}
-BASE_SELECT = "SELECT k, g, v, f, n, s, c FROM"
+# The columns a view can read, with their type and kind.
+COLUMNS = {
+    "k": ("int", INT),
+    "g": ("int", INT),
+    "v": ("bigint", INT),
+    "f": ("double precision", FLOAT),
+    "n": ("numeric", NUM),
+    "s": ("text", TEXT),
+    "c": ("char(3)", CHAR),
+    "d": ("date", DATE),
+    "j": ("jsonb", JSON),
+    "l": ("int list", LIST),
+    "r": ("int4range", RANGE),
+    "i": ("interval", INTERVAL),
+    "u": ("uint2", UINT),
+    "b": ("bytea", BYTES),
+    "a": ("int[]", ARRAY),
+    "m": ("map[text=>int]", MAP),
+}
+BASE_COLS = {col: kind for col, (_, kind) in COLUMNS.items()}
+BASE_SELECT = f"SELECT {', '.join(COLUMNS)} FROM"
 
-# Column values, as SQL literals.
+# Column values, as SQL literals. Every column but `k`, in table order.
 VALUES = {
     "g": ["NULL", *map(str, range(8))],
     "v": ["NULL", *map(str, range(-3, 4))],
@@ -97,6 +130,27 @@ VALUES = {
     "n": ["NULL", "0", "1", "1.0", "1.50", "-1.5", "0.001", "100"],
     "s": ["NULL", "''", "'a'", "'A'", "'a '", "'b'", "'ä'"],
     "c": ["NULL", "''", "'a'", "'ab'", "'abc'"],
+    "d": ["NULL", "'1970-01-01'", "'2000-02-29'", "'0001-01-01'", "'9999-12-31'"],
+    "j": [
+        "NULL",
+        "'null'",
+        "'1'",
+        "'1.0'",
+        "'1e2'",
+        "'-0'",
+        "'\"a\"'",
+        "'[]'",
+        "'[1, null]'",
+        "'{}'",
+        '\'{"a": {"b": [1.50]}}\'',
+    ],
+    "l": ["NULL", "'{}'", "'{1}'", "'{1,NULL}'", "'{NULL}'", "'{2,1}'"],
+    "r": ["NULL", "'empty'", "'[1,3)'", "'[1,1]'", "'(,)'", "'(,5]'", "'[3,)'"],
+    "i": ["NULL", "'0'", "'1 month'", "'30 days'", "'720 hours'", "'-1 day 1 hour'"],
+    "u": ["NULL", "0", "1", "65535"],
+    "b": ["NULL", "'\\x'", "'\\x00'", "'\\xff00'", "'abc'"],
+    "a": ["NULL", "'{}'", "'{1}'", "'{1,NULL}'", "'{{1,2},{3,4}}'"],
+    "m": ["NULL", "'{}'", "'{a=>1}'", "'{a=>1,b=>NULL}'"],
 }
 
 # Total predicates per kind. `{c}` is the column, `{i}` a small integer.
@@ -128,6 +182,20 @@ ATOMS = {
     ],
     CHAR: ["{c} = 'a'", "{c}::text = 'ab'", "length({c}) > 1", "{c} IS NULL"],
     BOOL: ["{c}", "NOT {c}", "{c} IS NULL"],
+    DATE: ["{c} > '1999-12-31'", "{c} = '1970-01-01'", "{c} IS NULL"],
+    JSON: [
+        "{c} @> '1'::jsonb",
+        "{c} ? 'a'",
+        "jsonb_typeof({c}) = 'number'",
+        "{c} IS NULL",
+    ],
+    LIST: ["list_length({c}) > 1", "1 = ANY ({c})", "{c} IS NULL"],
+    RANGE: ["isempty({c})", "{c} @> 1", "{c} && '[0,2)'::int4range", "{c} IS NULL"],
+    INTERVAL: ["{c} > '0'::interval", "{c} = '1 month'::interval", "{c} IS NULL"],
+    UINT: ["{c} > 1", "{c} = 65535", "{c} IS NULL"],
+    BYTES: ["length({c}) > 1", "{c} = '\\x00'", "{c} IS NULL"],
+    ARRAY: ["array_length({c}, 1) > 1", "1 = ANY ({c})", "{c} IS NULL"],
+    MAP: ["{c} ? 'a'", "map_length({c}) > 1", "{c} IS NULL"],
 }
 
 # Total scalar expressions per kind, with the kind of the result.
@@ -156,6 +224,35 @@ EXPRS = {
     ],
     CHAR: [("{c}::text", TEXT), ("length({c})", INT), ("{c} || 'x'", TEXT)],
     BOOL: [("NOT {c}", BOOL)],
+    DATE: [("{c}::text", TEXT), ("extract(year FROM {c})", NUM)],
+    JSON: [
+        ("{c} -> 'a'", JSON),
+        ("{c} -> 0", JSON),
+        ("{c} ->> 'a'", TEXT),
+        ("jsonb_typeof({c})", TEXT),
+        ("{c}::text", TEXT),
+    ],
+    LIST: [
+        ("list_length({c})", INT),
+        ("{c}[1]", INT),
+        ("{c} || {c}", LIST),
+        ("{c}::text", TEXT),
+    ],
+    RANGE: [
+        ("lower({c})", INT),
+        ("upper({c})", INT),
+        ("{c} * '[0,5)'::int4range", RANGE),
+        ("{c}::text", TEXT),
+    ],
+    INTERVAL: [
+        ("{c}::text", TEXT),
+        ("extract(epoch FROM {c})", NUM),
+        ("-{c}", INTERVAL),
+    ],
+    UINT: [("{c}::int", INT), ("{c}::text", TEXT)],
+    BYTES: [("length({c})", INT), ("encode({c}, 'hex')", TEXT), ("sha256({c})", BYTES)],
+    ARRAY: [("array_length({c}, 1)", INT), ("{c}[1]", INT), ("{c}::text", TEXT)],
+    MAP: [("map_length({c})", INT), ("{c} -> 'a'", INT), ("{c}::text", TEXT)],
 }
 
 TEMPORAL = [
@@ -202,7 +299,7 @@ DIVISION_BY_ZERO = "division by zero"
 
 def random_row(rng: random.Random, den_zero: float) -> str:
     key = rng.choice(["NULL", *map(str, range(KEYS))])
-    values = ", ".join(rng.choice(VALUES[col]) for col in "gvfnsc")
+    values = ", ".join(rng.choice(pool) for pool in VALUES.values())
     den = 0 if rng.random() < den_zero else rng.choice([1, 2, -1])
     return f"({key}, {values}, {den}, now())"
 
@@ -282,7 +379,7 @@ class ViewGenerator:
         return Rel(f"{head} {exprs} {tail}", cols)
 
     def atom(self, rel: Rel, alias: str) -> str:
-        col = self.rng.choice(rel.of(COMPARABLE) or list(rel.cols))
+        col = self.rng.choice(rel.of(set(ATOMS)) or list(rel.cols))
         atoms = ATOMS.get(rel.cols[col], ["{c} IS NULL"])
         return self.rng.choice(atoms).format(
             c=f"{alias}.{col}", i=self.rng.randint(-3, 3)
@@ -307,7 +404,9 @@ class ViewGenerator:
     def pair(self, left: Rel, x: str, right: Rel, y: str) -> tuple[str, str, str]:
         """One column of each side that can be compared, as expressions, and
         their kind."""
-        kinds = sorted(COMPARABLE & set(left.cols.values()) & set(right.cols.values()))
+        # Not floats: a join on one may return either of 0 and -0 for both
+        # sides, depending on the plan.
+        kinds = sorted(ORDERABLE & set(left.cols.values()) & set(right.cols.values()))
         if not kinds:
             # No kind in common: compare the text forms.
             return (
@@ -571,6 +670,17 @@ class View:
     compared: int = 0
     nonempty: int = 0
     errored: int = 0
+    # Set once `ZooViewChurn` has put another view in its place.
+    dropped: bool = False
+
+    def ddl(self) -> list[str]:
+        return [
+            f"CREATE MATERIALIZED VIEW {self.name}_mv IN CLUSTER compute"
+            f" WITH ({RETAIN}) AS {self.sql}",
+            f"CREATE VIEW {self.name}_idx AS {self.sql}",
+            f"CREATE DEFAULT INDEX IN CLUSTER compute ON {self.name}_idx"
+            f" WITH ({RETAIN})",
+        ]
 
     def readers(
         self, ts: int, rng: random.Random
@@ -743,36 +853,135 @@ class ZooChurn(Action):
         self.client.reset()
 
 
-class ViewDiffPeek(Checker):
-    """Compares one view per round, at a timestamp slightly in the past.
+class Zoo:
+    """The views under comparison, shared by the workers and the checkers.
 
-    In the past so that it is already readable instead of something every
-    path has to wait for, and by a varying amount so that compacted history
-    is read as well as the newest state.
+    A slot is replaced by assigning to it, and a reader takes the view out of
+    its slot once per round, so neither needs the lock.
     """
 
-    name = "view-diff"
+    def __init__(self) -> None:
+        self.views: list[View] = []
+        self.names = itertools.count()
+        self.replaced = 0
+        # Held by the one worker that is replacing a view.
+        self.churning = threading.Lock()
+        self.next_churn = 0.0
+        # Names whose objects may still exist.
+        self.garbage: list[str] = []
+
+    def fresh_name(self) -> str:
+        return f"zoo_{next(self.names)}"
+
+
+class ZooViewChurn(Action):
+    """Replace one view by a newly generated one.
+
+    The views of `setup` are created over tables at rest and with every
+    replica up. One created here takes its first snapshot from tables that are
+    being written and from replicas that may be down or cut off.
+    """
+
+    name = "zoo-view-churn"
+
+    def __init__(self, rng: random.Random, client: MzClient, zoo: Zoo) -> None:
+        super().__init__(rng)
+        self.client = client
+        self.zoo = zoo
+        self.generator = ViewGenerator(rng)
+
+    def run(self) -> Outcome | None:
+        zoo = self.zoo
+        if time.monotonic() < zoo.next_churn or not zoo.churning.acquire(False):
+            return None
+        try:
+            zoo.next_churn = time.monotonic() + self.rng.uniform(2.0, 6.0)
+            return self.replace()
+        finally:
+            zoo.churning.release()
+
+    def replace(self) -> Outcome | None:
+        zoo = self.zoo
+        zoo.garbage = [name for name in zoo.garbage if not self.drop(name)]
+        # A view leaves only after it was compared, so none is created and
+        # dropped unchecked.
+        slots = [i for i, view in enumerate(zoo.views) if view.compared >= 2]
+        if not slots:
+            return None
+        sql, errors = self.generator.view()
+        try:
+            count = int(
+                self.client.query(
+                    f"SELECT count(*) FROM ({sql}) q", timeout=READ_TIMEOUT
+                )[0][0]
+            )
+        except UnexpectedQueryError as e:
+            if DIVISION_BY_ZERO in str(e):
+                return None
+            raise
+        if not 0 < count <= MAX_ROWS:
+            return None
+        view = View(zoo.fresh_name(), sql, errors)
+        for ddl in view.ddl():
+            outcome = self.client.write(ddl, timeout=120)
+            if outcome != Outcome.COMMITTED:
+                zoo.garbage.append(view.name)
+                return outcome
+        self.client.ctx.log.log("view", f"{view.name}: {sql}", echo=False)
+        slot = self.rng.choice(slots)
+        old = zoo.views[slot]
+        zoo.views[slot] = view
+        old.dropped = True
+        zoo.replaced += 1
+        zoo.garbage.append(old.name)
+        return Outcome.COMMITTED
+
+    def drop(self, name: str) -> bool:
+        return all(
+            self.client.write(sql, timeout=120) == Outcome.COMMITTED
+            for sql in [
+                f"DROP MATERIALIZED VIEW IF EXISTS {name}_mv",
+                f"DROP VIEW IF EXISTS {name}_idx CASCADE",
+            ]
+        )
+
+    def close(self) -> None:
+        self.client.reset()
+
+
+class ViewDiffPeek(Checker):
+    """Compares one view per round, at a timestamp in the past.
+
+    In the past so that it is already readable instead of something every
+    path has to wait for, and by a varying amount, up to where the retained
+    history ends, so that compacted history is read as well as the newest
+    state.
+    """
+
     pause = (0.0, 0.2)
 
     def __init__(
-        self, rng: random.Random, ctx: ScenarioContext, views: list[View]
+        self, rng: random.Random, ctx: ScenarioContext, zoo: Zoo, index: int
     ) -> None:
         super().__init__(rng)
+        self.name = f"view-diff-{index}"
         self.ctx = ctx
-        self.views = views
+        self.views = zoo.views
         self.client = MzClient(ctx, self.name)
-        self.next = 0
+        # Spread over the views, so two checkers do not visit them in step.
+        self.next = index * 7
 
     def check_once(self) -> None:
         # Advances on a skipped round too, so one view that cannot be read
         # does not keep the others from being compared.
         view = self.views[self.next % len(self.views)]
         self.next += 1
-        ts = read_timestamp(self.client) - self.rng.randint(1_000, 10_000)
+        back = 59_000 if self.rng.random() < 0.2 else 10_000
+        ts = read_timestamp(self.client) - self.rng.randint(1_000, back)
         try:
             answer = view.compare(self.client, ts, self.rng)
         except InvariantViolation:
-            self.dump_tables(ts)
+            dump_tables(self.ctx, self.client, ts)
             raise
         view.compared += 1
         if answer == DIVISION_BY_ZERO:
@@ -781,24 +990,120 @@ class ViewDiffPeek(Checker):
             view.nonempty += 1
         self.validations += 1
 
-    def dump_tables(self, ts: int) -> None:
-        """Log the rows the views read at `ts`, which a reproduction outside
-        the run needs and which are no longer readable a minute later."""
-        try:
-            self.client.query("SET cluster = quickstart")
-            self.client.query("RESET cluster_replica")
-            for table in TABLES:
-                rows = self.client.query(
-                    "SELECT k, g, v, f::text, n::text, s, c::text, den, at::text"
-                    f" FROM {table} AS OF {ts}"
-                )
-                self.ctx.log.log("diag", f"{table} at {ts}: {rows}", echo=False)
-        except Exception as e:
-            # Best effort, the violation itself must be what the run reports.
-            self.ctx.log.log("diag", f"table dump at {ts} failed: {e}", echo=False)
-
     def close(self) -> None:
         self.client.reset()
+
+
+def dump_tables(ctx: ScenarioContext, client: MzClient, ts: int) -> None:
+    """Log the rows the views read at `ts`, which a reproduction outside the
+    run needs and which are no longer readable a minute later."""
+    try:
+        client.query("SET cluster = quickstart")
+        client.query("RESET cluster_replica")
+        for table in TABLES:
+            # As text, which is what a reproduction inserts.
+            rows = client.query(
+                f"SELECT {', '.join(f'{col}::text' for col in COLUMNS)}, den,"
+                f" at::text FROM {table} AS OF {ts}"
+            )
+            ctx.log.log("diag", f"{table} at {ts}: {rows}", echo=False)
+    except Exception as e:
+        # Best effort, the violation itself must be what the run reports.
+        ctx.log.log("diag", f"table dump at {ts} failed: {e}", echo=False)
+
+
+class ViewTail(SubscribeChecker):
+    """Follows the changes of one relation as the two-replica cluster reports
+    them, and compares the state at timestamps it reports complete with a
+    recomputation.
+
+    `ViewDiffPeek` folds the changes up to a timestamp of its own choosing,
+    after the fact. A change that is reported after its timestamp was reported
+    complete is in that fold and missing here.
+    """
+
+    pause = (0.0, 0.1)
+
+    def __init__(
+        self, rng: random.Random, ctx: ScenarioContext, zoo: Zoo, index: int
+    ) -> None:
+        super().__init__(
+            rng,
+            ctx,
+            f"view-tail-{index}",
+            "",
+            cluster="compute",
+            # One of them resumes after a lost connection from where it was,
+            # without a snapshot, and the others start over.
+            durable=index == 0,
+        )
+        self.views = zoo.views
+        self.reference = MzClient(ctx, f"{self.name}-reference")
+        self.view: View | None = None
+        self.sql = ""
+        self.retarget_at = 0.0
+        self.validate_until = 0.0
+
+    def check_once(self) -> None:
+        if (self.view and self.view.dropped) or time.monotonic() >= self.retarget_at:
+            self.retarget()
+        super().check_once()
+
+    def _process(self, rows: list[tuple]) -> None:
+        self.validate_until = time.monotonic() + 0.6
+        # Folded by `repr`, see `canonical`.
+        super()._process([(*row[:3], *map(repr, row[3:])) for row in rows])
+
+    def retarget(self) -> None:
+        """Follow another relation, from a snapshot taken during the writes."""
+        # A change stream ends at its first error.
+        views = [view for view in self.views if not view.errors]
+        if views and self.rng.random() < 0.8:
+            self.view = self.rng.choice(views)
+            relation = f"{self.view.name}_{self.rng.choice(['mv', 'idx'])}"
+            self.sql = self.view.sql
+        else:
+            self.view = None
+            relation = self.rng.choice(TABLES)
+            self.sql = f"SELECT * FROM {relation}"
+        self.inner_query = f"SELECT * FROM {relation}"
+        self.retarget_at = time.monotonic() + self.rng.uniform(20.0, 90.0)
+        self.recycle()
+
+    def _validate_snapshot(self, ts: int) -> None:
+        # The tables change at many timestamps per second, and a recomputation
+        # of each would leave the stream behind until its timestamps are no
+        # longer retained. So a few of every fetch, chosen at random.
+        if time.monotonic() < self.validate_until and self.rng.random() < 0.3:
+            super()._validate_snapshot(ts)
+
+    def validate_state(self, state: dict[tuple, int], ts: int) -> None:
+        try:
+            self.reference.query("SET cluster = quickstart")
+            rows = self.reference.query(
+                f"SELECT * FROM ({self.sql}) q AS OF {ts}", timeout=READ_TIMEOUT
+            )
+        except (TransientError, UnexpectedQueryError) as e:
+            unreadable = "could not find a valid timestamp" in str(e)
+            if isinstance(e, UnexpectedQueryError) and not unreadable:
+                raise
+            # The round ends here and the rest of what it fetched is lost, so
+            # the stream cannot be continued.
+            self.recycle()
+            raise TransientError(f"{self.name}: no reference at {ts}: {e}") from None
+        expected = canonical(rows)
+        got = Counter(state)
+        if got != expected:
+            dump_tables(self.ctx, self.reference, ts)
+            raise InvariantViolation(
+                f"{self.inner_query} at {ts}: its changes and its recomputation"
+                f" disagree. Changes: {describe(got, expected)}."
+                f" Recomputed: {describe(expected, got)}. Definition: {self.sql}"
+            )
+
+    def close(self) -> None:
+        super().close()
+        self.reference.reset()
 
 
 class ViewZoo(Scenario):
@@ -815,17 +1120,17 @@ class ViewZoo(Scenario):
 
     def __init__(self, ctx: ScenarioContext) -> None:
         super().__init__(ctx)
-        self.views: list[View] = []
+        self.zoo = Zoo()
 
     def setup(self) -> None:
         client = MzClient(self.ctx, "setup")
         rng = random.Random(self.ctx.rng.randrange(SEED_RANGE))
+        columns = ", ".join(f"{col} {type}" for col, (type, _) in COLUMNS.items())
         for table in TABLES:
             rows = ", ".join(random_row(rng, 0.0) for _ in range(SEED_ROWS))
             for sql in [
-                f"CREATE TABLE {table} (k int, g int, v bigint,"
-                " f double precision, n numeric, s text, c char(3), den int,"
-                f" at timestamptz) WITH ({RETAIN})",
+                f"CREATE TABLE {table} ({columns}, den int, at timestamptz)"
+                f" WITH ({RETAIN})",
                 f"INSERT INTO {table} VALUES {rows}",
                 # Recomputing on the compute cluster reads the tables through
                 # these, and on quickstart from persist, with filters pushed
@@ -836,35 +1141,37 @@ class ViewZoo(Scenario):
                 client.query(sql, timeout=120)
         generator = ViewGenerator(rng)
         # Scaled like the writers, since every write updates every view.
-        while len(self.views) < 2 * self.ctx.complexity.workers:
+        views = self.zoo.views
+        while len(views) < 2 * self.ctx.complexity.workers:
             sql, errors = generator.view()
             # Over the seed rows, so the accepted views depend on the seed
             # alone. An empty view would pass every comparison vacuously.
             count = int(client.query(f"SELECT count(*) FROM ({sql}) q")[0][0])
             if not 0 < count <= MAX_ROWS:
                 continue
-            name = f"zoo_{len(self.views)}"
-            for ddl in [
-                f"CREATE MATERIALIZED VIEW {name}_mv IN CLUSTER compute"
-                f" WITH ({RETAIN}) AS {sql}",
-                f"CREATE VIEW {name}_idx AS {sql}",
-                f"CREATE DEFAULT INDEX IN CLUSTER compute ON {name}_idx"
-                f" WITH ({RETAIN})",
-            ]:
+            view = View(self.zoo.fresh_name(), sql, errors)
+            for ddl in view.ddl():
                 client.query(ddl, timeout=120)
-            self.ctx.log.log("view", f"{name}: {sql}", echo=False)
-            self.views.append(View(name, sql, errors))
+            self.ctx.log.log("view", f"{view.name}: {sql}", echo=False)
+            views.append(view)
         client.reset()
 
     def make_worker(self, index: int, rng: random.Random) -> WorkerBundle:
+        client = MzClient(self.ctx, f"worker-{index}")
         return WorkerBundle(
-            actions=[ZooChurn(rng, MzClient(self.ctx, f"worker-{index}"))],
-            weights=[1],
+            actions=[ZooChurn(rng, client), ZooViewChurn(rng, client, self.zoo)],
+            # The second one paces itself, see `Zoo.next_churn`.
+            weights=[9, 1],
         )
 
     def checkers(self) -> list[Checker]:
-        rng = random.Random(self.ctx.rng.randrange(SEED_RANGE))
-        return [ViewDiffPeek(rng, self.ctx, self.views)]
+        def rng() -> random.Random:
+            return random.Random(self.ctx.rng.randrange(SEED_RANGE))
+
+        return [
+            *(ViewDiffPeek(rng(), self.ctx, self.zoo, i) for i in range(2)),
+            *(ViewTail(rng(), self.ctx, self.zoo, i) for i in range(3)),
+        ]
 
     def converge(self) -> None:
         client = MzClient(self.ctx, "converge")
@@ -872,15 +1179,18 @@ class ViewZoo(Scenario):
 
         def agree() -> bool:
             ts = read_timestamp(client) - 1_000
-            for view in self.views:
+            for view in self.zoo.views:
                 view.compare(client, ts, rng, strict=True)
             return True
 
         wait_until(agree, CONVERGE_TIMEOUT, "every view answering through every path")
+        for view in self.zoo.views:
+            view.compared += 1
         client.reset()
 
     def final_check(self) -> None:
-        for view in self.views:
+        self.ctx.log.log("stats", f"views replaced: {self.zoo.replaced}")
+        for view in self.zoo.views:
             self.ctx.log.log(
                 "stats",
                 f"{view.name}: compared {view.compared} times, {view.nonempty}"

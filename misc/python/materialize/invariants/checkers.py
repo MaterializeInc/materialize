@@ -254,10 +254,11 @@ class SubscribeChecker(Checker):
                 validated_ready = True
         if not gate_open:
             return
-        # The state at progress_ts equals the state after the last folded
-        # timestamp, so only progress rows that folded nothing validate here.
+        # A progress row that folded nothing validates here. It proves the
+        # state complete below its timestamp, and changes at that timestamp
+        # may still follow.
         if not validated_ready:
-            self._validate_snapshot(progress_ts)
+            self._validate_snapshot(progress_ts - 1)
         self.last_validated_ts = progress_ts
 
     def _validate_snapshot(self, ts: int) -> None:
