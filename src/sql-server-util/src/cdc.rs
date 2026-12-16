@@ -14,7 +14,7 @@
 //! 1. [`SnapshotFence::acquire`] locks a set of tables against writes and returns the
 //!    [`Lsn`] that their snapshot represents.
 //! 2. [`SnapshotTransaction::begin`] opens a transaction, and
-//!    [`PendingSnapshotTransaction::fix_view`], called while the fence is held, makes it read
+//!    [`PendingSnapshotTransaction::establish_xsn`], called while the fence is held, makes it read
 //!    every fenced table as of that [`Lsn`]. Several connections can each fix one under the
 //!    same fence.
 //! 3. [`CdcStream::into_stream`] returns a [`futures::Stream`] of [`CdcEvent`]s
@@ -333,8 +333,8 @@ impl<'a> CdcStream<'a> {
 
 /// Shared locks that block writes to a set of tables until they are released.
 ///
-/// See the module documentation for why a [`SnapshotTransaction`] whose view is fixed while the
-/// fence is held reads each fenced table as of [`SnapshotFence::lsn`].
+/// See the module documentation for why a [`SnapshotTransaction`] whose `XSN` is established while
+/// the fence is held reads each fenced table as of [`SnapshotFence::lsn`].
 pub struct SnapshotFence<'a, M: SqlServerCdcMetrics> {
     txn: Transaction<'a>,
     lsn: Lsn,
@@ -425,13 +425,13 @@ impl<M: SqlServerCdcMetrics> Drop for LockGauges<M> {
     }
 }
 
-/// A [`TransactionIsolationLevel::Snapshot`] transaction whose view of the database is fixed.
+/// A [`TransactionIsolationLevel::Snapshot`] transaction whose `XSN` is established.
 pub struct SnapshotTransaction<'a> {
     txn: Transaction<'a>,
 }
 
 impl<'a> SnapshotTransaction<'a> {
-    /// Begins a transaction on `client` whose view of the database is not fixed yet.
+    /// Begins a transaction on `client` that has no `XSN` yet.
     pub async fn begin(
         client: &'a mut Client,
     ) -> Result<PendingSnapshotTransaction<'a>, SqlServerError> {
@@ -456,21 +456,21 @@ impl<'a> SnapshotTransaction<'a> {
     }
 }
 
-/// A [`TransactionIsolationLevel::Snapshot`] transaction that has not read anything, which
-/// leaves its view of the database open.
+/// A [`TransactionIsolationLevel::Snapshot`] transaction that has not read anything, and so has
+/// no `XSN`.
 pub struct PendingSnapshotTransaction<'a> {
     txn: Transaction<'a>,
 }
 
 impl<'a> PendingSnapshotTransaction<'a> {
-    /// Fixes the transaction's view of the database before returning.
+    /// Establishes the transaction's `XSN` before returning.
     ///
     /// Called while a [`SnapshotFence`] is held, the transaction reads every fenced table as of
     /// [`SnapshotFence::lsn`].
-    pub async fn fix_view(mut self) -> Result<SnapshotTransaction<'a>, SqlServerError> {
-        // The view is fixed by the transaction's first read. A savepoint does not fix it, and no
-        // entries have been observed in `sys.dm_tran_active_snapshot_database_transactions` after
-        // creating one.
+    pub async fn establish_xsn(mut self) -> Result<SnapshotTransaction<'a>, SqlServerError> {
+        // The `XSN` is assigned at the transaction's first read. A savepoint does not assign it,
+        // and no entries have been observed in
+        // `sys.dm_tran_active_snapshot_database_transactions` after creating one.
         //
         // We choose cdc.change_tables because it is a system table that will exist
         // when CDC is enabled, it has a well known schema, and as a CDC client,
