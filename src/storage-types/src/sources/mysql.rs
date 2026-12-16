@@ -9,11 +9,13 @@
 
 //! Types related to mysql sources
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::num::NonZeroU64;
 use std::sync::LazyLock;
 
+use mysql_async::{GnoInterval, Sid};
 use mz_proto::{RustType, TryFromProtoError};
 use mz_repr::CatalogItemId;
 use mz_repr::GlobalId;
@@ -416,7 +418,7 @@ pub fn gtid_source_id(uuid: Uuid, tag: Option<&str>) -> Uuid {
 /// Parses a GTID Set string received from a MySQL server (e.g. from @@gtid_purged or @@gtid_executed).
 ///
 /// Returns the UUID, tag and last transaction id of each GTID in the set, in the order of the set.
-pub fn parse_gtid_set(gtid_set_str: &str) -> Result<Vec<(Uuid, Option<String>, u64)>, io::Error> {
+fn parse_gtid_set(gtid_set_str: &str) -> Result<Vec<(Uuid, Option<String>, u64)>, io::Error> {
     let mut gtids = Vec::new();
     for mut gtid_str in gtid_set_str.split(',') {
         if gtid_str.is_empty() {
@@ -520,6 +522,67 @@ pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>,
     Ok(partitions)
 }
 
+/// Returns the GTID set of the transactions before `frontier`, as a replication request takes it.
+///
+/// The partition of a tagged GTID does not hold its UUID and tag (see [`gtid_source_id`]), so they
+/// are looked up in `executed_gtid_set`, the server's `@@gtid_executed`.
+pub fn frontier_gtid_set(
+    frontier: &Antichain<GtidPartition>,
+    executed_gtid_set: &str,
+) -> Result<Vec<Sid<'static>>, io::Error> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let mut server_sids = BTreeMap::new();
+    for (uuid, tag, _) in parse_gtid_set(executed_gtid_set)? {
+        let source_id = gtid_source_id(uuid, tag.as_deref());
+        let mut sid = Sid::new(*uuid.as_bytes());
+        if let Some(tag) = tag {
+            sid = sid.with_tag(tag.try_into().map_err(io::Error::other)?);
+        }
+        if server_sids.insert(source_id, sid).is_some() {
+            return Err(invalid(format!(
+                "two GTIDs of the MySQL server share the partition {source_id}"
+            )));
+        }
+    }
+
+    // NOTE: The 'Gno' intervals in this transaction-set use an open set [start, end)
+    // interval, which is different than the closed-set [start, end] form returned by the
+    // @gtid_executed system variable. So the intervals we construct in this GTID set
+    // end with the value of the transaction-id that we want to start replication at,
+    // which happens to be the same as the definition of a frontier value.
+    // https://dev.mysql.com/doc/refman/8.0/en/replication-options-gtids.html#sysvar_gtid_executed
+    // https://dev.mysql.com/doc/dev/mysql-server/latest/classGtid__set.html#ab46da5ceeae0198b90f209b0a8be2a24
+    frontier
+        .iter()
+        .flat_map(|partition| match partition.timestamp() {
+            GtidState::Absent => None,
+            GtidState::Active(frontier_time) => {
+                let part_uuid = partition
+                    .interval()
+                    .singleton()
+                    .expect("Non-absent paritions will be singletons");
+                let sid = match server_sids.get(part_uuid) {
+                    Some(sid) => sid.clone(),
+                    // NOTE: An unlisted v5 UUID is likely a tagged partition. Sent bare, a server that
+                    // executes the tag later, like a lagging replica, resends its transactions.
+                    None if part_uuid.get_version_num() == 5 => {
+                        return Some(Err(invalid(format!(
+                            "the MySQL server is behind the source, it has yet to execute a GTID \
+                             of tagged partition {part_uuid}"
+                        ))));
+                    }
+                    None => Sid::new(*part_uuid.as_bytes()),
+                };
+                // NOTE: Since we enforce replica_preserve_commit_order=ON we can start the interval at 1
+                // since we know that all transactions with a lower transaction id were monotonic
+                Some(Ok(
+                    sid.with_interval(GnoInterval::new(1, frontier_time.get()))
+                ))
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -570,6 +633,34 @@ mod tests {
                 ),
             ]),
         )
+    }
+
+    #[mz_ore::test]
+    fn test_frontier_gtid_set() {
+        let gtid_set = |frontier: &Antichain<GtidPartition>, executed: &str| {
+            let mut sids = frontier_gtid_set(frontier, executed)?;
+            sids.sort_by_key(|sid| sid.to_string());
+            Ok::<_, io::Error>(sids.iter().map(|sid| sid.to_string()).collect::<Vec<_>>())
+        };
+        let uuid = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
+        // An untagged version 5 UUID looks like the partition of a tagged GTID.
+        let v5_uuid = "11111111-1111-5111-8111-111111111111";
+        let executed = format!("{v5_uuid}:1,{uuid}:1-19:alpha:1-2");
+        let frontier = gtid_set_frontier(&executed).unwrap();
+        assert_eq!(
+            gtid_set(&frontier, &executed).unwrap(),
+            [
+                format!("{v5_uuid}:1"),
+                format!("{uuid}:1-19"),
+                format!("{uuid}:alpha:1-2")
+            ],
+        );
+
+        // The server has yet to execute a GTID of the tag.
+        assert_err!(gtid_set(&frontier, &format!("{v5_uuid}:1,{uuid}:1-19")));
+        // The server has an untagged GTID with the partition of the tag as its UUID.
+        let partition = gtid_source_id(Uuid::parse_str(uuid).unwrap(), Some("alpha"));
+        assert_err!(gtid_set(&frontier, &format!("{executed},{partition}:1")));
     }
 
     #[mz_ore::test]

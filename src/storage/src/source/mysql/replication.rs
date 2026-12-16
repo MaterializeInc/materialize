@@ -48,7 +48,7 @@ use differential_dataflow::AsCollection;
 use futures::{FutureExt, StreamExt};
 use itertools::Itertools;
 use mysql_async::prelude::Queryable;
-use mysql_async::{BinlogStream, BinlogStreamRequest, GnoInterval, Sid};
+use mysql_async::{BinlogStream, BinlogStreamRequest};
 use mz_ore::future::InTask;
 use mz_ssh_util::tunnel_manager::ManagedSshTunnelHandle;
 use timely::PartialOrder;
@@ -70,7 +70,7 @@ use mz_storage_types::dyncfgs::STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD;
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::MySqlSourceConnection;
 use mz_storage_types::sources::mysql::{
-    GtidPartition, GtidState, gtid_set_frontier, gtid_source_id, parse_gtid_set,
+    GtidPartition, GtidState, frontier_gtid_set, gtid_set_frontier, gtid_source_id,
 };
 use mz_timely_util::builder_async::{
     Event as AsyncEvent, OperatorBuilder as AsyncOperatorBuilder, PressOnDropButton,
@@ -546,61 +546,10 @@ async fn raw_stream(
         Ok(()) => (),
     };
 
-    // The partition of a tagged GTID does not hold its UUID and tag (see `gtid_source_id`), so
-    // look them up in the server's GTID set.
-    let executed_gtid_set = query_sys_var(&mut conn, "global.gtid_executed").await?;
-    let mut server_sids = BTreeMap::new();
-    for (uuid, tag, _) in parse_gtid_set(&executed_gtid_set)? {
-        let source_id = gtid_source_id(uuid, tag.as_deref());
-        let mut sid = Sid::new(*uuid.as_bytes());
-        if let Some(tag) = tag {
-            sid = sid.with_tag(tag.try_into().map_err(anyhow::Error::new)?);
-        }
-        if server_sids.insert(source_id, sid).is_some() {
-            return Ok(Err(DefiniteError::UnsupportedGtidState(format!(
-                "two GTIDs of the MySQL server share the partition {source_id}"
-            ))));
-        }
-    }
-
     // To start the stream we need to provide a GTID set of the transactions that we've 'seen'
     // and the server will send us all transactions that have been committed after that point.
-    // NOTE: The 'Gno' intervals in this transaction-set use an open set [start, end)
-    // interval, which is different than the closed-set [start, end] form returned by the
-    // @gtid_executed system variable. So the intervals we construct in this GTID set
-    // end with the value of the transaction-id that we want to start replication at,
-    // which happens to be the same as the definition of a frontier value.
-    // https://dev.mysql.com/doc/refman/8.0/en/replication-options-gtids.html#sysvar_gtid_executed
-    // https://dev.mysql.com/doc/dev/mysql-server/latest/classGtid__set.html#ab46da5ceeae0198b90f209b0a8be2a24
-    let seen_gtids = resume_upper
-        .iter()
-        .flat_map(|partition| match partition.timestamp() {
-            GtidState::Absent => None,
-            GtidState::Active(frontier_time) => {
-                let part_uuid = partition
-                    .interval()
-                    .singleton()
-                    .expect("Non-absent paritions will be singletons");
-                let sid = match server_sids.get(part_uuid) {
-                    Some(sid) => sid.clone(),
-                    // NOTE: An unlisted v5 UUID is likely a tagged partition. Sent bare, a server that
-                    // executes the tag later, like a lagging replica, resends its transactions.
-                    None if part_uuid.get_version_num() == 5 => {
-                        return Some(Err(TransientError::Generic(anyhow::anyhow!(
-                            "the MySQL server is behind the source, it has yet to execute a GTID \
-                             of tagged partition {part_uuid}"
-                        ))));
-                    }
-                    None => Sid::new(*part_uuid.as_bytes()),
-                };
-                // NOTE: Since we enforce replica_preserve_commit_order=ON we can start the interval at 1
-                // since we know that all transactions with a lower transaction id were monotonic
-                Some(Ok(
-                    sid.with_interval(GnoInterval::new(1, frontier_time.get()))
-                ))
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let executed_gtid_set = query_sys_var(&mut conn, "global.gtid_executed").await?;
+    let seen_gtids = frontier_gtid_set(resume_upper, &executed_gtid_set)?;
 
     // Request that the stream provide us with a heartbeat message when no other messages have
     // been sent. This isn't strictly necessary, but is a lightweight additional general
