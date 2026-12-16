@@ -28,9 +28,11 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 
 <red>*Materialize Cloud only*</red>
 
-Materialized views that spill to disk now hydrate faster. In our tests, first hydration took 35% to 58% less time, and rehydration took 62% to 75% less time.
+Materialized views that spill to disk now hydrate in up to 75% less time, with up to 7% lower peak memory usage and no swap. In our tests, first hydration took 35% to 58% less time, and rehydration took 62% to 75% less time.
 
 ![Hydration times for materialized views that do not fit in memory, old versus new: first hydration on an M.1-1.5xlarge cluster drops from 11.6–14.4 minutes to 6.1–7.6 minutes, 35% to 58% less time, and rehydration on an M.1-medium cluster drops from 38.0–52.8 minutes to 13.1–14.6 minutes, 62% to 75% less time](/images/releases/v2655_mv_hydration.png)
+
+![Peak memory and swap for materialized views that do not fit in memory, old versus new: during first hydration on an M.1-1.5xlarge cluster, peak memory drops from 90.7 GiB, the cluster limit, to 84–88 GiB, 3% to 7% lower, and swap drops from 102–174 GiB to none; during rehydration on an M.1-medium cluster, peak memory drops from 45.2–45.4 GiB, the cluster limit, to 42.5–42.9 GiB, 5% to 6% lower, and swap drops from 70–81 GiB to none](/images/releases/v2655_mv_memory.png)
 
 Materialize is now better at spilling materialized views to disk. Previously, Materialize relied on the operating system to decide what stayed in memory and what went to disk. Materialize now uses its own buffer pool, the same one [upsert sources use](#v26.48-upsert-hydration), and handles this itself. This means fewer swap stalls for materialized views that spill heavily to disk, so small clusters are more viable than before.
 
