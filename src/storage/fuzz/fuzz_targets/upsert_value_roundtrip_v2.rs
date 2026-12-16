@@ -21,10 +21,9 @@
 //! round-trip must be the identity for any value (the values come from
 //! untrusted source data).
 //!
-//! We push the encoded `Row` through a `DatumContainer` and read it back as a
-//! `DatumSeq`, which `datum_seq_to_upsert_value` hands to the decoder the
-//! operator runs, then assert `decode(encode(v)) == v`. The operator's columnar
-//! chunk storage is not on this path.
+//! We hand the encoded `Row`'s datums to the decoder the operator runs, through
+//! `row_to_upsert_value`, then assert `decode(encode(v)) == v`. The operator's
+//! columnar chunk storage is not on this path.
 //!
 //! Both arms are generated with depth:
 //!
@@ -41,7 +40,6 @@
 
 #![no_main]
 
-use differential_dataflow::trace::implementations::BatchContainer;
 use libfuzzer_sys::arbitrary::{self, Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
 use mz_repr::adt::array::ArrayDimension;
@@ -53,12 +51,10 @@ use mz_repr::adt::range::{Range, RangeBound, RangeInner};
 use mz_repr::adt::timestamp::CheckedTimestamp;
 use mz_repr::role_id::RoleId;
 use mz_repr::{Datum, Row, RowPacker, Timestamp};
-use mz_row_spine::DatumContainer;
-use mz_storage::fuzz_exports::{UpsertValue, datum_seq_to_upsert_value, upsert_value_to_row};
+use mz_storage::fuzz_exports::{UpsertValue, row_to_upsert_value, upsert_value_to_row};
 use mz_storage_types::errors::{
     DecodeError, DecodeErrorKind, UpsertError, UpsertNullKeyError, UpsertValueError,
 };
-use timely::container::PushInto;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 
@@ -330,11 +326,8 @@ fn gen_value(u: &mut Unstructured) -> arbitrary::Result<UpsertValue> {
 fn run(u: &mut Unstructured) -> arbitrary::Result<()> {
     let value: UpsertValue = gen_value(u)?;
 
-    // Encode, store in a `DatumContainer`, read back, decode.
     let row = upsert_value_to_row(&value);
-    let mut container = DatumContainer::with_capacity(1);
-    container.push_into(row);
-    let decoded = datum_seq_to_upsert_value(container.index(0));
+    let decoded = row_to_upsert_value(&row);
 
     assert_eq!(
         value, decoded,

@@ -118,7 +118,7 @@ use self::feedback::{FeedbackChunk, FeedbackSpine, encode_feedback};
 use self::stash::{ChunkedArm, UpsertDiff, UpsertStashArm, UpsertUpdate, seal_upper};
 
 #[cfg(feature = "fuzzing")]
-pub use self::feedback::datum_seq_to_upsert_value;
+pub use self::feedback::row_to_upsert_value;
 pub use self::feedback::upsert_value_to_row;
 
 mod drain;
