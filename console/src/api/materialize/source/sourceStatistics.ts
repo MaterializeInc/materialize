@@ -21,6 +21,46 @@ import { executeSqlV2, queryBuilder } from "..";
 
 export const COLLECTION_INTERVAL_MS = 60_000;
 
+/**
+ * The largest `column` among the source and its tables that count towards the
+ * lag: those whose initial snapshot is committed, or whose `offset_committed`
+ * has been set.
+ */
+const countedExportsMax = (column: "offset_known" | "offset_committed") =>
+  sql`max(${sql.ref(column)}) FILTER (WHERE "snapshot_committed" OR "offset_committed" > 0)`;
+
+/**
+ * How far the source trails its upstream, in the upstream's own offsets: the
+ * largest offset it knows about minus the largest it has committed.
+ *
+ * `offset_committed` is 0 until it is set. A row that is still snapshotting
+ * with `offset_committed` at 0 is left out. Counting it would subtract 0 from
+ * the upstream position, which for a CDC source is a log position: a SQL
+ * Server source showed about 1.45 quadrillion while snapshotting (CNS-244).
+ *
+ * How long a row stays at 0 depends on the source. SQL Server (since v26.39)
+ * and Postgres set it from the resume position when they start, so their lag
+ * shows during a snapshot. SQL Server before v26.39 and MySQL leave it at 0
+ * until the snapshot commits. Kafka sums partition offsets, so it can stay at
+ * 0 after its snapshot commits, for example on an empty topic, which is why a
+ * committed row counts even at 0. In `mz_source_statistics_with_history` the
+ * source's own row is committed only once all its tables are, so while any
+ * table snapshots that row is left out and its other tables still count.
+ *
+ * Null until some row counts.
+ */
+const offsetDelta = sql<number | null>`
+  CASE
+    WHEN ${countedExportsMax("offset_known")} IS NULL
+      OR ${countedExportsMax("offset_committed")} IS NULL
+    THEN NULL
+    ELSE greatest(
+      ${countedExportsMax("offset_known")}::numeric
+        - ${countedExportsMax("offset_committed")}::numeric,
+      0
+    )
+  END`;
+
 type SourceStatisticsArgs = {
   sourceId: string;
 };
@@ -70,20 +110,7 @@ const sourceStatisticsQueryWithReplicaId = ({
       eb.fn.sum<number>("updates_committed").as("updatesCommitted"),
       eb.fn.sum<number>("snapshot_records_known").as("snapshotRecordsKnown"),
       eb.fn.sum<number>("snapshot_records_staged").as("snapshotRecordsStaged"),
-      eb
-        .case()
-        .when(
-          eb.or([
-            eb(eb.fn.max("offset_known"), "is", null),
-            eb(eb.fn.max("offset_committed"), "is", null),
-          ]),
-        )
-        .then(null)
-        .else(
-          sql<number>`greatest(max("offset_known")::numeric - max("offset_committed")::numeric, 0)`,
-        )
-        .end()
-        .as("offsetDelta"),
+      offsetDelta.as("offsetDelta"),
       eb
         .case()
         .when(sql`bool_or("rehydration_latency" IS NULL)`)
@@ -129,20 +156,7 @@ const legacySourceStatisticsQuery = ({ sourceId }: SourceStatisticsArgs) =>
       eb.fn.sum<number>("updates_committed").as("updatesCommitted"),
       eb.fn.sum<number>("snapshot_records_known").as("snapshotRecordsKnown"),
       eb.fn.sum<number>("snapshot_records_staged").as("snapshotRecordsStaged"),
-      eb
-        .case()
-        .when(
-          eb.or([
-            eb(eb.fn.max("offset_known"), "is", null),
-            eb(eb.fn.max("offset_committed"), "is", null),
-          ]),
-        )
-        .then(null)
-        .else(
-          sql<number>`greatest(max("offset_known")::numeric - max("offset_committed")::numeric, 0)`,
-        )
-        .end()
-        .as("offsetDelta"),
+      offsetDelta.as("offsetDelta"),
       eb
         .case()
         .when(sql`bool_or("rehydration_latency" IS NULL)`)

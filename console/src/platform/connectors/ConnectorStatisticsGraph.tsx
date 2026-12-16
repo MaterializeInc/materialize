@@ -67,6 +67,8 @@ export interface ConnectorStatisticsGraphProps<GDP extends GraphDataPoint> {
     label: string | undefined,
     yAxisUnit: ByteUnit | null,
   ) => string | undefined;
+  /** Shown in place of the current value while there is no data. */
+  noDataNote?: string;
 }
 
 const yTickCount = 4;
@@ -74,6 +76,7 @@ const yTickCount = 4;
 export const ConnectorStatisticsGraph = <GDP extends GraphDataPoint>(
   props: ConnectorStatisticsGraphProps<GDP>,
 ) => {
+  const { colors } = useTheme<MaterializeTheme>();
   const yAxisInBytes = props.yAxisUnitType === "bytes";
 
   const {
@@ -142,11 +145,17 @@ export const ConnectorStatisticsGraph = <GDP extends GraphDataPoint>(
           </HStack>
         </VStack>
         <Box>
-          <CurrentValue
-            value={props.data.at(-1)?.[props.currentValueKey] ?? 0}
-            yAxisUnit={yAxisUnit}
-            unitLabel={props.unitLabel}
-          />
+          {props.noDataNote && props.data.length === 0 ? (
+            <Text textStyle="text-small" color={colors.foreground.secondary}>
+              {props.noDataNote}
+            </Text>
+          ) : (
+            <CurrentValue
+              value={props.data.at(-1)?.[props.currentValueKey] ?? 0}
+              yAxisUnit={yAxisUnit}
+              unitLabel={props.unitLabel}
+            />
+          )}
         </Box>
       </HStack>
       <Box height="180px" width="100%">

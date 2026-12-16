@@ -53,6 +53,7 @@ export const SourceStatisticsInner = (props: SourceStatisticsProps) => {
     currentStartTime,
     currentEndTime,
     paddedStartTime,
+    snapshotComplete,
   } = useSourceStatistics({
     sourceId: props.source.id,
     timePeriodMinutes: props.timePeriodMinutes,
@@ -173,6 +174,11 @@ export const SourceStatisticsInner = (props: SourceStatisticsProps) => {
             }
           }}
           yAxisUnitType={props.source.type === "postgres" ? "bytes" : undefined}
+          noDataNote={
+            // Until the statistics have loaded, there being no data says
+            // nothing about the source.
+            snapshotComplete ? "No committed offset yet" : undefined
+          }
         />
       )}
       <SourceStatisticsGraph
