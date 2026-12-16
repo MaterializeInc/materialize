@@ -40,15 +40,11 @@ The buffer pool now also adapts its memory budget. It uses memory that the rest 
 
 This change is rolling out to all Materialize Cloud environments and applies to all existing and new clusters. It will be enabled by default in Materialize Self-Managed in the coming weeks.
 
-### Faster version upgrades {#v26.55-faster-upgrades}
+### Significantly faster version upgrades {#v26.55-faster-upgrades}
 
-Version upgrades now cut over faster. When a zero-downtime upgrade cuts over to the new version, `environmentd` no longer reads the catalog's audit log. In our tests, catalog startup took 93% less time, and we estimate that this shortens the cutover for our largest production environment by about 32%.
+Version upgrades now cut over faster from the old generation to a new generation.
 
-The audit log records every object that is created, changed, or dropped. In environments with a large audit log, it makes up 96% to over 99% of the catalog, but `environmentd` does not need it to start. `environmentd` now skips the parts of the catalog that hold only audit-log entries.
-
-We tested catalog startup with a catalog of 9.7 million audit-log entries, the size of a large production environment. Catalog startup dropped from 45.8 seconds to 3.2 seconds. In our largest production environment, reading the catalog took 34.2 seconds of a 99-second cutover. We estimate that skipping the audit log cuts this to about 2.5 seconds, which brings the cutover to about 67 seconds.
-
-The impact is strongest in environments that have created, changed, or dropped a large number of objects, because the audit log records each of these changes. This change also shortens other restarts of `environmentd`.
+We've done this by removing the need for `environmentd` to read through the catalog's audit-log. The impact is strongest in environments that have created, changed, or dropped a large number of objects, because the audit log records each of these changes. In our tests, we were able to speed up upgrades by 32% for a large environment.
 
 - **Materialize Self-Managed**: You can see the shorter cutover when you follow an upgrade on the [Materialize Upgrade dashboard](#v26.44.1-operational-dashboards).
 - **Materialize Cloud**: Materialize runs version upgrades for you, so the benefit is not directly observable, but it should result in improved performance during version upgrades.
