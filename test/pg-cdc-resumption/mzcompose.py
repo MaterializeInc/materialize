@@ -100,6 +100,7 @@ def workflow_disruptions(c: Composition) -> None:
 def workflow_backup_restore(c: Composition) -> None:
     scenarios = [
         backup_restore_pg,
+        promote_pg,
     ]
     scenarios = buildkite.shard_list(scenarios, lambda s: s.__name__)
     print(
@@ -406,4 +407,21 @@ def backup_restore_pg(c: Composition) -> None:
     c.run_testdrive_files("verify-postgres-select.td")
 
     # Check state of the postgres source
+    c.run_testdrive_files("verify-source-failed.td")
+
+
+def promote_pg(c: Composition) -> None:
+    # Crash recovery replays these rows, so the checkpoint that writes the new timeline to the
+    # control file takes minutes.
+    c.run_testdrive_files("delete-rows-t1.td")
+
+    # Paused so that the source does not see the server while it is a standby.
+    c.pause("materialized")
+    c.exec("postgres", "touch", "/var/lib/postgresql/data/standby.signal")
+    c.kill("postgres")
+    c.up("postgres")
+    c.exec("postgres", "psql", "-U", "postgres", "-c", "SELECT pg_promote()")
+    c.unpause("materialized")
+
+    c.run_testdrive_files("verify-postgres-select.td")
     c.run_testdrive_files("verify-source-failed.td")
