@@ -556,7 +556,11 @@ async fn raw_stream(
         if let Some(tag) = tag {
             sid = sid.with_tag(tag.try_into().map_err(anyhow::Error::new)?);
         }
-        server_sids.insert(source_id, sid);
+        if server_sids.insert(source_id, sid).is_some() {
+            return Ok(Err(DefiniteError::UnsupportedGtidState(format!(
+                "two GTIDs of the MySQL server share the partition {source_id}"
+            ))));
+        }
     }
 
     // To start the stream we need to provide a GTID set of the transactions that we've 'seen'
