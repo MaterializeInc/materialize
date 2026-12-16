@@ -58,7 +58,7 @@ use mz_expr::{Id, MfpPlan, MirScalarExpr};
 use mz_ore::soft_assert_or_log;
 use mz_repr::refresh_schedule::RefreshSchedule;
 use mz_repr::{CatalogItemId, GlobalId, RelationDesc, ReprRelationType, SqlRelationType};
-use serde::de::{self, Visitor};
+use serde::de::{self, DeserializeOwned, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use timely::progress::Antichain;
 
@@ -71,6 +71,21 @@ use crate::sinks::{
     ComputeSinkConnection, ComputeSinkDesc, MaterializedViewSinkConnection, MetricSinkConnection,
 };
 use crate::sources::{SourceInstanceArguments, SourceInstanceDesc};
+
+/// Decodes a pin's JSON, at any nesting depth.
+///
+/// `T` is [`PinnedDataflow`], or a JSON value for a test that reads a pin's
+/// encoding.
+pub fn from_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+    // Plans nest as deeply as the expressions in them, and an index key alone
+    // can chain 1024 terms, two levels each. That passes `serde_json`'s default
+    // limit of 128 levels, so lift it and grow the stack instead.
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    json.disable_recursion_limit();
+    let decoded = T::deserialize(serde_stacker::Deserializer::new(&mut json))?;
+    json.end()?;
+    Ok(decoded)
+}
 
 /// A pinned LIR plan: the optimizer's decisions for one dataflow.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

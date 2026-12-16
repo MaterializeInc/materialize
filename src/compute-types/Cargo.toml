@@ -21,6 +21,7 @@ mz-repr = { path = "../repr", features = ["tracing"] }
 mz-storage-types = { path = "../storage-types" }
 serde.workspace = true
 serde_json.workspace = true
+serde_stacker.workspace = true
 timely.workspace = true
 tracing.workspace = true
 

@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use std::{fs, io};
 
 use mz_compute_types::dataflows::LirDataflowDescription;
-use mz_compute_types::plan::pinned::{PinError, PinnedDataflow};
+use mz_compute_types::plan::pinned::{self, PinError, PinnedDataflow};
 use mz_repr::GlobalId;
 use tracing::{debug, warn};
 
@@ -55,7 +55,7 @@ impl PinnedPlanFiles {
     fn load(&self, id: GlobalId) -> Result<Option<PinnedDataflow>, String> {
         let path = self.path(id);
         match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
+            Ok(bytes) => pinned::from_json(&bytes)
                 .map(Some)
                 .map_err(|e| format!("parsing {}: {e}", path.display())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
