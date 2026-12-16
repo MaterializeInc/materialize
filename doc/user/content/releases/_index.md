@@ -24,20 +24,20 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 *Released to Materialize Cloud: 2026-12-17* <br>
 *Released to Materialize Self-Managed: 2026-12-18* <br>
 
-### Faster hydration for materialized views that spill to disk {#v26.55-mv-hydration}
+### Improved hydration times for materialized views that spill to disk {#v26.55-mv-hydration}
 
 <red>*Materialize Cloud only*</red>
 
-Materialized views that spill to disk now hydrate faster. In our tests, a view larger than its cluster's memory hydrated 2.8 times faster the first time and 2.6 times faster on a restarted replica.
+Materialized views that spill to disk now hydrate faster. In our tests, first hydration took 35% to 58% less time, and rehydration took 62% to 75% less time.
 
-![Hydration times for materialized views over TPC-H lineitem, old versus new: for a view larger than memory on an M.1-medium cluster, first hydration drops from 48.3 to 17.5 minutes and rehydration from 44.2 to 17.1 minutes; for a view that nearly fits in memory on an M.1-1.5xlarge cluster, first hydration drops from 16.2 to 8.3 minutes and rehydration stays within noise, 6.8 versus 6.4 minutes](/images/releases/v2655_mv_hydration.png)
+![Hydration times for materialized views that do not fit in memory, old versus new: first hydration on an M.1-1.5xlarge cluster drops from 11.6–14.4 minutes to 6.1–7.6 minutes, 35% to 58% less time, and rehydration on an M.1-medium cluster drops from 38.0–52.8 minutes to 13.1–14.6 minutes, 62% to 75% less time](/images/releases/v2655_mv_hydration.png)
 
-While a materialized view hydrates, Materialize holds the updates it has computed but not yet written to storage. For a large view, these can take as much space as the view itself. Previously, they lived in memory, and when they outgrew the cluster, the operating system swapped them to disk, which slowed everything else on the cluster. Materialize now keeps them in the same buffer pool that [upsert sources use](#v26.48-upsert-hydration), which keeps hot data in memory and writes the rest to disk in an order Materialize controls. This also means fewer swap stalls on clusters whose materialized views spill heavily to disk, so smaller clusters can now handle larger views.
+While a materialized view hydrates, Materialize holds the updates it has computed but not yet written to storage. For a large view, these can take as much space as the view itself. Previously, they lived in memory, and when they outgrew the cluster, the operating system swapped them to disk, which slowed everything else on the cluster. Materialize now keeps them in the same buffer pool that [upsert sources use](#v26.48-upsert-hydration), which keeps hot data in memory and writes the rest to disk in an order Materialize controls. This means fewer swap stalls on clusters whose materialized views spill heavily to disk, so smaller clusters can now handle larger views.
 
-We ran our performance tests on Materialize Cloud. We created materialized views over the TPC-H `lineitem` table at scale factor 150, about 900 million rows, and measured how long each view took to hydrate when it was created (first hydration) and when a replica restarted (rehydration). We ran each test three times and report the mean.
+We ran our performance tests on Materialize Cloud, with materialized views over the TPC-H `lineitem` table at scale factor 150, about 900 million rows, that did not fit in their cluster's memory. We measured how long a view took to hydrate when it was created (first hydration) and when its replica restarted (rehydration). Each range below spans our fastest and slowest test runs.
 
-- For a view larger than memory, on an M.1-medium cluster, first hydration dropped from 48 to 17 minutes and rehydration from 44 to 17 minutes.
-- For a view that nearly fits in memory, on an M.1-1.5xlarge cluster, first hydration dropped from 16 to 8 minutes. Rehydration was unchanged.
+- **First hydration, on an M.1-1.5xlarge cluster**: Hydration time dropped from 12–14 minutes to 6–8 minutes. Peak memory dropped from 90.7 GiB, the cluster's limit, to 84–88 GiB, and the operating system no longer swapped, where it previously swapped 102–174 GiB.
+- **Rehydration, on an M.1-medium cluster**: Hydration time dropped from 38–53 minutes to 13–15 minutes. Peak memory dropped from 45.2–45.4 GiB, the cluster's limit, to 42.5–42.9 GiB, and the operating system no longer swapped, where it previously swapped 70–81 GiB.
 
 The improvements are most impactful for materialized views that spill heavily to disk. Materialized views that fit in memory hydrate in about the same time as before.
 
@@ -59,7 +59,6 @@ This change is rolling out to all Materialize Cloud environments and applies to 
 - **MCP tool failures come back as tool results**: A refused query, a failed query, a data product that is not found, and a timed-out call now return a `tools/call` result with `isError` set and the message text, as the MCP specification asks, so an agent can read the error and correct its call.
 - **More actionable MCP errors**: A failed MCP tool query now passes the SQL error's detail to the agent, which for a missing privilege names the privilege the role needs.
 - **Kafka sinks stall instead of restarting on an incompatible schema**: A sink whose schema the Confluent Schema Registry or AWS Glue rejects as incompatible now reports `stalled` once and suspends, rather than restarting and failing the same way every few seconds; recover by dropping and recreating the sink.
-- **The Console's Integrations page has moved to the docs**: The Console no longer carries a hand-maintained Integrations gallery; the list of supported tools and integrations now lives in the docs under Developer tools > Tools and integrations.
 
 ### Guides {#v26.55-guides}
 - [Reference architecture: Query offload](/fundamentals/architecture-patterns/query-offload/)
