@@ -75,11 +75,6 @@ use crate::desc::{SqlServerQualifiedTableName, SqlServerTableRaw};
 use crate::inspect::DDLEvent;
 use crate::{Client, SqlServerCdcMetrics, SqlServerError, Transaction, TransactionIsolationLevel};
 
-/// How long a snapshot waits for its upstream table lock before it fails.
-///
-/// TODO(#40915): Replace with the configurable lock wait timeout.
-const SNAPSHOT_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
-
 /// A stream of changes from a table in SQL Server that has CDC enabled.
 ///
 /// SQL Server does not have an API to push or notify consumers of changes, so we periodically
