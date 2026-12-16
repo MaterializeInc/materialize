@@ -7,8 +7,6 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { useForm } from "react-hook-form";
-
 import {
   ByocOidcProvider,
   ByocOidcProviderRequest,
@@ -54,14 +52,6 @@ export function isEmailDomain(domain: string) {
   );
 }
 
-/**
- * The path of a provider's redirect URI on the stack's sign-in host. The
- * console doesn't know the host yet.
- */
-export function oidcCallbackPath(id: string) {
-  return `/self-service/methods/oidc/callback/${id}`;
-}
-
 /** A provider on the stack, sent back as is. Its stored client secret stays. */
 export function providerToRequest(
   provider: ByocOidcProvider,
@@ -79,32 +69,26 @@ export function providerToRequest(
   };
 }
 
-/**
- * The provider a submitted form sets. Settings the form doesn't show, like
- * `scope` and `allowedGroups`, keep their values.
- */
+/** The provider a form sets. Settings the form doesn't show keep their values. */
 export function formToRequest(
   state: OidcProviderFormState,
   existing?: ByocOidcProvider,
 ): ByocOidcProviderRequest {
   return {
-    ...(existing && providerToRequest(existing)),
     id: state.id,
     label: state.label || undefined,
     clientId: state.clientId,
     clientSecret: state.clientSecret || undefined,
     issuerUrl: state.issuerUrl,
+    scope: existing?.scope,
     allowedEmailDomains: parseEmailDomains(state.allowedEmailDomains),
+    allowedGroups: existing?.allowedGroups,
     groupPrefix: state.groupPrefix || undefined,
-    // Unset means true, cloud's default.
-    requireEmailVerified: state.requireEmailVerified ? undefined : false,
+    requireEmailVerified: state.requireEmailVerified,
   };
 }
 
-/**
- * The stack's full provider list with `provider` added, or replacing the one
- * with its id. The API replaces the whole list.
- */
+/** `providers` with `provider` added, or replacing the one with its id. */
 export function withProvider(
   providers: ByocOidcProvider[],
   provider: ByocOidcProviderRequest,
@@ -115,7 +99,6 @@ export function withProvider(
     : [...requests, provider];
 }
 
-/** The stack's full provider list without the one with `id`. */
 export function withoutProvider(providers: ByocOidcProvider[], id: string) {
   return providers.filter((p) => p.id !== id).map(providerToRequest);
 }
@@ -127,27 +110,7 @@ export function oidcProviderErrorMessage(error: unknown) {
         return "Materialize rejected these settings. Check the issuer URL, the client ID and secret, and the email domains.";
       case 403:
         return "Your account can't change this stack's sign-in settings yet.";
-      case 404:
-        return "This stack no longer exists.";
-      case 409:
-        return "The stack changed while saving. Try again.";
     }
   }
   return "There was an error saving the identity providers.";
-}
-
-export function useOidcProviderForm(existing?: ByocOidcProvider) {
-  return useForm<OidcProviderFormState>({
-    defaultValues: {
-      id: existing?.id ?? "",
-      label: existing?.label ?? "",
-      issuerUrl: existing?.issuerUrl ?? "",
-      clientId: existing?.clientId ?? "",
-      clientSecret: "",
-      allowedEmailDomains: existing?.allowedEmailDomains.join(", ") ?? "",
-      groupPrefix: existing?.groupPrefix ?? "",
-      requireEmailVerified: existing?.requireEmailVerified ?? true,
-    },
-    mode: "onTouched",
-  });
 }

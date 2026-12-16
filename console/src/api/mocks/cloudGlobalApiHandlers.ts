@@ -156,34 +156,21 @@ export const buildGrantByocStackResponse = (
     ),
   );
 
-/**
- * Answers `PATCH /api/stack/:name` with the stack the request produces, and
- * passes each request body to `onRequest`.
- */
-export const buildUpdateByocStackResponse = (
-  options: {
-    stack?: ByocStack;
-    status?: number;
-    onRequest?: (body: UpdateByocStackRequest) => void;
-  } = {},
-) =>
+export const buildUpdateByocStackResponse = (options: {
+  stack: ByocStack;
+  status?: number;
+  onRequest?: (body: UpdateByocStackRequest) => void;
+}) =>
   http.patch("*/api/stack/:name", async ({ request }) => {
     const body = (await request.json()) as UpdateByocStackRequest;
     options.onRequest?.(body);
-    const status = options.status ?? 200;
-    if (status >= 400) {
-      return new HttpResponse("rejected", { status });
-    }
-    const stack =
-      options.stack ??
-      buildByocStack({
-        cloud: { gcp: { projectId: "analytics-byoc", awaitingGrant: false } },
-      });
+    if (options.status)
+      return new HttpResponse(null, { status: options.status });
     const oidcProviders =
       body.oidcProviders?.map(
         ({ clientSecret: _clientSecret, ...provider }) => provider,
-      ) ?? stack.oidcProviders;
-    return HttpResponse.json({ ...stack, oidcProviders }, { status });
+      ) ?? options.stack.oidcProviders;
+    return HttpResponse.json({ ...options.stack, oidcProviders });
   });
 
 export default [buildCloudRegionsReponse(), buildCloudOrganizationsResponse()];

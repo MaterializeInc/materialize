@@ -20,6 +20,7 @@ import {
   buildQueryKeyPart,
 } from "~/api/buildQueryKeySchema";
 import {
+  ByocOidcProvider,
   ByocOidcProviderRequest,
   ByocStack,
   ByocStackGrant,
@@ -139,23 +140,33 @@ export function useGrantByocStack() {
 }
 
 /**
- * Replaces the IdPs users sign in to a stack with. Send every provider to
- * keep: one left out is removed, with its client secret.
+ * Replaces the IdPs users sign in to a stack with by the list `change` makes
+ * from the current ones. A provider left out is removed, with its secret.
  */
 export function useSetByocStackOidcProviders() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async ({
       name,
-      oidcProviders,
+      change,
     }: {
       name: string;
-      oidcProviders: ByocOidcProviderRequest[];
+      change: (providers: ByocOidcProvider[]) => ByocOidcProviderRequest[];
     }) => {
-      const response = await updateByocStack(name, { oidcProviders });
+      // Read just before the write, so a change made elsewhere isn't lost.
+      const current = await getByocStack(name);
+      const response = await updateByocStack(name, {
+        oidcProviders: change(current.data.oidcProviders),
+      });
       return response.data;
     },
-    onSuccess: (stack) => cacheStack(queryClient, stack),
+    onSuccess: async (stack) => {
+      // A poll that started before the write would put the old list back.
+      await queryClient.cancelQueries({
+        queryKey: byocQueryKeys.stack(stack.name),
+      });
+      return cacheStack(queryClient, stack);
+    },
   });
 }
 

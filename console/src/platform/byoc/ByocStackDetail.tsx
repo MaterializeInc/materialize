@@ -395,12 +395,18 @@ const OidcProviderRow = ({
           {provider.allowedEmailDomains.join(", ")}
         </Text>
       </VStack>
-      <Button variant="secondary" size="sm" onClick={onEdit}>
+      <Button
+        variant="secondary"
+        size="sm"
+        onClick={onEdit}
+        aria-label={`Edit ${name}`}
+      >
         Edit
       </Button>
       <DangerActionModal
         title={`Remove ${name}`}
         actionText="Remove"
+        aria-label={`Remove ${name}`}
         confirmText={provider.id}
         colorScheme="red"
         size="sm"
@@ -416,7 +422,6 @@ const OidcProviderRow = ({
   );
 };
 
-/** The IdPs users sign in to the stack with. */
 const SignInCard = ({ stack }: { stack: ByocStack }) => {
   const toast = useToast();
   const { isOpen, onOpen, onClose } = useDisclosure();
@@ -433,7 +438,7 @@ const SignInCard = ({ stack }: { stack: ByocStack }) => {
     try {
       await setProviders({
         name: stack.name,
-        oidcProviders: withoutProvider(providers, provider.id),
+        change: (current) => withoutProvider(current, provider.id),
       });
       toast({ description: `Removed ${provider.label ?? provider.id}.` });
     } catch (error) {

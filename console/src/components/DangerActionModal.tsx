@@ -70,6 +70,8 @@ const DangerActionModal = ({
   const [confirmation, setConfirmation] = useState("");
   const isConfirmed = confirmation === confirmText;
   const handleConfirm = async () => {
+    // Enter in the input submits the form even while the button is disabled.
+    if (!isConfirmed) return;
     await onConfirm();
     onClose();
   };

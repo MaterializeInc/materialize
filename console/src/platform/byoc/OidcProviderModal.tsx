@@ -26,7 +26,8 @@ import {
   useTheme,
   VStack,
 } from "@chakra-ui/react";
-import React, { PropsWithChildren, useState } from "react";
+import React, { PropsWithChildren } from "react";
+import { useForm } from "react-hook-form";
 
 import { ByocOidcProvider, ByocStack } from "~/api/cloudGlobalApi";
 import Alert from "~/components/Alert";
@@ -39,11 +40,9 @@ import {
   isEmailDomain,
   isHttpsUrl,
   isOidcProviderId,
-  oidcCallbackPath,
   oidcProviderErrorMessage,
   OidcProviderFormState,
   parseEmailDomains,
-  useOidcProviderForm,
   withProvider,
 } from "./oidcProviderForm";
 import { useSetByocStackOidcProviders } from "./queries";
@@ -85,35 +84,48 @@ const OidcProviderForm = ({
   const { colors } = useTheme<MaterializeTheme>();
   const toast = useToast();
   const { register, handleSubmit, formState, watch } =
-    useOidcProviderForm(provider);
+    useForm<OidcProviderFormState>({
+      defaultValues: {
+        id: provider?.id ?? "",
+        label: provider?.label ?? "",
+        issuerUrl: provider?.issuerUrl ?? "",
+        clientId: provider?.clientId ?? "",
+        clientSecret: "",
+        allowedEmailDomains: provider?.allowedEmailDomains.join(", ") ?? "",
+        groupPrefix: provider?.groupPrefix ?? "",
+        requireEmailVerified: provider?.requireEmailVerified ?? true,
+      },
+      mode: "onTouched",
+    });
   const { errors } = formState;
-  const { mutateAsync: setProviders, isPending } =
-    useSetByocStackOidcProviders();
-  const [generalFormError, setGeneralFormError] = useState<string>();
+  const {
+    mutate: setProviders,
+    isPending,
+    error,
+  } = useSetByocStackOidcProviders();
   const isEditing = !!provider;
   const id = watch("id");
 
-  const handleSave = async (state: OidcProviderFormState) => {
-    setGeneralFormError(undefined);
-    try {
-      await setProviders({
+  // Callbacks passed to `mutate` don't run once this form unmounts, so a slow
+  // save can't close a form opened after it.
+  const handleSave = (state: OidcProviderFormState) =>
+    setProviders(
+      {
         name: stack.name,
-        oidcProviders: withProvider(
-          stack.oidcProviders,
-          formToRequest(state, provider),
-        ),
-      });
-    } catch (error) {
-      setGeneralFormError(oidcProviderErrorMessage(error));
-      return;
-    }
-    toast({
-      description: isEditing
-        ? "Identity provider updated. Materialize is applying the change."
-        : "Identity provider added. Materialize is applying the change.",
-    });
-    onClose();
-  };
+        change: (providers) =>
+          withProvider(providers, formToRequest(state, provider)),
+      },
+      {
+        onSuccess: () => {
+          toast({
+            description: isEditing
+              ? "Identity provider updated."
+              : "Identity provider added.",
+          });
+          onClose();
+        },
+      },
+    );
 
   return (
     <form onSubmit={handleSubmit(handleSave)}>
@@ -129,7 +141,7 @@ const OidcProviderForm = ({
             Create an OIDC app at your identity provider. Its redirect URI is
             the stack&apos;s sign-in address followed by{" "}
             <Text as="span" textStyle="monospace">
-              {oidcCallbackPath(id || "<id>")}
+              /self-service/methods/oidc/callback/{id || "<id>"}
             </Text>
             . Get the sign-in address from your Materialize contact.
           </Text>
@@ -211,7 +223,7 @@ const OidcProviderForm = ({
               })}
               type="password"
               size="sm"
-              autoComplete="off"
+              autoComplete="new-password"
             />
           </Field>
           <Field
@@ -258,8 +270,8 @@ const OidcProviderForm = ({
             whether the email is verified. The allowed email domains still
             apply.
           </Text>
-          {generalFormError && (
-            <Alert variant="error" message={generalFormError} />
+          {error && (
+            <Alert variant="error" message={oidcProviderErrorMessage(error)} />
           )}
         </VStack>
       </ModalBody>
@@ -282,27 +294,29 @@ const OidcProviderForm = ({
   );
 };
 
-export interface OidcProviderModalProps {
-  stack: ByocStack;
-  /** The provider to edit. Unset adds a new one. */
-  provider?: ByocOidcProvider;
-  isOpen: boolean;
-  onClose: () => void;
-}
-
-/** Adds or edits one of the IdPs users sign in to a BYOC stack with. */
+/** Adds a provider, or edits `provider`. */
 export const OidcProviderModal = ({
   stack,
   provider,
   isOpen,
   onClose,
-}: OidcProviderModalProps) => {
+}: {
+  stack: ByocStack;
+  provider?: ByocOidcProvider;
+  isOpen: boolean;
+  onClose: () => void;
+}) => {
   const { shadows } = useTheme<MaterializeTheme>();
   return (
     <Modal isOpen={isOpen} onClose={onClose} size="lg">
       <ModalOverlay />
       <ModalContent shadow={shadows.level4}>
-        <OidcProviderForm stack={stack} provider={provider} onClose={onClose} />
+        <OidcProviderForm
+          key={provider?.id ?? ""}
+          stack={stack}
+          provider={provider}
+          onClose={onClose}
+        />
       </ModalContent>
     </Modal>
   );

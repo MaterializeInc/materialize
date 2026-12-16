@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { act, screen, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   millisecondsInHour,
@@ -305,6 +305,7 @@ describe("ByocStackDetail single sign-on", () => {
     issuerUrl: "https://idp.example.com",
     allowedEmailDomains: ["example.com"],
   };
+  const OTHER = { ...CORP, id: "other", label: "Other SSO" };
 
   const readyStack = () =>
     buildStack({
@@ -313,48 +314,68 @@ describe("ByocStackDetail single sign-on", () => {
       oidcProviders: [CORP],
     });
 
-  it("adds a provider and keeps the existing one with its stored secret", async () => {
+  const renderWithPatch = async (status?: number) => {
     const requests: UpdateByocStackRequest[] = [];
     const stack = readyStack();
     server.use(
       buildUpdateByocStackResponse({
         stack,
+        status,
         onRequest: (body) => requests.push(body),
       }),
     );
     await renderStackPage(stack, { environment: "enabled" });
-    const user = userEvent.setup();
-    const signIn = await screen.findByRole("region", {
-      name: "Single sign-on",
-    });
-    expect(within(signIn).getByText("Corp SSO")).toBeVisible();
+    return { requests, user: userEvent.setup() };
+  };
 
+  const openAddForm = async (user: ReturnType<typeof userEvent.setup>) => {
     await user.click(
-      within(signIn).getByRole("button", { name: "Add identity provider" }),
+      await screen.findByRole("button", { name: "Add identity provider" }),
     );
-    const dialog = await screen.findByRole("dialog");
-    await user.type(within(dialog).getByLabelText(/^ID/), "partner");
-    await user.type(
-      within(dialog).getByLabelText(/^Issuer URL/),
-      "https://login.example.org",
+    return screen.findByRole("dialog");
+  };
+
+  const fill = async (
+    user: ReturnType<typeof userEvent.setup>,
+    dialog: HTMLElement,
+    fields: Record<string, string>,
+  ) => {
+    for (const [label, value] of Object.entries(fields)) {
+      await user.type(
+        within(dialog).getByLabelText(new RegExp(`^${label}`)),
+        value,
+      );
+    }
+  };
+
+  it("adds a provider to the current list, keeping stored secrets", async () => {
+    const { requests, user } = await renderWithPatch();
+    expect(await screen.findByText("Corp SSO")).toBeVisible();
+    // Another admin adds a provider after this page loaded.
+    server.use(
+      buildByocStackResponse({
+        payload: { ...readyStack(), oidcProviders: [CORP, OTHER] },
+      }),
     );
-    await user.type(within(dialog).getByLabelText(/^Client ID/), "partner-id");
-    await user.type(within(dialog).getByLabelText(/^Client secret/), "s3cret");
-    await user.type(
-      within(dialog).getByLabelText(/^Allowed email domains/),
-      "example.org",
-    );
+
+    const dialog = await openAddForm(user);
+    await fill(user, dialog, {
+      ID: "partner",
+      "Issuer URL": "https://login.example.org",
+      "Client ID": "partner-id",
+      "Client secret": "s3cret",
+      "Allowed email domains": "example.org",
+    });
     await user.click(
       within(dialog).getByRole("button", { name: "Add provider" }),
     );
 
-    expect(await within(signIn).findByText("partner")).toBeVisible();
+    expect(await screen.findByText("partner")).toBeVisible();
     expect(requests).toHaveLength(1);
-    const [existing, added] = requests[0].oidcProviders ?? [];
-    expect(existing).toMatchObject({ id: "corp", clientId: "corp-client" });
-    expect(existing).not.toHaveProperty("clientSecret");
-    expect(added).toMatchObject({
-      id: "partner",
+    const sent = requests[0].oidcProviders ?? [];
+    expect(sent.map((p) => p.id)).toEqual(["corp", "other", "partner"]);
+    expect(sent[0]).not.toHaveProperty("clientSecret");
+    expect(sent[2]).toMatchObject({
       clientId: "partner-id",
       clientSecret: "s3cret",
       issuerUrl: "https://login.example.org",
@@ -363,24 +384,16 @@ describe("ByocStackDetail single sign-on", () => {
   });
 
   it("checks the form before sending anything", async () => {
-    const requests: UpdateByocStackRequest[] = [];
-    server.use(
-      buildUpdateByocStackResponse({
-        onRequest: (body) => requests.push(body),
-      }),
-    );
-    await renderStackPage(readyStack(), { environment: "enabled" });
-    const user = userEvent.setup();
+    const { requests, user } = await renderWithPatch();
 
-    await user.click(
-      await screen.findByRole("button", { name: "Add identity provider" }),
-    );
-    const dialog = await screen.findByRole("dialog");
-    await user.type(within(dialog).getByLabelText(/^ID/), "corp");
-    await user.type(
-      within(dialog).getByLabelText(/^Issuer URL/),
-      "http://idp.example.com",
-    );
+    const dialog = await openAddForm(user);
+    await fill(user, dialog, {
+      ID: "corp",
+      "Issuer URL": "http://idp.example.com",
+      "Client ID": "corp-2",
+      "Client secret": "s3cret",
+      "Allowed email domains": "Example.com",
+    });
     await user.click(
       within(dialog).getByRole("button", { name: "Add provider" }),
     );
@@ -393,21 +406,49 @@ describe("ByocStackDetail single sign-on", () => {
     expect(
       within(dialog).getByText("The issuer URL must start with https://."),
     ).toBeVisible();
+    expect(
+      within(dialog).getByText(/Example.com isn't a lowercase domain/),
+    ).toBeVisible();
     expect(requests).toHaveLength(0);
   });
 
-  it("says when Materialize rejects the settings", async () => {
-    server.use(buildUpdateByocStackResponse({ status: 400 }));
-    await renderStackPage(readyStack(), { environment: "enabled" });
-    const user = userEvent.setup();
+  it("fills the form when editing, and shows a rejection", async () => {
+    const { requests, user } = await renderWithPatch(400);
 
-    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Edit Corp SSO" }),
+    );
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByLabelText(/^ID/)).toBeDisabled();
+    expect(within(dialog).getByLabelText(/^Client ID/)).toHaveValue(
+      "corp-client",
+    );
+    expect(within(dialog).getByRole("checkbox")).toBeChecked();
     await user.click(within(dialog).getByRole("button", { name: "Save" }));
 
     expect(
       await within(dialog).findByText(/Materialize rejected these settings/),
     ).toBeVisible();
+    expect(requests[0].oidcProviders?.[0]).toMatchObject({
+      id: "corp",
+      clientId: "corp-client",
+      requireEmailVerified: true,
+    });
+  });
+
+  it("removes a provider only after its ID is typed", async () => {
+    const { requests, user } = await renderWithPatch();
+
+    await user.click(
+      await screen.findByRole("button", { name: "Remove Corp SSO" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    const input = within(dialog).getByRole("textbox");
+    await user.type(input, "{Enter}");
+    expect(requests).toHaveLength(0);
+
+    await user.type(input, "corp{Enter}");
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0].oidcProviders).toEqual([]);
   });
 });
