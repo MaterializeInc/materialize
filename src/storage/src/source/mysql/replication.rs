@@ -70,7 +70,7 @@ use mz_storage_types::dyncfgs::STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD;
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::MySqlSourceConnection;
 use mz_storage_types::sources::mysql::{
-    GtidPartition, GtidState, frontier_gtid_set, gtid_set_frontier,
+    GtidPartition, GtidState, frontier_gtid_set, gtid_set_frontier, gtid_source_id,
 };
 use mz_timely_util::builder_async::{
     Event as AsyncEvent, OperatorBuilder as AsyncOperatorBuilder, PressOnDropButton,
@@ -382,7 +382,10 @@ pub(crate) fn render<'scope>(
                     }
                     // We receive a GtidEvent that tells us the GTID of the incoming RowsEvents (and other events)
                     Some(EventData::GtidEvent(event)) => {
-                        let source_id = Uuid::from_bytes(event.sid());
+                        let source_id = gtid_source_id(
+                            Uuid::from_bytes(event.sid()),
+                            event.tag().map(|tag| tag.as_str()),
+                        );
                         let tx_id = NonZeroU64::new(event.gno()).unwrap();
 
                         // We are potentially about to ingest a big transaction that we don't want
@@ -405,8 +408,28 @@ pub(crate) fn render<'scope>(
                             )
                             .await);
                         }
-                        // Store the information of the active transaction for the subsequent events
-                        active_tx = Some((source_id, tx_id));
+                        // A transaction without a commit event, like most DDL, ends where the
+                        // next one starts.
+                        if let Some((source_id, tx_id)) = active_tx.replace((source_id, tx_id)) {
+                            let next_tx_id = tx_id.checked_add(1).unwrap();
+                            let next_gtid = GtidPartition::new_singleton(
+                                source_id,
+                                GtidState::Active(next_tx_id),
+                            );
+                            if let Err(err) = data_partitions.advance_frontier(next_gtid) {
+                                return Ok(return_definite_error(
+                                    err,
+                                    &output_indexes,
+                                    &mut data_outputs,
+                                    data_cap_sets,
+                                    &definite_error_handle,
+                                    definite_error_cap_set,
+                                )
+                                .await);
+                            }
+                            let new_upper = data_partitions.frontier();
+                            repl_context.advance_data_upper("gtid_event", new_upper);
+                        }
                     }
                     Some(EventData::RowsEvent(data)) => {
                         let (source_id, tx_id) = active_tx
@@ -525,7 +548,11 @@ async fn raw_stream(
 
     // To start the stream we need to provide a GTID set of the transactions that we've 'seen'
     // and the server will send us all transactions that have been committed after that point.
-    let seen_gtids = frontier_gtid_set(resume_upper);
+    let executed_gtid_set = query_sys_var(&mut conn, "global.gtid_executed").await?;
+    let seen_gtids = match frontier_gtid_set(resume_upper, &executed_gtid_set)? {
+        Ok(seen_gtids) => seen_gtids,
+        Err(err) => return Ok(Err(DefiniteError::UnsupportedGtidState(err))),
+    };
 
     // Request that the stream provide us with a heartbeat message when no other messages have
     // been sent. This isn't strictly necessary, but is a lightweight additional general

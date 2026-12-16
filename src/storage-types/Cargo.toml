@@ -74,7 +74,7 @@ tokio.workspace = true
 tokio-postgres = { workspace = true, features = ["serde"] }
 tracing.workspace = true
 url = { workspace = true, features = ["serde"] }
-uuid = { workspace = true, features = ["serde", "v4"] }
+uuid = { workspace = true, features = ["serde", "v4", "v5"] }
 base64.workspace = true
 iceberg.workspace = true
 iceberg-catalog-rest.workspace = true
