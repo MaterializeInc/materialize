@@ -13,7 +13,7 @@ import React from "react";
 import { Route, Routes, useLocation } from "react-router-dom";
 
 import { UI_PREVIEWS } from "~/config/uiPreviews";
-import { uiPreviewOptInStorageKey } from "~/hooks/useUiPreview";
+import { uiPreviewOptInStorageKey, useUiPreview } from "~/hooks/useUiPreview";
 import { getStore } from "~/jotai";
 import { allClusters } from "~/store/allClusters";
 import { mockSubscribeState } from "~/test/mockSubscribe";
@@ -103,6 +103,12 @@ const LocationSearch = () => (
   <div data-testid="location-search">{useLocation().search}</div>
 );
 
+// Stands in for the profile menu's preview toggle, which lives outside the page.
+const RedesignToggle = () => {
+  const { isEnabled, setOptIn } = useUiPreview("clusterDetailsRedesign");
+  return <button onClick={() => setOptIn(!isEnabled)}>Toggle redesign</button>;
+};
+
 const renderClusterDetail = (initialPath: string) =>
   renderComponent(
     <RenderWithPathname>
@@ -112,6 +118,7 @@ const renderClusterDetail = (initialPath: string) =>
         </Route>
       </Routes>
       <LocationSearch />
+      <RedesignToggle />
     </RenderWithPathname>,
     { initialRouterEntries: [initialPath] },
   );
@@ -398,14 +405,12 @@ describe("ClusterDetail redesign preview", () => {
       ).toBeVisible();
     });
 
-    it("switches back to the classic page", async () => {
+    it("switches back to the classic page when the user opts out", async () => {
       const user = userEvent.setup();
       await renderClusterDetail("/u1/default");
 
       await user.click(
-        await screen.findByRole("button", {
-          name: /Show classic cluster details page/,
-        }),
+        await screen.findByRole("button", { name: "Toggle redesign" }),
       );
 
       expect(
@@ -414,24 +419,6 @@ describe("ClusterDetail redesign preview", () => {
       expect(
         screen.queryByRole("heading", { level: 1, name: "default" }),
       ).not.toBeInTheDocument();
-    });
-
-    it("keeps keyboard focus on the preview pill when it switches pages", async () => {
-      const user = userEvent.setup();
-      await renderClusterDetail("/u1/default");
-
-      (
-        await screen.findByRole("button", {
-          name: /Show classic cluster details page/,
-        })
-      ).focus();
-      await user.keyboard("{Enter}");
-
-      expect(
-        await screen.findByRole("button", {
-          name: /Show the new cluster details page/,
-        }),
-      ).toHaveFocus();
     });
   });
 
@@ -443,8 +430,8 @@ describe("ClusterDetail redesign preview", () => {
       await screen.findByRole("heading", { level: 1, name: "default" }),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", { name: /Show classic cluster details page/ }),
-    ).toBeVisible();
+      screen.queryByRole("button", { name: /classic cluster details page/ }),
+    ).not.toBeInTheDocument();
   });
 
   describe("when opted out", () => {
@@ -455,27 +442,13 @@ describe("ClusterDetail redesign preview", () => {
       );
     });
 
-    it("offers the preview on the classic page when the flag is on", async () => {
-      flags[redesignFlag] = true;
-      await renderClusterDetail("/u1/default");
-
-      expect(
-        await screen.findByRole("button", {
-          name: /Show the new cluster details page/,
-        }),
-      ).toBeVisible();
-      expect(screen.getByRole("link", { name: "Overview" })).toBeVisible();
-    });
-
     it("opens the matching redesigned tab when opting in from a classic tab URL", async () => {
       flags[redesignFlag] = true;
       const user = userEvent.setup();
       await renderClusterDetail("/u1/default/indexes");
 
       await user.click(
-        await screen.findByRole("button", {
-          name: /Show the new cluster details page/,
-        }),
+        await screen.findByRole("button", { name: "Toggle redesign" }),
       );
 
       await expectPathname("/u1/default/objects/indexes");

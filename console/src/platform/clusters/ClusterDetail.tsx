@@ -91,8 +91,6 @@ const ClusterDetailPage = () => {
     { title: "Clusters", href: "../.." },
     { title: clusterName ?? "", href: ".." },
   ];
-  // Both pages share the header, so the preview pill in the breadcrumbs stays
-  // mounted, and keeps keyboard focus, when it switches between them.
   return (
     <>
       <PageHeader variant="compact" boxProps={{ mb: 0 }} sticky>

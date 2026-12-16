@@ -31,6 +31,7 @@ export const UI_PREVIEWS = {
   clusterListUsageMetrics: {
     ldFlag: "usage-metrics-in-cluster-list-CNS121",
     label: "Cluster list usage metrics",
+    defaultOptIn: true,
   },
   clusterDetailsRedesign: {
     ldFlag: "cluster-details-page-cns-173",

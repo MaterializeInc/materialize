@@ -61,10 +61,16 @@ describe("useUiPreview", () => {
     localStorage.clear();
   });
 
-  it("requires the opt-in on top of the flag in cloud mode", async () => {
+  it("enables a default-on preview from the flag alone in cloud mode", async () => {
     flags[clusterListPreview.ldFlag] = true;
     await renderComponent(<Probe />);
     expect(screen.getByText("available: true")).toBeInTheDocument();
+    expect(screen.getByText("enabled: true")).toBeInTheDocument();
+  });
+
+  it("keeps a default-on preview off while its flag is off in cloud mode", async () => {
+    await renderComponent(<Probe />);
+    expect(screen.getByText("available: false")).toBeInTheDocument();
     expect(screen.getByText("enabled: false")).toBeInTheDocument();
   });
 

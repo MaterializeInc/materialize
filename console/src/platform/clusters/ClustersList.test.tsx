@@ -33,8 +33,8 @@ import {
 import ClustersListPage from "./ClustersList";
 import { clusterQueryKeys, ReplicaHydrationCounts } from "./queries";
 
-// The per-replica table is a UI preview: its flag must be on AND the user
-// opted in (seeded into localStorage below). The global useFlags mock in
+// The per-replica table is a UI preview: its flag must be on and the user
+// not opted out (seeded into localStorage below). The global useFlags mock in
 // vitest.setup.ts returns no flags at all, so without this override the list
 // renders the one-row-per-cluster table and none of these tests reach the code.
 vi.mock("~/hooks/useFlags", () => ({
@@ -423,9 +423,10 @@ const chipLabels = () =>
     .map((button) => button.getAttribute("aria-label")?.replace("Remove ", ""));
 
 describe("ClustersList preview gating", () => {
-  it("renders the classic table when the flag is on but the user hasn't opted in", async () => {
-    localStorage.removeItem(
+  it("renders the classic table when the flag is on but the user has opted out", async () => {
+    localStorage.setItem(
       uiPreviewOptInStorageKey("clusterListUsageMetrics"),
+      "false",
     );
     await renderClustersList([buildCluster()]);
 
@@ -458,8 +459,9 @@ describe("ClustersList cluster sizes for the alter menu", () => {
 
   it("shows the classic table's rows while the sizes load", async () => {
     holdClusterSizes();
-    localStorage.removeItem(
+    localStorage.setItem(
       uiPreviewOptInStorageKey("clusterListUsageMetrics"),
+      "false",
     );
     await renderClustersList([buildCluster()]);
 
@@ -1202,19 +1204,8 @@ describe("ClustersList keyboard navigation", () => {
     const user = userEvent.setup();
     await renderClustersList([singleReplicaCluster()]);
 
-    // The header's preview pill (showing the way back, since these tests opt
-    // in) and its collapse button, the system-objects switch, and the table's
-    // toolbar precede the rows in document order.
-    await user.tab();
-    expect(
-      screen.getByRole("button", { name: /Switch to classic UI/ }),
-    ).toHaveFocus();
-
-    await user.tab();
-    expect(
-      screen.getByRole("button", { name: "Collapse preview" }),
-    ).toHaveFocus();
-
+    // The system-objects switch and the table's toolbar precede the rows in
+    // document order.
     await user.tab();
     expect(screen.getByLabelText("Show system clusters")).toHaveFocus();
 
