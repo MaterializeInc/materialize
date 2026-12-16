@@ -23,10 +23,10 @@
 //! string representations for the corresponding PostgreSQL type. Deviations
 //! should be considered a bug.
 
+use core::fmt;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fmt;
 use std::num::FpCategory;
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -124,7 +124,7 @@ pub fn format_int16<F>(buf: &mut F, i: i16) -> Nestable
 where
     F: FormatBuffer,
 {
-    write!(buf, "{}", i);
+    buf.write_str(i.format_into(&mut fmt::NumBuffer::new()));
     Nestable::Yes
 }
 
@@ -143,7 +143,7 @@ pub fn format_int32<F>(buf: &mut F, i: i32) -> Nestable
 where
     F: FormatBuffer,
 {
-    write!(buf, "{}", i);
+    buf.write_str(i.format_into(&mut fmt::NumBuffer::new()));
     Nestable::Yes
 }
 
@@ -159,7 +159,7 @@ pub fn format_int64<F>(buf: &mut F, i: i64) -> Nestable
 where
     F: FormatBuffer,
 {
-    write!(buf, "{}", i);
+    buf.write_str(i.format_into(&mut fmt::NumBuffer::new()));
     Nestable::Yes
 }
 
@@ -178,7 +178,7 @@ pub fn format_uint16<F>(buf: &mut F, u: u16) -> Nestable
 where
     F: FormatBuffer,
 {
-    write!(buf, "{}", u);
+    buf.write_str(u.format_into(&mut fmt::NumBuffer::new()));
     Nestable::Yes
 }
 
@@ -197,7 +197,7 @@ pub fn format_uint32<F>(buf: &mut F, u: u32) -> Nestable
 where
     F: FormatBuffer,
 {
-    write!(buf, "{}", u);
+    buf.write_str(u.format_into(&mut fmt::NumBuffer::new()));
     Nestable::Yes
 }
 
@@ -213,7 +213,7 @@ pub fn format_uint64<F>(buf: &mut F, u: u64) -> Nestable
 where
     F: FormatBuffer,
 {
-    write!(buf, "{}", u);
+    buf.write_str(u.format_into(&mut fmt::NumBuffer::new()));
     Nestable::Yes
 }
 
