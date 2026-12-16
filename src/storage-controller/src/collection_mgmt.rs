@@ -178,7 +178,7 @@ pub struct CollectionManager {
 /// - Providing an API to append values to a registered set of collections.
 ///   For this usecase:
 ///     - The `CollectionManager` expects to be the only writer.
-///     - Appending to a closed collection panics
+///     - Appending to a closed collection returns an error
 /// - Automatically advancing the timestamp of managed collections every
 ///   second. For this usecase:
 ///     - The `CollectionManager` handles contention by permitting and ignoring errors.
@@ -1381,8 +1381,18 @@ impl AppendOnlyWriteTask {
                     // Append updates to persist!
                     let at_least = Timestamp::from((self.now)());
 
-                    if !all_rows.is_empty() {
-                        monotonic_append(&mut self.write_handle, all_rows, at_least).await;
+                    if !all_rows.is_empty()
+                        && !monotonic_append(&mut self.write_handle, all_rows, at_least).await
+                    {
+                        // The collection was dropped during the append. This is
+                        // not `IdentifierInvalid`, which tells the client that
+                        // nothing was written: persist also reports a retried
+                        // append as failed when its first attempt committed
+                        // before the shard was finalized.
+                        notify_listeners(responders, || {
+                            Err(StorageError::ShuttingDown("collection manager"))
+                        });
+                        continue;
                     }
                     // Notify all of our listeners.
                     notify_listeners(responders, || Ok(()));
@@ -1770,23 +1780,18 @@ async fn add_updates_yielding(
     }
 }
 
+/// Appends `updates` at a timestamp of at least `at_least`. Returns `false` if
+/// the collection is closed.
 async fn monotonic_append(
     write_handle: &mut WriteHandle<SourceData, (), Timestamp, StorageDiff>,
     updates: Vec<TimestamplessUpdate>,
     at_least: Timestamp,
-) {
+) -> bool {
     let mut expected_upper = write_handle.shared_upper();
     loop {
-        if updates.is_empty() && expected_upper.is_empty() {
-            // Ignore timestamp advancement for
-            // closed collections. TODO? Make this a
-            // correctable error
-            return;
-        }
-
-        let upper = expected_upper
-            .into_option()
-            .expect("cannot append data to closed collection");
+        let Some(upper) = expected_upper.into_option() else {
+            return false;
+        };
 
         let lower = std::cmp::max(upper, at_least);
         let new_upper = lower.step_forward();
@@ -1814,7 +1819,7 @@ async fn monotonic_append(
             .await
             .expect("valid usage");
         match res {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(err) => {
                 // The batch was built for the stale upper.
                 batch.delete().await;
@@ -2236,6 +2241,14 @@ mod tests {
                 "unexpected contents at time {as_of}"
             );
         }
+
+        // The second client closes the shard, as dropping the collection
+        // does. `write1` still caches an open upper.
+        write2.advance_upper(&Antichain::new()).await;
+        assert!(
+            !monotonic_append(&mut write1, updates(0..5), Timestamp::from(0)).await,
+            "append to a closed collection must be rejected",
+        );
     }
 
     /// The yields are what keep a large append from blocking a Tokio worker

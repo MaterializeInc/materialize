@@ -22,6 +22,7 @@ use mz_ore::instrument;
 use mz_ore::task::AbortOnDropHandle;
 use mz_persist_client::cfg::USE_CRITICAL_SINCE_TXN;
 use mz_persist_client::critical::SinceHandle;
+use mz_persist_client::error::UpperMismatch;
 use mz_persist_client::read::{Cursor, LazyPartStats, ListenEvent, ReadHandle, Since, Subscribe};
 use mz_persist_client::stats::{SnapshotPartsStats, SnapshotStats};
 use mz_persist_client::write::WriteHandle;
@@ -113,14 +114,15 @@ impl<T: Timestamp + Lattice + TotalOrder + Codec64 + Sync> DataSnapshot<T> {
                 assert!(latest_write < &data_upper);
             }
             assert!(self.as_of < self.empty_to);
-            let res = crate::small_caa(
-                || format!("data {:.9} unblock reads", self.data_id.to_string()),
-                &mut data_write,
-                &[],
-                data_upper.clone(),
-                self.empty_to.clone(),
-            )
-            .await;
+            let empty: &[((&K, &V), &T, D)] = &[];
+            let res = data_write
+                .compare_and_append(
+                    empty,
+                    Antichain::from_elem(data_upper.clone()),
+                    Antichain::from_elem(self.empty_to.clone()),
+                )
+                .await
+                .expect("usage was valid");
             match res {
                 Ok(()) => {
                     // Persist registers writers on the first write, so politely
@@ -129,9 +131,14 @@ impl<T: Timestamp + Lattice + TotalOrder + Codec64 + Sync> DataSnapshot<T> {
                     data_write.expire().await;
                     break;
                 }
-                Err(new_data_upper) => {
-                    data_upper = new_data_upper;
-                    continue;
+                Err(UpperMismatch { current, .. }) => {
+                    // NOTE: The shard can be finalized after the check above,
+                    // which reads a cached upper. That also unblocks all
+                    // possible reads.
+                    let Some(current) = current.into_option() else {
+                        return;
+                    };
+                    data_upper = current;
                 }
             }
         }
