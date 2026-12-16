@@ -10,7 +10,7 @@
 //! The LIR variants that the corpus need not reach.
 //!
 //! An exemption gives up checking that stored plans of that shape replay
-//! correctly, so the optimizer team reviews every change here (see CODEOWNERS).
+//! correctly, so the corpus's code owners review every change here.
 //! A variant that SQL can reach but no corpus query does yet carries a `TODO`
 //! naming a Linear issue.
 

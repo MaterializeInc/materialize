@@ -53,5 +53,5 @@ plan. A new variant needs a query and a `# should cover:` comment.
 
 A variant that no SQL can reach goes in
 `src/sqllogictest/tests/lir_corpus/exemptions.rs`, with the reason. As a last resort, a variant that SQL can reach but no corpus
-query yet does can go there with a `TODO` naming a Linear issue. The optimizer
-team owns that file, so an exemption needs their review.
+query yet does can go there with a `TODO` naming a Linear issue. The adapter
+and cluster teams own the corpus, so an exemption needs their review.

@@ -79,8 +79,8 @@ which the cheap `lir_corpus_dialect` test checks.
 
 Exempt a variant in `src/sqllogictest/tests/lir_corpus/exemptions.rs` only
 when no SQL can reach it, or as a last resort with a `TODO` naming a Linear
-issue. Ask the user before adding one. The optimizer team owns that file, so
-the PR needs their review.
+issue. Ask the user before adding one. The adapter and cluster teams own the
+corpus, so the PR needs their review.
 
 Some tests require access to a metadata store.
 Set environment variables to `COCKROACH_URL=postgres://root@localhost:26257 METADATA_BACKEND_URL=postgres://root@localhost:26257`.
