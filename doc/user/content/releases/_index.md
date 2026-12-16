@@ -28,18 +28,20 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 
 <red>*Materialize Cloud only*</red>
 
-Materialized views that spill to disk now hydrate in up to 75% less time, with up to 7% lower peak memory usage and no swap. In our tests, first hydration took 35% to 58% less time, and rehydration took 62% to 75% less time.
+Materialized views that spill to disk now hydrate in up to 75% less time, with far fewer page faults. In our tests, first hydration took 35% to 58% less time, and rehydration took 62% to 75% less time. Major page faults dropped by 53% to 100% during first hydration and by 94% during rehydration.
 
 ![Hydration times for materialized views that do not fit in memory, old versus new: first hydration on an M.1-1.5xlarge cluster drops from 11.6–14.4 minutes to 6.1–7.6 minutes, 35% to 58% less time, and rehydration on an M.1-medium cluster drops from 38.0–52.8 minutes to 13.1–14.6 minutes, 62% to 75% less time](/images/releases/v2655_mv_hydration.png)
 
-![Peak memory and swap for materialized views that do not fit in memory, old versus new: during first hydration on an M.1-1.5xlarge cluster, peak memory drops from 90.7 GiB, the cluster limit, to 84–88 GiB, 3% to 7% lower, and swap drops from 102–174 GiB to none; during rehydration on an M.1-medium cluster, peak memory drops from 45.2–45.4 GiB, the cluster limit, to 42.5–42.9 GiB, 5% to 6% lower, and swap drops from 70–81 GiB to none](/images/releases/v2655_mv_memory.png)
+![Major page faults per second for materialized views that do not fit in memory, old versus new: during first hydration on an M.1-1.5xlarge cluster, they drop from 49,000–68,000 per second to 0–23,000 per second, 53% to 100% fewer, and during rehydration on an M.1-medium cluster, from 59,000–63,000 per second to about 3,500 per second, 94% fewer](/images/releases/v2655_mv_page_faults.png)
 
 Materialize is now better at spilling materialized views to disk. Previously, Materialize relied on the operating system to decide what stayed in memory and what went to disk. Materialize now uses its own buffer pool, the same one [upsert sources use](#v26.48-upsert-hydration), and handles this itself. This means fewer swap stalls for materialized views that spill heavily to disk, so small clusters are more viable than before.
 
+Swap stalls show up as major page faults. A major page fault happens when Materialize needs data that the operating system has moved to disk. The thread that needs the data stops until the operating system reads it back. Each of a cluster's worker threads runs part of every dataflow on that cluster, so while a thread waits, the other materialized views, indexes and sources on the cluster wait too. With fewer page faults, hydration spends less time waiting on disk, and a large view that is hydrating is less likely to hold up the rest of its cluster.
+
 We ran our performance tests on Materialize Cloud, with materialized views over the TPC-H `lineitem` table at scale factor 150, about 900 million rows, that did not fit in their cluster's memory. We measured how long a view took to hydrate when it was created (first hydration) and when its replica restarted (rehydration). Each range below spans our fastest and slowest test runs.
 
-- **First hydration, on an M.1-1.5xlarge cluster**: Hydration time dropped from 12–14 minutes to 6–8 minutes. Peak memory dropped from 90.7 GiB, the cluster's limit, to 84–88 GiB, and the operating system no longer swapped, where it previously swapped 102–174 GiB.
-- **Rehydration, on an M.1-medium cluster**: Hydration time dropped from 38–53 minutes to 13–15 minutes. Peak memory dropped from 45.2–45.4 GiB, the cluster's limit, to 42.5–42.9 GiB, and the operating system no longer swapped, where it previously swapped 70–81 GiB.
+- **First hydration, on an M.1-1.5xlarge cluster**: Hydration time dropped from 12–14 minutes to 6–8 minutes, and major page faults from 49,000–68,000 per second to 0–23,000 per second.
+- **Rehydration, on an M.1-medium cluster**: Hydration time dropped from 38–53 minutes to 13–15 minutes, and major page faults from 59,000–63,000 per second to about 3,500 per second.
 
 The improvements are most impactful for materialized views that spill heavily to disk. Materialized views that fit in memory hydrate in about the same time as before.
 
