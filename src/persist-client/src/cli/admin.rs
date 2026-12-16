@@ -24,7 +24,6 @@ use mz_ore::metrics::MetricsRegistry;
 use mz_ore::now::SYSTEM_TIME;
 use mz_ore::url::SensitiveUrl;
 use mz_persist::location::{Blob, Consensus, ExternalError};
-use mz_persist_types::codec_impls::TodoSchema;
 use mz_persist_types::{Codec, Codec64};
 use prometheus::proto::{MetricFamily, MetricType};
 use semver::Version;
@@ -35,13 +34,16 @@ use crate::async_runtime::IsolatedRuntime;
 use crate::cache::StateCache;
 use crate::cfg::{COMPACTION_MEMORY_BOUND_BYTES, all_dyncfgs};
 use crate::cli::args::{StateArgs, StoreArgs, make_blob, make_consensus};
+use crate::cli::inspect::ArrowTypeSchema;
 use crate::critical::Opaque;
 use crate::internal::compact::{CompactConfig, CompactReq, Compactor};
 use crate::internal::encoding::Schemas;
 use crate::internal::gc::{GarbageCollector, GcReq};
 use crate::internal::machine::Machine;
+use crate::internal::state::EncodedSchemas;
 use crate::internal::trace::FueledMergeRes;
 use crate::rpc::{NoopPubSubSender, PubSubSender};
+use crate::stats::STATS_COLLECTION_ENABLED;
 use crate::write::{WriteHandle, WriterId};
 use crate::{
     BUILD_INFO, Diagnostics, Metrics, PersistClient, PersistConfig, ShardId, StateVersions,
@@ -142,14 +144,18 @@ pub async fn run(command: AdminArgs) -> Result<(), anyhow::Error> {
                 .as_ref()
                 .map(|v| Version::parse(v))
                 .transpose()?;
-            let () = force_compaction::<crate::cli::inspect::K, crate::cli::inspect::V, u64, i64>(
+            // Stats are computed from decoded values, which persistcli cannot produce.
+            cfg.set_config(&STATS_COLLECTION_ENABLED, false);
+            warn!(
+                "compacted parts will have no stats, so filter pushdown over them is degraded until regular compaction rewrites them"
+            );
+            let () = force_compaction_with(
                 cfg,
                 &metrics_registry,
                 shard_id,
                 &args.state.consensus_uri,
                 &args.state.blob_uri,
-                Arc::new(TodoSchema::default()),
-                Arc::new(TodoSchema::default()),
+                registered_schemas,
                 command.commit,
                 expected_version,
             )
@@ -253,8 +259,8 @@ pub async fn run(command: AdminArgs) -> Result<(), anyhow::Error> {
                 > = persist_client
                     .open_writer(
                         shard_id,
-                        Arc::new(TodoSchema::<crate::cli::inspect::K>::default()),
-                        Arc::new(TodoSchema::<crate::cli::inspect::V>::default()),
+                        Arc::new(ArrowTypeSchema::<crate::cli::inspect::K>::default()),
+                        Arc::new(ArrowTypeSchema::<crate::cli::inspect::V>::default()),
                         diagnostics,
                     )
                     .await?;
@@ -407,6 +413,73 @@ where
     T: Timestamp + Lattice + Codec64 + Sync,
     D: Monoid + Ord + Codec64 + Send + Sync,
 {
+    let schemas = Schemas {
+        id: None,
+        key: key_schema,
+        val: val_schema,
+    };
+    force_compaction_with::<K, V, T, D>(
+        cfg,
+        metrics_registry,
+        shard_id,
+        consensus_uri,
+        blob_uri,
+        |_, _| Ok(schemas.clone()),
+        commit,
+        expected_version,
+    )
+    .await
+}
+
+/// Picks the schema to compact `req` with: the newest one its input runs were
+/// written with, or the shard's latest if no run records a schema id.
+fn registered_schemas(
+    machine: &Machine<crate::cli::inspect::K, crate::cli::inspect::V, u64, i64>,
+    req: &CompactReq<u64>,
+) -> Result<Schemas<crate::cli::inspect::K, crate::cli::inspect::V>, anyhow::Error> {
+    // An older schema than an input's would drop that input's newer columns.
+    let input_id = req
+        .inputs
+        .iter()
+        .flat_map(|x| &x.batch.run_meta)
+        .filter_map(|x| x.schema)
+        .max();
+    machine.applier.schemas(|_seqno, schemas| {
+        let (id, schema) = match input_id {
+            Some(id) => schemas
+                .get_key_value(&id)
+                .ok_or_else(|| anyhow!("inputs use schema {id:?}, which is not registered"))?,
+            None => schemas
+                .last_key_value()
+                .ok_or_else(|| anyhow!("shard has no registered schema to compact with"))?,
+        };
+        let key = EncodedSchemas::decode_data_type(&schema.key_data_type);
+        let val = EncodedSchemas::decode_data_type(&schema.val_data_type);
+        Ok(Schemas {
+            // Regular compaction errors on inputs where no run records a schema id.
+            id: Some(*id),
+            key: Arc::new(ArrowTypeSchema::new(key)),
+            val: Arc::new(ArrowTypeSchema::new(val)),
+        })
+    })
+}
+
+async fn force_compaction_with<K, V, T, D>(
+    cfg: PersistConfig,
+    metrics_registry: &MetricsRegistry,
+    shard_id: ShardId,
+    consensus_uri: &SensitiveUrl,
+    blob_uri: &SensitiveUrl,
+    schemas: impl Fn(&Machine<K, V, T, D>, &CompactReq<T>) -> Result<Schemas<K, V>, anyhow::Error>,
+    commit: bool,
+    expected_version: Option<Version>,
+) -> Result<(), anyhow::Error>
+where
+    K: Debug + Codec,
+    V: Debug + Codec,
+    T: Timestamp + Lattice + Codec64 + Sync,
+    D: Monoid + Ord + Codec64 + Send + Sync,
+{
     let metrics = Arc::new(Metrics::new(&cfg, metrics_registry));
     let consensus = make_consensus(&cfg, consensus_uri, commit, Arc::clone(&metrics)).await?;
     let blob = make_blob(&cfg, blob_uri, commit, Arc::clone(&metrics)).await?;
@@ -462,16 +535,11 @@ where
                 req.desc.upper().elements(),
                 req.desc.since().elements(),
             );
+            let schemas = schemas(&machine, &req)?;
             if !commit {
                 info!("skipping compaction because --commit is not set");
                 continue;
             }
-            let schemas = Schemas {
-                id: None,
-                key: Arc::clone(&key_schema),
-                val: Arc::clone(&val_schema),
-            };
-
             let res = Compactor::<K, V, T, D>::compact(
                 CompactConfig::new(&cfg, shard_id),
                 Arc::clone(&blob),
@@ -814,15 +882,20 @@ mod tests {
     use mz_ore::url::SensitiveUrl;
     use mz_persist_types::ShardId;
     use mz_persist_types::codec_impls::{StringSchema, UnitSchema};
+    use mz_persist_types::schema::SchemaId;
 
+    use crate::batch::{INLINE_WRITES_SINGLE_MAX_BYTES, INLINE_WRITES_TOTAL_MAX_BYTES};
     use crate::cache::PersistClientCache;
     use crate::cfg::all_dyncfgs;
     use crate::cli::args::StateArgs;
     use crate::internal::machine::Machine;
+    use crate::internal::state::{BatchPart, HollowBatch, RunPart};
     use crate::read::ReadHandle;
     use crate::rpc::PubSubClientConnection;
+    use crate::schema::CaESchema;
+    use crate::schema::tests::{Strings, StringsSchema};
     use crate::tests::new_test_client;
-    use crate::{BUILD_INFO, PersistConfig, PersistLocation};
+    use crate::{BUILD_INFO, Diagnostics, PersistClient, PersistConfig, PersistLocation};
 
     #[mz_persist_proc::test(tokio::test)]
     #[cfg_attr(miri, ignore)]
@@ -858,11 +931,10 @@ mod tests {
         PersistConfig::new(&BUILD_INFO, SYSTEM_TIME.clone(), configs)
     }
 
-    /// A shard with more than one fueled merge request, or `None` if external
-    /// consensus is not configured. force_compaction opens its own stores from
-    /// the URIs, and a `mem://` open is always a new empty store without the
-    /// test's shard.
-    async fn unmerged_shard() -> Option<(StateArgs, TestMachine, TestRead, tempfile::TempDir)> {
+    /// A client with background compaction off, or `None` if external consensus
+    /// is not configured. force_compaction opens its own stores from the URIs,
+    /// and a `mem://` open is always a new empty store without the test's shard.
+    async fn external_client() -> Option<(StateArgs, PersistClient, tempfile::TempDir)> {
         let Ok(url) = std::env::var("MZ_PERSIST_EXTERNAL_STORAGE_TEST_POSTGRES_URL") else {
             assert!(!mz_ore::env::is_var_truthy("CI"), "CI must run this test");
             return None;
@@ -883,11 +955,31 @@ mod tests {
                 PubSubClientConnection::noop()
             });
         cache.cfg.compaction_enabled = false;
+        // A real shard mostly has parts in blob, and tiny writes would stay inline.
+        cache.cfg.set_config(&INLINE_WRITES_SINGLE_MAX_BYTES, 0);
+        cache.cfg.set_config(&INLINE_WRITES_TOTAL_MAX_BYTES, 0);
         let location = PersistLocation {
             blob_uri: state.blob_uri.clone(),
             consensus_uri: state.consensus_uri.clone(),
         };
         let client = cache.open(location).await.unwrap();
+        Some((state, client, blob_dir))
+    }
+
+    fn assert_hollow_parts(batches: &[HollowBatch<u64>]) {
+        let mut parts = batches.iter().flat_map(|x| &x.parts).peekable();
+        assert!(parts.peek().is_some());
+        for part in parts {
+            assert!(
+                matches!(part, RunPart::Single(BatchPart::Hollow(_))),
+                "{part:?}"
+            );
+        }
+    }
+
+    /// A shard with more than one fueled merge request.
+    async fn unmerged_shard() -> Option<(StateArgs, TestMachine, TestRead, tempfile::TempDir)> {
+        let (state, client, blob_dir) = external_client().await?;
         let (mut write, read) = client.expect_open(state.shard_id()).await;
         for idx in 0..20u64 {
             let () = write
@@ -896,6 +988,7 @@ mod tests {
         }
         let machine = write.machine.clone();
         assert!(machine.applier.all_fueled_merge_reqs().len() > 1);
+        assert_hollow_parts(&machine.applier.all_batches());
         Some((state, machine, read, blob_dir))
     }
 
@@ -910,13 +1003,13 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
-    #[cfg_attr(miri, ignore)]
-    async fn force_compaction_persistcli() {
-        let Some((state, machine, mut read, _blob_dir)) = unmerged_shard().await else {
-            return;
-        };
-        let batches_before = machine.applier.all_batches().len();
+    // Opening the machine rebinds persistcli's process global codec names, even
+    // for a caller with real types, so tests that open shards with different
+    // codecs must not run concurrently.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn persistcli_force_compaction(state: StateArgs) {
+        let _guard = ONE_AT_A_TIME.lock().await;
         let command = super::Command::ForceCompaction(super::ForceCompactionArgs {
             state,
             compaction_memory_bound_bytes: 0,
@@ -928,6 +1021,146 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+    #[cfg_attr(miri, ignore)]
+    async fn force_compaction_persistcli_evolved_schema() {
+        let Some((state, client, _blob_dir)) = external_client().await else {
+            return;
+        };
+        let (shard_id, d) = (state.shard_id(), Diagnostics::for_tests());
+        let schema0 = StringsSchema(vec![false]);
+        let schema1 = StringsSchema(vec![false, true]);
+        let (key0, key1) = (Arc::new(schema0), Arc::new(schema1.clone()));
+
+        let (mut write0, _read0) = client
+            .open::<Strings, (), u64, i64>(shard_id, key0, Arc::new(UnitSchema), d.clone(), true)
+            .await
+            .unwrap();
+        for idx in 0..10u64 {
+            let row = Strings(vec![idx.to_string()]);
+            write0
+                .expect_compare_and_append(&[((row, ()), idx, 1)], idx, idx + 1)
+                .await;
+        }
+        let res = client
+            .compare_and_evolve_schema::<Strings, (), u64, i64>(
+                shard_id,
+                SchemaId(0),
+                &schema1,
+                &UnitSchema,
+                d.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res, CaESchema::Ok(SchemaId(1)));
+        let (mut write1, mut read1) = client
+            .open::<Strings, (), u64, i64>(shard_id, key1, Arc::new(UnitSchema), d, true)
+            .await
+            .unwrap();
+        for idx in 10..20u64 {
+            let row = Strings(vec![idx.to_string(), format!("x{idx}")]);
+            write1
+                .expect_compare_and_append(&[((row, ()), idx, 1)], idx, idx + 1)
+                .await;
+        }
+        let machine = write1.machine.clone();
+        let batches_before = machine.applier.all_batches().len();
+        assert!(!machine.applier.all_fueled_merge_reqs().is_empty());
+        assert_hollow_parts(&machine.applier.all_batches());
+
+        persistcli_force_compaction(state).await;
+
+        machine.applier.fetch_and_update_state(None).await;
+        let batches = machine.applier.all_batches();
+        assert!(batches.len() < batches_before);
+        for batch in &batches {
+            // Schema 1 was first written at time 10.
+            let newest_input = if batch.desc.upper().less_equal(&10) {
+                SchemaId(0)
+            } else {
+                SchemaId(1)
+            };
+            for run_meta in &batch.run_meta {
+                assert_eq!(run_meta.schema, Some(newest_input), "{batch:?}");
+            }
+        }
+        let new_col = |idx: u64| {
+            if idx < 10 {
+                "".into()
+            } else {
+                format!("x{idx}")
+            }
+        };
+        let mut expected: Vec<_> = (0..20u64)
+            .map(|x| ((Strings(vec![x.to_string(), new_col(x)]), ()), 19, 1))
+            .collect();
+        expected.sort();
+        let mut actual = read1.expect_snapshot_and_fetch(19).await;
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+
+    #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+    #[cfg_attr(miri, ignore)]
+    async fn force_compaction_persistcli_unwritten_newer_schema() {
+        let Some((state, client, _blob_dir)) = external_client().await else {
+            return;
+        };
+        let (shard_id, d) = (state.shard_id(), Diagnostics::for_tests());
+        let schema0 = Arc::new(StringsSchema(vec![false]));
+        let (mut write0, mut read0) = client
+            .open::<Strings, (), u64, i64>(shard_id, schema0, Arc::new(UnitSchema), d.clone(), true)
+            .await
+            .unwrap();
+        for idx in 0..20u64 {
+            let row = Strings(vec![idx.to_string()]);
+            write0
+                .expect_compare_and_append(&[((row, ()), idx, 1)], idx, idx + 1)
+                .await;
+        }
+        let res = client
+            .compare_and_evolve_schema::<Strings, (), u64, i64>(
+                shard_id,
+                SchemaId(0),
+                &StringsSchema(vec![false, true]),
+                &UnitSchema,
+                d,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res, CaESchema::Ok(SchemaId(1)));
+        let machine = write0.machine.clone();
+        let batches_before = machine.applier.all_batches().len();
+        assert!(!machine.applier.all_fueled_merge_reqs().is_empty());
+        assert_hollow_parts(&machine.applier.all_batches());
+
+        persistcli_force_compaction(state).await;
+
+        machine.applier.fetch_and_update_state(None).await;
+        let batches = machine.applier.all_batches();
+        assert!(batches.len() < batches_before);
+        for run_meta in batches.iter().flat_map(|x| &x.run_meta) {
+            assert_eq!(run_meta.schema, Some(SchemaId(0)), "{batches:?}");
+        }
+        let mut expected: Vec<_> = (0..20u64)
+            .map(|x| ((Strings(vec![x.to_string()]), ()), 19, 1))
+            .collect();
+        expected.sort();
+        let mut actual = read0.expect_snapshot_and_fetch(19).await;
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+
+    #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+    #[cfg_attr(miri, ignore)]
+    async fn force_compaction_persistcli() {
+        let Some((state, machine, mut read, _blob_dir)) = unmerged_shard().await else {
+            return;
+        };
+        let batches_before = machine.applier.all_batches().len();
+        persistcli_force_compaction(state).await;
 
         assert_compacted(&machine, &mut read, batches_before).await;
         let (schema_id, _, _) = machine.latest_schema().unwrap();
@@ -946,6 +1179,7 @@ mod tests {
             return;
         };
         let batches_before = machine.applier.all_batches().len();
+        let _guard = ONE_AT_A_TIME.lock().await;
         super::force_compaction::<String, (), u64, i64>(
             real_version_cfg(),
             &MetricsRegistry::new(),
