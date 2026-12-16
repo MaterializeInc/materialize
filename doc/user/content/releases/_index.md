@@ -40,13 +40,25 @@ The buffer pool now also adapts its memory budget. It uses memory that the rest 
 
 This change is rolling out to all Materialize Cloud environments and applies to all existing and new clusters. It will be enabled by default in Materialize Self-Managed in the coming weeks.
 
+### Faster version upgrades {#v26.55-faster-upgrades}
+
+Version upgrades now cut over faster. When a zero-downtime upgrade cuts over to the new version, `environmentd` no longer reads the catalog's audit log. In our tests, catalog startup took 93% less time, and we estimate that this shortens the cutover for our largest production environment by about 32%.
+
+The audit log records every object that is created, changed, or dropped. In environments with a large audit log, it makes up 96% to over 99% of the catalog, but `environmentd` does not need it to start. `environmentd` now skips the parts of the catalog that hold only audit-log entries.
+
+We tested catalog startup with a catalog of 9.7 million audit-log entries, the size of a large production environment. Catalog startup dropped from 45.8 seconds to 3.2 seconds. In our largest production environment, reading the catalog took 34.2 seconds of a 99-second cutover. We estimate that skipping the audit log cuts this to about 2.5 seconds, which brings the cutover to about 67 seconds.
+
+The impact is strongest in environments that have created, changed, or dropped a large number of objects, because the audit log records each of these changes. This change also shortens other restarts of `environmentd`.
+
+- **Materialize Self-Managed**: You can see the shorter cutover when you follow an upgrade on the [Materialize Upgrade dashboard](#v26.44.1-operational-dashboards).
+- **Materialize Cloud**: Materialize runs version upgrades for you, so the benefit is not directly observable, but it should result in improved performance during version upgrades.
+
 ### Improvements {#v26.55-improvements}
 - **Lower CPU for multi-process clusters**: Data exchanged between the processes of a multi-process cluster replica is now encoded as byte strings instead of one byte at a time, which cut `clusterd` CPU by 10-12% on reduce, top-k, and materialized view sink workloads, 13% on a Kafka sink, and 17-18% on `COPY FROM` of CSV and Parquet.
 - **Faster batch `INSERT` over the extended query protocol**: Binding a prepared statement's parameters is now linear rather than quadratic in their number, so a 1,000-row batch `INSERT` carrying 10,000 parameters dropped from 495-540 ms to 100-120 ms of `environmentd` CPU.
 - **Faster joins on `IS NOT DISTINCT FROM`**: These joins are now planned as equi-joins rather than as a cross join with a filter, which took a 100,000-row join on a nullable key from 59 s to 1.2 s of CPU; as a result an erroring join key is now reported even when the other input is empty, matching how joins on `=` already behaved.
 - **Faster redeploys of unchanged comments**: `mz-deploy apply` now reads an object's live comments and sends only the `COMMENT` statements that change one, and the server returns early from a `COMMENT ON` that sets the comment an object already has, which took re-applying an unchanged 100-table project from 116 s to 26 s; an unchanged `COMMENT` no longer writes an event to `mz_audit_events`.
 - **Faster Iceberg sinks**: The Iceberg sink now buffers up to 1,024 rows or 8 MiB into a shared record batch instead of writing one batch per row, which made the Iceberg sink feature benchmark 2.0 times faster.
-- **Faster version upgrades**: When a zero-downtime upgrade cuts over to the new version, `environmentd` no longer reads the catalog's audit log, which makes up 96% to over 99% of the catalog in environments with a large audit log. In a test with 9.7 million audit-log entries, catalog startup dropped from 45.8 s to 3.2 s. For the largest environment we measured, we estimate this takes about 30 s off a 99 s cutover. The impact is strongest in environments that have created, changed, or dropped a large number of objects, because the audit log records each of these changes. This also shortens other restarts of `environmentd`. On Materialize Self-Managed, you can see the shorter cutover when you follow an upgrade on the [Materialize Upgrade dashboard](#v26.44.1-operational-dashboards). On Materialize Cloud, Materialize runs version upgrades for you, so the benefit is not directly observable, but it should result in improved performance during version upgrades.
 - **Lower memory for idle connections**: A connection now releases read and write buffers of 1 MiB or more once it is ready for its next query, so 200 pooled connections that had each fetched one 2.2 MB `jsonb` document went from holding 800 MiB of `environmentd` memory to no measurable growth.
 - **Faster environment creation**: The operator now polls every second during an environment's first rollout instead of waiting 5 to 10 seconds between checks, which took the median time from applying a `Materialize` resource to it reporting `UpToDate` from 8.1 s to 3.3 s in a local measurement; upgrade rollouts poll as before.
 - **A more responsive Console Object Explorer**: Expanding or collapsing a node no longer rebuilds the whole object tree, which took one click from 50 ms to 0.016 ms of state-update time on a catalog of 10,000 objects in 50 schemas.
