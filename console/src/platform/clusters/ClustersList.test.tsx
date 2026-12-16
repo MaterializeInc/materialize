@@ -65,6 +65,8 @@ vi.mock("~/api/materialize/cluster/useLatestOfflineReplica", async () => {
 beforeEach(() => {
   offlineReplicas.clear();
   replicaHydration.clear();
+  utilizationQueryState.hasData = true;
+  utilizationQueryState.isError = false;
   localStorage.setItem(
     uiPreviewOptInStorageKey("clusterListUsageMetrics"),
     "true",
@@ -78,6 +80,8 @@ beforeEach(() => {
 // here and the table reads it back through the mocked hook.
 const replicaUtilization = new Map<string, ReplicaUtilization>();
 const replicaHydration = new Map<string, ReplicaHydrationCounts>();
+/** What the utilization query reports beyond its readings. */
+const utilizationQueryState = { hasData: true, isError: false };
 
 /** Role names by id. A cluster owned by any other id has no known owner. */
 const OWNER_NAMES = new Map([
@@ -91,7 +95,10 @@ vi.mock("./queries", async () => {
   return {
     ...actual,
     useOwners: () => ({ isOwner: () => true, ownerName }),
-    useReplicaUtilization: () => ({ data: replicaUtilization }),
+    useReplicaUtilization: () => ({
+      data: utilizationQueryState.hasData ? replicaUtilization : undefined,
+      isError: utilizationQueryState.isError,
+    }),
     useReplicaHydration: () => ({ data: replicaHydration }),
   };
 });
@@ -1594,6 +1601,67 @@ describe("ClustersList CPU filter", () => {
 
     // Both constraints hold: only compute's busy replica clears each.
     expect(rowOrder()).toEqual(["busy"]);
+  });
+});
+
+describe("ClustersList when the utilization query has no readings", () => {
+  const METRICS_WARNING = /couldn't load the latest replica metrics/;
+
+  /** `renderClustersList` waits for the table, which these states replace. */
+  const renderFilteredByCpu = (clusters: Cluster[]) => {
+    getStore().set(allClusters, mockSubscribeState({ data: clusters }));
+    return renderComponent(
+      <RenderWithPathname>
+        <ClustersListPage />
+      </RenderWithPathname>,
+      { initialRouterEntries: ["/?cpu=80"] },
+    );
+  };
+
+  it("lists every replica and warns when the query fails", async () => {
+    const clusters = [buildCluster()];
+    utilizationQueryState.hasData = false;
+    utilizationQueryState.isError = true;
+    await renderClustersList(clusters);
+
+    expect(rowOrder()).toEqual(["r1", "r2"]);
+    expect(screen.getByText(METRICS_WARNING)).toBeVisible();
+  });
+
+  it("does not claim no replica matches a bookmarked CPU filter when the query fails", async () => {
+    const clusters = [buildCluster()];
+    utilizationQueryState.hasData = false;
+    utilizationQueryState.isError = true;
+    await renderFilteredByCpu(clusters);
+
+    expect(
+      await screen.findByText("Replica metrics are unavailable"),
+    ).toBeVisible();
+    expect(screen.getByText(METRICS_WARNING)).toBeVisible();
+    expect(
+      screen.queryByText("No replicas match the current search and filters"),
+    ).not.toBeInTheDocument();
+    expect(chipLabels()).toContain("CPU ≥ 80%");
+  });
+
+  it("waits for the readings a bookmarked CPU filter needs", async () => {
+    const clusters = [buildCluster()];
+    utilizationQueryState.hasData = false;
+    await renderFilteredByCpu(clusters);
+
+    expect(await screen.findByTestId("loading-spinner")).toBeVisible();
+    expect(
+      screen.queryByText("No replicas match the current search and filters"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("warns that readings kept from before a failed refresh may be out of date", async () => {
+    const clusters = [buildCluster()];
+    utilizationQueryState.isError = true;
+    await renderClustersList(clusters);
+
+    expect(rowOrder()).toEqual(["r1", "r2"]);
+    expect(screen.getByText(METRICS_WARNING)).toBeVisible();
   });
 });
 

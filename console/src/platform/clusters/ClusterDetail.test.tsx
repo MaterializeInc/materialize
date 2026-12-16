@@ -382,6 +382,17 @@ describe("ClusterDetail redesign preview", () => {
       expect(await screen.findByText("Sinks component")).toBeVisible();
     });
 
+    it("keeps a classic tab URL's filters through the redirect", async () => {
+      await renderClusterDetail(
+        "/u1/default/indexes?namespace=db.public&indexName=orders",
+      );
+
+      await expectPathname("/u1/default/objects/indexes");
+      expect(screen.getByTestId("location-search").textContent).toBe(
+        "?namespace=db.public&indexName=orders",
+      );
+    });
+
     it("redirects an unknown object type to the first type", async () => {
       await renderClusterDetail("/u1/default/objects/tables");
 
@@ -481,6 +492,17 @@ describe("ClusterDetail redesign preview", () => {
 
       await expectPathname("/u1/default/sinks");
       expect(await screen.findByText("Sinks component")).toBeVisible();
+    });
+
+    it("keeps a redesigned Objects URL's filters through the redirect", async () => {
+      await renderClusterDetail(
+        "/u1/default/objects/indexes?namespace=db.public&indexName=orders",
+      );
+
+      await expectPathname("/u1/default/indexes");
+      expect(screen.getByTestId("location-search").textContent).toBe(
+        "?namespace=db.public&indexName=orders",
+      );
     });
 
     it("sends a redesigned Hydration URL to the classic overview", async () => {

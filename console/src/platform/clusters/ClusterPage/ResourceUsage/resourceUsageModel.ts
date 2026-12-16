@@ -57,37 +57,67 @@ export interface ObjectHydrationStretch {
   hydrationMs: number | null;
 }
 
+interface Interval {
+  startMs: number;
+  endMs: number;
+}
+
+/**
+ * Paints `intervals` over the running time of `segments`, which must be in
+ * time order and not overlap.
+ */
 const paintHydrating = (
   segments: StatusSegment[],
-  startMs: number,
-  endMs: number,
-): StatusSegment[] =>
-  segments.flatMap((segment) => {
-    if (
-      segment.state !== "running" ||
-      endMs <= segment.startMs ||
-      startMs >= segment.endMs
-    ) {
-      return [segment];
+  intervals: Interval[],
+): StatusSegment[] => {
+  // Union the intervals first, so one pass over the segments paints them all.
+  // Painting them one at a time rebuilds the segments once per interval, which
+  // is quadratic for a cluster whose objects hydrated separately.
+  const union: Interval[] = [];
+  for (const interval of sort(intervals, (i) => i.startMs)) {
+    if (interval.endMs <= interval.startMs) continue;
+    const last = union.at(-1);
+    if (last && interval.startMs <= last.endMs) {
+      last.endMs = Math.max(last.endMs, interval.endMs);
+    } else {
+      union.push({ ...interval });
     }
-    const pieces: StatusSegment[] = [];
-    if (startMs > segment.startMs) {
-      pieces.push({
+  }
+
+  const painted: StatusSegment[] = [];
+  let next = 0;
+  for (const segment of segments) {
+    if (segment.state !== "running") {
+      painted.push(segment);
+      continue;
+    }
+    while (next < union.length && union[next].endMs <= segment.startMs) next++;
+    let cursorMs = segment.startMs;
+    while (next < union.length && union[next].startMs < segment.endMs) {
+      const { startMs, endMs } = union[next];
+      if (startMs > cursorMs) {
+        painted.push({ state: "running", startMs: cursorMs, endMs: startMs });
+      }
+      cursorMs = Math.min(endMs, segment.endMs);
+      painted.push({
+        state: "hydrating",
+        startMs: Math.max(startMs, segment.startMs),
+        endMs: cursorMs,
+      });
+      // An interval that outlasts this segment also paints the next running one.
+      if (endMs > segment.endMs) break;
+      next++;
+    }
+    if (cursorMs < segment.endMs) {
+      painted.push({
         state: "running",
-        startMs: segment.startMs,
-        endMs: startMs,
+        startMs: cursorMs,
+        endMs: segment.endMs,
       });
     }
-    pieces.push({
-      state: "hydrating",
-      startMs: Math.max(startMs, segment.startMs),
-      endMs: Math.min(endMs, segment.endMs),
-    });
-    if (endMs < segment.endMs) {
-      pieces.push({ state: "running", startMs: endMs, endMs: segment.endMs });
-    }
-    return pieces;
-  });
+  }
+  return painted;
+};
 
 const mergeAdjacent = (segments: StatusSegment[]) =>
   segments.reduce<StatusSegment[]>((merged, segment) => {
@@ -173,17 +203,14 @@ export function transformReplicaTimeline({
     if (endMs > startMs) segments.unshift({ state: "running", startMs, endMs });
   }
 
-  segments = mergeAdjacent(segments);
-
-  for (const { startedAt, finishedAt } of hydrationEpisodes) {
-    if (finishedAt) {
-      segments = paintHydrating(
-        segments,
-        startedAt.getTime(),
-        finishedAt.getTime(),
-      );
-    }
-  }
+  segments = paintHydrating(
+    mergeAdjacent(segments),
+    hydrationEpisodes.flatMap(({ startedAt, finishedAt }) =>
+      finishedAt
+        ? [{ startMs: startedAt.getTime(), endMs: finishedAt.getTime() }]
+        : [],
+    ),
+  );
 
   return { segments: mergeAdjacent(segments), oomAtMs };
 }
@@ -220,14 +247,16 @@ export function paintObjectHydration(
   hydrations: ObjectHydrationStretch[],
 ): ReplicaTimeline {
   const runStartMs = lastRunStartMs(timeline.segments) ?? -Infinity;
-  let segments = timeline.segments;
-  for (const { createdAtMs, hydrationMs } of hydrations) {
-    const startMs = Math.max(createdAtMs, runStartMs);
-    const endMs = hydrationMs === null ? Infinity : startMs + hydrationMs;
-    if (endMs > startMs) {
-      segments = paintHydrating(segments, startMs, endMs);
-    }
-  }
+  const segments = paintHydrating(
+    timeline.segments,
+    hydrations.map(({ createdAtMs, hydrationMs }) => {
+      const startMs = Math.max(createdAtMs, runStartMs);
+      return {
+        startMs,
+        endMs: hydrationMs === null ? Infinity : startMs + hydrationMs,
+      };
+    }),
+  );
   return { segments: mergeAdjacent(segments), oomAtMs: timeline.oomAtMs };
 }
 

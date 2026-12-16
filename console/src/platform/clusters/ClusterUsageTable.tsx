@@ -24,6 +24,8 @@ import { ReplicaUtilization } from "~/api/materialize/cluster/replicaUtilization
 import useLatestOfflineReplica, {
   LatestOfflineReplicaInfo,
 } from "~/api/materialize/cluster/useLatestOfflineReplica";
+import Alert from "~/components/Alert";
+import { LoadingContainer } from "~/components/LoadingContainer";
 import { OVERFLOW_BUTTON_WIDTH } from "~/components/OverflowMenu";
 import PercentBar from "~/components/PercentBar";
 import StatusPill from "~/components/StatusPill";
@@ -508,8 +510,10 @@ export interface ClusterUsageTableProps {
 export const ClusterUsageTable = ({ clusters }: ClusterUsageTableProps) => {
   const { data: offlineReplicaMap, error: offlineReplicaError } =
     useLatestOfflineReplica();
-  const { data: replicaUtilization } = useReplicaUtilization();
-  const { data: replicaHydration } = useReplicaHydration();
+  const utilizationQuery = useReplicaUtilization();
+  const hydrationQuery = useReplicaHydration();
+  const replicaUtilization = utilizationQuery.data;
+  const replicaHydration = hydrationQuery.data;
   const { ownerName } = useOwners();
   const location = useLocation();
 
@@ -648,6 +652,19 @@ export const ClusterUsageTable = ({ clusters }: ClusterUsageTableProps) => {
   // means the search or a filter excluded everything.
   const noMatches = table.getFilteredRowModel().rows.length === 0;
 
+  // A filter on readings that never arrived excludes every replica, which says
+  // nothing about the replicas. A failed refetch keeps the previous readings.
+  const metricsFailed = utilizationQuery.isError || hydrationQuery.isError;
+  const hasUtilizationFilter = tableState.columnFilters.some(({ id }) =>
+    UTILIZATION_COLUMNS.some((column) => column.id === id),
+  );
+  const hasHydrationFilter = tableState.columnFilters.some(
+    ({ id }) => id === HYDRATION_COLUMN_ID,
+  );
+  const filterAwaitsMetrics =
+    (hasUtilizationFilter && !replicaUtilization) ||
+    (hasHydrationFilter && !replicaHydration);
+
   return (
     <VStack spacing={4} align="stretch">
       <TableSearch
@@ -666,7 +683,24 @@ export const ClusterUsageTable = ({ clusters }: ClusterUsageTableProps) => {
         utilizationColumns={UTILIZATION_COLUMNS}
         ownerName={ownerName}
       />
-      {noMatches ? (
+      {metricsFailed && (
+        <Alert
+          variant="warning"
+          message="We couldn't load the latest replica metrics. Utilization and hydration may be missing or out of date."
+        />
+      )}
+      {filterAwaitsMetrics && !metricsFailed ? (
+        <LoadingContainer />
+      ) : filterAwaitsMetrics ? (
+        <EmptyListWrapper>
+          <EmptyListHeader>
+            <EmptyListHeaderContents
+              title="Replica metrics are unavailable"
+              helpText="Remove the utilization and hydration filters above to see every replica."
+            />
+          </EmptyListHeader>
+        </EmptyListWrapper>
+      ) : noMatches ? (
         <EmptyListWrapper>
           <EmptyListHeader>
             <EmptyListHeaderContents

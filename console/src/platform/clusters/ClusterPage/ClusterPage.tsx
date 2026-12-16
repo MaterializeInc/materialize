@@ -10,7 +10,13 @@
 import { HStack, IconButton, Tag } from "@chakra-ui/react";
 import { useAtomValue } from "jotai";
 import React from "react";
-import { Navigate, Route, useParams, useSearchParams } from "react-router-dom";
+import {
+  Navigate,
+  Route,
+  useLocation,
+  useParams,
+  useSearchParams,
+} from "react-router-dom";
 
 import { SettingsIcon } from "~/icons";
 import { PageHeading, PageTabStrip, Tab } from "~/layouts/BaseLayout";
@@ -62,6 +68,12 @@ const tabs = (
 // The configuration drawer's open section, in the URL so it survives a reload
 // and the classic Replicas tab's links can open it.
 const CONFIGURE_PARAM = "configure";
+
+// Carries the query string over, the object lists keep their filters in it.
+const ClassicTabRedirect = ({ path }: { path: string }) => {
+  const { search } = useLocation();
+  return <Navigate to={{ pathname: `../objects/${path}`, search }} replace />;
+};
 
 const replicaCountLabel = (count: number) =>
   count === 0
@@ -218,7 +230,7 @@ const ClusterPage = () => {
           <Route
             key={path}
             path={path}
-            element={<Navigate to={`../objects/${path}`} replace />}
+            element={<ClassicTabRedirect path={path} />}
           />
         ))}
       </SentryRoutes>

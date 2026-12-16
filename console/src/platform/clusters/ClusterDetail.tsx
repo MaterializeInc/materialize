@@ -9,7 +9,7 @@
 
 import { VStack } from "@chakra-ui/react";
 import React from "react";
-import { Navigate, Route, useParams } from "react-router-dom";
+import { Navigate, Route, useLocation, useParams } from "react-router-dom";
 
 import { useUiPreview } from "~/hooks/useUiPreview";
 import {
@@ -46,7 +46,13 @@ const ClassicObjectsRedirect = () => {
   const isKnownType = CLUSTER_OBJECT_TYPES.some(
     ({ path }) => path === objectType,
   );
-  return <Navigate to={isKnownType ? `../${objectType}` : ".."} replace />;
+  // Carries the query string over, the object lists keep their filters in it.
+  const { search } = useLocation();
+  return isKnownType ? (
+    <Navigate to={{ pathname: `../${objectType}`, search }} replace />
+  ) : (
+    <Navigate to=".." replace />
+  );
 };
 
 const CLASSIC_TABS: Tab[] = [
