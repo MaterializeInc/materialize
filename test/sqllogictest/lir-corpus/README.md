@@ -3,9 +3,8 @@
 These files reach every variant of every LIR enum, though not every combination
 of optional fields and flags. `src/sqllogictest/tests/lir_corpus.rs` wraps each
 query in a materialized view, pins its plan, restarts so the views run their
-pins, and fails when the pins miss a variant, naming it. That test runs in
-Nightly. A test can then replay the
-corpus against stored pins, for example across an upgrade, to check that a
+pins, and fails when the pins miss a variant, naming it. A test can then replay
+the corpus against stored pins, for example across an upgrade, to check that a
 pinned plan still computes the same rows.
 
 The files are ordinary sqllogictest files and run with the rest of the suite.

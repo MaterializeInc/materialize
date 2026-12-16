@@ -428,7 +428,6 @@ fn fallbacks(server: &test_util::TestServerWithRuntime) -> u64 {
 /// run their stored pins, and checks that the pins reach every LIR variant.
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
-#[ignore = "runs in Nightly"]
 #[allow(clippy::disallowed_methods)]
 fn lir_corpus_covers_lir() {
     let data_dir = tempfile::tempdir().unwrap();
@@ -591,7 +590,8 @@ fn lir_corpus_covers_lir() {
     }
     assert!(
         missing.is_empty(),
-        "no query in {CORPUS} plans to these LIR variants, so add one that does: \
-         {missing:#?}"
+        "no query in {CORPUS} plans to these LIR variants, so add one that does, or exempt \
+         a variant that the corpus cannot reach in `EXEMPT_VARIANTS` with the reason \
+         (see {CORPUS}/README.md): {missing:#?}"
     );
 }
