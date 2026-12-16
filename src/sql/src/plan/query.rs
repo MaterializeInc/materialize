@@ -2432,7 +2432,8 @@ fn plan_select_from_where(
             allow_windows: false,
         };
         let mut group_key = vec![];
-        let mut group_exprs: BTreeMap<HirScalarExpr, ScopeItem> = BTreeMap::new();
+        let mut group_exprs: BTreeMap<HirScalarExpr, (ScopeItem, BTreeSet<&Expr<Aug>>)> =
+            BTreeMap::new();
         let mut group_hir_exprs = vec![];
         let mut group_scope = Scope::empty();
         let mut select_all_mapping = BTreeMap::new();
@@ -2451,17 +2452,17 @@ fn plan_select_from_where(
             // needs to dedup against the existing key; gating on `Some` here is
             // what made `GROUP BY 1, 1` panic on the `group_hir_exprs.len() ==
             // group_exprs.len()` assertion below.
-            if let Some(existing_scope_item) = group_exprs.get_mut(&expr) {
+            if let Some((_, existing_exprs)) = group_exprs.get_mut(&expr) {
                 // If this AST expression is a named expression (not a bare
-                // positional reference), record it on the existing ScopeItem so
+                // positional reference), record it for the existing ScopeItem so
                 // name resolution can find it.
                 if let Some(group_expr) = group_expr {
-                    existing_scope_item.exprs.insert(group_expr.clone());
+                    existing_exprs.insert(group_expr);
                 }
                 continue;
             }
 
-            let mut scope_item = if let HirScalarExpr::Column(
+            let scope_item = if let HirScalarExpr::Column(
                 ColumnRef {
                     level: 0,
                     column: old_column,
@@ -2481,19 +2482,15 @@ fn plan_select_from_where(
                 ScopeItem::empty()
             };
 
-            if let Some(group_expr) = group_expr.cloned() {
-                scope_item.exprs.insert(group_expr);
-            }
-
             group_key.push(from_scope.len() + group_exprs.len());
             group_hir_exprs.push(expr.clone());
-            group_exprs.insert(expr, scope_item);
+            group_exprs.insert(expr, (scope_item, group_expr.into_iter().collect()));
         }
 
         assert_eq!(group_hir_exprs.len(), group_exprs.len());
         for expr in &group_hir_exprs {
-            if let Some(scope_item) = group_exprs.remove(expr) {
-                group_scope.items.push(scope_item);
+            if let Some((scope_item, exprs)) = group_exprs.remove(expr) {
+                group_scope.push(scope_item, exprs.into_iter().cloned());
             }
         }
 
@@ -2516,9 +2513,7 @@ fn plan_select_from_where(
                 );
             }
             agg_exprs.push(plan_aggregate_common(ecx, &sql_function)?);
-            group_scope
-                .items
-                .push(ScopeItem::from_expr(Expr::Function(sql_function.clone())));
+            group_scope.push(ScopeItem::empty(), [Expr::Function(sql_function.clone())]);
         }
         if !agg_exprs.is_empty() || !group_key.is_empty() || s.having.is_some() {
             // Table functions join after the reduce only when no group key or
@@ -2641,7 +2636,7 @@ fn plan_select_from_where(
             allow_windows: true,
         };
         relation_expr = relation_expr.map(vec![plan_expr(ecx, &window_func)?.type_as_any(ecx)?]);
-        group_scope.items.push(ScopeItem::from_expr(window_func));
+        group_scope.push(ScopeItem::empty(), [window_func]);
     }
     // From this point on, we shouldn't encounter _valid_ window function calls, because those have
     // been already planned now. However, we should still set `allow_windows: true` for the
@@ -2723,9 +2718,7 @@ fn plan_select_from_where(
                 new_type.column_types.push(typ);
                 new_exprs.push(expr);
                 output_columns.push((group_scope.len(), column_name));
-                group_scope
-                    .items
-                    .push(ScopeItem::from_expr(select_item.as_expr().cloned()));
+                group_scope.push(ScopeItem::empty(), select_item.as_expr().cloned());
             }
         }
         relation_expr = relation_expr.map(new_exprs);
