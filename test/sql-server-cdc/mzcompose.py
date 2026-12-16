@@ -16,7 +16,7 @@ import os
 import pathlib
 import random
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from textwrap import dedent
 
@@ -407,7 +407,7 @@ def workflow_snapshot_consistency(
 @contextmanager
 def _snapshot_freshness(
     c: Composition, failpoint: str, testdrive: Testdrive = Testdrive()
-) -> Iterator[list[str]]:
+) -> Generator[list[str]]:
     """Runs the setup and add-tables phases of `snapshot-freshness/` against an
     unorchestrated storage replica that has `failpoint` set. Yields the
     testdrive arguments for the phases that follow."""
