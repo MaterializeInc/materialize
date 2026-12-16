@@ -49,6 +49,8 @@ We've done this by removing the need for `environmentd` to read through the cata
 - **Materialize Self-Managed**: You can see the shorter cutover when you follow an upgrade on the [Materialize Upgrade dashboard](#v26.44.1-operational-dashboards).
 - **Materialize Cloud**: Materialize runs version upgrades for you, so the benefit is not directly observable, but it should result in improved performance during version upgrades.
 
+The improvements also speed up restart time for `environmentd`. While this is rarely a concern on Materialize Cloud, it means faster disaster recovery for Materialize Self-Managed.
+
 ### Improvements {#v26.55-improvements}
 - **Lower CPU for multi-process clusters**: Data exchanged between the processes of a multi-process cluster replica is now encoded as byte strings instead of one byte at a time, which cut `clusterd` CPU by 10-12% on reduce, top-k, and materialized view sink workloads, 13% on a Kafka sink, and 17-18% on `COPY FROM` of CSV and Parquet.
 - **Faster batch `INSERT` over the extended query protocol**: Binding a prepared statement's parameters is now linear rather than quadratic in their number, so a 1,000-row batch `INSERT` carrying 10,000 parameters dropped from 495-540 ms to 100-120 ms of `environmentd` CPU.
