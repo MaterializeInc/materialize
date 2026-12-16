@@ -12,11 +12,11 @@
 //! A leader worker locks every table to snapshot at once and broadcasts the snapshot [`Lsn`]
 //! over a feedback edge. It locks only once every worker has signalled, over a second feedback
 //! edge, that it is connected and ready to begin its transaction. Each worker reads the tables of
-//! the capture instances it is responsible for, in a transaction whose view it fixes while the
-//! leader holds the locks, so that every table is read as of that one [`Lsn`]. The leader
-//! releases the locks once every worker has fixed its view or failed to. Each worker emits its
-//! rows at [`Lsn::minimum`] and sends a [`RewindRequest`] per export it reads, which tells the
-//! replication operator to retract the changes the snapshot already contains.
+//! the capture instances it is responsible for, in a transaction whose XSN it establishes while
+//! the leader holds the locks, so that every table is read as of that one [`Lsn`]. The leader
+//! releases the locks once every worker has established its XSN or failed to. Each worker emits
+//! its rows at [`Lsn::minimum`] and sends a [`RewindRequest`] per export it reads, which tells
+//! the replication operator to retract the changes the snapshot already contains.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -59,11 +59,11 @@ use crate::source::types::{SharedFuel, SignaledFuture, SourceMessage, StackedCol
 /// Used as a partition ID to determine the worker that locks the tables and takes the snapshot LSN.
 static SNAPSHOT_LEADER: &str = "snapshot_leader";
 
-/// How long a worker may take to fix the view of its snapshot transaction. The leader holds the
-/// table locks for that long at most once it has broadcast the snapshot LSN.
+/// How long a worker may take to establish the XSN of its snapshot transaction. The leader holds
+/// the table locks for that long at most once it has broadcast the snapshot LSN.
 ///
 /// TODO: Make this a dyncfg if it needs tuning.
-const SNAPSHOT_VIEW_TIMEOUT: Duration = Duration::from_secs(30);
+const SNAPSHOT_XSN_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn render<'scope>(
     scope: Scope<'scope, Lsn>,
@@ -315,7 +315,8 @@ pub(crate) fn render<'scope>(
             };
 
             // Everything above is out of the window in which upstream writers are blocked. All
-            // that is left for this worker to do in that window is to fix its transaction's view.
+            // that is left for this worker to do in that window is to establish its
+            // transaction's XSN.
             //
             // NOTE: A worker that fails above keeps its ready capability, see `build_fallible`.
             // The leader then never locks, and waits until the dataflow restarts.
@@ -370,23 +371,24 @@ pub(crate) fn render<'scope>(
 
             let snapshot_txn = match pending_txn {
                 Some(pending) => {
-                    match tokio::time::timeout(SNAPSHOT_VIEW_TIMEOUT, pending.fix_view()).await {
+                    match tokio::time::timeout(SNAPSHOT_XSN_TIMEOUT, pending.establish_xsn()).await
+                    {
                         Ok(result) => result.map(Some).map_err(TransientError::from),
                         Err(_) => Err(TransientError::Generic(anyhow::anyhow!(
-                            "timed out fixing the view of the snapshot transaction"
+                            "timed out establishing the XSN of the snapshot transaction"
                         ))),
                     }
                 }
                 None => Ok(None),
             };
             // Dropping the snapshot capability tells the leader that this worker is done in the
-            // window, with its view fixed or with an error. A worker that returned the error
+            // window, with its XSN established or with an error. A worker that returned the error
             // first would keep the capability, see `build_fallible`, and with it the locks.
             *snapshot_cap_set = CapabilitySet::new();
             // A failing leader releases the locks by returning, while other workers may not have
-            // fixed their views. The rows they emit cannot commit. This worker keeps its rewind
-            // capability, and the replication operator holds every export at the minimum until
-            // it has all rewind requests.
+            // established their XSNs. The rows they emit cannot commit. This worker keeps its
+            // rewind capability, and the replication operator holds every export at the minimum
+            // until it has all rewind requests.
             let snapshot_txn = snapshot_txn?;
             if let Some(fence) = fence.take() {
                 while snapshot_input.next().await.is_some() {}

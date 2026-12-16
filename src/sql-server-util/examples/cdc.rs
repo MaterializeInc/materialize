@@ -91,7 +91,7 @@ async fn main() -> Result<(), anyhow::Error> {
     )
     .await?;
     let lsn = fence.lsn();
-    let mut snapshot_txn = pending_txn.fix_view().await?;
+    let mut snapshot_txn = pending_txn.establish_xsn().await?;
     fence.release().await?;
     for table in &tables {
         let mut snapshot = std::pin::pin!(snapshot_txn.read_table(table));
