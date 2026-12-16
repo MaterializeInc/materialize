@@ -17,10 +17,11 @@ import {
 import React from "react";
 import { Route, Routes } from "react-router-dom";
 
-import { ByocStack } from "~/api/cloudGlobalApi";
+import { ByocStack, UpdateByocStackRequest } from "~/api/cloudGlobalApi";
 import {
   buildByocStack,
   buildByocStackResponse,
+  buildUpdateByocStackResponse,
 } from "~/api/mocks/cloudGlobalApiHandlers";
 import {
   buildCreateRegionResponse,
@@ -293,5 +294,120 @@ describe("ByocStackDetail", () => {
     );
 
     expect(await screen.findByText("This stack doesn't exist.")).toBeVisible();
+  });
+});
+
+describe("ByocStackDetail single sign-on", () => {
+  const CORP = {
+    id: "corp",
+    label: "Corp SSO",
+    clientId: "corp-client",
+    issuerUrl: "https://idp.example.com",
+    allowedEmailDomains: ["example.com"],
+  };
+
+  const readyStack = () =>
+    buildStack({
+      phase: "Ready",
+      appliedCommit: "abc123",
+      oidcProviders: [CORP],
+    });
+
+  it("adds a provider and keeps the existing one with its stored secret", async () => {
+    const requests: UpdateByocStackRequest[] = [];
+    const stack = readyStack();
+    server.use(
+      buildUpdateByocStackResponse({
+        stack,
+        onRequest: (body) => requests.push(body),
+      }),
+    );
+    await renderStackPage(stack, { environment: "enabled" });
+    const user = userEvent.setup();
+    const signIn = await screen.findByRole("region", {
+      name: "Single sign-on",
+    });
+    expect(within(signIn).getByText("Corp SSO")).toBeVisible();
+
+    await user.click(
+      within(signIn).getByRole("button", { name: "Add identity provider" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await user.type(within(dialog).getByLabelText(/^ID/), "partner");
+    await user.type(
+      within(dialog).getByLabelText(/^Issuer URL/),
+      "https://login.example.org",
+    );
+    await user.type(within(dialog).getByLabelText(/^Client ID/), "partner-id");
+    await user.type(within(dialog).getByLabelText(/^Client secret/), "s3cret");
+    await user.type(
+      within(dialog).getByLabelText(/^Allowed email domains/),
+      "example.org",
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "Add provider" }),
+    );
+
+    expect(await within(signIn).findByText("partner")).toBeVisible();
+    expect(requests).toHaveLength(1);
+    const [existing, added] = requests[0].oidcProviders ?? [];
+    expect(existing).toMatchObject({ id: "corp", clientId: "corp-client" });
+    expect(existing).not.toHaveProperty("clientSecret");
+    expect(added).toMatchObject({
+      id: "partner",
+      clientId: "partner-id",
+      clientSecret: "s3cret",
+      issuerUrl: "https://login.example.org",
+      allowedEmailDomains: ["example.org"],
+    });
+  });
+
+  it("checks the form before sending anything", async () => {
+    const requests: UpdateByocStackRequest[] = [];
+    server.use(
+      buildUpdateByocStackResponse({
+        onRequest: (body) => requests.push(body),
+      }),
+    );
+    await renderStackPage(readyStack(), { environment: "enabled" });
+    const user = userEvent.setup();
+
+    await user.click(
+      await screen.findByRole("button", { name: "Add identity provider" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await user.type(within(dialog).getByLabelText(/^ID/), "corp");
+    await user.type(
+      within(dialog).getByLabelText(/^Issuer URL/),
+      "http://idp.example.com",
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "Add provider" }),
+    );
+
+    expect(
+      await within(dialog).findByText(
+        "This stack already has a provider with this ID.",
+      ),
+    ).toBeVisible();
+    expect(
+      within(dialog).getByText("The issuer URL must start with https://."),
+    ).toBeVisible();
+    expect(requests).toHaveLength(0);
+  });
+
+  it("says when Materialize rejects the settings", async () => {
+    server.use(buildUpdateByocStackResponse({ status: 400 }));
+    await renderStackPage(readyStack(), { environment: "enabled" });
+    const user = userEvent.setup();
+
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByLabelText(/^ID/)).toBeDisabled();
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    expect(
+      await within(dialog).findByText(/Materialize rejected these settings/),
+    ).toBeVisible();
   });
 });

@@ -384,7 +384,24 @@ export interface paths {
         delete: operations["delete_stack"];
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Update a stack. A field left out of the request keeps its value.
+         * @description `ingress` replaces the stack's ingress allowlists. The mode can't change
+         *     after the stack is created; asking for another one is rejected. The change reaches
+         *     each environment's load balancers with an apply that starts right away.
+         *     It doesn't wait for the stack's own apply, unless the stack is also
+         *     moving to a new version. A removed range is admitted until that apply
+         *     finishes, typically a few minutes, and for longer if it fails and has to
+         *     be retried.
+         *
+         *     `oidcProviders` replaces the IdPs users sign in to the stack with. Each
+         *     id is part of the redirect URI to register at the IdP. A changed provider
+         *     starts an apply. A changed client secret alone reaches the stack with the
+         *     next hourly apply.
+         *
+         *     Internal users only while BYOC is pre-GA.
+         */
+        patch: operations["update_stack"];
         trace?: never;
     };
     "/api/stack/{name}/grant": {
@@ -641,11 +658,6 @@ export interface components {
             enableCustomerMetricsAggregator?: boolean | null;
             enableCustomerLogsAggregator?: boolean | null;
             /**
-             * @description Deploy Ory on the stack. Defaults to true, and can't change after
-             *     creation.
-             */
-            enableOry?: boolean | null;
-            /**
              * @description Extra tags stamped on every taggable resource the stack and its
              *     environments create.  Needed to deploy into an account that requires
              *     tags on creation (e.g. mz-scratch, where the BYOC e2e test runs).
@@ -655,6 +667,7 @@ export interface components {
             tags?: {
                 [key: string]: string;
             } | null;
+            ingress?: components["schemas"]["IngressRequest"] | null;
         };
         /** @description A new support ticket. */
         CreateSupportTicketRequest: {
@@ -768,6 +781,28 @@ export interface components {
             /** Format: date-time */
             endDate: string;
         };
+        /** @enum {string} */
+        IngressModeRequest: "private" | "restrictedPublic";
+        /**
+         * @description How customers reach a stack's instances: each instance's balancerd (SQL
+         *     and the HTTP API) and console load balancers.
+         */
+        IngressRequest: {
+            mode: components["schemas"]["IngressModeRequest"];
+            /**
+             * @description IPv4 CIDRs allowed to reach balancerd. Required in `restrictedPublic`
+             *     mode, where each is at most a /27. Empty in `private` mode allows the
+             *     stack's own network.
+             */
+            balancerdCidrs?: string[];
+            /** @description IPv4 CIDRs allowed to reach the console, as for `balancerdCidrs`. */
+            consoleCidrs?: string[];
+            /**
+             * @description IPv4 CIDRs allowed to reach the stack's Ory sign-in and OIDC
+             *     endpoints, as for `balancerdCidrs`.
+             */
+            oryCidrs?: string[];
+        };
         /** @description Response containing a JWT token for Intercom authentication */
         IntercomJwtResponse: {
             /** @description The JWT token for Intercom authentication */
@@ -824,6 +859,29 @@ export interface components {
          * @enum {string}
          */
         Marketplace: "aws" | "direct";
+        /** @description One of the Stack's OIDC IdPs in `PATCH /api/stack/{name}`. */
+        OidcProviderRequest: components["schemas"]["PutOidcProviderRequest"] & {
+            /**
+             * @description Lowercase letters, digits and `-`. Part of the redirect URI to register
+             *     at the IdP, so it can't be renamed: drop the provider and add a new one.
+             */
+            id: string;
+        };
+        /**
+         * @description One of the IdPs users sign in to a Stack with. The client secret is never
+         *     returned.
+         */
+        OidcProviderResponse: {
+            id: string;
+            label?: string | null;
+            clientId: string;
+            issuerUrl: string;
+            scope?: string[] | null;
+            allowedEmailDomains: string[];
+            allowedGroups?: string[] | null;
+            groupPrefix?: string | null;
+            requireEmailVerified?: boolean | null;
+        };
         OrganizationResponse: {
             /**
              * Format: uuid
@@ -963,6 +1021,9 @@ export interface components {
                  *     module's `external_id`, or the AWS CloudFormation `ExternalId`.
                  */
                 externalId: string;
+                /** @description The OIDC IdPs users sign in to the Stack with. */
+                oidcProviders: components["schemas"]["OidcProviderResponse"][];
+                ingress?: components["schemas"]["IngressRequest"] | null;
             }[];
             /**
              * @description The cursor to provide to the next API call to retrieve the next
@@ -1031,6 +1092,28 @@ export interface components {
          * @enum {string}
          */
         PlanType: "capacity" | "evaluation" | "internal" | "on-demand" | "partner" | "uncategorized";
+        /**
+         * @description One of a Stack's OIDC IdPs, without the id. The internal API takes the id
+         *     in the path.
+         */
+        PutOidcProviderRequest: {
+            /** @description Text of the sign-in button. Defaults to the id. */
+            label?: string | null;
+            clientId: string;
+            /** @description Required for a new provider. Leave unset to keep the stored one. */
+            clientSecret?: string | null;
+            issuerUrl: string;
+            /** @description Defaults to `openid email profile`. */
+            scope?: string[] | null;
+            /** @description Email domains this IdP may sign in, matched exactly. */
+            allowedEmailDomains: string[];
+            /** @description Keep only these groups from the IdP's groups claim. */
+            allowedGroups?: string[] | null;
+            /** @description Keep only groups starting with this prefix. */
+            groupPrefix?: string | null;
+            /** @description Defaults to true. Entra ID doesn't send `email_verified`. */
+            requireEmailVerified?: boolean | null;
+        };
         /** @description Cloud Region */
         Region: {
             regionInfo?: components["schemas"]["RegionInfo"] | null;
@@ -1104,6 +1187,9 @@ export interface components {
              *     module's `external_id`, or the AWS CloudFormation `ExternalId`.
              */
             externalId: string;
+            /** @description The OIDC IdPs users sign in to the Stack with. */
+            oidcProviders: components["schemas"]["OidcProviderResponse"][];
+            ingress?: components["schemas"]["IngressRequest"] | null;
         };
         Subscription: {
             /** @description Possible plans that customers may be subscribed to. */
@@ -1212,6 +1298,16 @@ export interface components {
          * @enum {string}
          */
         SupportTicketStateCategory: "submitted" | "in_progress" | "waiting_on_customer" | "resolved";
+        /** @description Request body for updating a Stack. A field left out keeps its value. */
+        UpdateStackRequest: {
+            ingress?: components["schemas"]["IngressRequest"] | null;
+            /**
+             * @description Replaces the IdPs users sign in to the stack with, as a whole, so send
+             *     every provider to keep. `clientSecret` is required for a new provider;
+             *     leave it out to keep the stored one. An empty list removes them all.
+             */
+            oidcProviders?: components["schemas"]["OidcProviderRequest"][] | null;
+        };
     };
     responses: never;
     parameters: never;
@@ -1238,6 +1334,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Paginated_AvailableRegion"];
                 };
+            };
+            /** @description No permissions to get the cloud regions */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -2228,6 +2331,61 @@ export interface operations {
             };
             /** @description Stack not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_stack: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The stack's server-generated name, e.g. `byoc-<uuid>` */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateStackRequest"];
+            };
+        };
+        responses: {
+            /** @description Stack updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StackResponse"];
+                };
+            };
+            /** @description Nothing to update, invalid ingress or provider, a different ingress mode, or no client secret for a new provider */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authorization error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stack not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stack kept changing while it was updated */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

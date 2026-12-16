@@ -20,6 +20,7 @@ import {
   buildQueryKeyPart,
 } from "~/api/buildQueryKeySchema";
 import {
+  ByocOidcProviderRequest,
   ByocStack,
   ByocStackGrant,
   createByocStack,
@@ -29,6 +30,7 @@ import {
   getRegion,
   grantByocStack,
   listByocStacks,
+  updateByocStack,
 } from "~/api/cloudGlobalApi";
 
 import { deriveByocEnvironmentStatus, isStackNotFound } from "./setupStatus";
@@ -130,6 +132,27 @@ export function useGrantByocStack() {
       grant: ByocStackGrant;
     }) => {
       const response = await grantByocStack(name, grant);
+      return response.data;
+    },
+    onSuccess: (stack) => cacheStack(queryClient, stack),
+  });
+}
+
+/**
+ * Replaces the IdPs users sign in to a stack with. Send every provider to
+ * keep: one left out is removed, with its client secret.
+ */
+export function useSetByocStackOidcProviders() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      name,
+      oidcProviders,
+    }: {
+      name: string;
+      oidcProviders: ByocOidcProviderRequest[];
+    }) => {
+      const response = await updateByocStack(name, { oidcProviders });
       return response.data;
     },
     onSuccess: (stack) => cacheStack(queryClient, stack),

@@ -39,6 +39,12 @@ export type CreateByocStackRequest =
   components["schemas"]["CreateStackRequest"];
 /** The outputs of the customer's GCP grant module. */
 export type ByocStackGrant = components["schemas"]["GcpGrantRequest"];
+export type UpdateByocStackRequest =
+  components["schemas"]["UpdateStackRequest"];
+/** An IdP users sign in to a BYOC stack with. Never carries the client secret. */
+export type ByocOidcProvider = components["schemas"]["OidcProviderResponse"];
+export type ByocOidcProviderRequest =
+  components["schemas"]["OidcProviderRequest"];
 export type CreditBlock = components["schemas"]["CreditBlock"];
 export type CostBreakdownAccount =
   components["schemas"]["CostBreakdownAccount"];
@@ -256,6 +262,23 @@ export async function grantByocStack(
   const { data, response } = await getClient().POST("/api/stack/{name}/grant", {
     params: { path: { name } },
     body: grant,
+    signal: requestOptions?.signal,
+    headers,
+    ...options,
+  });
+  return handleOpenApiResponseWithBody(data, response);
+}
+
+/** Updates a BYOC stack. A field left out of `body` keeps its value. */
+export async function updateByocStack(
+  name: string,
+  body: UpdateByocStackRequest,
+  requestOptions: OpenApiRequestOptions = {},
+) {
+  const { headers, ...options } = requestOptions;
+  const { data, response } = await getClient().PATCH("/api/stack/{name}", {
+    params: { path: { name } },
+    body,
     signal: requestOptions?.signal,
     headers,
     ...options,
