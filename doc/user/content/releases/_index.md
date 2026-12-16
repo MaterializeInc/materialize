@@ -47,7 +47,7 @@ Version upgrades now cut over faster from the old generation to a new generation
 We've done this by removing the need for `environmentd` to read through the catalog's audit log at startup. The impact is strongest in environments that have created, changed, or dropped a large number of objects, because the audit log records each of these changes. In our tests on an environment with 9.7 million audit-log entries, `environmentd` restarted in 41 seconds instead of 92 seconds.
 
 - **Materialize Self-Managed**: You can see the shorter cutover when you follow an upgrade on the [Materialize Upgrade dashboard](#v26.44.1-operational-dashboards).
-- **Materialize Cloud**: Materialize runs version upgrades for you, so the benefit is not directly observable, but it should result in improved performance during version upgrades.
+- **Materialize Cloud**: Materialize runs version upgrades for you, and the cutover during each scheduled upgrade is now shorter.
 
 The improvements also speed up restart time for `environmentd`. While this is rarely a concern on Materialize Cloud, it means faster disaster recovery for Materialize Self-Managed.
 
