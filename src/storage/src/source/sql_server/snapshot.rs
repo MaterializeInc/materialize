@@ -12,11 +12,11 @@
 //! A leader worker locks every table to snapshot at once and broadcasts the snapshot [`Lsn`]
 //! over a feedback edge. It locks only once every worker has signalled, over a second feedback
 //! edge, that it is connected and ready to begin its transaction. Each worker reads the tables of
-//! the capture instances it is responsible for, in a transaction it begins while the leader holds
-//! the locks, so that every table is read as of that one [`Lsn`]. The leader releases the locks
-//! once every worker has begun its transaction. Each worker emits its rows at [`Lsn::minimum`]
-//! and sends a [`RewindRequest`] per export it reads, which tells the replication operator to
-//! retract the changes the snapshot already contains.
+//! the capture instances it is responsible for, in a transaction whose view it fixes while the
+//! leader holds the locks, so that every table is read as of that one [`Lsn`]. The leader
+//! releases the locks once every worker has fixed its view or failed to. Each worker emits its
+//! rows at [`Lsn::minimum`] and sends a [`RewindRequest`] per export it reads, which tells the
+//! replication operator to retract the changes the snapshot already contains.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -58,6 +58,12 @@ use crate::source::types::{SharedFuel, SignaledFuture, SourceMessage, StackedCol
 
 /// Used as a partition ID to determine the worker that locks the tables and takes the snapshot LSN.
 static SNAPSHOT_LEADER: &str = "snapshot_leader";
+
+/// How long a worker may take to fix the view of its snapshot transaction. The leader holds the
+/// table locks for that long at most once it has broadcast the snapshot LSN.
+///
+/// TODO: Make this a dyncfg if it needs tuning.
+const SNAPSHOT_VIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn render<'scope>(
     scope: Scope<'scope, Lsn>,
@@ -256,18 +262,9 @@ pub(crate) fn render<'scope>(
                 }
             }
 
-            // Everything above is out of the window in which upstream writers are blocked. All
-            // that is left for this worker to do in that window is to begin its transaction.
-            //
-            // NOTE: A worker that fails above keeps its ready capability, see `build_fallible`.
-            // The leader then never locks, and waits until the dataflow restarts.
-            *ready_cap_set = CapabilitySet::new();
-
-            // The leader locks every table that any worker snapshots and broadcasts the
-            // snapshot LSN. A transient error on the leader leaves the other workers waiting for
-            // the broadcast, with their capabilities held, until the dataflow restarts.
-            let mut fence_client = None;
-            let mut fence = None;
+            // The leader's own setup. The fence gets a connection of its own, see
+            // `SnapshotFence`.
+            let mut leader_setup = None;
             if is_snapshot_leader {
                 if let Some(definite_error) =
                     validate_upstream(&mut client, &source, &config).await?
@@ -308,12 +305,32 @@ pub(crate) fn render<'scope>(
                 // troubleshoot knowing where stall/hang might be happening.
                 tracing::info!(%config.worker_id, "timely-{worker_id} upstream is ready");
 
-                let fence_client = fence_client.insert(client.new_connection().await?);
+                leader_setup = Some((client.new_connection().await?, snapshot_tables));
+            }
+
+            let pending_txn = if reader_tables.is_empty() {
+                None
+            } else {
+                Some(SnapshotTransaction::begin(&mut client).await?)
+            };
+
+            // Everything above is out of the window in which upstream writers are blocked. All
+            // that is left for this worker to do in that window is to fix its transaction's view.
+            //
+            // NOTE: A worker that fails above keeps its ready capability, see `build_fallible`.
+            // The leader then never locks, and waits until the dataflow restarts.
+            *ready_cap_set = CapabilitySet::new();
+
+            // The leader locks every table that any worker snapshots and broadcasts the
+            // snapshot LSN. A transient error on the leader leaves the other workers waiting for
+            // the broadcast, with their capabilities held, until the dataflow restarts.
+            let mut fence = None;
+            if let Some((fence_client, snapshot_tables)) = &mut leader_setup {
                 while ready_input.next().await.is_some() {}
                 let locked = fence.insert(
                     SnapshotFence::acquire(
                         fence_client,
-                        &snapshot_tables,
+                        snapshot_tables,
                         SNAPSHOT_LOCK_WAIT_TIMEOUT.get(config.config.config_set()),
                         PrometheusSqlServerCdcMetrics { inner: &metrics },
                     )
@@ -351,20 +368,32 @@ pub(crate) fn render<'scope>(
                 release_data_ports(data_cap_sets, &reader_outputs);
             }
 
-            let snapshot_txn = if reader_tables.is_empty() {
-                None
-            } else {
-                Some(SnapshotTransaction::begin(&mut client).await?)
+            let snapshot_txn = match pending_txn {
+                Some(pending) => {
+                    match tokio::time::timeout(SNAPSHOT_VIEW_TIMEOUT, pending.fix_view()).await {
+                        Ok(result) => result.map(Some).map_err(TransientError::from),
+                        Err(_) => Err(TransientError::Generic(anyhow::anyhow!(
+                            "timed out fixing the view of the snapshot transaction"
+                        ))),
+                    }
+                }
+                None => Ok(None),
             };
-            // Dropping the snapshot capability tells the leader that this worker's view is
-            // fixed. The leader releases the locks once every worker has done so.
+            // Dropping the snapshot capability tells the leader that this worker is done in the
+            // window, with its view fixed or with an error. A worker that returned the error
+            // first would keep the capability, see `build_fallible`, and with it the locks.
             *snapshot_cap_set = CapabilitySet::new();
+            // A failing leader releases the locks by returning, while other workers may not have
+            // fixed their views. The rows they emit cannot commit. This worker keeps its rewind
+            // capability, and the replication operator holds every export at the minimum until
+            // it has all rewind requests.
+            let snapshot_txn = snapshot_txn?;
             if let Some(fence) = fence.take() {
                 while snapshot_input.next().await.is_some() {}
                 fence.release().await?;
             }
             drop(fence);
-            drop(fence_client);
+            drop(leader_setup);
 
             let mut rewind_requests: Vec<_> = reader_outputs
                 .iter()

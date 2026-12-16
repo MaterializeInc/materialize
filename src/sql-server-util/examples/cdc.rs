@@ -82,6 +82,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     // Get an initial snapshot of the tables, all at one LSN.
     let mut fence_client = client_1.new_connection().await?;
+    let pending_txn = SnapshotTransaction::begin(&mut client_1).await?;
     let fence = SnapshotFence::acquire(
         &mut fence_client,
         &tables,
@@ -90,7 +91,7 @@ async fn main() -> Result<(), anyhow::Error> {
     )
     .await?;
     let lsn = fence.lsn();
-    let mut snapshot_txn = SnapshotTransaction::begin(&mut client_1).await?;
+    let mut snapshot_txn = pending_txn.fix_view().await?;
     fence.release().await?;
     for table in &tables {
         let mut snapshot = std::pin::pin!(snapshot_txn.read_table(table));
