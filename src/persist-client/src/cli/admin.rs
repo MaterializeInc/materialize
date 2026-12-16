@@ -423,6 +423,11 @@ where
     .await?;
 
     let writer_id = WriterId::new();
+    // Creating the runtime registers gauges, and registering them twice panics.
+    let isolated_runtime = Arc::new(IsolatedRuntime::new(
+        metrics_registry,
+        Some(cfg.isolated_runtime_worker_threads),
+    ));
 
     let mut attempt = 0;
     'outer: loop {
@@ -472,10 +477,7 @@ where
                 Arc::clone(&blob),
                 Arc::clone(&metrics),
                 Arc::clone(&machine.applier.shard_metrics),
-                Arc::new(IsolatedRuntime::new(
-                    metrics_registry,
-                    Some(cfg.isolated_runtime_worker_threads),
-                )),
+                Arc::clone(&isolated_runtime),
                 req,
                 schemas,
             )
