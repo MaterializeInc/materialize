@@ -14,6 +14,7 @@ use std::io;
 use std::num::NonZeroU64;
 use std::sync::LazyLock;
 
+use mysql_async::{GnoInterval, Sid};
 use mz_proto::{RustType, TryFromProtoError};
 use mz_repr::CatalogItemId;
 use mz_repr::GlobalId;
@@ -373,18 +374,40 @@ impl SourceTimestamp for GtidPartition {
     }
 }
 
+/// Parses the last transaction id of a GTID interval, which is `start-end` or a lone `start`.
+fn parse_interval_end(interval_str: &str) -> Result<u64, io::Error> {
+    let mut vals_iter = interval_str.split('-').map(str::parse::<u64>);
+    let start = vals_iter
+        .next()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("couldn't parse int: {}", interval_str),
+            )
+        })?
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("couldn't parse int: {}: {}", interval_str, e),
+            )
+        })?;
+    match vals_iter.next() {
+        Some(Ok(end)) => Ok(end),
+        None => Ok(start),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid gtid interval: {}", interval_str),
+        )),
+    }
+}
+
 /// Parses a GTID Set string received from a MySQL server (e.g. from @@gtid_purged or @@gtid_executed).
 ///
-/// Returns the frontier of all future GTIDs that are not contained in the provided GTID set.
-///
-/// This includes singlular partitions that represent each UUID seen in the GTID Set, and range
-/// partitions that represent the missing UUIDs between the singular partitions, which are
-/// each set to GtidState::Absent.
+/// Returns the UUID and last transaction id of each GTID in the set, in the order of the set.
 ///
 /// TODO(roshan): Add compatibility for MySQL 8.3 'Tagged' GTIDs
-pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>, io::Error> {
-    let mut partitions = Antichain::new();
-    let mut gap_lower = Some(Uuid::nil());
+fn parse_gtid_set(gtid_set_str: &str) -> Result<Vec<(Uuid, u64)>, io::Error> {
+    let mut gtids = Vec::new();
     for mut gtid_str in gtid_set_str.split(',') {
         if gtid_str.is_empty() {
             continue;
@@ -414,33 +437,7 @@ pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>,
         // is implemented?
         let mut intervals = intervals.split(':');
         let end = match (intervals.next(), intervals.next()) {
-            (Some(interval_str), None) => {
-                let mut vals_iter = interval_str.split('-').map(str::parse::<u64>);
-                let start = vals_iter
-                    .next()
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("couldn't parse int: {}", interval_str),
-                        )
-                    })?
-                    .map_err(|e| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("couldn't parse int: {}: {}", interval_str, e),
-                        )
-                    })?;
-                match vals_iter.next() {
-                    Some(Ok(end)) => end,
-                    None => start,
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("invalid gtid interval: {}", interval_str),
-                        ));
-                    }
-                }
-            }
+            (Some(interval_str), None) => parse_interval_end(interval_str)?,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -448,6 +445,20 @@ pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>,
                 ));
             }
         };
+        gtids.push((uuid, end));
+    }
+    Ok(gtids)
+}
+
+/// Returns the frontier of all future GTIDs that are not contained in the provided GTID set.
+///
+/// This includes singlular partitions that represent each UUID seen in the GTID Set, and range
+/// partitions that represent the missing UUIDs between the singular partitions, which are
+/// each set to GtidState::Absent.
+pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>, io::Error> {
+    let mut partitions = Antichain::new();
+    let mut gap_lower = Some(Uuid::nil());
+    for (uuid, end) in parse_gtid_set(gtid_set_str)? {
         // Create a partition representing all the UUIDs in the gap between the previous one and this one
         if let Some(gap_upper) = uuid.backward_checked(1) {
             let gap_lower = gap_lower.expect("uuids are in alphabetical order");
@@ -485,6 +496,35 @@ pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>,
     }
 
     Ok(partitions)
+}
+
+/// Returns the GTID set of the transactions before `frontier`, as a replication request takes it.
+pub fn frontier_gtid_set(frontier: &Antichain<GtidPartition>) -> Vec<Sid<'static>> {
+    // NOTE: The 'Gno' intervals in this transaction-set use an open set [start, end)
+    // interval, which is different than the closed-set [start, end] form returned by the
+    // @gtid_executed system variable. So the intervals we construct in this GTID set
+    // end with the value of the transaction-id that we want to start replication at,
+    // which happens to be the same as the definition of a frontier value.
+    // https://dev.mysql.com/doc/refman/8.0/en/replication-options-gtids.html#sysvar_gtid_executed
+    // https://dev.mysql.com/doc/dev/mysql-server/latest/classGtid__set.html#ab46da5ceeae0198b90f209b0a8be2a24
+    frontier
+        .iter()
+        .flat_map(|partition| match partition.timestamp() {
+            GtidState::Absent => None,
+            GtidState::Active(frontier_time) => {
+                let part_uuid = partition
+                    .interval()
+                    .singleton()
+                    .expect("Non-absent paritions will be singletons");
+                // NOTE: Since we enforce replica_preserve_commit_order=ON we can start the interval at 1
+                // since we know that all transactions with a lower transaction id were monotonic
+                Some(
+                    Sid::new(*part_uuid.as_bytes())
+                        .with_interval(GnoInterval::new(1, frontier_time.get())),
+                )
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -537,6 +577,15 @@ mod tests {
                 ),
             ]),
         )
+    }
+
+    #[mz_ore::test]
+    fn test_frontier_gtid_set() {
+        let gtid_set_str =
+            "14c1b43a-eb64-11eb-8a9a-0242ac130002:1,3e11fa47-71ca-11e1-9e33-c80aa9429562:1-19";
+        let sids = frontier_gtid_set(&gtid_set_frontier(gtid_set_str).unwrap());
+        let sids = sids.iter().map(|sid| sid.to_string()).collect::<Vec<_>>();
+        assert_eq!(sids.join(","), gtid_set_str);
     }
 
     #[mz_ore::test]
