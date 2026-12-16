@@ -21,12 +21,16 @@
 $ mysql-connect name=mysql url=mysql://root@mysql password=${arg.mysql-root-password}
 
 # A tag used before the source exists is part of the source's initial GTID set.
+# So is the untagged version 5 UUID, which looks like the partition of a tag.
 $ mysql-execute name=mysql
 DROP DATABASE IF EXISTS public;
 CREATE DATABASE public;
 USE public;
 CREATE TABLE t1 (f1 INTEGER PRIMARY KEY);
 INSERT INTO t1 VALUES (1);
+SET gtid_next = '11111111-1111-5111-8111-111111111111:1';
+BEGIN;
+COMMIT;
 SET gtid_next = 'AUTOMATIC:before_source';
 INSERT INTO t1 VALUES (2);
 

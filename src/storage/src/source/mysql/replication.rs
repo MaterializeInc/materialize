@@ -549,13 +549,14 @@ async fn raw_stream(
     // The partition of a tagged GTID does not hold its UUID and tag (see `gtid_source_id`), so
     // look them up in the server's GTID set.
     let executed_gtid_set = query_sys_var(&mut conn, "global.gtid_executed").await?;
-    let mut tagged_sids = BTreeMap::new();
+    let mut server_sids = BTreeMap::new();
     for (uuid, tag, _) in parse_gtid_set(&executed_gtid_set)? {
+        let source_id = gtid_source_id(uuid, tag.as_deref());
+        let mut sid = Sid::new(*uuid.as_bytes());
         if let Some(tag) = tag {
-            let source_id = gtid_source_id(uuid, Some(&tag));
-            let tag = tag.try_into().map_err(anyhow::Error::new)?;
-            tagged_sids.insert(source_id, Sid::new(*uuid.as_bytes()).with_tag(tag));
+            sid = sid.with_tag(tag.try_into().map_err(anyhow::Error::new)?);
         }
+        server_sids.insert(source_id, sid);
     }
 
     // To start the stream we need to provide a GTID set of the transactions that we've 'seen'
@@ -576,10 +577,10 @@ async fn raw_stream(
                     .interval()
                     .singleton()
                     .expect("Non-absent paritions will be singletons");
-                let sid = match tagged_sids.get(part_uuid) {
+                let sid = match server_sids.get(part_uuid) {
                     Some(sid) => sid.clone(),
-                    // NOTE: A v5 UUID is likely a tagged partition. Sent as a bare UUID, a server
-                    // that executes the tag later, like a lagging replica, resends its transactions.
+                    // NOTE: An unlisted v5 UUID is likely a tagged partition. Sent bare, a server that
+                    // executes the tag later, like a lagging replica, resends its transactions.
                     None if part_uuid.get_version_num() == 5 => {
                         return Some(Err(TransientError::Generic(anyhow::anyhow!(
                             "the MySQL server is behind the source, it has yet to execute a GTID \
