@@ -9552,3 +9552,24 @@ def workflow_test_controller_oracle_stall(
         f"by {growth:.2f}x (ceiling {ceiling}x), so the reads did not stay "
         "bounded per reconciliation phase"
     )
+
+
+def workflow_test_drop_mv_before_instance_creates_dataflow(c: Composition) -> None:
+    """Dropping a materialized view after the compute controller queued its
+    dataflow, but before the instance task created it, must not crash
+    environmentd."""
+    c.up("materialized")
+    with c.sql_cursor() as cur:
+        cur.execute("CREATE TABLE t (a int)")
+        cur.execute("CREATE DEFAULT INDEX ON t")
+
+        # The instance task parks on the view's queued `create_dataflow` while
+        # the DROP removes the view's storage collection.
+        cur.execute("SET unsafe_failpoints = 'compute_instance_create_dataflow=pause'")
+        cur.execute("CREATE MATERIALIZED VIEW mv AS SELECT 1")
+        cur.execute("DROP MATERIALIZED VIEW mv")
+        cur.execute("SET unsafe_failpoints = 'compute_instance_create_dataflow=off'")
+
+        # The peek queues on the instance task behind that `create_dataflow`.
+        cur.execute("SELECT * FROM t")
+        assert cur.fetchall() == []
