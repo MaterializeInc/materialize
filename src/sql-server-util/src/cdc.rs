@@ -13,10 +13,10 @@
 //!
 //! 1. [`SnapshotFence::acquire`] locks a set of tables against writes and returns the
 //!    [`Lsn`] that their snapshot represents.
-//! 2. [`SnapshotTransaction::begin`] opens a transaction, and
-//!    [`PendingSnapshotTransaction::establish_xsn`], called while the fence is held, makes it read
-//!    every fenced table as of that [`Lsn`]. Several connections can each fix one under the
-//!    same fence.
+//! 2. [`SnapshotTransaction::begin`] opens a transaction.
+//!    [`PendingSnapshotTransaction::establish_xsn`] is then called while the fence is held. The
+//!    transaction reads every fenced table as of that [`Lsn`]. Several connections can each
+//!    establish an `XSN` under the same fence.
 //! 3. [`CdcStream::into_stream`] returns a [`futures::Stream`] of [`CdcEvent`]s
 //!    optionally from the [`Lsn`] returned in step 1.
 //!

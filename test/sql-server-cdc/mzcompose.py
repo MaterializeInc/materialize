@@ -494,10 +494,11 @@ def workflow_snapshot_freshness_release(c: Composition) -> None:
 
 def workflow_snapshot_ready_barrier(c: Composition) -> None:
     """Test that the SQL Server snapshot locks no upstream table while a worker
-    is still getting ready to read. The sql_server_snapshot_ready_pause
-    failpoint holds every worker but the leader before it signals that it is
-    ready. The hold applies to every snapshot, the one in the setup phase
-    included."""
+    is still getting ready to read.
+
+    The sql_server_snapshot_ready_pause failpoint holds every worker but the
+    leader before it signals that it is ready. The hold applies to every
+    snapshot. That includes the one in the setup phase."""
 
     with _snapshot_freshness(
         c,

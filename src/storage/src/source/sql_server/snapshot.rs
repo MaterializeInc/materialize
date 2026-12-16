@@ -9,14 +9,20 @@
 
 //! Renders the operator that copies the initial snapshot of SQL Server tables.
 //!
-//! A leader worker locks every table to snapshot at once and broadcasts the snapshot [`Lsn`]
-//! over a feedback edge. It locks only once every worker has signalled, over a second feedback
-//! edge, that it is connected and ready to begin its transaction. Each worker reads the tables of
-//! the capture instances it is responsible for, in a transaction whose XSN it establishes while
-//! the leader holds the locks, so that every table is read as of that one [`Lsn`]. The leader
-//! releases the locks once every worker has established its XSN or failed to. Each worker emits
-//! its rows at [`Lsn::minimum`] and sends a [`RewindRequest`] per export it reads, which tells
-//! the replication operator to retract the changes the snapshot already contains.
+//! Each worker reads the tables of the capture instances it is responsible for. One worker, the
+//! leader, also coordinates the snapshot.
+//!
+//! 1. Every worker connects and begins its transaction. It then signals over a feedback edge
+//!    that it is ready.
+//! 2. Once every worker is ready, the leader locks every table to snapshot. It broadcasts the
+//!    snapshot [`Lsn`] over a second feedback edge.
+//! 3. Every worker establishes the XSN of its transaction while the locks are held. Every table
+//!    is then read as of the snapshot [`Lsn`].
+//! 4. The leader releases the locks once every worker has established its XSN or failed to.
+//!
+//! Each worker emits its rows at [`Lsn::minimum`]. It sends a [`RewindRequest`] per export it
+//! reads. The request tells the replication operator to retract the changes the snapshot already
+//! contains.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -59,8 +65,10 @@ use crate::source::types::{SharedFuel, SignaledFuture, SourceMessage, StackedCol
 /// Used as a partition ID to determine the worker that locks the tables and takes the snapshot LSN.
 static SNAPSHOT_LEADER: &str = "snapshot_leader";
 
-/// How long a worker may take to establish the XSN of its snapshot transaction. The leader holds
-/// the table locks for that long at most once it has broadcast the snapshot LSN.
+/// How long a worker may take to establish the XSN of its snapshot transaction.
+///
+/// The leader holds the table locks while workers do this. The timeout therefore bounds how long
+/// the locks are held after the snapshot LSN is broadcast.
 ///
 /// TODO: Make this a dyncfg if it needs tuning.
 const SNAPSHOT_XSN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -105,7 +113,8 @@ pub(crate) fn render<'scope>(
     let mut snapshot_input = builder.new_disconnected_input(feedback_data, Pipeline);
     snapshot.broadcast().connect_loop(feedback_handle);
 
-    // Carries no data. Its frontier is empty once every worker has dropped its ready capability.
+    // This output carries no data. Its frontier is empty once every worker has dropped its ready
+    // capability.
     let (_, ready) = builder.new_output::<CapacityContainerBuilder<Vec<Infallible>>>();
     let mut ready_input = builder.new_disconnected_input(ready_feedback, Pipeline);
     ready.connect_loop(ready_feedback_handle);
@@ -212,7 +221,8 @@ pub(crate) fn render<'scope>(
             }
 
             // Returning releases this worker's ready and snapshot capabilities. The leader waits
-            // on the first before it locks the tables and on the second before it releases them.
+            // on the ready capabilities before it locks the tables. It waits on the snapshot
+            // capabilities before it releases the locks.
             if reader_instances.is_empty() && !is_snapshot_leader {
                 return Ok(());
             }
@@ -262,7 +272,7 @@ pub(crate) fn render<'scope>(
                 }
             }
 
-            // The leader's own setup. The fence gets a connection of its own, see
+            // The leader does its own setup here. The fence needs a connection of its own, see
             // `SnapshotFence`.
             let mut leader_setup = None;
             if is_snapshot_leader {
@@ -314,17 +324,19 @@ pub(crate) fn render<'scope>(
                 Some(SnapshotTransaction::begin(&mut client).await?)
             };
 
-            // Everything above is out of the window in which upstream writers are blocked. All
-            // that is left for this worker to do in that window is to establish its
-            // transaction's XSN.
+            // Upstream writers are blocked while the leader holds the locks. Everything above
+            // runs before that. The only step this worker has left under the locks is to
+            // establish its transaction's XSN.
             //
             // NOTE: A worker that fails above keeps its ready capability, see `build_fallible`.
-            // The leader then never locks, and waits until the dataflow restarts.
+            // The leader then never locks. It waits until the dataflow restarts.
             *ready_cap_set = CapabilitySet::new();
 
-            // The leader locks every table that any worker snapshots and broadcasts the
-            // snapshot LSN. A transient error on the leader leaves the other workers waiting for
-            // the broadcast, with their capabilities held, until the dataflow restarts.
+            // The leader locks every table that any worker snapshots. It then broadcasts the
+            // snapshot LSN.
+            //
+            // A transient error on the leader leaves the other workers waiting for the
+            // broadcast. They hold their capabilities until the dataflow restarts.
             let mut fence = None;
             if let Some((fence_client, snapshot_tables)) = &mut leader_setup {
                 while ready_input.next().await.is_some() {}
@@ -381,14 +393,18 @@ pub(crate) fn render<'scope>(
                 }
                 None => Ok(None),
             };
-            // Dropping the snapshot capability tells the leader that this worker is done in the
-            // window, with its XSN established or with an error. A worker that returned the error
-            // first would keep the capability, see `build_fallible`, and with it the locks.
+            // Dropping the snapshot capability tells the leader that this worker no longer
+            // needs the locks. That holds whether the XSN was established or not.
+            //
+            // NOTE: The capability has to be dropped before the error is returned. A worker that
+            // returns an error keeps the capabilities it still has, see `build_fallible`. The
+            // leader would then hold the locks until the dataflow restarts.
             *snapshot_cap_set = CapabilitySet::new();
-            // A failing leader releases the locks by returning, while other workers may not have
-            // established their XSNs. The rows they emit cannot commit. This worker keeps its
-            // rewind capability, and the replication operator holds every export at the minimum
-            // until it has all rewind requests.
+            // A failing leader releases the locks by returning. Other workers may not have
+            // established their XSNs yet, and can then emit rows that do not match the snapshot
+            // LSN. Those rows cannot commit. This worker keeps its rewind capability. The
+            // replication operator holds every export at the minimum until it has every rewind
+            // request.
             let snapshot_txn = snapshot_txn?;
             if let Some(fence) = fence.take() {
                 while snapshot_input.next().await.is_some() {}
@@ -561,13 +577,17 @@ fn ensure_tables_found<'a>(
     }
 }
 
-/// Test-only pause point. Configuring the failpoint `name` as `return(<target>)` holds the
-/// caller until the failpoint is deactivated. `return(<target>:<millis>)` holds it for that many
-/// milliseconds instead, after which the snapshot continues in the same dataflow incarnation.
+/// Test-only pause point for the failpoint `name`.
 ///
-/// `sql_server_snapshot_pause` runs before the operator reads any rows of a table, with the table
-/// name as its target. `sql_server_snapshot_ready_pause` runs on every worker but the leader
-/// before it signals that it is ready, with an empty target.
+/// Configured as `return(<target>)`, the failpoint holds the caller until it is deactivated.
+/// Configured as `return(<target>:<millis>)`, it holds the caller for that many milliseconds. The
+/// snapshot then continues in the same dataflow incarnation.
+///
+/// `sql_server_snapshot_pause` runs before the operator reads any rows of a table. Its target is
+/// the table name.
+///
+/// `sql_server_snapshot_ready_pause` runs on every worker but the leader, before the worker
+/// signals that it is ready. Its target is empty.
 async fn failpoint_pause(name: &str, target: &str) {
     let held_since = Instant::now();
     loop {
