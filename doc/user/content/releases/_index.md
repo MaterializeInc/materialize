@@ -24,6 +24,27 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 *Released to Materialize Cloud: 2026-12-17* <br>
 *Released to Materialize Self-Managed: 2026-12-18* <br>
 
+### Faster hydration for materialized views that spill to disk {#v26.55-mv-hydration}
+
+<red>*Materialize Cloud only*</red>
+
+Materialized views that spill to disk now hydrate faster. In our tests, a view larger than its cluster's memory hydrated 2.8 times faster the first time and 2.6 times faster on a restarted replica.
+
+![Hydration times for materialized views over TPC-H lineitem, old versus new: for a view larger than memory on an M.1-medium cluster, first hydration drops from 48.3 to 17.5 minutes and rehydration from 44.2 to 17.1 minutes; for a view that nearly fits in memory on an M.1-1.5xlarge cluster, first hydration drops from 16.2 to 8.3 minutes and rehydration stays within noise, 6.8 versus 6.4 minutes](/images/releases/v2655_mv_hydration.png)
+
+While a materialized view hydrates, Materialize holds the updates it has computed but not yet written to storage. For a large view, these can take as much space as the view itself. Previously, they lived in memory, and when they outgrew the cluster, the operating system swapped them to disk, which slowed everything else on the cluster. Materialize now keeps them in the same buffer pool that [upsert sources use](#v26.48-upsert-hydration), which keeps hot data in memory and writes the rest to disk in an order Materialize controls. This also means fewer swap stalls on clusters whose materialized views spill heavily to disk, so smaller clusters can now handle larger views.
+
+We ran our performance tests on Materialize Cloud. We created materialized views over the TPC-H `lineitem` table at scale factor 150, about 900 million rows, and measured how long each view took to hydrate when it was created (first hydration) and when a replica restarted (rehydration). We ran each test three times and report the mean.
+
+- For a view larger than memory, on an M.1-medium cluster, first hydration dropped from 48 to 17 minutes and rehydration from 44 to 17 minutes.
+- For a view that nearly fits in memory, on an M.1-1.5xlarge cluster, first hydration dropped from 16 to 8 minutes. Rehydration was unchanged.
+
+The improvements are most impactful for materialized views that spill heavily to disk. Materialized views that fit in memory hydrate in about the same time as before.
+
+The buffer pool now also adapts its memory budget. It uses memory that the rest of the cluster is not using, and gives it back when the cluster needs it. As a result, clusters with upsert sources may report higher memory usage than before, because more of the source's state stays uncompressed in memory while there is room for it. In our tests, an upsert source whose data compresses well used 5% to 14% more memory and disk at its peak.
+
+This change is rolling out to all Materialize Cloud environments and applies to all existing and new clusters. It will be enabled by default in Materialize Self-Managed in the coming weeks.
+
 ### Improvements {#v26.55-improvements}
 - **Lower CPU for multi-process clusters**: Data exchanged between the processes of a multi-process cluster replica is now encoded as byte strings instead of one byte at a time, which cut `clusterd` CPU by 10-12% on reduce, top-k, and materialized view sink workloads, 13% on a Kafka sink, and 17-18% on `COPY FROM` of CSV and Parquet.
 - **Faster batch `INSERT` over the extended query protocol**: Binding a prepared statement's parameters is now linear rather than quadratic in their number, so a 1,000-row batch `INSERT` carrying 10,000 parameters dropped from 495-540 ms to 100-120 ms of `environmentd` CPU.
@@ -39,6 +60,17 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 - **More actionable MCP errors**: A failed MCP tool query now passes the SQL error's detail to the agent, which for a missing privilege names the privilege the role needs.
 - **Kafka sinks stall instead of restarting on an incompatible schema**: A sink whose schema the Confluent Schema Registry or AWS Glue rejects as incompatible now reports `stalled` once and suspends, rather than restarting and failing the same way every few seconds; recover by dropping and recreating the sink.
 - **The Console's Integrations page has moved to the docs**: The Console no longer carries a hand-maintained Integrations gallery; the list of supported tools and integrations now lives in the docs under Developer tools > Tools and integrations.
+
+### Guides {#v26.55-guides}
+- [Reference architecture: Query offload](/fundamentals/architecture-patterns/query-offload/)
+- [Reference architecture: Interactive vector search pipelines](/fundamentals/architecture-patterns/search-index/)
+- [Reference architecture: Proactive agents](/fundamentals/architecture-patterns/proactive-agents/)
+- [Reference architecture: Live business objects for context layers](/fundamentals/architecture-patterns/live-business-objects/)
+- [Operating Materialize in production](/production-readiness/operating-materialize/)
+- [Production readiness checklist](/production-readiness/checklist/)
+- [Operating Self-Managed deployments](/production-readiness/self-managed-operations/) (<red>*Materialize Self-Managed only*</red>)
+- [Customer responsibility model](/self-managed-deployments/customer-responsibilities/) (<red>*Materialize Self-Managed only*</red>)
+- [Use AWS Context with the Materialize MCP server](/serve-results/agent-platforms/aws-context/)
 
 ### Bug Fixes {#v26.55-bug-fixes}
 - Materialize Cloud now rejects any credential whose role does not grant database access, on every connection path, so a user holding only billing permissions can no longer run SQL with their Console session or with an app password created under an earlier role.
