@@ -44,7 +44,7 @@ This change is rolling out to all Materialize Cloud environments and applies to 
 
 Version upgrades now cut over faster from the old generation to a new generation.
 
-We've done this by removing the need for `environmentd` to read through the catalog's audit-log. The impact is strongest in environments that have created, changed, or dropped a large number of objects, because the audit log records each of these changes. We estimate that upgrades are about 32% faster for a large environment.
+We've done this by removing the need for `environmentd` to read through the catalog's audit-log. The impact is strongest in environments that have created, changed, or dropped a large number of objects, because the audit log records each of these changes. In our tests, we estimated a 32% improvement for a large environment, with 9.7 million entries in the audit log.
 
 - **Materialize Self-Managed**: You can see the shorter cutover when you follow an upgrade on the [Materialize Upgrade dashboard](#v26.44.1-operational-dashboards).
 - **Materialize Cloud**: Materialize runs version upgrades for you, so the benefit is not directly observable, but it should result in improved performance during version upgrades.
