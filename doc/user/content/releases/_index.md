@@ -40,7 +40,7 @@ The buffer pool now also adapts its memory budget. It uses memory that the rest 
 
 This change is rolling out to all Materialize Cloud environments and applies to all existing and new clusters. It will be enabled by default in Materialize Self-Managed in the coming weeks.
 
-### Faster version upgrades {#v26.55-faster-upgrades}
+### Up to 2x faster cutover during version upgrades {#v26.55-faster-upgrades}
 
 Version upgrades now cut over faster from the old generation to a new generation.
 
