@@ -27,7 +27,10 @@ use mz_repr::adt::numeric::NumericMaxScale;
 use mz_repr::bytes::ByteSize;
 use mz_repr::explain::{ExplainConfig, ExplainFormat};
 use mz_repr::optimize::OptimizerFeatureOverrides;
-use mz_repr::{CatalogItemId, Datum, RelationDesc, Row, SqlRelationType, SqlScalarType};
+use mz_repr::{
+    CatalogItemId, Datum, RelationDesc, RelationVersionSelector, Row, SqlRelationType,
+    SqlScalarType,
+};
 use mz_sql_parser::ast::{
     CteBlock, ExplainAnalyzeClusterStatement, ExplainAnalyzeComputationProperties,
     ExplainAnalyzeComputationProperty, ExplainAnalyzeObjectStatement, ExplainAnalyzeProperty,
@@ -974,13 +977,23 @@ pub fn plan_explain_analyze_object(
         }
         Ok(())
     };
-    match &explainee {
-        plan::Explainee::Index(item_id) => check_ownership(item_id, "INDEX")?,
+    let explainee_id = match &explainee {
+        plan::Explainee::Index(item_id) => {
+            check_ownership(item_id, "INDEX")?;
+            item_id
+        }
         plan::Explainee::MaterializedView(item_id) => {
-            check_ownership(item_id, "MATERIALIZED VIEW")?
+            check_ownership(item_id, "MATERIALIZED VIEW")?;
+            item_id
         }
         _ => return Err(sql_err!("EXPLAIN ANALYZE queries for this explainee type",)),
     };
+    // After `APPLY REPLACEMENT`, the retired materialized view's export keeps
+    // the same name until compute retracts it, so the name alone matches both
+    // plans.
+    let explainee_global_id = scx
+        .catalog
+        .resolve_global_id(explainee_id, RelationVersionSelector::Latest);
 
     // generate SQL query
 
@@ -992,16 +1005,20 @@ pub fn plan_explain_analyze_object(
              JOIN mz_introspection.mz_mappable_objects mo
                ON (mlm.global_id = mo.dataflow_object_id)
        WHERE     mo.name = {escaped explainee_name}
+             AND mo.global_id = {explainee global id}
              AND {predicates}
        ORDER BY lir_id DESC
     */
     let mut ctes = Vec::with_capacity(5); // max 3 per ExplainAnalyzeComputationProperty
     let mut columns = vec!["REPEAT(' ', nesting * 2) || operator AS operator"];
     let mut from = vec!["mz_introspection.mz_lir_mapping mlm"];
-    let mut predicates = vec![format!(
-        "mo.name = {}",
-        escaped_string_literal(&explainee_name)
-    )];
+    let mut predicates = vec![
+        format!("mo.name = {}", escaped_string_literal(&explainee_name)),
+        format!(
+            "mo.global_id = {}",
+            escaped_string_literal(&explainee_global_id.to_string())
+        ),
+    ];
     let mut order_by = vec!["mlm.lir_id DESC"];
 
     match statement.properties {

@@ -648,7 +648,7 @@ FROM
         JOIN
             mz_introspection.mz_mappable_objects AS mo
             ON (mlm.global_id = mo.dataflow_object_id)
-WHERE mo.name = 'materialize.public.w'
+WHERE mo.name = 'materialize.public.w' AND mo.global_id = 'u31'
 ORDER BY mlm.lir_id DESC;
 EOF
 
@@ -713,7 +713,7 @@ FROM
         JOIN
             mz_introspection.mz_mappable_objects AS mo
             ON (mlm.global_id = mo.dataflow_object_id)
-WHERE mo.name = 'materialize.public.w'
+WHERE mo.name = 'materialize.public.w' AND mo.global_id = 'u31'
 ORDER BY mlm.lir_id DESC;
 EOF
 
@@ -809,7 +809,7 @@ FROM
         JOIN
             mz_introspection.mz_mappable_objects AS mo
             ON (mlm.global_id = mo.dataflow_object_id)
-WHERE mo.name = 'materialize.public.w'
+WHERE mo.name = 'materialize.public.w' AND mo.global_id = 'u31'
 ORDER BY mlm.lir_id DESC;
 EOF
 
@@ -949,7 +949,7 @@ FROM
             mz_introspection.mz_mappable_objects AS mo
             ON (mlm.global_id = mo.dataflow_object_id)
 WHERE
-    mo.name = 'materialize.public.w'
+    mo.name = 'materialize.public.w' AND mo.global_id = 'u31'
         AND
     (
         pwc.worker_id = pwm.worker_id OR pwc.worker_id IS NULL
@@ -1095,7 +1095,7 @@ FROM
             mz_introspection.mz_mappable_objects AS mo
             ON (mlm.global_id = mo.dataflow_object_id)
 WHERE
-    mo.name = 'materialize.public.w'
+    mo.name = 'materialize.public.w' AND mo.global_id = 'u31'
         AND
     (
         pwm.worker_id = pwc.worker_id OR pwm.worker_id IS NULL
@@ -1139,7 +1139,7 @@ FROM
         JOIN
             mz_introspection.mz_mappable_objects AS mo
             ON (mlm.global_id = mo.dataflow_object_id)
-WHERE mo.name = 'materialize.public.v2_idx_x'
+WHERE mo.name = 'materialize.public.v2_idx_x' AND mo.global_id = 'u27'
 ORDER BY mlm.lir_id DESC;
 EOF
 
@@ -1279,7 +1279,7 @@ FROM
             mz_introspection.mz_mappable_objects AS mo
             ON (mlm.global_id = mo.dataflow_object_id)
 WHERE
-    mo.name = 'materialize.public.v2_idx_x'
+    mo.name = 'materialize.public.v2_idx_x' AND mo.global_id = 'u27'
         AND
     (
         pwm.worker_id = pwc.worker_id OR pwm.worker_id IS NULL
@@ -2005,6 +2005,15 @@ materialize.public.m_mv  u35  materialized-view  NULL  NULL
 materialize.public.m_rmv  u43  materialized-view  NULL  NULL
 materialize.public.m_v_idx  u37  index  NULL  NULL
 materialize.public.m_v_idx  u37  view  NULL  NULL
+
+# EXPLAIN ANALYZE on a replaced materialized view reports the current plan.
+# NOTE: right after APPLY REPLACEMENT, compute still reports the retired
+# export under the same name until its next logging update. This test runs
+# after that window, so it does not reproduce it.
+query TTT
+EXPLAIN ANALYZE MEMORY FOR MATERIALIZED VIEW m_rmv;
+----
+Read␠u34  NULL  NULL
 
 statement ok
 RESET cluster;
