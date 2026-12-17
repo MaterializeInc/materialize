@@ -6674,6 +6674,7 @@ dependencies = [
  "mz-license-keys",
  "mz-orchestrator",
  "mz-ore",
+ "mz-persist",
  "mz-persist-client",
  "mz-persist-types",
  "mz-pgrepr",
@@ -6700,6 +6701,7 @@ dependencies = [
  "timely",
  "tokio",
  "tracing",
+ "turmoil",
  "uuid",
 ]
 

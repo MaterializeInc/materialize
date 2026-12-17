@@ -71,7 +71,8 @@
 //! pass its current catalog epoch when writable (1).
 //!
 //! `pinned_plans_model_tests.rs` checks 1, 3, and 4 against a model of the
-//! shard's contents.
+//! shard's contents, and `pinned_plans_turmoil_tests.rs` checks 1, 2, 5, and
+//! 6 under simulated races, crashes, and partitions.
 //!
 //! The stored form must stay readable across releases. Keys are UTF-8:
 //! `fence`, whose value is a catalog epoch in decimal; `watermark`, whose
@@ -83,7 +84,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use mz_adapter_types::dyncfgs::PINNED_PLAN_WRITE_RETRY_MAX_DURATION;
@@ -102,6 +103,10 @@ use mz_persist_types::{Codec, ShardId};
 use mz_repr::GlobalId;
 use prometheus::Gauge;
 use tokio::sync::mpsc;
+// Under turmoil and tokio's paused clock, `tokio::time::sleep` advances a
+// simulated clock that `std::time::Instant` does not see, and the retry budget
+// must be measured on the clock the backoff sleeps on.
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 use crate::durable::Epoch;
@@ -777,6 +782,10 @@ impl PinnedPlanStoreHandle {
 #[cfg(test)]
 #[path = "pinned_plans_model_tests.rs"]
 mod model_tests;
+
+#[cfg(test)]
+#[path = "pinned_plans_turmoil_tests.rs"]
+mod turmoil_tests;
 
 #[cfg(test)]
 mod tests {
