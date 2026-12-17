@@ -315,8 +315,12 @@ impl RedundantJoin {
                 MirRelationExpr::Filter { input, predicates } => {
                     let mut result = self.action(input, ctx)?;
                     for prov in result.iter_mut() {
-                        // The records the filter drops are those of the source that fail its
-                        // predicates, if the predicates can be stated over the source at all.
+                        // Before this filter, `π(B) = π(σ_P(S))`, where `P` is `prov.predicates`.
+                        // The filter outputs `B' = σ_p(B)`, and we need `π(B') = π(σ_{P ∧ p'}(S))`,
+                        // where `p'` is `p` dereferenced. This holds because `dereference` fails on
+                        // any column without a `Some` entry, so `π(b) = π(s)` implies
+                        // `p(b) = p'(s)`. A predicate that does not dereference may drop rows for
+                        // reasons `S` cannot express, so the provenance becomes inexact.
                         let over_source = predicates
                             .iter()
                             .map(|p| prov.dereference(p))
