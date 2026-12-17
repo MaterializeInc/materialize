@@ -70,6 +70,9 @@
 //! and to set the watermark before writing the first such record (5), and to
 //! pass its current catalog epoch when writable (1).
 //!
+//! `pinned_plans_model_tests.rs` checks 1, 3, and 4 against a model of the
+//! shard's contents.
+//!
 //! The stored form must stay readable across releases. Keys are UTF-8:
 //! `fence`, whose value is a catalog epoch in decimal; `watermark`, whose
 //! value is a `GlobalId` in its string form; and `pin/<GlobalId>/<LIR
@@ -510,26 +513,22 @@ impl PinnedPlanStore {
         }
     }
 
-    /// Writes `batch` at this store's LIR version. Writing a record removes
-    /// the id's records at older versions, and removing an id removes its
-    /// records at every version.
+    /// Writes `batch`, see [`Batch::add`].
     async fn write_batch(&mut self, batch: &Batch) -> WriteOutcome {
         self.write(|store| {
             let mut entries = BTreeMap::new();
             for key in store.durable_cache.entries_local().map(|(key, _)| key) {
                 if let Some(Key::Pin { id, lir_version }) = Key::decode(key) {
-                    let obsolete = match batch.pins.get(&id) {
-                        Some(None) => true,
-                        Some(Some(_)) => lir_version < store.lir_version,
-                        None => false,
-                    };
+                    let obsolete = batch.pins.get(&id).is_some_and(|change| {
+                        change.clear || (change.record.is_some() && lir_version < store.lir_version)
+                    });
                     if obsolete {
                         entries.insert(key.clone(), None);
                     }
                 }
             }
-            for (id, val) in &batch.pins {
-                if let Some(val) = val {
+            for (id, change) in &batch.pins {
+                if let Some(val) = &change.record {
                     let key = Key::Pin {
                         id: *id,
                         lir_version: store.lir_version,
@@ -604,17 +603,27 @@ enum Operation {
 /// The operations queued since the last write, merged into one.
 #[derive(Default)]
 struct Batch {
-    /// For each id, its encoded record, or `None` to remove its records.
-    pins: BTreeMap<GlobalId, Option<Bytes>>,
+    pins: BTreeMap<GlobalId, PinChange>,
     watermark: Option<GlobalId>,
     operations: usize,
     /// Fired, by dropping them, once the batch is written or dropped.
     _triggers: Vec<trigger::Trigger>,
 }
 
+/// The net effect of a batch's operations on one id.
+#[derive(Default)]
+struct PinChange {
+    /// Remove the id's records at every version, as a removal does. Otherwise
+    /// writing `record` removes only versions older than the store's.
+    clear: bool,
+    /// The encoded record to write at the store's version, if any.
+    record: Option<Bytes>,
+}
+
 impl Batch {
-    /// Merges `op` in. A later operation on an id supersedes an earlier one,
-    /// and within an update, a record supersedes a removal of its id.
+    /// Merges `op` in, so that writing the batch has the effect of applying
+    /// its operations in order. Within an update, removals apply before
+    /// records.
     fn add(&mut self, op: Operation) {
         self.operations += 1;
         match op {
@@ -623,12 +632,21 @@ impl Batch {
                 remove,
                 trigger,
             } => {
-                self.pins.extend(remove.into_iter().map(|id| (id, None)));
-                self.pins.extend(
-                    records
-                        .into_iter()
-                        .map(|(id, record)| (id, Some(record.encode()))),
-                );
+                for id in remove {
+                    self.pins.insert(
+                        id,
+                        PinChange {
+                            clear: true,
+                            record: None,
+                        },
+                    );
+                }
+                // A record after a removal of its id keeps the removal's
+                // `clear`: in order, the removal deletes the versions newer
+                // than the store's that writing the record leaves alone.
+                for (id, record) in records {
+                    self.pins.entry(id).or_default().record = Some(record.encode());
+                }
                 self._triggers.push(trigger);
             }
             Operation::SetWatermark { watermark, trigger } => {
@@ -724,7 +742,9 @@ impl PinnedPlanStoreHandle {
         let _ = self.tx.send(op);
     }
 
-    /// Writes `records` and removes every record under an id in `remove`.
+    /// Removes every record under an id in `remove`, at every version, then
+    /// writes `records` at this release's LIR version, removing each written
+    /// id's records at older versions.
     ///
     /// The returned future resolves once the write is durable, dropped, or
     /// refused, which happens at once in a read-only process. A write is
@@ -753,6 +773,10 @@ impl PinnedPlanStoreHandle {
         rx
     }
 }
+
+#[cfg(test)]
+#[path = "pinned_plans_model_tests.rs"]
+mod model_tests;
 
 #[cfg(test)]
 mod tests {
