@@ -46,7 +46,7 @@ from materialize.workload_replay.objects import (
     run_create_objects_part_1,
     run_create_objects_part_2,
 )
-from materialize.workload_replay.replay import continuous_queries
+from materialize.workload_replay.replay import INVALID_INPUT_SYNTAX, continuous_queries
 from materialize.workload_replay.stats import (
     compare_table,
     docker_stats,
@@ -475,7 +475,7 @@ def benchmark(
             if error not in stats_old["queries"].get("errors", {})
             # Random data can't satisfy every cast in captured queries.
             # E.g. text "bar" cast to bigint, or "005V" cast to uuid.
-            and "invalid input syntax for type" not in error
+            and INVALID_INPUT_SYNTAX not in error
         ]
         if new_errors:
             raise FailedTestExecutionError(

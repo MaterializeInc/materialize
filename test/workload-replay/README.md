@@ -198,7 +198,10 @@ The workflow times a restart, then creates and drops empty schemas and renames
 a cluster while the candidate catches up and takes over. It checks the catalog
 counts across promotion. For 12 hours the new leader runs ingestion and queries
 alongside periodic view creation, view deletion and cluster renames. Both query
-and ingestion counters must advance every hour. The provisional limits in
+and ingestion counters must advance every hour. Once replay workers finish,
+the workflow fails if a query that succeeded in the capture failed after
+promotion, except for `invalid input syntax for type` and `unknown catalog item`.
+The provisional limits in
 `misc/python/materialize/workload_replay/qualification.py` cover restart,
 catch-up, promotion, individual DDL statements and coordinator messages.
 

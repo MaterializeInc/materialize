@@ -264,6 +264,15 @@ def check_memory(name: str, samples: list[float]) -> None:
     ), f"{name} RSS grew by {growth:.1f} MiB from {baseline:.1f} to {final:.1f} MiB"
 
 
+def check_query_errors(query_stats: dict[str, Any]) -> None:
+    """Fail if a previously successful query encountered an unexpected replay error."""
+    if failure := query_stats.get("first_unexpected_error"):
+        error, sql = failure
+        raise AssertionError(
+            f"Previously successful query failed after promotion: {error[:500]} ({sql[:200]})"
+        )
+
+
 def _monitor(
     c: Composition,
     conn: psycopg.Connection,
@@ -398,3 +407,5 @@ def qualify(
             print("Starting post-upgrade replay")
             with continuous_workload(c, workload) as (stop, stats):
                 _monitor(c, conn, stop, stats, runtime)
+            # Exiting continuous_workload waits for in-flight queries to finish.
+            check_query_errors(stats["queries"])

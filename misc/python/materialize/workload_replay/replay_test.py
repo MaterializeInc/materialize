@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import random
 import threading
+from collections import defaultdict
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
@@ -22,7 +23,7 @@ import pytest
 import zstandard
 
 from materialize.cli.mz_workload_capture import parse_mz_list
-from materialize.workload_replay import data, objects, qualification, util
+from materialize.workload_replay import data, objects, qualification, replay, util
 from materialize.workload_replay import ingest as ingest_module
 from materialize.workload_replay.column import Column
 from materialize.workload_replay.qualification import (
@@ -31,6 +32,58 @@ from materialize.workload_replay.qualification import (
     check_messages,
 )
 from materialize.workload_replay.replay import pg_params_to_psycopg
+
+
+def test_query_errors_use_each_captured_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = MagicMock()
+    monkeypatch.setattr(replay, "_get_connection", lambda c: conn)
+    stats = {"failed": 0, "total": 0, "errors": defaultdict(list), "timings": []}
+    query = {
+        "sql": "SELECT $1::int",
+        "params": ["1"],
+        "statement_type": "select",
+        "transaction_isolation": "serializable",
+        "cluster": "quickstart",
+        "database": "materialize",
+        "search_path": [],
+    }
+
+    def run(status: str, error: str | None = None) -> None:
+        def execute(statement, params=None):
+            if params is not None and error:
+                raise psycopg.Error(error)
+
+        conn.cursor.return_value.__enter__.return_value.execute.side_effect = execute
+        replay.run_query(
+            Mock(), dict(query, finished_status=status), stats, False, threading.Event()
+        )
+
+    run("error", "internal error")
+    run("success", "invalid input syntax for type integer")
+    run("success", "unknown catalog item")
+    qualification.check_query_errors(stats)
+
+    run("success", "internal error")
+    run("success")
+    assert stats["failed"] == 4
+    assert len(stats["timings"]) == 1
+    with pytest.raises(AssertionError, match="internal error"):
+        qualification.check_query_errors(stats)
+
+
+def test_query_connection_error_fails_qualification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(replay, "_thread_local", threading.local())
+    c = Mock()
+    c.sql_connection.side_effect = psycopg.OperationalError("connection refused")
+    stats = {"failed": 0, "errors": defaultdict(list)}
+    query = {"sql": "SELECT 1", "finished_status": "success"}
+    replay.run_query(c, query, stats, False, threading.Event())
+    with pytest.raises(AssertionError, match="connection refused"):
+        qualification.check_query_errors(stats)
 
 
 def test_view_creation_time_excludes_failed_attempts(
