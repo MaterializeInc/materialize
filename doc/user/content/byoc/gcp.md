@@ -68,7 +68,7 @@ Materialize provisions the VPC and subnets, GKE with autoscaling, Cloud SQL, Clo
 
 Each environment gets a Materialize-managed DNS name with a publicly signed TLS certificate.
 
-Access can be public and restricted to IP ranges you allow, or private. For private access, you set up ingress in your own network, with options such as Private Service Connect, Identity-Aware Proxy, or Tailscale. Materialize shares your stack's network details (VPC, subnet, and node service account).
+Access can be public and restricted to IP ranges you allow, or private. For private access, you set up ingress in your own network, with options such as Private Service Connect, Identity-Aware Proxy, or Tailscale. Materialize shares your stack's network details (VPC, subnet, and node service account). See [Private access](/byoc/private-access/) for the Tailscale and Identity-Aware Proxy setups.
 
 Reaching your upstream sources is ordinary GCP networking: VPC peering, Shared VPC, Cloud Interconnect, Cloud VPN, or a Private Service Connect endpoint you create.
 

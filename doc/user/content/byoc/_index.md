@@ -19,3 +19,4 @@ BYOC is a good fit if you need data residency, network isolation, direct control
 
 - [BYOC on GCP](/byoc/gcp/)
 - [BYOC on AWS](/byoc/aws/)
+- [Private access to a BYOC environment](/byoc/private-access/)
