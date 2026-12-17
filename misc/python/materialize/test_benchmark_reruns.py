@@ -15,7 +15,11 @@ from unittest.mock import MagicMock, Mock, call
 import pytest
 
 from materialize import MZ_ROOT
-from materialize.feature_benchmark.measurement import MeasurementType, MeasurementUnit
+from materialize.feature_benchmark.measurement import (
+    Measurement,
+    MeasurementType,
+    MeasurementUnit,
+)
 from materialize.mzcompose import loader
 
 
@@ -51,11 +55,8 @@ def test_parallel_retry_keeps_current_guarantees(monkeypatch, load_benchmark):
     ]
 
 
-def test_feature_retry_runs_shared_setup_on_baseline(monkeypatch, load_benchmark):
-    runner = load_benchmark("feature-benchmark")
-    composition = MagicMock()
-    composition.query_mz_version.return_value = "v26.1.0"
-    args = argparse.Namespace(
+def feature_args(*, measure_memory: bool) -> argparse.Namespace:
+    return argparse.Namespace(
         this_size=1,
         other_size=2,
         this_tag=None,
@@ -65,11 +66,17 @@ def test_feature_retry_runs_shared_setup_on_baseline(monkeypatch, load_benchmark
         this_balancerd=False,
         other_balancerd=False,
         scale=None,
-        measure_memory=False,
+        measure_memory=measure_memory,
         skip_other=False,
         azurite=False,
         max_measurements=2,
     )
+
+
+def test_feature_retry_runs_shared_setup_on_baseline(monkeypatch, load_benchmark):
+    runner = load_benchmark("feature-benchmark")
+    composition = MagicMock()
+    composition.query_mz_version.return_value = "v26.1.0"
     events = []
 
     def measure(benchmark):
@@ -81,13 +88,44 @@ def test_feature_retry_runs_shared_setup_on_baseline(monkeypatch, load_benchmark
         result = Mock(measurement_type=MeasurementType.WALLCLOCK)
         result.aggregate.return_value = size
         result.unit.return_value = MeasurementUnit.SECONDS
-        return [result]
+        return {result.measurement_type: result}
 
     monkeypatch.setattr(runner, "start_overridden_mz_clusterd_and_cockroach", Mock())
     monkeypatch.setattr(runner.Benchmark, "run", measure)
     result = runner.run_one_scenario(
-        composition, runner.Scenario, args, first_run=False, other_first=True
+        composition,
+        runner.Scenario,
+        feature_args(measure_memory=False),
+        first_run=False,
+        other_first=True,
     )
     assert events == [("setup", 2), ("measure", 2), ("measure", 1)]
     [metric] = result.metrics
     assert (metric.this(), metric.other()) == (1, 2)
+
+
+def test_feature_memory_compares_shared_iterations(monkeypatch, load_benchmark):
+    runner = load_benchmark("feature-benchmark")
+    composition = MagicMock()
+    composition.query_mz_version.return_value = "v26.1.0"
+    # The candidate runs one iteration more than the baseline.
+    series = {1: [5, 7, 1], 2: [5, 7]}
+
+    def measure(benchmark):
+        for kind, aggregation in benchmark._aggregations.items():
+            for value in series[benchmark._default_size]:
+                aggregation.append_measurement(
+                    Measurement(kind, value, MeasurementUnit.COUNT)
+                )
+        return benchmark._aggregations
+
+    monkeypatch.setattr(runner, "start_overridden_mz_clusterd_and_cockroach", Mock())
+    monkeypatch.setattr(runner.Benchmark, "run", measure)
+    result = runner.run_one_scenario(
+        composition, runner.Scenario, feature_args(measure_memory=True), first_run=False
+    )
+    assert {m.measurement_type: (m.this(), m.other()) for m in result.metrics} == {
+        MeasurementType.WALLCLOCK: (1, 5),
+        MeasurementType.MEMORY_MZ: (6, 6),
+        MeasurementType.MEMORY_CLUSTERD: (6, 6),
+    }
