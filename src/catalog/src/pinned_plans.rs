@@ -52,10 +52,14 @@
 //!    outside `pinnable_ids`, and records superseded by a newer version not
 //!    after the open's own. It never removes an id's newest record at or below
 //!    its version, nor any record at a newer version.
-//! 4. *A batch has the effect of its operations applied in order.* Each
-//!    operation sets an id's final state, a record or none, so merging keeps
-//!    the last one per id, and operations on different ids commute. Removing
-//!    an id's older versions is idempotent.
+//! 4. *A batch has the effect of its operations applied in order.*
+//!    Operations on different ids commute, so it suffices that each id's
+//!    operations compose correctly. A removal deletes the id's records at
+//!    every version. A record writes the store's version and deletes older
+//!    ones. So an id's last operation determines the result, except that a
+//!    removal followed by a record must still delete the newer versions, which
+//!    is why `PinChange` keeps `clear`. The last watermark wins. Retrying a
+//!    batch recomputes its deletions, so a retry is idempotent.
 //! 5. *A missing record at or above the watermark means a lost write.* User
 //!    `GlobalId`s are allocated in increasing order, so an item created before
 //!    pinning was enabled is below the watermark. A crash before the write, a
@@ -78,8 +82,9 @@
 //! have no records (5); and to pass its current catalog epoch when writable
 //! (1).
 //!
-//! `pinned_plans_model_tests.rs` checks 1, 3, and 4 against a model of the
-//! shard's contents.
+//! `pinned_plans_model_tests.rs` checks 1, 3, 4, and 5's computation against
+//! a model of the shard's contents, and `pinned_plans_turmoil_tests.rs` checks
+//! 1, 2, 5, and 6 under simulated races, crashes, and partitions.
 //!
 //! The stored form must stay readable across releases. Keys are UTF-8:
 //! `fence`, whose value is a catalog epoch in decimal; `watermark`, whose
@@ -92,7 +97,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use mz_adapter_types::dyncfgs::PINNED_PLAN_WRITE_RETRY_MAX_DURATION;
@@ -111,6 +116,10 @@ use mz_persist_types::{Codec, ShardId};
 use mz_repr::GlobalId;
 use prometheus::Gauge;
 use tokio::sync::mpsc;
+// Under turmoil and tokio's paused clock, `tokio::time::sleep` advances a
+// simulated clock that `std::time::Instant` does not see, and the retry budget
+// must be measured on the clock the backoff sleeps on.
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 use crate::durable::Epoch;
@@ -844,6 +853,10 @@ impl PinnedPlanStoreHandle {
 #[cfg(test)]
 #[path = "pinned_plans_model_tests.rs"]
 mod model_tests;
+
+#[cfg(test)]
+#[path = "pinned_plans_turmoil_tests.rs"]
+mod turmoil_tests;
 
 #[cfg(test)]
 mod tests {
