@@ -156,6 +156,13 @@ export const SourceStatisticsInner = (props: SourceStatisticsProps) => {
     [colors.accent.purple],
   );
 
+  // A paused source has no replica reporting statistics, which doesn't mean
+  // nothing was committed.
+  const ingestionLagNote =
+    props.source.status === "paused"
+      ? "Unavailable while paused"
+      : "No committed offset yet";
+
   return (
     <VStack alignItems="flex-start" width="100%" spacing="64px" mb="64px">
       {props.source.type !== "webhook" && (
@@ -187,7 +194,7 @@ export const SourceStatisticsInner = (props: SourceStatisticsProps) => {
             // Without a current lag, until the statistics have loaded, there
             // being no data says nothing about the source.
             props.currentOffsetDelta !== undefined || snapshotComplete
-              ? "No committed offset yet"
+              ? ingestionLagNote
               : undefined
           }
         />

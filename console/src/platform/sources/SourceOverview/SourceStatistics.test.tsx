@@ -95,6 +95,19 @@ describe("SourceStatistics", () => {
     expect(await screen.findByText(note)).toBeVisible();
   });
 
+  it("says the lag is unavailable while the source is paused", async () => {
+    mockStatistics(true);
+    await renderComponent(
+      <SourceStatistics
+        source={{ ...source, status: "paused" }}
+        timePeriodMinutes={60}
+        currentOffsetDelta={null}
+      />,
+    );
+    expect(await screen.findByText("Unavailable while paused")).toBeVisible();
+    expect(screen.queryByText(note)).not.toBeInTheDocument();
+  });
+
   it("says no offset is committed once the statistics have loaded empty", async () => {
     mockStatistics(true);
     await renderComponent(
