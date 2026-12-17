@@ -32,14 +32,36 @@ GRANT CREATE, USAGE ON SCHEMA public TO materialize
 > CREATE CONNECTION kafka_conn
   TO KAFKA (BROKER '${testdrive.kafka-addr}', SECURITY PROTOCOL PLAINTEXT);
 
+> BEGIN
 > CREATE SOURCE resolution_no_publish_writer
   IN CLUSTER ${arg.single-replica-cluster}
   FROM KAFKA CONNECTION kafka_conn (TOPIC 'testdrive-resolution-no-publish-writer-${testdrive.seed}')
+
+> CREATE TABLE resolution_no_publish_writer_tbl FROM SOURCE resolution_no_publish_writer (REFERENCE "testdrive-resolution-no-publish-writer-${testdrive.seed}")
+  FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION csr_conn
+  ENVELOPE NONE
+> COMMIT
+
+> SELECT f1 FROM resolution_no_publish_writer_tbl
+123
 
 # The value is {"f1": 123}, schema_id = 0x1000000 (16777216) - that should be far beyond what the previous tests create
 # We encode it manually to avoid publishing it.
 $ kafka-ingest format=bytes topic=resolution-no-publish-writer timestamp=1
 \\x00\x01\x00\x00\x00\xf6\x01
 
-SELECT status FROM mz_internal.mz_source_statuses WHERE source = 'resolution_no_publish_writer';
-stalled
+# TODO: make the timeout/retry behavior in CSR client configurable, currently it waits 60s and 
+# retries once.
+# To avoid intermittent failures, we set the timeout to 300s, but in the common case this should
+# return in under 130s.
+$ set-sql-timeout duration=300s
+
+# The source restarts in a loop, so the current status flaps between starting
+# and stalled. The history keeps every stall.
+> SELECT count(*) > 0
+  FROM mz_internal.mz_source_status_history h
+  JOIN mz_sources s ON s.id = h.source_id
+  WHERE s.name = 'resolution_no_publish_writer'
+    AND h.status = 'stalled'
+    AND h.error LIKE '%16777216%'
+true

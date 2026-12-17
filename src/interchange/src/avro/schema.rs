@@ -959,7 +959,8 @@ impl SchemaCache {
                         }
                     })
                     .run_in_task(|| format!("fetch_avro_schema:{}", id))
-                    .await?;
+                    .await
+                    .with_context(|| format!("failed to fetch Avro schema (id = {id})"))?;
 
                 // Now, we've gotten some json back, so we want to cache it (regardless of whether it's a valid
                 // avro schema, it won't change).
