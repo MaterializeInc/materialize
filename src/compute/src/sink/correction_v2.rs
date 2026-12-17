@@ -861,14 +861,16 @@ fn merge_many<D: Data>(cursors: Vec<Cursor<D>>, depth: u8) -> Chain<D> {
                 let cursor = cursors[i].take().expect("heap entries are live cursors");
                 diff += cursor.get_with(view).2;
                 cursors[i] = cursor.step();
-                if let Some(cursor) = &cursors[i] {
-                    let chunk = chunks[i].as_ref().expect("live cursors have a chunk");
-                    if cursor.reads_from(chunk) {
+                let chunk = chunks[i].as_ref().expect("live cursors have a chunk");
+                match &cursors[i] {
+                    Some(cursor) if cursor.reads_from(chunk) => {
                         let (d, t, _) = cursor.get_with(view);
                         heap.push(Reverse((t, d, i)));
-                    } else {
-                        crossed = true;
                     }
+                    // A consumed input also ends the round. The round's read keeps its chunk in
+                    // the pool, unevictable, so budget enforcement for the chunks this merge
+                    // writes would evict those instead of making room by freeing the input.
+                    _ => crossed = true,
                 }
 
                 // Every cursor at the same update contributes to it before it is pushed, so a
@@ -2524,6 +2526,61 @@ mod tests {
         let actual: Vec<_> = merged.iter().map(|(d, _, r)| (d, r)).collect();
         let expected: Vec<_> = expected.into_iter().collect();
         assert_eq!(actual, expected);
+    }
+
+    /// Each of `K` pending chains holds an oversize update that cancels pairwise across chains,
+    /// then one distinct update filling a pooled second chunk. Consolidation merges all `K` chains
+    /// in one multiway merge whose output is one chunk per input. The budget fits `K + 1` of
+    /// those chunks: an output chunk is minted in the round that consumes its input, while that
+    /// input is still read.
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)]
+    fn merge_many_releases_consumed_inputs() {
+        const K: usize = 8;
+        const WIDTH: usize = 1_900_000;
+        let pool = mz_ore::pool::Pool::new().expect("pool reservation");
+        let mut probe = ChainBuilder::<String>::default();
+        probe.push_owned(&("b".repeat(WIDTH), Timestamp::new(1), Diff::ONE));
+        pool.set_budget((K + 1) * probe.finish().size);
+        chunk::set_spill_override(Some(pool.clone()));
+
+        let metrics = sink_metrics();
+        let mut v2 =
+            CorrectionV2::<String>::new(metrics.clone(), metrics.for_worker(0), None, 3., 2 << 20);
+        let upper = Antichain::from_elem(Timestamp::new(2));
+        v2.consolidate_before(&upper);
+        for i in 0..K {
+            let sign = if i % 2 == 0 { Diff::ONE } else { -Diff::ONE };
+            v2.insert(&mut vec![
+                ("a".repeat(8_400_000), Timestamp::new(0), sign),
+                (
+                    format!("{i:08}{}", "b".repeat(WIDTH - 8)),
+                    Timestamp::new(1),
+                    Diff::ONE,
+                ),
+            ]);
+        }
+        assert_eq!(v2.pending_low.len(), K);
+        assert_eq!(pool.stats().evictions_compress, 0);
+        assert!(v2.pending_low.iter().all(|chain| chain.chunks.len() == 2));
+
+        v2.consolidate_before(&upper);
+        assert_eq!(v2.emitted.chunks.len(), K);
+        let updates: Vec<_> = v2.consolidated_updates_before(&upper).collect();
+        assert_eq!(updates.len(), K);
+        for (i, (d, t, r)) in updates.into_iter().enumerate() {
+            assert_eq!(&d[..8], format!("{i:08}"));
+            assert_eq!((t, r), (Timestamp::new(1), Diff::ONE));
+        }
+        assert_eq!(
+            pool.stats().evictions_compress,
+            0,
+            "a merge whose output fits once its inputs are consumed evicted output",
+        );
+
+        drop(v2);
+        chunk::set_spill_override(None);
+        assert_eq!(pool.stats().resident_bytes, 0);
     }
 
     fn sink_metrics() -> SinkMetrics {
