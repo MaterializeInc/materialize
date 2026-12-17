@@ -179,7 +179,10 @@ create() {
     echo "scratch-gcp> cloning materialize while provisioning runs" >&2
     gssh --command="git clone --quiet https://github.com/MaterializeInc/materialize.git"
     push_rev "$rev"
-    wait_for "provisioning (log: sudo journalctl -u google-startup-scripts)" 900 "test -f /opt/provision/done"
+    wait_for "provisioning (log: sudo journalctl -u google-startup-scripts)" 900 \
+        "test -f /opt/provision/done || test -f /opt/provision/failed"
+    gssh --command="test -f /opt/provision/done" \
+        || die "scratch-gcp: provisioning failed (log: sudo journalctl -u google-startup-scripts)"
     trap - EXIT
     echo "scratch-gcp> created $name in $zone. Connect with: bin/scratch-gcp ssh $name" >&2
 }

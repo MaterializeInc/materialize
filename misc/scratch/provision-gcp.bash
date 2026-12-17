@@ -19,6 +19,10 @@ if [[ -f /opt/provision/done ]]; then
     exit 0
 fi
 
+# Lets bin/scratch-gcp report a failure without waiting out its timeout.
+mkdir -p /opt/provision
+trap 'touch /opt/provision/failed' ERR
+
 # bin/scratch-gcp connects as ubuntu. The guest agent also creates that user
 # when gcloud adds the SSH key, and can get there first.
 useradd --create-home --shell /bin/bash ubuntu || id ubuntu >/dev/null
@@ -39,5 +43,4 @@ sudo -u ubuntu bash -o pipefail -c "curl --proto '=https' --tlsv1.2 -sSf https:/
 # rustup only edits shell profiles, which those commands don't read.
 sed -i 's|^PATH="|PATH="/home/ubuntu/.cargo/bin:|' /etc/environment
 
-mkdir -p /opt/provision
 touch /opt/provision/done
