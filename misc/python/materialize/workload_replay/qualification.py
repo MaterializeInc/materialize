@@ -39,11 +39,7 @@ from materialize.workload_replay.config import (
     cluster_replica_sizes,
 )
 from materialize.workload_replay.executor import continuous_workload, prepare_workload
-from materialize.workload_replay.util import (
-    get_paths,
-    load_workload,
-    print_workload_stats,
-)
+from materialize.workload_replay.util import print_workload_stats
 
 # Provisional release budgets. The coordinator limit must be a histogram boundary.
 BOOT_SECONDS = 600
@@ -52,18 +48,6 @@ PROMOTION_SECONDS = 600
 DDL_SECONDS = 30
 MESSAGE_SECONDS = 8
 MEMORY_GROWTH_MIB = 256
-
-
-def select_workload(pattern: str | None) -> tuple[pathlib.Path, dict[str, Any]]:
-    """Select one capture, defaulting to the pinned large workload."""
-    matches = []
-    for path in get_paths([pattern or "*.yml"]):
-        workload = load_workload(path)
-        if pattern or workload.get("settings", {}).get("large"):
-            matches.append((path, workload))
-    if len(matches) != 1:
-        raise ValueError(f"Expected one workload, got {[p.name for p, _ in matches]}")
-    return matches[0]
 
 
 def _connect(c: Composition, service: str = "materialized") -> psycopg.Connection:
@@ -190,12 +174,18 @@ def _check_coordinator(c: Composition, service: str) -> None:
         check_messages("\n".join(buckets), service)
 
 
-def _churn(conn: psycopg.Connection) -> None:
-    _ddl(
-        conn,
-        "CREATE VIEW replay_scale.s0.pending AS SELECT * FROM replay_scale.s0.totals_0",
-    )
-    _ddl(conn, "DROP VIEW replay_scale.s0.pending")
+def _churn(conn: psycopg.Connection, *, upgrading: bool) -> None:
+    if upgrading:
+        # Preflight restarts the candidate if it sees a change in user item or
+        # replica IDs. Empty schemas have their own IDs outside both sets.
+        _ddl(conn, "CREATE SCHEMA replay_scale.pending")
+        _ddl(conn, "DROP SCHEMA replay_scale.pending")
+    else:
+        _ddl(
+            conn,
+            "CREATE VIEW replay_scale.s0.pending AS SELECT * FROM replay_scale.s0.totals_0",
+        )
+        _ddl(conn, "DROP VIEW replay_scale.s0.pending")
     _ddl(conn, "ALTER CLUSTER replay_compute_0 RENAME TO replay_green")
     _ddl(conn, "ALTER CLUSTER replay_green RENAME TO replay_compute_0")
 
@@ -209,7 +199,7 @@ def _upgrade(c: Composition) -> None:
         with _connect(c, "mz_old") as conn:
             try:
                 while not stop.is_set():
-                    _churn(conn)
+                    _churn(conn, upgrading=True)
                     cycles += 1
                     stop.wait(1)
             except psycopg.OperationalError:
@@ -322,7 +312,7 @@ def _monitor(
             checkpoint += 3600
         if elapsed >= runtime:
             break
-        _churn(conn)
+        _churn(conn, upgrading=False)
         if stop.wait(min(60, runtime / 12, runtime - elapsed)):
             raise RuntimeError("Replay stopped early")
     for name, series in samples.items():
@@ -331,12 +321,12 @@ def _monitor(
 
 def qualify(
     c: Composition,
-    pattern: str | None,
+    path: pathlib.Path,
+    workload: dict[str, Any],
     scale: float,
     runtime: int,
     factor_initial_data: float,
 ) -> None:
-    path, workload = select_workload(pattern)
     print_workload_stats(path, workload)
     assert workload["queries"], "Select a workload with recorded queries"
     version = get_previous_published_version(
@@ -379,7 +369,7 @@ def qualify(
         _upgrade(c)
         with _connect(c) as conn:
             # Fencing can interrupt a churn cycle between any two statements.
-            _ddl(conn, "DROP VIEW IF EXISTS replay_scale.s0.pending")
+            _ddl(conn, "DROP SCHEMA IF EXISTS replay_scale.pending")
             if conn.execute(
                 "SELECT 1 FROM mz_clusters WHERE name = 'replay_green'"
             ).fetchone():

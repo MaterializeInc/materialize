@@ -13,14 +13,16 @@ from __future__ import annotations
 
 import random
 import threading
+from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
 import psycopg
 import pymysql
 import pytest
+import zstandard
 
 from materialize.cli.mz_workload_capture import parse_mz_list
-from materialize.workload_replay import data
+from materialize.workload_replay import data, util
 from materialize.workload_replay import ingest as ingest_module
 from materialize.workload_replay.column import Column
 from materialize.workload_replay.qualification import (
@@ -29,6 +31,23 @@ from materialize.workload_replay.qualification import (
     check_messages,
 )
 from materialize.workload_replay.replay import pg_params_to_psycopg
+
+
+def test_shard_workloads_filters_before_splitting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(util, "LOCATION", tmp_path)
+    monkeypatch.delenv("BUILDKITE", raising=False)
+    monkeypatch.setenv("BUILDKITE_PARALLEL_JOB_COUNT", "2")
+    (tmp_path / "a.yml.zst").write_bytes(
+        zstandard.ZstdCompressor().compress(b"settings: {large: true}")
+    )
+    (tmp_path / "b.yml").write_text("settings: {scale_data: false}")
+    (tmp_path / "c.yml").write_text("{}")
+    for index, name in enumerate(["a.yml.zst", "c.yml"]):
+        monkeypatch.setenv("BUILDKITE_PARALLEL_JOB", str(index))
+        workloads = util.shard_workloads(["*.yml"], skip_without_data_scale=True)
+        assert list(workloads) == [tmp_path / name]
 
 
 def test_coordinator_budget_per_message_kind() -> None:

@@ -58,6 +58,7 @@ from materialize.workload_replay.util import (
     get_paths,
     load_workload,
     print_workload_stats,
+    shard_workloads,
     update_captured_workloads_repo,
 )
 
@@ -353,25 +354,13 @@ def workflow_benchmark(c: Composition, parser: WorkflowArgumentParser) -> None:
     print(f"-- Random seed is {args.seed}")
     update_captured_workloads_repo()
 
-    all_paths = get_paths(args.files)
-    workloads: dict[pathlib.Path, dict] = {}
-    for path in all_paths:
-        workload = load_workload(path)
-        settings = workload.get("settings", {})
-        if not settings.get("scale_data", True) and args.skip_without_data_scale:
-            print(f"-- Skipping {path} (scale_data: false)")
-            continue
-        if settings.get("large", False) and args.skip_large:
-            print(f"-- Skipping {path} (settings.large: true)")
-            continue
-        workloads[path] = workload
-
-    files: list[pathlib.Path] = buildkite.shard_list(
-        list(workloads.keys()),
-        lambda file: str(file),
+    workloads = shard_workloads(
+        args.files,
+        skip_without_data_scale=args.skip_without_data_scale,
+        skip_large=args.skip_large,
     )
     c.test_parts(
-        files,
+        list(workloads),
         lambda file: benchmark(
             c,
             file,
@@ -391,7 +380,7 @@ def workflow_benchmark(c: Composition, parser: WorkflowArgumentParser) -> None:
 
 def workflow_large_upgrade(c: Composition, parser: WorkflowArgumentParser) -> None:
     """Upgrade a large catalog under DDL churn and monitor sustained replay."""
-    parser.add_argument("file", nargs="?", help="defaults to the capture marked large")
+    parser.add_argument("files", nargs="*", default=["*.yml"])
     parser.add_argument(
         "--scale",
         type=float,
@@ -406,9 +395,20 @@ def workflow_large_upgrade(c: Composition, parser: WorkflowArgumentParser) -> No
     args = parser.parse_args()
     if args.scale <= 0 or args.runtime <= 0 or args.factor_initial_data <= 0:
         parser.error("scale, runtime and factor-initial-data must be positive")
-    random.seed(args.seed)
     update_captured_workloads_repo()
-    qualify(c, args.file, args.scale, args.runtime, args.factor_initial_data)
+    workloads = shard_workloads(args.files, skip_without_data_scale=True)
+    if buildkite.get_parallelism_count() > 1 and len(workloads) != 1:
+        parser.error(
+            "Set large-workload-upgrade parallelism to one job per scalable capture"
+        )
+
+    def run(file: pathlib.Path) -> None:
+        random.seed(args.seed)
+        qualify(
+            c, file, workloads[file], args.scale, args.runtime, args.factor_initial_data
+        )
+
+    c.test_parts(list(workloads), run)
 
 
 def workflow_console_scalability(

@@ -24,7 +24,7 @@ import urllib.parse
 from collections import Counter
 from typing import Any
 
-from materialize import MZ_ROOT, spawn, ui
+from materialize import MZ_ROOT, buildkite, spawn, ui
 from materialize.version_list import resolve_ancestor_image_tag
 from materialize.workload_replay.config import LOCATION
 
@@ -290,6 +290,26 @@ def load_workload(path: pathlib.Path) -> dict[str, Any]:
             return yaml.load(text, Loader=yaml.CSafeLoader)
     with open(path) as f:
         return yaml.load(f, Loader=yaml.CSafeLoader)
+
+
+def shard_workloads(
+    patterns: list[str], *, skip_without_data_scale: bool, skip_large: bool = False
+) -> dict[pathlib.Path, dict[str, Any]]:
+    """Filter captures before sharding so skipped files don't occupy a job."""
+    workloads = {}
+    for path in get_paths(patterns):
+        workload = load_workload(path)
+        settings = workload.get("settings", {})
+        if skip_without_data_scale and not settings.get("scale_data", True):
+            print(f"-- Skipping {path} (scale_data: false)")
+            continue
+        if skip_large and settings.get("large", False):
+            print(f"-- Skipping {path} (settings.large: true)")
+            continue
+        workloads[path] = workload
+    return {
+        path: workloads[path] for path in buildkite.shard_list(list(workloads), str)
+    }
 
 
 # Reference parsing helpers

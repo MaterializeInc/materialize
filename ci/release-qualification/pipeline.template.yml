@@ -245,6 +245,7 @@ steps:
         label: "Large catalog upgrade and 12-hour workload replay"
         depends_on: build-x86_64
         timeout_in_minutes: 1440
+        parallelism: 4
         plugins:
           - ./ci/plugins/mzcompose:
               composition: workload-replay

@@ -180,19 +180,21 @@ bin/mzcompose --find workload-replay run stats [files]
 
 #### Large upgrade workflow
 
-Release qualification runs `large-upgrade` once on a dedicated 192 GB agent.
-It selects the capture marked `settings.large: true`, applies its data multiplier
-and replays it on the previous published minor release. The workflow adds
+Release qualification runs `large-upgrade` on four dedicated 192 GB agents,
+one per capture after filtering out `settings.scale_data: false` as in Long
+Workload Replay. Keep the step's `parallelism` in sync with that count when
+updating the capture pin. Each job applies its capture's data multiplier and
+replays it on the previous published minor release. The workflow adds
 270 schemas with 100 items each, reusing view queries from the live catalog.
 Each schema gets a reader role with default privileges and a cluster. One in
-three added clusters is paused. The current capture brings the total to about
+three added clusters is paused. The largest capture brings the total to about
 30,500 items, 362 user clusters and 272 replicas.
 
-The workflow times a restart, then creates and drops views and renames a
-cluster while the candidate catches up and takes over. It checks the catalog
-counts across promotion and runs ingestion, queries and periodic DDL on the
-new leader for 12 hours. Both query and ingestion counters must advance every
-hour. The provisional limits in
+The workflow times a restart, then creates and drops empty schemas and renames
+a cluster while the candidate catches up and takes over. It checks the catalog
+counts across promotion. For 12 hours the new leader runs ingestion and queries
+alongside periodic view creation, view deletion and cluster renames. Both query
+and ingestion counters must advance every hour. The provisional limits in
 `misc/python/materialize/workload_replay/qualification.py` cover restart,
 catch-up, promotion, individual DDL statements and coordinator messages.
 
@@ -201,7 +203,8 @@ The workflow samples resident memory for environmentd and each of
 hour of warmup and compares median usage in the second and last hours. It
 fails if growth exceeds both 256 MiB and 20% of the baseline.
 
-For a local smoke test, choose a small capture with views, queries and ongoing ingestion.
+Locally, the workflow runs all matching captures sequentially. For a smoke test,
+choose one small capture with views, queries and ongoing ingestion.
 `--scale` controls the added schemas, `--factor-initial-data` controls the
 captured data, and `--runtime` sets the post-upgrade duration in seconds.
 The workflow clears the selected Compose project's volumes on startup.
