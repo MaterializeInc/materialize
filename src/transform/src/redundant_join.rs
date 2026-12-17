@@ -697,10 +697,13 @@ fn find_redundancy(
                         })
                     };
 
-                    // Whether the predicates read only columns behind `key`. A row of `other`
-                    // then matches a row of `input` exactly if it satisfies them. If they read
-                    // anything else, rows of the source that agree on `key` can differ in
-                    // whether they reached `input`.
+                    // `input_prov` gives `π(I) = π(σ_P(S))`. A row `o` of `other` comes from
+                    // some `s_o` in `S`. It joins with a row of `input` if and only if some
+                    // `s` in `σ_P(S)` agrees with `s_o` on the columns behind `key`, and
+                    // `key` being unique makes that row unique. If `P` reads only those
+                    // columns, `s` exists if and only if `P(s_o)` holds, so the join filters
+                    // `other` by `P`. Otherwise rows of `S` that agree on `key` can disagree
+                    // on `P`.
                     let predicates_depend_only_on = |key: &Vec<usize>| {
                         let key_columns = key
                             .iter()
@@ -740,6 +743,10 @@ fn find_redundancy(
                                 )
                             })
                             .collect_vec();
+                        // `other_prov` gives `π(O) ⊆ π(S)`, so a column of `other` that
+                        // dereferences to `#x` holds `s_o[x]`, and the translated predicate
+                        // computes `P(s_o)`. All of `P` must translate, or the filter would
+                        // keep rows that the join drops.
                         let predicates = input_prov
                             .predicates
                             .iter()
