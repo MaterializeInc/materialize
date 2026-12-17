@@ -45,12 +45,13 @@ use tracing::{trace, warn};
 use crate::{
     Error,
     k8s::{
-        apply_resource, delete_resource, get_resource, pod_disruption_budget,
-        recommended_k8s_labels, replace_resource,
+        apply_resource, get_resource, pod_disruption_budget, recommended_k8s_labels,
+        replace_resource,
     },
     tls::{
-        DefaultCertificateSpecs, create_external_certificate, existing_certificate_secret,
-        external_certificate_secret_name, validate_external_certificate_spec,
+        DefaultCertificateSpecs, create_external_certificate, delete_replaced_certificate,
+        existing_certificate_secret, external_certificate_secret_name,
+        validate_external_certificate_spec,
     },
 };
 use mz_cloud_resources::crd::{
@@ -717,6 +718,10 @@ pub fn deployed_external_certificate_hash(deployment: &Deployment) -> Option<Str
 /// cert-manager writes the operator-managed Certificate to. It does not
 /// consult the operator's default certificate specs, so it can match a
 /// console that serves no TLS; reconciling that console is harmless.
+///
+/// A Console has no status until its first reconcile, and the managed Secret's
+/// name is derived from the status. Such a Console only matches by
+/// `secretName`. Writing its status reconciles it anyway.
 pub fn console_uses_external_certificate_secret(
     console: &Console,
     namespace: &str,
@@ -724,7 +729,7 @@ pub fn console_uses_external_certificate_secret(
 ) -> bool {
     console.meta().namespace.as_deref() == Some(namespace)
         && (existing_certificate_secret(&console.spec.external_certificate_spec) == Some(name)
-            || console.external_certificate_secret_name() == name)
+            || (console.status.is_some() && console.external_certificate_secret_name() == name))
 }
 
 #[async_trait::async_trait]
@@ -838,11 +843,20 @@ impl k8s_controller::Context for Context {
             trace!("creating new console external certificate");
             apply_resource(&certificate_api, certificate).await?;
             step.finish(Outcome::Completed);
-        } else if existing_certificate_secret(&console.spec.external_certificate_spec).is_some() {
+        } else if let Some(secret_name) =
+            existing_certificate_secret(&console.spec.external_certificate_spec)
+        {
             // The certificate comes from an existing Secret, so stop managing
             // any Certificate created before the switch.
             trace!("deleting console external certificate");
-            delete_resource(&certificate_api, &console.external_certificate_name()).await?;
+            delete_replaced_certificate(
+                &certificate_api,
+                console,
+                &console.external_certificate_name(),
+                &console.external_certificate_secret_name(),
+                secret_name,
+            )
+            .await?;
             step.finish(Outcome::Completed);
         } else {
             step.finish(Outcome::Skipped);
@@ -1082,6 +1096,21 @@ mod tests {
             &console,
             "test",
             "wildcard-tls"
+        ));
+        // A Console that has no status yet has no managed Secret name to
+        // compare, and must not panic.
+        console.status = None;
+        assert!(console_uses_external_certificate_secret(
+            &console,
+            "test",
+            "wildcard-tls"
+        ));
+        assert!(!console_uses_external_certificate_secret(
+            &console, "test", &managed
+        ));
+        console.spec.external_certificate_spec = None;
+        assert!(!console_uses_external_certificate_secret(
+            &console, "test", &managed
         ));
     }
 }

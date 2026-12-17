@@ -37,12 +37,12 @@ use tracing::{trace, warn};
 use crate::{
     Error,
     k8s::{
-        FIELD_MANAGER, apply_resource, delete_resource, get_resource, pod_disruption_budget,
-        recommended_k8s_labels, replace_resource,
+        FIELD_MANAGER, apply_resource, get_resource, pod_disruption_budget, recommended_k8s_labels,
+        replace_resource,
     },
     tls::{
-        DefaultCertificateSpecs, create_external_certificate, existing_certificate_secret,
-        external_certificate_secret_name, issuer_ref_defined,
+        DefaultCertificateSpecs, create_external_certificate, delete_replaced_certificate,
+        existing_certificate_secret, external_certificate_secret_name, issuer_ref_defined,
     },
 };
 use mz_cloud_resources::crd::{
@@ -692,11 +692,20 @@ impl k8s_controller::Context for Context {
             trace!("creating new balancerd external certificate");
             apply_resource(&certificate_api, &external_certificate).await?;
             step.finish(Outcome::Completed);
-        } else if existing_certificate_secret(&balancer.spec.external_certificate_spec).is_some() {
+        } else if let Some(secret_name) =
+            existing_certificate_secret(&balancer.spec.external_certificate_spec)
+        {
             // The certificate comes from an existing Secret, so stop managing
             // any Certificate created before the switch.
             trace!("deleting balancerd external certificate");
-            delete_resource(&certificate_api, &balancer.external_certificate_name()).await?;
+            delete_replaced_certificate(
+                &certificate_api,
+                balancer,
+                &balancer.external_certificate_name(),
+                &balancer.external_certificate_secret_name(),
+                secret_name,
+            )
+            .await?;
             step.finish(Outcome::Completed);
         } else {
             step.finish(Outcome::Skipped);

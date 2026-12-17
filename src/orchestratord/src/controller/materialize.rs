@@ -534,25 +534,6 @@ impl k8s_controller::Context for Context {
             }
         }
 
-        for (field, spec) in [
-            (
-                "balancerdExternalCertificateSpec",
-                &mz.spec.balancerd_external_certificate_spec,
-            ),
-            (
-                "consoleExternalCertificateSpec",
-                &mz.spec.console_external_certificate_spec,
-            ),
-        ] {
-            validate_external_certificate_spec(spec).map_err(|e| {
-                Error::Anyhow(anyhow::anyhow!(
-                    "invalid {field} in materialize resource {}/{}: {e}",
-                    mz.namespace(),
-                    mz.name_unchecked(),
-                ))
-            })?;
-        }
-
         self.check_environment_id_conflicts(&client, mz).await?;
         step.finish(Outcome::Completed);
 
@@ -1005,6 +986,28 @@ impl k8s_controller::Context for Context {
         // balancers rely on the environmentd service existing, which is
         // enforced by the environmentd rollout process being able to call
         // into the promotion endpoint
+
+        // Checked here and not with the other validation above, so that an
+        // invalid certificate spec holds back only the balancer and console
+        // and never a rollout that is already in flight.
+        for (field, spec) in [
+            (
+                "balancerdExternalCertificateSpec",
+                &mz.spec.balancerd_external_certificate_spec,
+            ),
+            (
+                "consoleExternalCertificateSpec",
+                &mz.spec.console_external_certificate_spec,
+            ),
+        ] {
+            validate_external_certificate_spec(spec).map_err(|e| {
+                Error::Anyhow(anyhow::anyhow!(
+                    "invalid {field} in materialize resource {}/{}: {e}",
+                    mz.namespace(),
+                    mz.name_unchecked(),
+                ))
+            })?;
+        }
 
         let step = metadata.step("balancer");
         if self.config.create_balancers {

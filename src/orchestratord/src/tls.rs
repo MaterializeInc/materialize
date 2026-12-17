@@ -10,6 +10,7 @@
 use std::str::FromStr;
 
 use anyhow::bail;
+use kube::{Api, Resource, ResourceExt};
 use serde::Deserialize;
 
 use mz_cloud_resources::crd::{
@@ -19,6 +20,8 @@ use mz_cloud_resources::crd::{
         CertificatePrivateKeyEncoding, CertificatePrivateKeyRotationPolicy, CertificateSpec,
     },
 };
+
+use crate::k8s::{delete_resource_with_uid, get_resource};
 
 #[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -137,6 +140,62 @@ pub fn validate_external_certificate_spec(
 /// The existing Secret named in an external certificate spec, if any.
 pub fn existing_certificate_secret(spec: &Option<MaterializeExternalCertSpec>) -> Option<&str> {
     spec.as_ref()?.secret_name.as_deref()
+}
+
+/// Whether to delete the operator-managed Certificate `certificate` now that
+/// `owner`'s external certificate comes from the existing Secret
+/// `secret_name`.
+///
+/// The Certificate is kept when:
+/// - `owner` does not own it, so the operator did not create it. Someone may
+///   manage a Certificate of that name themselves, even one that writes the
+///   Secret now in use.
+/// - `secret_name` is the Secret the Certificate writes to. cert-manager can
+///   be configured to make the Certificate the owner of its Secret, and
+///   deleting the Certificate would then delete the Secret in use.
+pub fn should_delete_replaced_certificate(
+    certificate: &Certificate,
+    owner_uid: Option<&str>,
+    managed_secret_name: &str,
+    secret_name: &str,
+) -> bool {
+    let owned = owner_uid.is_some_and(|uid| {
+        certificate
+            .owner_references()
+            .iter()
+            .any(|reference| reference.uid == uid)
+    });
+    owned && secret_name != managed_secret_name
+}
+
+/// Deletes the Certificate the operator created for `owner`'s external
+/// certificate, if [`should_delete_replaced_certificate`].
+pub async fn delete_replaced_certificate(
+    certificate_api: &Api<Certificate>,
+    owner: &impl Resource,
+    certificate_name: &str,
+    managed_secret_name: &str,
+    secret_name: &str,
+) -> anyhow::Result<()> {
+    let Some(certificate) = get_resource(certificate_api, certificate_name).await? else {
+        return Ok(());
+    };
+    if !should_delete_replaced_certificate(
+        &certificate,
+        owner.meta().uid.as_deref(),
+        managed_secret_name,
+        secret_name,
+    ) {
+        return Ok(());
+    }
+    // Only delete the Certificate that was checked, not one created under
+    // the same name since.
+    delete_resource_with_uid(
+        certificate_api,
+        certificate_name,
+        certificate.metadata.uid.as_deref(),
+    )
+    .await
 }
 
 /// Builds the cert-manager Certificate for an external certificate spec.
@@ -267,5 +326,43 @@ mod tests {
             secret_name: Some("tls".to_owned()),
         };
         assert!(validate_external_certificate_spec(&Some(both)).is_err());
+    }
+
+    #[mz_ore::test]
+    fn replaced_certificate_is_deleted_only_when_owned_and_unused() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
+
+        let certificate = |owner_uid: Option<&str>| {
+            let mut certificate = Certificate::new("cert", CertificateSpec::default());
+            certificate.metadata.owner_references = owner_uid.map(|uid| {
+                vec![OwnerReference {
+                    uid: uid.to_owned(),
+                    ..Default::default()
+                }]
+            });
+            certificate
+        };
+        let delete = |certificate: &Certificate, secret_name: &str| {
+            should_delete_replaced_certificate(
+                certificate,
+                Some("owner"),
+                "managed-tls",
+                secret_name,
+            )
+        };
+        // The operator's own Certificate, replaced by another Secret.
+        assert!(delete(&certificate(Some("owner")), "wildcard-tls"));
+        // A Certificate the operator did not create.
+        assert!(!delete(&certificate(None), "wildcard-tls"));
+        assert!(!delete(&certificate(Some("someone-else")), "wildcard-tls"));
+        // The Secret in use is the one the Certificate writes.
+        assert!(!delete(&certificate(Some("owner")), "managed-tls"));
+        // An owner without a UID owns nothing.
+        assert!(!should_delete_replaced_certificate(
+            &certificate(Some("owner")),
+            None,
+            "managed-tls",
+            "wildcard-tls",
+        ));
     }
 }

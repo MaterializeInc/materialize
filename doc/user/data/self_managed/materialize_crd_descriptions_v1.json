@@ -383,7 +383,7 @@
       {
         "name": "secretName",
         "type": "String",
-        "description": "Name of an existing Secret in the same namespace that holds the\ncertificate in its `tls.crt` and `tls.key` keys, such as a\n`kubernetes.io/tls` Secret.\nWhen set, the operator does not create a cert-manager Certificate, and\ndeletes the one it created earlier, if any.\nTo rotate the certificate, update the Secret in place.\nCannot be set together with `issuerRef`, and takes precedence over an\n`issuerRef` from the operator's default certificate specs. The other\ncert-manager options\nare ignored, except that `dnsNames` on the balancerd certificate is still\npassed to the console.",
+        "description": "Name of an existing Secret in the same namespace that holds the\ncertificate in its `tls.crt` and `tls.key` keys, such as a\n`kubernetes.io/tls` Secret.\nWhen set, the operator does not create a cert-manager Certificate, and\ndeletes the one it created earlier, if any.\nCreate the Secret before naming it here: the pods that mount it\ncannot start until it exists.\nTo rotate the certificate, update the Secret in place. An immutable\nSecret cannot be updated, and replacing one under the same name may\nleave pods serving the old certificate, so name a new Secret instead.\nCannot be set together with `issuerRef`, and takes precedence over an\n`issuerRef` from the operator's default certificate specs. The other\ncert-manager options\nare ignored, except that `dnsNames` on the balancerd certificate is still\npassed to the console.",
         "default": null,
         "required": false,
         "deprecated": false

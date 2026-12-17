@@ -81,7 +81,11 @@ pub struct MaterializeExternalCertSpec {
     /// `kubernetes.io/tls` Secret.
     /// When set, the operator does not create a cert-manager Certificate, and
     /// deletes the one it created earlier, if any.
-    /// To rotate the certificate, update the Secret in place.
+    /// Create the Secret before naming it here: the pods that mount it
+    /// cannot start until it exists.
+    /// To rotate the certificate, update the Secret in place. An immutable
+    /// Secret cannot be updated, and replacing one under the same name may
+    /// leave pods serving the old certificate, so name a new Secret instead.
     /// Cannot be set together with `issuerRef`, and takes precedence over an
     /// `issuerRef` from the operator's default certificate specs. The other
     /// cert-manager options
