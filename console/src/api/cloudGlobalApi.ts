@@ -32,9 +32,19 @@ export type Region =
   | { regionInfo?: null; regionState: "disabled" };
 export type RegionInfo = NonNullable<Region["regionInfo"]>;
 export type RegionRequest = components["schemas"]["RegionRequest"];
-/** A BYOC stack: the customer's cluster. Not one of the console's own stacks. */
-export type ByocStack = components["schemas"]["StackResponse"];
-export type ByocStacks = components["schemas"]["Paginated_StackResponse"];
+/** Global APIs without stack SSO support omit `oidcProviders`. */
+export type ByocStack = Omit<
+  components["schemas"]["StackResponse"],
+  "oidcProviders"
+> & {
+  oidcProviders?: ByocOidcProvider[];
+};
+export type ByocStacks = Omit<
+  components["schemas"]["Paginated_StackResponse"],
+  "data"
+> & {
+  data: ByocStack[];
+};
 export type CreateByocStackRequest =
   components["schemas"]["CreateStackRequest"];
 /** The outputs of the customer's GCP grant module. */
@@ -222,7 +232,7 @@ export async function listByocStacks(
     headers,
     ...options,
   });
-  return handleOpenApiResponseWithBody(data, response);
+  return handleOpenApiResponseWithBody<ByocStacks>(data, response);
 }
 
 export async function getByocStack(
@@ -236,7 +246,7 @@ export async function getByocStack(
     headers,
     ...options,
   });
-  return handleOpenApiResponseWithBody(data, response);
+  return handleOpenApiResponseWithBody<ByocStack>(data, response);
 }
 
 export async function createByocStack(

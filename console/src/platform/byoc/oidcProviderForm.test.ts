@@ -55,6 +55,13 @@ describe("oidcProviderForm checks", () => {
     ["https://idp.example.com", true],
     ["http://idp.example.com", false],
     ["https://", false],
+    ["https://invalid host", false],
+    ["https:///missing-host", false],
+    ["https://idp.example.com?client=1", false],
+    ["https://idp.example.com#fragment", false],
+    ["https://user@idp.example.com", false],
+    ["https://example.com:invalid", false],
+    ["https://idp.example.com/tenant", true],
   ])("checks %s as an issuer URL", (value, expected) => {
     expect(isHttpsUrl(value)).toBe(expected);
   });
@@ -75,7 +82,7 @@ describe("oidcProviderForm checks", () => {
 });
 
 describe("formToRequest", () => {
-  it("keeps the settings the form doesn't show, and the stored secret", () => {
+  it("keeps read-only settings and the stored secret", () => {
     expect(formToRequest(FORM, CORP)).toEqual({
       id: "corp",
       label: "Corp",

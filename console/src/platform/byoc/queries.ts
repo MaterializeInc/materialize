@@ -20,7 +20,6 @@ import {
   buildQueryKeyPart,
 } from "~/api/buildQueryKeySchema";
 import {
-  ByocOidcProvider,
   ByocOidcProviderRequest,
   ByocStack,
   ByocStackGrant,
@@ -139,21 +138,16 @@ export function useGrantByocStack() {
   });
 }
 
-/**
- * Replaces the IdPs users sign in to a stack with by the list `change` makes
- * from the current ones. A provider left out is removed, with its secret.
- */
-export function useSetByocStackOidcProviders() {
+/** Serialize local edits because each PATCH replaces the entire list. */
+export function useSetByocStackOidcProviders(name: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async ({
-      name,
-      change,
-    }: {
-      name: string;
-      change: (providers: ByocOidcProvider[]) => ByocOidcProviderRequest[];
-    }) => {
-      // Read just before the write, so a change made elsewhere isn't lost.
+    scope: { id: `byoc-oidc-${name}` },
+    mutationFn: async (
+      change: (
+        providers: ByocStack["oidcProviders"],
+      ) => ByocOidcProviderRequest[],
+    ) => {
       const current = await getByocStack(name);
       const response = await updateByocStack(name, {
         oidcProviders: change(current.data.oidcProviders),

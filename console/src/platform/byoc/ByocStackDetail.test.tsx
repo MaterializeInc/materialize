@@ -29,6 +29,8 @@ import {
   buildPendingRegionResponse,
 } from "~/api/mocks/cloudRegionApiHandlers";
 import server from "~/api/mocks/server";
+import { dummyValidUser } from "~/external-library-wrappers/__mocks__/frontegg";
+import { useAuthUser } from "~/external-library-wrappers/frontegg";
 import { SUPPORT_URL } from "~/externalUrls";
 import { renderComponent } from "~/test/utils";
 
@@ -314,9 +316,8 @@ describe("ByocStackDetail single sign-on", () => {
       oidcProviders: [CORP],
     });
 
-  const renderWithPatch = async (status?: number) => {
+  const renderWithPatch = async (status?: number, stack = readyStack()) => {
     const requests: UpdateByocStackRequest[] = [];
-    const stack = readyStack();
     server.use(
       buildUpdateByocStackResponse({
         stack,
@@ -348,6 +349,135 @@ describe("ByocStackDetail single sign-on", () => {
     }
   };
 
+  const addProvider = async (
+    user: ReturnType<typeof userEvent.setup>,
+    id: string,
+  ) => {
+    const dialog = await openAddForm(user);
+    await fill(user, dialog, {
+      ID: id,
+      "Issuer URL": "https://login.example.org",
+      "Client ID": "partner-id",
+      "Client secret": "s3cret",
+      "Allowed email domains": "example.org",
+    });
+    await user.click(
+      within(dialog).getByRole("button", { name: "Add provider" }),
+    );
+
+    return dialog;
+  };
+
+  it("keeps stack details usable when the API omits providers", async () => {
+    await renderStackPage(
+      { ...readyStack(), oidcProviders: undefined },
+      { environment: "enabled" },
+    );
+    expect(await screen.findByText("Your stack is live")).toBeVisible();
+    expect(screen.queryByText("Single sign-on")).not.toBeInTheDocument();
+  });
+
+  it("offers setup when the API returns an empty provider list", async () => {
+    await renderStackPage(
+      { ...readyStack(), oidcProviders: [] },
+      { environment: "enabled" },
+    );
+    const dialog = await openAddForm(userEvent.setup());
+    expect(within(dialog).getByText(/public Kratos base URL/)).toBeVisible();
+    expect(within(dialog).getByText(/openid, email, profile/)).toBeVisible();
+  });
+
+  it("lists providers without write controls for a read-only member", async () => {
+    vi.mocked(useAuthUser).mockReturnValue({
+      ...dummyValidUser,
+      permissions: [],
+    });
+    try {
+      await renderStackPage(readyStack(), { environment: "enabled" });
+      expect(await screen.findByText("Corp SSO")).toBeVisible();
+      expect(
+        within(card("Single sign-on")).queryAllByRole("button"),
+      ).toHaveLength(0);
+    } finally {
+      vi.mocked(useAuthUser).mockReset();
+    }
+  });
+
+  it("refuses to add an ID taken since the page loaded", async () => {
+    const { user, requests } = await renderWithPatch();
+    await screen.findByText("Corp SSO");
+    server.use(
+      buildByocStackResponse({
+        payload: { ...readyStack(), oidcProviders: [CORP, OTHER] },
+      }),
+    );
+    const dialog = await addProvider(user, OTHER.id);
+    expect(await within(dialog).findByText(/Refresh the page/)).toBeVisible();
+    expect(requests).toHaveLength(0);
+  });
+
+  it.each([
+    {
+      reason: "changed group restrictions",
+      providers: [{ ...CORP, allowedGroups: ["team"] }],
+    },
+    { reason: "deleted the provider", providers: [] },
+  ])(
+    "refuses a stale edit when another admin $reason",
+    async ({ providers }) => {
+      const { user, requests } = await renderWithPatch();
+      await user.click(
+        await screen.findByRole("button", { name: "Edit Corp SSO" }),
+      );
+      const dialog = await screen.findByRole("dialog");
+      server.use(
+        buildByocStackResponse({
+          payload: { ...readyStack(), oidcProviders: providers },
+        }),
+      );
+      await user.click(within(dialog).getByRole("button", { name: "Save" }));
+      expect(await within(dialog).findByText(/Refresh the page/)).toBeVisible();
+      expect(requests).toHaveLength(0);
+    },
+  );
+
+  it("preserves literal group prefixes, scopes and allowlists on a rename", async () => {
+    const provider = {
+      ...CORP,
+      groupPrefix: "Team ",
+      scope: ["openid", "groups"],
+      allowedGroups: ["Team A"],
+    };
+    const { user, requests } = await renderWithPatch(undefined, {
+      ...readyStack(),
+      oidcProviders: [provider],
+    });
+    await user.click(
+      await screen.findByRole("button", { name: "Edit Corp SSO" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/next hourly apply/)).toBeVisible();
+    expect(within(dialog).getByText(/openid, groups.*Team A/)).toBeVisible();
+    await user.type(within(dialog).getByLabelText(/^Name/), "2");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0].oidcProviders?.[0]).toMatchObject({
+      ...provider,
+      label: "Corp SSO2",
+    });
+    expect(requests[0].oidcProviders?.[0]).not.toHaveProperty("clientSecret");
+  });
+
+  it("explains how to retry a conflicting write", async () => {
+    const { user } = await renderWithPatch(409);
+    await user.click(
+      await screen.findByRole("button", { name: "Edit Corp SSO" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(await within(dialog).findByText(/Refresh the page/)).toBeVisible();
+  });
+
   it("adds a provider to the current list, keeping stored secrets", async () => {
     const { requests, user } = await renderWithPatch();
     expect(await screen.findByText("Corp SSO")).toBeVisible();
@@ -358,18 +488,7 @@ describe("ByocStackDetail single sign-on", () => {
       }),
     );
 
-    const dialog = await openAddForm(user);
-    await fill(user, dialog, {
-      ID: "partner",
-      "Issuer URL": "https://login.example.org",
-      "Client ID": "partner-id",
-      "Client secret": "s3cret",
-      "Allowed email domains": "example.org",
-    });
-    await user.click(
-      within(dialog).getByRole("button", { name: "Add provider" }),
-    );
-
+    await addProvider(user, "partner");
     expect(await screen.findByText("partner")).toBeVisible();
     expect(requests).toHaveLength(1);
     const sent = requests[0].oidcProviders ?? [];
@@ -404,7 +523,7 @@ describe("ByocStackDetail single sign-on", () => {
       ),
     ).toBeVisible();
     expect(
-      within(dialog).getByText("The issuer URL must start with https://."),
+      within(dialog).getByText("Enter a valid HTTPS issuer URL."),
     ).toBeVisible();
     expect(
       within(dialog).getByText(/Example.com isn't a lowercase domain/),
@@ -434,6 +553,25 @@ describe("ByocStackDetail single sign-on", () => {
       clientId: "corp-client",
       requireEmailVerified: true,
     });
+  });
+
+  it("blocks removal if the provider changed during confirmation", async () => {
+    const { requests, user } = await renderWithPatch();
+    await user.click(
+      await screen.findByRole("button", { name: "Remove Corp SSO" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    server.use(
+      buildByocStackResponse({
+        payload: {
+          ...readyStack(),
+          oidcProviders: [{ ...CORP, clientId: "replacement" }],
+        },
+      }),
+    );
+    await user.type(within(dialog).getByRole("textbox"), "corp{Enter}");
+    expect(await screen.findByText(/Refresh the page/)).toBeVisible();
+    expect(requests).toHaveLength(0);
   });
 
   it("removes a provider only after its ID is typed", async () => {

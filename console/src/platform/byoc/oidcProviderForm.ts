@@ -7,6 +7,8 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+import deepEqual from "fast-deep-equal";
+
 import {
   ByocOidcProvider,
   ByocOidcProviderRequest,
@@ -29,15 +31,20 @@ export interface OidcProviderFormState {
 /** Cloud's check for a provider id and for each label of an email domain. */
 const DNS_LABEL_REGEX = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
-const HTTPS_PREFIX = "https://";
+class ProviderConflictError extends Error {}
 
 export function isOidcProviderId(value: string) {
   return DNS_LABEL_REGEX.test(value);
 }
 
-/** Cloud's issuer check: https with something after the scheme. */
 export function isHttpsUrl(value: string) {
-  return value.startsWith(HTTPS_PREFIX) && value.length > HTTPS_PREFIX.length;
+  if (!/^https:\/\/[^/]/.test(value) || /[\s\\?#]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return !!url.hostname && !url.username && !url.password;
+  } catch {
+    return false;
+  }
 }
 
 export function parseEmailDomains(value: string) {
@@ -53,7 +60,7 @@ export function isEmailDomain(domain: string) {
 }
 
 /** A provider on the stack, sent back as is. Its stored client secret stays. */
-export function providerToRequest(
+function providerToRequest(
   provider: ByocOidcProvider,
 ): ByocOidcProviderRequest {
   return {
@@ -69,7 +76,7 @@ export function providerToRequest(
   };
 }
 
-/** The provider a form sets. Settings the form doesn't show keep their values. */
+/** Preserve scopes and group restrictions that the form displays as read-only. */
 export function formToRequest(
   state: OidcProviderFormState,
   existing?: ByocOidcProvider,
@@ -88,22 +95,37 @@ export function formToRequest(
   };
 }
 
-/** `providers` with `provider` added, or replacing the one with its id. */
-export function withProvider(
-  providers: ByocOidcProvider[],
-  provider: ByocOidcProviderRequest,
+/** An add expects an unused ID. Edits and removals require the version the user saw. */
+export function changeProvider(
+  providers: ByocOidcProvider[] | undefined,
+  change:
+    | {
+        action: "save";
+        form: OidcProviderFormState;
+        original?: ByocOidcProvider;
+      }
+    | { action: "remove"; original: ByocOidcProvider },
 ) {
-  const requests = providers.map(providerToRequest);
-  return requests.some((p) => p.id === provider.id)
-    ? requests.map((p) => (p.id === provider.id ? provider : p))
-    : [...requests, provider];
-}
-
-export function withoutProvider(providers: ByocOidcProvider[], id: string) {
-  return providers.filter((p) => p.id !== id).map(providerToRequest);
+  const id = change.action === "save" ? change.form.id : change.original.id;
+  const current = providers?.find((provider) => provider.id === id);
+  if (!providers || !deepEqual(current, change.original)) {
+    throw new ProviderConflictError();
+  }
+  if (change.action === "remove") {
+    return providers.filter((p) => p.id !== id).map(providerToRequest);
+  }
+  const saved = formToRequest(change.form, current);
+  if (!current) return [...providers.map(providerToRequest), saved];
+  return providers.map((p) => (p.id === id ? saved : providerToRequest(p)));
 }
 
 export function oidcProviderErrorMessage(error: unknown) {
+  if (
+    error instanceof ProviderConflictError ||
+    (error instanceof OpenApiFetchError && error.status === 409)
+  ) {
+    return "The stack changed. Refresh the page and review the current identity providers before trying again.";
+  }
   if (error instanceof OpenApiFetchError) {
     switch (error.status) {
       case 400:

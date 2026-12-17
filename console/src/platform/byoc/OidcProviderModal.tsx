@@ -36,14 +36,13 @@ import { useToast } from "~/hooks/useToast";
 import { MaterializeTheme } from "~/theme";
 
 import {
-  formToRequest,
+  changeProvider,
   isEmailDomain,
   isHttpsUrl,
   isOidcProviderId,
   oidcProviderErrorMessage,
   OidcProviderFormState,
   parseEmailDomains,
-  withProvider,
 } from "./oidcProviderForm";
 import { useSetByocStackOidcProviders } from "./queries";
 
@@ -102,7 +101,7 @@ const OidcProviderForm = ({
     mutate: setProviders,
     isPending,
     error,
-  } = useSetByocStackOidcProviders();
+  } = useSetByocStackOidcProviders(stack.name);
   const isEditing = !!provider;
   const id = watch("id");
 
@@ -110,17 +109,17 @@ const OidcProviderForm = ({
   // save can't close a form opened after it.
   const handleSave = (state: OidcProviderFormState) =>
     setProviders(
-      {
-        name: stack.name,
-        change: (providers) =>
-          withProvider(providers, formToRequest(state, provider)),
-      },
+      (providers) =>
+        changeProvider(providers, {
+          action: "save",
+          form: state,
+          original: provider,
+        }),
       {
         onSuccess: () => {
           toast({
-            description: isEditing
-              ? "Identity provider updated."
-              : "Identity provider added.",
+            description:
+              "Identity provider saved. Changes take effect after the stack applies them.",
           });
           onClose();
         },
@@ -138,12 +137,13 @@ const OidcProviderForm = ({
       <ModalBody>
         <VStack align="stretch" spacing={4} pb={2}>
           <Text textStyle="text-small" color={colors.foreground.secondary}>
-            Create an OIDC app at your identity provider. Its redirect URI is
-            the stack&apos;s sign-in address followed by{" "}
+            Ask your Materialize contact for the stack&apos;s public Kratos base
+            URL, including any path such as /kratos. To register the redirect
+            URI at your identity provider, append{" "}
             <Text as="span" textStyle="monospace">
               /self-service/methods/oidc/callback/{id || "<id>"}
             </Text>
-            . Get the sign-in address from your Materialize contact.
+            .
           </Text>
           <Field
             label="ID"
@@ -161,7 +161,7 @@ const OidcProviderForm = ({
                   }
                   if (
                     !isEditing &&
-                    stack.oidcProviders.some((p) => p.id === value)
+                    stack.oidcProviders?.some((p) => p.id === value)
                   ) {
                     return "This stack already has a provider with this ID.";
                   }
@@ -190,8 +190,7 @@ const OidcProviderForm = ({
                 required: "Issuer URL is required.",
                 setValueAs: trim,
                 validate: (value) =>
-                  isHttpsUrl(value) ||
-                  "The issuer URL must start with https://.",
+                  isHttpsUrl(value) || "Enter a valid HTTPS issuer URL.",
               })}
               placeholder="https://idp.example.com"
               size="sm"
@@ -213,7 +212,7 @@ const OidcProviderForm = ({
             error={errors.clientSecret?.message}
             help={
               isEditing
-                ? "Leave empty to keep the current secret."
+                ? "Leave empty to keep the current secret. Secret-only changes take effect after the next hourly apply. Keep the old secret active until then."
                 : "Materialize stores it and never shows it again."
             }
           >
@@ -255,13 +254,21 @@ const OidcProviderForm = ({
           <Field
             label="Group prefix"
             error={errors.groupPrefix?.message}
-            help="Keep only the groups from your identity provider that start with this prefix."
+            help="Keep only groups starting with this exact prefix, including spaces."
           >
-            <Input
-              {...register("groupPrefix", { setValueAs: trim })}
-              size="sm"
-            />
+            <Input {...register("groupPrefix")} size="sm" />
           </Field>
+          <Text textStyle="text-small" color={colors.foreground.secondary}>
+            {provider?.scope?.length === 0
+              ? "No scopes requested."
+              : `Requested scopes are ${provider?.scope?.join(", ") ?? "openid, email, profile"}.`}{" "}
+            Group filtering requires a groups claim from your provider.
+            {provider?.allowedGroups &&
+              (provider.allowedGroups.length
+                ? ` Allowed groups are ${provider.allowedGroups.join(", ")}.`
+                : " No groups are allowed.")}{" "}
+            Contact support to change scopes or the group allowlist.
+          </Text>
           <Checkbox {...register("requireEmailVerified")}>
             <Text textStyle="text-ui-med">Require a verified email</Text>
           </Checkbox>

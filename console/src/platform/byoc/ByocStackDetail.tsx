@@ -20,12 +20,14 @@ import {
 import React, { PropsWithChildren, useState } from "react";
 import { Link, Navigate, useParams } from "react-router-dom";
 
+import { hasEnvironmentWritePermission } from "~/api/auth";
 import { ByocOidcProvider, ByocStack } from "~/api/cloudGlobalApi";
 import Alert from "~/components/Alert";
 import DangerActionModal from "~/components/DangerActionModal";
 import ErrorBox from "~/components/ErrorBox";
 import { LoadingContainer } from "~/components/LoadingContainer";
 import { SupportButton } from "~/components/SupportLink";
+import { useAuthUser } from "~/external-library-wrappers/frontegg";
 import { useNow } from "~/hooks/useNow";
 import { useToast } from "~/hooks/useToast";
 import {
@@ -48,7 +50,7 @@ import {
   ByocEnvironmentStatusPill,
   ByocStackStatusPill,
 } from "./ByocStatusPill";
-import { oidcProviderErrorMessage, withoutProvider } from "./oidcProviderForm";
+import { changeProvider, oidcProviderErrorMessage } from "./oidcProviderForm";
 import { OidcProviderModal } from "./OidcProviderModal";
 import {
   useByocEnvironment,
@@ -371,10 +373,12 @@ const EnvironmentCard = ({
 
 const OidcProviderRow = ({
   provider,
+  canEdit,
   onEdit,
   onRemove,
 }: {
   provider: ByocOidcProvider;
+  canEdit: boolean;
   onEdit: () => void;
   onRemove: () => Promise<void>;
 }) => {
@@ -395,39 +399,47 @@ const OidcProviderRow = ({
           {provider.allowedEmailDomains.join(", ")}
         </Text>
       </VStack>
-      <Button
-        variant="secondary"
-        size="sm"
-        onClick={onEdit}
-        aria-label={`Edit ${name}`}
-      >
-        Edit
-      </Button>
-      <DangerActionModal
-        title={`Remove ${name}`}
-        actionText="Remove"
-        aria-label={`Remove ${name}`}
-        confirmText={provider.id}
-        colorScheme="red"
-        size="sm"
-        variant="secondary"
-        onConfirm={onRemove}
-      >
-        <Text textStyle="text-base">
-          People can no longer sign in to this stack&apos;s environments with{" "}
-          {name}. Materialize deletes its client secret.
-        </Text>
-      </DangerActionModal>
+      {canEdit && (
+        <>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={onEdit}
+            aria-label={`Edit ${name}`}
+          >
+            Edit
+          </Button>
+          <DangerActionModal
+            title={`Remove ${name}`}
+            actionText="Remove"
+            aria-label={`Remove ${name}`}
+            confirmText={provider.id}
+            colorScheme="red"
+            size="sm"
+            variant="secondary"
+            onConfirm={onRemove}
+          >
+            <Text textStyle="text-base">
+              Materialize will delete the stored client secret. People can no
+              longer sign in with {name} once the stack applies the change.
+            </Text>
+          </DangerActionModal>
+        </>
+      )}
     </HStack>
   );
 };
 
 const SignInCard = ({ stack }: { stack: ByocStack }) => {
+  const canEdit = hasEnvironmentWritePermission(useAuthUser());
   const toast = useToast();
   const { isOpen, onOpen, onClose } = useDisclosure();
   const [editing, setEditing] = useState<ByocOidcProvider>();
-  const { mutateAsync: setProviders } = useSetByocStackOidcProviders();
+  const { mutateAsync: setProviders } = useSetByocStackOidcProviders(
+    stack.name,
+  );
   const providers = stack.oidcProviders;
+  if (!providers) return null;
 
   const openForm = (provider?: ByocOidcProvider) => {
     setEditing(provider);
@@ -436,11 +448,12 @@ const SignInCard = ({ stack }: { stack: ByocStack }) => {
 
   const removeProvider = async (provider: ByocOidcProvider) => {
     try {
-      await setProviders({
-        name: stack.name,
-        change: (current) => withoutProvider(current, provider.id),
+      await setProviders((current) =>
+        changeProvider(current, { action: "remove", original: provider }),
+      );
+      toast({
+        description: `${provider.label ?? provider.id} will be removed when the stack applies the change.`,
       });
-      toast({ description: `Removed ${provider.label ?? provider.id}.` });
     } catch (error) {
       toast({ status: "error", description: oidcProviderErrorMessage(error) });
     }
@@ -450,8 +463,8 @@ const SignInCard = ({ stack }: { stack: ByocStack }) => {
     <StatusCard title="Single sign-on" pill={null}>
       <CardNote>
         {providers.length === 0
-          ? "Add your identity provider so people in your organization sign in to this stack's environments with it."
-          : "People in your organization sign in to this stack's environments with these identity providers."}
+          ? "No identity providers configured."
+          : "Changes to sign-in take effect after the stack applies them."}
       </CardNote>
       {providers.length > 0 && (
         <VStack as="ul" align="stretch" spacing={0} listStyleType="none">
@@ -459,26 +472,31 @@ const SignInCard = ({ stack }: { stack: ByocStack }) => {
             <OidcProviderRow
               key={provider.id}
               provider={provider}
+              canEdit={canEdit}
               onEdit={() => openForm(provider)}
               onRemove={() => removeProvider(provider)}
             />
           ))}
         </VStack>
       )}
-      <Button
-        variant="secondary"
-        size="sm"
-        alignSelf="flex-start"
-        onClick={() => openForm()}
-      >
-        Add identity provider
-      </Button>
-      <OidcProviderModal
-        stack={stack}
-        provider={editing}
-        isOpen={isOpen}
-        onClose={onClose}
-      />
+      {canEdit && (
+        <>
+          <Button
+            variant="secondary"
+            size="sm"
+            alignSelf="flex-start"
+            onClick={() => openForm()}
+          >
+            Add identity provider
+          </Button>
+          <OidcProviderModal
+            stack={stack}
+            provider={editing}
+            isOpen={isOpen}
+            onClose={onClose}
+          />
+        </>
+      )}
     </StatusCard>
   );
 };
