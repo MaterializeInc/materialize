@@ -53,7 +53,7 @@ $ http-request method=POST url=http://debezium:8083/connectors content-type=appl
     "slot.name" : "tester",
     "database.history.kafka.bootstrap.servers": "kafka:9092",
     "database.history.kafka.topic": "schema-changes.history",
-    "truncate.handling.mode": "include",
+    "skipped.operations": "none",
     "decimal.handling.mode": "precise",
     "topic.prefix": "postgres"
   }
