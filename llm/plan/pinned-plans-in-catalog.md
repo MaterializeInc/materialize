@@ -50,12 +50,12 @@ item with no pin. We do not prevent that, we detect it:
 - The store holds a watermark: the next user `GlobalId` at the moment pinning
   was enabled. User `GlobalId`s are allocated by a monotonic counter. If the
   dyncfg goes off and on again, the watermark is raised to the next id.
-- A write that fails while running increments
-  `mz_pinned_plan_lost_writes_total` (separate from
-  `mz_pinned_plan_fallbacks_total`), logs, and retries.
+- `DurableCache::set_many` retries until the write is durable, so a write is
+  lost only to a crash between commit and write.
 - At boot, an item at or above the watermark with no record is a lost write
-  and is counted the same way. An item below the watermark predates pinning
-  and is pinned as usual.
+  and increments `mz_pinned_plan_lost_writes_total` (separate from
+  `mz_pinned_plan_fallbacks_total`). An item below the watermark predates
+  pinning and is pinned as usual.
 
 Moving the write before the commit was considered. It needs a persist write on
 the DDL critical path and pinning against the transaction's catalog state
@@ -91,7 +91,8 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
   `--unsafe-pinned-plans-dir` plumbing.
 - Gate on a new dyncfg. Its production default is a product decision: ask,
   and use the `mz-feature-flags` skill.
-- Lost-write counter, retry, and the boot-time watermark check.
+- Set the watermark when pinning is enabled (raising it on re-enable), and
+  count `OpenedPins::lost` in the lost-write counter at boot.
 - Port `test_pinned_plans_dir`, `test_pinned_plans_read_only`, and
   `test_pinned_plans_survive_apply_replacement` in
   `src/environmentd/tests/server.rs` to the dyncfg. Add a test per ALTER that

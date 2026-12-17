@@ -21,8 +21,8 @@ use mz_catalog::durable::objects::{DurableType, Snapshot};
 use mz_catalog::durable::{
     BUILTIN_MIGRATION_SHARD_KEY, CATALOG_VERSION, CatalogError, Database, DurableCatalogError,
     DurableCatalogState, EXPRESSION_CACHE_SHARD_KEY, Epoch, FenceError,
-    MOCK_AUTHENTICATION_NONCE_KEY, Metrics, Schema, TestCatalogStateBuilder, Transaction,
-    test_bootstrap_args,
+    MOCK_AUTHENTICATION_NONCE_KEY, Metrics, PINNED_PLAN_SHARD_KEY, Schema, TestCatalogStateBuilder,
+    Transaction, test_bootstrap_args,
 };
 use mz_catalog_protos::objects::{SettingKey, SettingValue};
 use mz_ore::cast::usize_to_u64;
@@ -74,6 +74,16 @@ impl StableSnapshot<'_> {
         }
     }
 
+    fn pinned_plan_shard(&self) -> Option<&proto::SettingValue> {
+        self.0.settings.get(&Self::pinned_plan_shard_key())
+    }
+
+    fn pinned_plan_shard_key() -> proto::SettingKey {
+        proto::SettingKey {
+            name: PINNED_PLAN_SHARD_KEY.to_string(),
+        }
+    }
+
     fn mock_authentication_nonce_key() -> proto::SettingKey {
         proto::SettingKey {
             name: MOCK_AUTHENTICATION_NONCE_KEY.to_string(),
@@ -117,6 +127,7 @@ impl Debug for StableSnapshot<'_> {
         let mut settings: BTreeMap<proto::SettingKey, proto::SettingValue> = settings.clone();
         settings.remove(&Self::builtin_migration_shard_key());
         settings.remove(&Self::expression_cache_shard_key());
+        settings.remove(&Self::pinned_plan_shard_key());
         settings.remove(&Self::mock_authentication_nonce_key());
         f.debug_struct("Snapshot")
             .field("databases", databases)
@@ -906,6 +917,8 @@ async fn test_open(state_builder: TestCatalogStateBuilder) {
 
             let expression_cache_shard = test_snapshot.expression_cache_shard().unwrap();
             let _shard_id: ShardId = expression_cache_shard.value.parse().unwrap();
+            let pinned_plan_shard = test_snapshot.pinned_plan_shard().unwrap();
+            let _shard_id: ShardId = pinned_plan_shard.value.parse().unwrap();
 
             insta::assert_debug_snapshot!("initial_snapshot", test_snapshot);
         }
