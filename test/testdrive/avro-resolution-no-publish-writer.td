@@ -50,7 +50,7 @@ GRANT CREATE, USAGE ON SCHEMA public TO materialize
 $ kafka-ingest format=bytes topic=resolution-no-publish-writer timestamp=1
 \\x00\x01\x00\x00\x00\xf6\x01
 
-# TODO: make the timeout/retry behavior in CSR client configurable, currently it waits 60s and 
+# TODO: make the timeout/retry behavior in CSR client configurable, currently it waits 60s and
 # retries once.
 # To avoid intermittent failures, we set the timeout to 300s, but in the common case this should
 # return in under 130s.
