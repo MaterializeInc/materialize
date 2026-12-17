@@ -1003,7 +1003,7 @@ pub fn plan_explain_analyze_object(
         FROM      mz_introspection.mz_lir_mapping mlm
              JOIN {from} USING (lir_id)
              JOIN mz_introspection.mz_mappable_objects mo
-               ON (mlm.global_id = mo.dataflow_object_id)
+               ON (mlm.global_id = mo.part_global_id)
        WHERE     mo.name = {escaped explainee_name}
              AND mo.global_id = {explainee global id}
              AND {predicates}
@@ -1151,7 +1151,7 @@ GROUP BY global_id, lir_id"#,
     }
 
     from.push(
-        "JOIN mz_introspection.mz_mappable_objects mo ON (mlm.global_id = mo.dataflow_object_id)",
+        "JOIN mz_introspection.mz_mappable_objects mo ON (mlm.global_id = mo.part_global_id)",
     );
 
     let ctes = if !ctes.is_empty() {
@@ -1333,10 +1333,8 @@ SELECT om.global_id AS global_id,
   FROM object_memory om
 GROUP BY om.global_id"#));
 
-                    from.push(
-                        "LEFT JOIN object_memory om ON (om.global_id = mo.dataflow_object_id)",
-                    );
-                    from.push("LEFT JOIN object_average_memory oam ON (oam.global_id = mo.dataflow_object_id)");
+                    from.push("LEFT JOIN object_memory om ON (om.global_id = mo.part_global_id)");
+                    from.push("LEFT JOIN object_average_memory oam ON (oam.global_id = mo.part_global_id)");
 
                     columns.extend([
                         "om.max_operator_memory_ratio AS max_operator_memory_ratio",
@@ -1386,7 +1384,9 @@ GROUP BY pomt.global_id
 "#,
                     ));
 
-                    from.push("LEFT JOIN object_memory_totals omt ON (omt.global_id = mo.dataflow_object_id)");
+                    from.push(
+                        "LEFT JOIN object_memory_totals omt ON (omt.global_id = mo.part_global_id)",
+                    );
                     columns.extend([
                         "pg_size_pretty(omt.total_memory) AS total_memory",
                         "omt.total_records AS total_records",
@@ -1463,8 +1463,10 @@ SELECT oc.global_id AS global_id,
   FROM object_cpu oc
 GROUP BY oc.global_id"#,));
 
-                    from.push("LEFT JOIN object_cpu oc ON (oc.global_id = mo.dataflow_object_id)");
-                    from.push("LEFT JOIN object_average_cpu oac ON (oac.global_id = mo.dataflow_object_id)");
+                    from.push("LEFT JOIN object_cpu oc ON (oc.global_id = mo.part_global_id)");
+                    from.push(
+                        "LEFT JOIN object_average_cpu oac ON (oac.global_id = mo.part_global_id)",
+                    );
 
                     columns.extend([
                         "oc.max_operator_cpu_ratio AS max_operator_cpu_ratio",
@@ -1501,7 +1503,9 @@ GROUP BY poct.global_id
 "#,
                     ));
 
-                    from.push("LEFT JOIN object_cpu_totals oct ON (oct.global_id = mo.dataflow_object_id)");
+                    from.push(
+                        "LEFT JOIN object_cpu_totals oct ON (oct.global_id = mo.part_global_id)",
+                    );
                     columns
                         .push("oct.total_ns / 1000 * '1 microsecond'::interval AS total_elapsed");
                     order_by.extend(["total_elapsed DESC NULLS LAST"]);

@@ -195,8 +195,8 @@ SELECT name, type, comment FROM objects WHERE schema = 'mz_introspection' AND ob
 ----
 name  text  The␠name␠of␠the␠object.␠This␠name␠is␠unquoted,␠and␠you␠might␠need␠to␠call␠`quote_ident`␠if␠you␠want␠to␠reference␠the␠name␠shown␠here.
 global_id  text  The␠global␠ID␠of␠the␠object.
-part  text  The␠type␠of␠the␠part␠of␠the␠object's␠dataflow␠described␠by␠this␠row:␠`index`,␠`view`,␠or␠`materialized-view`.
-dataflow_object_id  text  The␠ID␠under␠which␠the␠part␠is␠built␠in␠the␠dataflow.␠Corresponds␠to␠`mz_lir_mapping.global_id`.␠Materialized␠views␠build␠under␠a␠transient␠ID,␠which␠changes␠on␠restart.
+part  text  The␠type␠of␠the␠part␠of␠the␠object's␠dataflow␠described␠by␠this␠row:␠`index`,␠`view`,␠or␠`materialized-view`.␠An␠index␠on␠a␠view␠has␠a␠`view`␠part␠only␠when␠its␠dataflow␠builds␠the␠view,␠which␠does␠not␠happen␠if␠the␠view␠already␠has␠another␠index.
+part_global_id  text  The␠global␠ID␠of␠the␠part,␠under␠which␠it␠is␠built␠in␠the␠dataflow.␠Corresponds␠to␠`mz_lir_mapping.global_id`.␠Materialized␠views␠build␠under␠a␠transient␠ID,␠which␠changes␠on␠restart.
 
 query TTT
 SELECT name, type, comment FROM objects WHERE schema = 'mz_introspection' AND object = 'mz_lir_mapping' ORDER BY position

@@ -1944,10 +1944,6 @@ export interface MzListTypes {
 
 export interface MzMappableObjects {
   /**
-   * The ID under which the part is built in the dataflow. Corresponds to `mz_lir_mapping.global_id`. Materialized views build under a transient ID, which changes on restart.
-   */
-  dataflow_object_id: string;
-  /**
    * The global ID of the object.
    */
   global_id: string;
@@ -1956,9 +1952,13 @@ export interface MzMappableObjects {
    */
   name: string;
   /**
-   * The type of the part of the object's dataflow described by this row: `index`, `view`, or `materialized-view`.
+   * The type of the part of the object's dataflow described by this row: `index`, `view`, or `materialized-view`. An index on a view has a `view` part only when its dataflow builds the view, which does not happen if the view already has another index.
    */
   part: string;
+  /**
+   * The global ID of the part, under which it is built in the dataflow. Corresponds to `mz_lir_mapping.global_id`. Materialized views build under a transient ID, which changes on restart.
+   */
+  part_global_id: string;
 }
 
 export interface MzMapTypes {

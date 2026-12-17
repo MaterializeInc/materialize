@@ -714,7 +714,7 @@ pub static MZ_MAPPABLE_OBJECTS: LazyLock<BuiltinView> = LazyLock::new(|| Builtin
         .with_column("name", SqlScalarType::String.nullable(false))
         .with_column("global_id", SqlScalarType::String.nullable(false))
         .with_column("part", SqlScalarType::String.nullable(false))
-        .with_column("dataflow_object_id", SqlScalarType::String.nullable(false))
+        .with_column("part_global_id", SqlScalarType::String.nullable(false))
         .finish(),
     column_comments: BTreeMap::from_iter([
         (
@@ -724,11 +724,11 @@ pub static MZ_MAPPABLE_OBJECTS: LazyLock<BuiltinView> = LazyLock::new(|| Builtin
         ("global_id", "The global ID of the object."),
         (
             "part",
-            "The type of the part of the object's dataflow described by this row: `index`, `view`, or `materialized-view`.",
+            "The type of the part of the object's dataflow described by this row: `index`, `view`, or `materialized-view`. An index on a view has a `view` part only when its dataflow builds the view, which does not happen if the view already has another index.",
         ),
         (
-            "dataflow_object_id",
-            "The ID under which the part is built in the dataflow. Corresponds to `mz_lir_mapping.global_id`. Materialized views build under a transient ID, which changes on restart.",
+            "part_global_id",
+            "The global ID of the part, under which it is built in the dataflow. Corresponds to `mz_lir_mapping.global_id`. Materialized views build under a transient ID, which changes on restart.",
         ),
     ]),
     // An index on a view builds the view and the index as separate parts.
@@ -747,7 +747,7 @@ WITH named_objects AS (
 SELECT export.name AS name,
        mce.export_id AS global_id,
        COALESCE(part.type, export.type) AS part,
-       mgi.global_id AS dataflow_object_id
+       mgi.global_id AS part_global_id
 FROM      mz_introspection.mz_compute_exports mce
           JOIN named_objects export ON (mce.export_id = export.global_id)
           JOIN mz_introspection.mz_dataflow_global_ids mgi ON (mce.dataflow_id = mgi.id)
@@ -760,7 +760,7 @@ FROM      mz_introspection.mz_compute_exports mce
         column_semantic_types: &[
             ("global_id", SemanticType::GlobalId),
             ("part", SemanticType::ObjectType),
-            ("dataflow_object_id", SemanticType::GlobalId),
+            ("part_global_id", SemanticType::GlobalId),
         ],
     }),
 });

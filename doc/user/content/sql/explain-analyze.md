@@ -321,7 +321,7 @@ We can quickly find skewed dataflows on a cluster by running `EXPLAIN ANALYZE CL
 | materialize.public.wins_by_item | u9        | index | 1         |                      0.82 | 140 kB        | 171 kB     | 683 kB       |                       0.83 |           3184 |     3852.25 |         15409 |
 | materialize.public.wins_by_item | u9        | index | 0         |                           |               | 171 kB     | 683 kB       |                            |                |     3852.25 |         15409 |
 
-Each row describes one part of the `wins_by_item` dataflow, whose global ID is `u9`. The `view` part computes the indexed view, `winning_bids`, and the `index` part arranges its results.
+Each row describes one part of the `wins_by_item` dataflow, whose global ID is `u9`. The `view` part covers the work of computing the view, `winning_bids`. The `index` part covers the work of arranging the view's output into the index. A dataflow has a `view` part only when it builds the view. If the view already has an index, a second index on it has only an `index` part.
 Both parts run on all four workers.
 We report the `max_operator_memory_ratio` for each worker on each dataflow: what is the ratio of that dataflow's memory usage to the average memory usage across all workers?
 Note that the output results are sorted by `max_operator_memory_ratio`, making it easy to spot skew. Here, the `index` part is skewed: workers 2 and 3 hold most of its records, worker 1 has about half as many, and worker 0 has none at all. The `view` part is evenly spread.

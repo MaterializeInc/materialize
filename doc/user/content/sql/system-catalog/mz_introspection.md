@@ -343,15 +343,15 @@ The `mz_mappable_objects` identifies indexes (and their underlying views) and ma
 | ------------ | --------  | -----------
 | `name`       | [`text`]  | The name of the object. This name is unquoted, and you might need to call `quote_ident` if you want to reference the name shown here.
 | `global_id`  | [`text`]  | The global ID of the object.
-| `part`       | [`text`]  | The type of the part of the object's dataflow described by this row: `index`, `view`, or `materialized-view`.
-| `dataflow_object_id` | [`text`] | The ID under which the part is built in the dataflow. Corresponds to [`mz_lir_mapping.global_id`](#mz_lir_mapping). Materialized views build under a transient ID, which changes on restart.
+| `part`       | [`text`]  | The type of the part of the object's dataflow described by this row: `index`, `view`, or `materialized-view`. An index on a view has a `view` part only when its dataflow builds the view, which does not happen if the view already has another index.
+| `part_global_id` | [`text`] | The global ID of the part, under which it is built in the dataflow. Corresponds to [`mz_lir_mapping.global_id`](#mz_lir_mapping). Materialized views build under a transient ID, which changes on restart.
 
 See [`EXPLAIN ANALYZE`](/sql/explain-analyze/) for examples of debugging with `mz_mappable_objects` and `mz_lir_mapping`.
 
 ## `mz_lir_mapping`
 
 The `mz_lir_mapping` view describes the low-level internal representation (LIR) plan that corresponds to global ids of indexes (and their underlying views) and materialized views.
-You can find a list of all debuggable objects in [`mz_mappable_objects`](#mz_mappable_objects). Join its `dataflow_object_id` column to `mz_lir_mapping.global_id` to find the object each LIR node belongs to.
+You can find a list of all debuggable objects in [`mz_mappable_objects`](#mz_mappable_objects). Join its `part_global_id` column to `mz_lir_mapping.global_id` to find the object each LIR node belongs to.
 LIR is a higher-level representation than dataflows; this view is used for profiling and debugging indices and materialized views.
 Note that LIR is not a stable interface and may change at any time.
 In particular, you should not attempt to parse `operator` descriptions.
