@@ -266,6 +266,16 @@ def workflow_promotion(c: Composition) -> None:
     # subsequent stall would not prove anything about promotion.
     _verify_reading_from_standby(c)
 
+    # Dirty thousands of buffers on the standby, so that the checkpoint after the
+    # promotion takes minutes. Until then pg_control_checkpoint() reports the old timeline.
+    c.testdrive(dedent("""
+            $ postgres-execute connection=postgres://postgres:postgres@pg-primary
+            INSERT INTO t SELECT g, 'pre-promotion' FROM generate_series(200001, 500000) AS g;
+
+            > SELECT count(*) FROM t
+            301000
+            """))
+
     # Promotion needs no nudger: the live physical-replica check stalls the source
     # without (re)creating a slot, so nothing blocks on a standby snapshot.
     promote_standby(c)

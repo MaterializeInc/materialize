@@ -235,30 +235,6 @@ pub async fn get_replication_timeline_id(
         })
 }
 
-/// Returns the timeline ID of the last completed checkpoint, which trails a promotion by minutes.
-pub async fn get_timeline_id(client: &Client) -> Result<u64, PostgresError> {
-    if let Some(r) = simple_query_opt(
-        client,
-        crate::sql!("SELECT timeline_id FROM pg_control_checkpoint()"),
-    )
-    .await?
-    {
-        r.get("timeline_id")
-            .expect("Returns a row with a timeline ID")
-            .parse::<u64>()
-            .map_err(|err| {
-                PostgresError::Generic(anyhow::anyhow!(
-                    "Failed to parse timeline ID from pg_control_checkpoint(): {}",
-                    err
-                ))
-            })
-    } else {
-        Err(PostgresError::Generic(anyhow::anyhow!(
-            "pg_control_checkpoint() did not return a result row"
-        )))
-    }
-}
-
 pub async fn fetch_max_lsn(
     client: &Client,
     is_physical_standby: bool,
