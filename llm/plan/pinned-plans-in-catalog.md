@@ -50,8 +50,8 @@ item with no pin. We do not prevent that, we detect it:
 - The store holds a watermark: the next user `GlobalId` at the moment pinning
   was enabled. User `GlobalId`s are allocated by a monotonic counter. If the
   dyncfg goes off and on again, the watermark is raised to the next id.
-- `DurableCache::set_many` retries until the write is durable, so a write is
-  lost only to a crash between commit and write.
+- A write is lost to a crash between commit and write, to a dropped batch, or
+  to the fence.
 - At boot, an item at or above the watermark with no record is a lost write
   and increments `mz_pinned_plan_lost_writes_total` (separate from
   `mz_pinned_plan_fallbacks_total`). An item below the watermark predates
@@ -65,7 +65,36 @@ matters.
 ### Read-only processes never write
 
 A read-only `environmentd` loads, instantiates, and counts, but never writes,
-repins, or garbage-collects. Writes it would have made wait for promotion.
+repins, fences, or garbage-collects. Writes it would have made wait for
+promotion. SQL-916 is the precedent: read-only expression cache opens that
+wrote lost every compare-and-append during DDL bursts.
+
+### One writer at a time: the fence
+
+The LIR version need not change between releases, so an old leader and a newly
+promoted one can write the same key. A fenced-out leader's queued pin write
+could land after the new leader's open and overwrite the new leader's record.
+A writable open therefore writes its catalog epoch under `fence`, in the same
+append that removes stale records, and every write checks the fence after
+syncing and is dropped if a newer epoch is there. Compare-and-append orders a
+stale write against the fence, so the open either sees it or it never lands.
+
+### Writes are batched and bounded
+
+The store's task merges every queued operation into one append, so a burst of
+DDL (or `CLONE OBJECTS` over ~10k objects) costs a handful of round trips.
+Conflicts retry with backoff (10 ms doubling to 1 s) for up to
+`pinned_plan_write_retry_max_duration` (default 30 s), then the batch is
+dropped and the next boot reports its pins as lost. Metrics:
+`mz_pinned_plan_store_write_retries_total`,
+`mz_pinned_plan_store_writes_dropped_total`,
+`mz_pinned_plan_store_writes_fenced_total`, and
+`mz_pinned_plan_store_oldest_pending_write_timestamp_seconds`, which also
+exposes a persist call that hangs. The coordinator never awaits a write on the
+DDL path.
+
+The batching and fence need review by someone who knows the catalog and
+persist well.
 
 ## Stack
 
@@ -80,12 +109,15 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
   migration that allocates it for existing environments.
 - Open decodes in parallel up to a bound. A writable open removes entries
   whose `GlobalId` is not in the catalog. A read-only open only filters them.
-- Not wired into the coordinator. Unit tests mirror the expression cache's,
-  including read-only opens racing leader writes.
+- Fence, batching, bounded retries, and metrics, as above.
+- Not wired into the coordinator.
 
 ### `use-catalog-store-instead-of-files` (SQL-719)
 
-- Open the store at bootstrap behind a handle, like `ExpressionCacheHandle`.
+- Open the store at bootstrap behind a handle, like `ExpressionCacheHandle`,
+  passing the catalog epoch for a writable process and registering the
+  store's metrics.
+- Do not await store writes on the DDL path.
 - Back `pinned_or_fresh_plan` and `drop_pinned_plan` with it, record
   `Unpinnable` outcomes, and delete the file backend and
   `--unsafe-pinned-plans-dir` plumbing.
