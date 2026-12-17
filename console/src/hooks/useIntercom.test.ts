@@ -13,6 +13,7 @@ import {
   onShow,
   showNewMessage,
   shutdown,
+  update,
   whoami,
 } from "@intercom/messenger-js-sdk";
 import { act, renderHook } from "@testing-library/react";
@@ -25,6 +26,7 @@ import {
   isIntercomIdentifiedWith,
   openIntercomNewConversation,
   resetMessengerStateForTests,
+  useHideIntercomLauncher,
   useIntercom,
   useIntercomAnonymous,
   useIsIntercomIdentified,
@@ -356,5 +358,87 @@ describe("openIntercomNewConversation", () => {
     openIntercomNewConversation(onUnavailable);
     vi.advanceTimersByTime(INTERCOM_OPEN_TIMEOUT_MS);
     expect(onUnavailable).not.toHaveBeenCalled();
+  });
+});
+
+describe("useHideIntercomLauncher", () => {
+  beforeEach(() => {
+    resetMessengerStateForTests();
+    auth.jwt = auth.userJwt;
+    vi.mocked(Intercom).mockImplementation(() => {
+      installStub();
+    });
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+    delete (window as unknown as { Intercom?: IntercomStub }).Intercom;
+  });
+
+  /** A drawer that hides the launcher while it's open. */
+  const drawer = (isOpen: boolean) =>
+    renderHook(({ open }) => useHideIntercomLauncher(open), {
+      initialProps: { open: isOpen },
+    });
+
+  it("hides the launcher while the drawer is open", () => {
+    renderHook(() => useIntercomAnonymous());
+    const { rerender } = drawer(true);
+    expect(update).toHaveBeenLastCalledWith({ hide_default_launcher: true });
+
+    rerender({ open: false });
+    expect(update).toHaveBeenLastCalledWith({ hide_default_launcher: false });
+  });
+
+  it("keeps it hidden when the user signs in with the drawer open", () => {
+    renderHook(() => useIntercomAnonymous());
+    drawer(true);
+
+    // Signing in starts a new session, which would show the launcher.
+    identify();
+
+    expect(boot).toHaveBeenLastCalledWith({
+      app_id: expect.any(String),
+      intercom_user_jwt: auth.userJwt,
+      hide_default_launcher: true,
+    });
+  });
+
+  it("boots with it hidden when the drawer opens before the Messenger loads", () => {
+    drawer(true);
+    expect(update).not.toHaveBeenCalled();
+
+    renderHook(() => useIntercomAnonymous());
+
+    expect(Intercom).toHaveBeenCalledWith({
+      app_id: expect.any(String),
+      hide_default_launcher: true,
+    });
+  });
+
+  it("keeps it hidden until every drawer that hid it has closed", () => {
+    renderHook(() => useIntercomAnonymous());
+    const first = drawer(true);
+    const second = drawer(true);
+    vi.mocked(update).mockClear();
+
+    first.rerender({ open: false });
+    expect(update).not.toHaveBeenCalled();
+
+    second.rerender({ open: false });
+    expect(update).toHaveBeenCalledWith({ hide_default_launcher: false });
+  });
+
+  it("shows it after a sign-in once the drawer has closed", () => {
+    renderHook(() => useIntercomAnonymous());
+    const { rerender } = drawer(true);
+    rerender({ open: false });
+
+    identify();
+
+    expect(boot).toHaveBeenLastCalledWith({
+      app_id: expect.any(String),
+      intercom_user_jwt: auth.userJwt,
+    });
   });
 });
