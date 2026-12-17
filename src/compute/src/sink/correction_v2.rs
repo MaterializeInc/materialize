@@ -154,6 +154,7 @@ use columnar::bytes::indexed;
 use columnar::{Columnar, Index, Len, Ref};
 use itertools::Itertools;
 use mz_ore::cast::CastLossy;
+use mz_ore::collections::HashMap;
 use mz_ore::pool::{ChunkHandle, SlotRead};
 use mz_ore::soft_assert_or_log;
 use mz_persist_client::metrics::{SinkMetrics, SinkWorkerMetrics, UpdateDelta};
@@ -810,19 +811,15 @@ fn merge_many<D: Data>(cursors: Vec<Cursor<D>>, depth: u8) -> Chain<D> {
             .map(|c| c.as_ref().map(Cursor::chunk_handle))
             .collect();
         // Cursors split from one chain can share a chunk, whose handle is locked and read by the
-        // first cursor on it only.
+        // first cursor on it only. A round runs per chunk crossing over every live cursor, so the
+        // lookup is a hash map: a pairwise scan is quadratic in the cursor count per round.
+        let mut first_on: HashMap<*const Chunk<D>, usize> = HashMap::with_capacity(chunks.len());
         let first: Vec<usize> = chunks
             .iter()
             .enumerate()
-            .map(|(i, chunk)| {
-                chunk
-                    .as_ref()
-                    .and_then(|chunk| {
-                        chunks[..i]
-                            .iter()
-                            .position(|other| other.as_ref().is_some_and(|o| Rc::ptr_eq(o, chunk)))
-                    })
-                    .unwrap_or(i)
+            .map(|(i, chunk)| match chunk {
+                Some(chunk) => *first_on.entry(Rc::as_ptr(chunk)).or_insert(i),
+                None => i,
             })
             .collect();
         let mut pooled: Vec<Option<MutexGuard<'_, Option<ChunkHandle>>>> = chunks
