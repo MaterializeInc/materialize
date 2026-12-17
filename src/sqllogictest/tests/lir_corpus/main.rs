@@ -92,6 +92,14 @@ type Variant = (String, String);
 /// it should cover.
 const SHOULD_COVER: &str = "# should cover:";
 
+/// What a view should return after the restart.
+enum Expected {
+    /// The rows that its query returned.
+    Rows(Vec<Vec<Option<String>>>),
+    /// An error that matches its query's pattern.
+    Error(Regex),
+}
+
 /// What a corpus query returns.
 enum Outcome {
     /// Rows, with this many columns.
@@ -501,7 +509,7 @@ fn lir_corpus_covers_lir() {
         .with_pinned_plans_dir(pins_dir.path())
         .with_system_parameter_default("enable_load_generator_datums".into(), "true".into());
 
-    // Each view's rows or error, keyed by schema-qualified name.
+    // What each view should return, keyed by schema-qualified name.
     let mut expected = BTreeMap::new();
     // The locations of the queries that should cover each variant.
     let mut should_cover: BTreeMap<Variant, Vec<String>> = BTreeMap::new();
@@ -509,17 +517,37 @@ fn lir_corpus_covers_lir() {
     let mut items = BTreeMap::new();
     {
         let server = harness.clone().start_blocking();
+        // The views and indexes go on a cluster without replicas, so that they
+        // first compute after the restart, from their pins. A view that
+        // computed before it would seal if its input is finite, as constants
+        // and DATUMS are, and its reads after the restart would come from
+        // persist, not from its pin.
+        server
+            .connect(postgres::NoTls)
+            .unwrap()
+            .batch_execute("CREATE CLUSTER corpus (SIZE 'scale=1,workers=1', REPLICATION FACTOR 0)")
+            .unwrap();
         // Each file runs in a schema of its own, so files can reuse names.
         for (name, contents) in corpus_files() {
             let file = parse_corpus_file(&name, &contents);
-            let mut client = server.connect(postgres::NoTls).unwrap();
-            for sql in [
-                format!("CREATE SCHEMA {name}"),
-                format!("SET search_path = {name}"),
-            ] {
-                client.batch_execute(&sql).unwrap();
+            // `direct` runs the queries themselves, and sources, on the default
+            // cluster. `pinned` creates the items that are pinned.
+            let mut direct = server.connect(postgres::NoTls).unwrap();
+            direct
+                .batch_execute(&format!("CREATE SCHEMA {name}"))
+                .unwrap();
+            let mut pinned = server.connect(postgres::NoTls).unwrap();
+            for client in [&mut direct, &mut pinned] {
+                client
+                    .batch_execute(&format!("SET search_path = {name}"))
+                    .unwrap();
             }
+            pinned.batch_execute("SET cluster = corpus").unwrap();
             for sql in &file.setup {
+                let client = match parse_one(&name, sql) {
+                    Statement::CreateIndex(_) => &mut pinned,
+                    _ => &mut direct,
+                };
                 client
                     .batch_execute(sql)
                     .unwrap_or_else(|e| panic!("{name}: {sql}: {e:?}"));
@@ -536,7 +564,7 @@ fn lir_corpus_covers_lir() {
                 let columns = match outcome {
                     Outcome::Rows { columns } => *columns,
                     // An error record lists no column types.
-                    Outcome::Error(_) => client
+                    Outcome::Error(_) => direct
                         .prepare(sql)
                         .unwrap_or_else(|e| panic!("{view}: {sql}: {e:?}"))
                         .columns()
@@ -544,33 +572,27 @@ fn lir_corpus_covers_lir() {
                 };
                 // Output columns need not have distinct names, but a view's do.
                 let columns = (0..columns).map(|c| format!("c{c}")).join(", ");
-                client
+                pinned
                     .batch_execute(&format!(
                         "CREATE MATERIALIZED VIEW {view} ({columns}) AS {sql}"
                     ))
                     .unwrap_or_else(|e| panic!("{view}: {sql}: {e:?}"));
-                let result = read(&mut client, &format!("SELECT * FROM {view}"));
-                let direct = read(&mut client, sql);
-                match outcome {
-                    Outcome::Rows { .. } => {
-                        assert!(result.is_ok(), "{view} returns rows: {result:?}: {sql}");
-                        assert_eq!(
-                            result, direct,
-                            "{view} returns what its query returns: {sql}"
-                        );
-                    }
+                let result = read(&mut direct, sql);
+                let expectation = match outcome {
+                    Outcome::Rows { .. } => Expected::Rows(
+                        result.unwrap_or_else(|e| panic!("{view}: the query fails: {e}: {sql}")),
+                    ),
                     Outcome::Error(pattern) => {
                         let pattern = Regex::new(pattern).unwrap();
-                        for (reader, read_result) in [("query", &direct), ("view", &result)] {
-                            assert!(
-                                read_result.as_ref().is_err_and(|e| pattern.is_match(e)),
-                                "{view}: the {reader} fails with an error matching /{pattern}/, \
-                                 not {read_result:?}: {sql}"
-                            );
-                        }
+                        assert!(
+                            result.as_ref().is_err_and(|e| pattern.is_match(e)),
+                            "{view}: the query fails with an error matching /{pattern}/, not \
+                             {result:?}: {sql}"
+                        );
+                        Expected::Error(pattern)
                     }
-                }
-                expected.insert(view, result);
+                };
+                expected.insert(view, (sql.clone(), expectation));
             }
         }
 
@@ -597,17 +619,28 @@ fn lir_corpus_covers_lir() {
         assert_eq!(fallbacks(&server), 0, "every pin was written");
     }
 
-    // Boot loads and instantiates every pin.
+    // Boot loads every pin, and the replica instantiates them.
     let server = harness.start_blocking();
     let mut client = server.connect(postgres::NoTls).unwrap();
-    assert_eq!(fallbacks(&server), 0, "every item runs its pinned plan");
-    for (view, result) in &expected {
-        assert_eq!(
-            &read(&mut client, &format!("SELECT * FROM {view}")),
-            result,
-            "{view} returns the same rows or error from its pinned plan"
-        );
+    client
+        .batch_execute("ALTER CLUSTER corpus SET (REPLICATION FACTOR 1)")
+        .unwrap();
+    for (view, (sql, expectation)) in &expected {
+        let result = read(&mut client, &format!("SELECT * FROM {view}"));
+        match expectation {
+            Expected::Rows(rows) => assert_eq!(
+                result.as_ref(),
+                Ok(rows),
+                "{view} returns from its pinned plan what its query returned: {sql}"
+            ),
+            Expected::Error(pattern) => assert!(
+                result.as_ref().is_err_and(|e| pattern.is_match(e)),
+                "{view} fails from its pinned plan with an error matching /{pattern}/, not \
+                 {result:?}: {sql}"
+            ),
+        }
     }
+    assert_eq!(fallbacks(&server), 0, "every item runs its pinned plan");
 
     // The items that reach each variant.
     let schema = lir_schema();
