@@ -39,10 +39,7 @@ use crate::{
     matching_image_from_environmentd_image_ref,
     metrics::Metrics,
     parse_image_tag,
-    tls::{
-        DefaultCertificateSpecs, external_certificate_secret_name, resolved_dns_names,
-        validate_external_certificate_spec,
-    },
+    tls::{DefaultCertificateSpecs, external_certificate_secret_name, resolved_dns_names},
 };
 use mz_cloud_provider::CloudProvider;
 use mz_cloud_resources::crd::{
@@ -986,28 +983,6 @@ impl k8s_controller::Context for Context {
         // balancers rely on the environmentd service existing, which is
         // enforced by the environmentd rollout process being able to call
         // into the promotion endpoint
-
-        // Checked here and not with the other validation above, so that an
-        // invalid certificate spec holds back only the balancer and console
-        // and never a rollout that is already in flight.
-        for (field, spec) in [
-            (
-                "balancerdExternalCertificateSpec",
-                &mz.spec.balancerd_external_certificate_spec,
-            ),
-            (
-                "consoleExternalCertificateSpec",
-                &mz.spec.console_external_certificate_spec,
-            ),
-        ] {
-            validate_external_certificate_spec(spec).map_err(|e| {
-                Error::Anyhow(anyhow::anyhow!(
-                    "invalid {field} in materialize resource {}/{}: {e}",
-                    mz.namespace(),
-                    mz.name_unchecked(),
-                ))
-            })?;
-        }
 
         let step = metadata.step("balancer");
         if self.config.create_balancers {

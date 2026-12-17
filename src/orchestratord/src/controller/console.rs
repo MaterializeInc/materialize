@@ -773,7 +773,10 @@ impl k8s_controller::Context for Context {
         let pdb_api: Api<PodDisruptionBudget> = Api::namespaced(client.clone(), &namespace);
 
         // Reject an invalid certificate spec before the deployment mounts it.
-        validate_external_certificate_spec(&console.spec.external_certificate_spec)?;
+        validate_external_certificate_spec(
+            &console.spec.external_certificate_spec,
+            &console.external_certificate_secret_name(),
+        )?;
 
         let step = metadata.step("network_policies");
         trace!("creating new network policies");
@@ -843,9 +846,7 @@ impl k8s_controller::Context for Context {
             trace!("creating new console external certificate");
             apply_resource(&certificate_api, certificate).await?;
             step.finish(Outcome::Completed);
-        } else if let Some(secret_name) =
-            existing_certificate_secret(&console.spec.external_certificate_spec)
-        {
+        } else if existing_certificate_secret(&console.spec.external_certificate_spec).is_some() {
             // The certificate comes from an existing Secret, so stop managing
             // any Certificate created before the switch.
             trace!("deleting console external certificate");
@@ -853,8 +854,6 @@ impl k8s_controller::Context for Context {
                 &certificate_api,
                 console,
                 &console.external_certificate_name(),
-                &console.external_certificate_secret_name(),
-                secret_name,
             )
             .await?;
             step.finish(Outcome::Completed);

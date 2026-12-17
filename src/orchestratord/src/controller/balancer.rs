@@ -692,9 +692,7 @@ impl k8s_controller::Context for Context {
             trace!("creating new balancerd external certificate");
             apply_resource(&certificate_api, &external_certificate).await?;
             step.finish(Outcome::Completed);
-        } else if let Some(secret_name) =
-            existing_certificate_secret(&balancer.spec.external_certificate_spec)
-        {
+        } else if existing_certificate_secret(&balancer.spec.external_certificate_spec).is_some() {
             // The certificate comes from an existing Secret, so stop managing
             // any Certificate created before the switch.
             trace!("deleting balancerd external certificate");
@@ -702,8 +700,6 @@ impl k8s_controller::Context for Context {
                 &certificate_api,
                 balancer,
                 &balancer.external_certificate_name(),
-                &balancer.external_certificate_secret_name(),
-                secret_name,
             )
             .await?;
             step.finish(Outcome::Completed);
