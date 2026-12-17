@@ -79,7 +79,7 @@ variable "k8s_apiserver_authorized_networks" {
 
 variable "replay" {
   description = "Enable the large replay configuration with these system parameters"
-  type        = object({ system_parameters = map(string), broker_image = string })
+  type        = object({ system_parameters = map(string), broker_image = string, client_image = string })
   default     = null
 }
 

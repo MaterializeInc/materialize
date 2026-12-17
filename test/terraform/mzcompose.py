@@ -16,7 +16,6 @@ import getpass
 import hashlib
 import json
 import os
-import random
 import re
 import signal
 import subprocess
@@ -1303,8 +1302,14 @@ def workflow_aws_workload_replay(
     job = os.getenv("BUILDKITE_JOB_ID")
     prefix = f"rp-{job[-8:]}" if job else "replay-qar"
     os.environ["TF_VAR_name_prefix"] = f"{prefix}-dev"
+    client_tag = subprocess.check_output(
+        [MZ_ROOT / "bin" / "ci-builder", "tag", "min"],
+        text=True,
+        env={**os.environ, "MZ_DEV_CI_BUILDER_ARCH": "aarch64"},
+    ).strip()
     os.environ["TF_VAR_replay"] = json.dumps(
         {
+            "client_image": f"ghcr.io/materializeinc/materialize/ci-builder:{client_tag}",
             "broker_image": f"redpandadata/redpanda:{REDPANDA_VERSION}",
             "system_parameters": {
                 k: v
@@ -1323,7 +1328,6 @@ def workflow_aws_workload_replay(
         )
         if args.test:
             update_captured_workloads_repo()
-            random.seed(args.seed)
             workload = kubernetes.select_workload(args.smoke)
 
     try:
@@ -1344,6 +1348,7 @@ def workflow_aws_workload_replay(
                     scale,
                     runtime,
                     factor,
+                    args.seed,
                 )
     finally:
         if args.cleanup:

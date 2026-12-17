@@ -238,7 +238,7 @@ def update_captured_workloads_repo() -> None:
                 )
 
     spawn.runv(["git", "-C", str(path), "fetch"])
-    spawn.runv(["git", "-C", str(path), "checkout", commit])
+    spawn.runv(["git", "-C", str(path), "checkout", "--quiet", commit])
 
     if used_token:
         # Don't leave the access token behind in .git/config.

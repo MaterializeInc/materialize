@@ -27,6 +27,7 @@ import zstandard
 from materialize.cli.mz_workload_capture import parse_mz_list
 from materialize.ui import CommandFailureCausedUIError
 from materialize.workload_replay import (
+    cluster_client,
     data,
     kubernetes,
     objects,
@@ -431,8 +432,8 @@ def test_select_scalable_capture_by_metadata(
     }
     monkeypatch.setattr(kubernetes, "get_paths", lambda globs: workloads.keys())
     monkeypatch.setattr(kubernetes, "load_workload", workloads.__getitem__)
-    assert kubernetes.select_workload(False) is workloads["large"]
-    assert kubernetes.select_workload(True) is workloads["small"]
+    assert kubernetes.select_workload(False) == "large"
+    assert kubernetes.select_workload(True) == "small"
     output = capsys.readouterr().out
     assert all(name not in output for name in workloads)
     workloads["duplicate"] = capture(4, large=True)
@@ -473,6 +474,46 @@ def test_promotion_ignores_stale_status(monkeypatch: pytest.MonkeyPatch) -> None
     )
     monkeypatch.setattr(kubernetes.time, "sleep", Mock())
     assert kubernetes._wait_for("ReadyToPromote", 15)["requestedRolloutHash"] == "4"
+
+
+def test_cluster_services_use_private_endpoints() -> None:
+    c = cluster_client.ClusterServices("192.0.2.1")
+    assert c.host("materialized") == "192.0.2.1"
+    assert c.port("materialized", 6877) == 6877
+    for service, port in [
+        ("postgres", 5432),
+        ("kafka", 9092),
+        ("schema-registry", 8081),
+    ]:
+        assert c.host(service) == service
+        assert c.default_port(service) == port
+
+
+def test_repeat_reply_after_dropped_exec(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(kubernetes.time, "sleep", Mock())
+    monkeypatch.setattr(
+        kubernetes, "_get", Mock(return_value={"status": {"phase": "Running"}})
+    )
+    run = subprocess.run
+    attempts = 0
+
+    def disconnect_once(args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        result = run(args[args.index("--") + 1 :], **kwargs, check=True)
+        if attempts == 1:
+            return subprocess.CompletedProcess(args, 1, stdout=b"")
+        return result
+
+    monkeypatch.setattr(subprocess, "run", disconnect_once)
+    Path("request-2").write_text(json.dumps(["promote", None]))
+    assert kubernetes._exchange(2, "192.0.2.1") == ("promote", None)
+    assert json.loads(Path("response-1").read_text()) == "192.0.2.1"
+    assert not Path("response-2").exists()
+    assert attempts == 2
 
 
 def test_replay_rss_tracks_promoted_pods(monkeypatch: pytest.MonkeyPatch) -> None:

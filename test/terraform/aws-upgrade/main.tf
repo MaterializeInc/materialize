@@ -462,7 +462,7 @@ locals {
   ami_selector_terms = [{ "alias" : "bottlerocket@latest" }]
 
   instance_types_base        = ["t4g.medium"]
-  instance_types_generic     = ["t4g.xlarge"]
+  instance_types_generic     = var.replay == null ? ["t4g.xlarge"] : ["m7g.4xlarge"]
   instance_types_materialize = ["r7gd.2xlarge"]
 
   nodeclass_name_generic     = "generic"

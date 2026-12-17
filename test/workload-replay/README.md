@@ -184,6 +184,9 @@ Release qualification runs `aws-workload-replay` in the Terraform composition.
 It selects the large, scalable capture from the pinned workload repository
 by metadata. It builds the catalog on the previous published minor release
 and loads synthetic data into private PostgreSQL and Kafka pods in EKS.
+The replay client runs in the same namespace to keep long-lived database
+connections independent of the Kubernetes API. The CI agent handles Terraform,
+promotion and RSS sampling. The client pod has no service account token.
 The default `--factor-initial-data=10` multiplies the capture's 0.01 factor
 to load 10% of the recorded volume.
 

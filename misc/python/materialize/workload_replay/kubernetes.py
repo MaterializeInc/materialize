@@ -9,16 +9,18 @@
 
 """Run workload replay against a temporary operator-managed deployment."""
 
+import io
 import json
 import re
 import subprocess
+import tarfile
 import time
-from collections.abc import Callable, Generator
-from contextlib import ExitStack, contextmanager
-from threading import Thread
+from collections.abc import Callable
+from itertools import count
+from pathlib import Path
 from typing import Any
 
-from materialize.mzcompose.composition import Composition
+from materialize import MZ_ROOT
 from materialize.workload_replay import qualification as q
 from materialize.workload_replay.config import captured_replica_sizes
 from materialize.workload_replay.util import get_paths, load_workload
@@ -28,29 +30,27 @@ KUBECTL = ["kubectl", "-n", NAMESPACE]
 INSTANCE = "materializes.v1.materialize.cloud/main"
 
 
-def select_workload(smoke: bool) -> dict[str, Any]:
+def select_workload(smoke: bool) -> Path:
     """Select by metadata so capture names never become part of CI configuration."""
-    selected = None
+    selected: Path | None = None
+    clusters = queries = 0
     for path in get_paths(["*.yml"]):
         workload = load_workload(path)
         settings = workload.get("settings", {})
         if not settings.get("scale_data", True) or not workload["queries"]:
             continue
         if smoke:
-            if selected and len(workload["clusters"]) >= len(selected["clusters"]):
+            if selected and len(workload["clusters"]) >= clusters:
                 continue
         elif not settings.get("large"):
             continue
         elif selected:
             raise ValueError("Expected a single large scalable workload")
-        selected = workload
+        selected = path
+        clusters, queries = len(workload["clusters"]), len(workload["queries"])
     if not selected:
         raise ValueError("No matching workload")
-    print(
-        f"Selected {len(selected['clusters'])} clusters and {len(selected['queries'])} recorded queries"
-    )
-    for cluster in selected["clusters"].values():
-        cluster["create_sql"] = operator_cluster_sql(cluster["create_sql"])
+    print(f"Selected {clusters} clusters and {queries} recorded queries")
     return selected
 
 
@@ -93,68 +93,6 @@ def _wait_for(reason: str, timeout: int) -> dict[str, Any]:
         time.sleep(2)
 
 
-@contextmanager
-def _forward(pod: str, *ports: int) -> Generator[dict[int, int]]:
-    # Bind through kubectl itself. A listener left by another run must never
-    # receive the destructive catalog setup statements.
-    with subprocess.Popen(
-        [
-            *KUBECTL,
-            "port-forward",
-            "--address=127.0.0.1",
-            f"pod/{pod}",
-            *("19092:19092" if port == 19092 else f":{port}" for port in ports),
-        ],
-        stdout=subprocess.PIPE,
-        text=True,
-    ) as process:
-        try:
-            assert process.stdout
-            forwarded = {}
-            for port in ports:
-                line = process.stdout.readline()
-                match = re.fullmatch(
-                    r"Forwarding from 127\.0\.0\.1:(\d+) -> (\d+)\n", line
-                )
-                if not match:
-                    raise RuntimeError(f"Failed to forward {pod}: {line}")
-                forwarded[int(match[2])] = int(match[1])
-            assert set(forwarded) == set(ports)
-
-            # kubectl logs each connection to stdout. Drain it throughout replay
-            # or a full pipe stalls the next SQL or Kafka connection.
-            def discard_output() -> None:
-                assert process.stdout
-                for _ in process.stdout:
-                    pass
-
-            drain = Thread(target=discard_output, daemon=True)
-            drain.start()
-            yield forwarded
-        finally:
-            process.terminate()
-
-
-class ForwardedPorts(Composition):
-    """Use the composition SQL helpers with pod-local endpoints."""
-
-    def __init__(self, ports: dict[int, int]):
-        self.conns = {}
-        self.ports = ports
-
-    def port(self, service: str, private_port: int | str) -> int:
-        return self.ports[int(private_port)]
-
-    def default_port(self, service: str) -> int:
-        return self.ports[
-            {
-                "postgres": 5432,
-                "kafka": 19092,
-                "schema-registry": 8081,
-            }[service]
-        ]
-
-
 def _environmentd(tag: str) -> str:
     pods = _get("pods", "-l", "app=environmentd")["items"]
     names = [
@@ -165,20 +103,6 @@ def _environmentd(tag: str) -> str:
     ]
     assert len(names) == 1, f"Expected one environmentd running {tag}, found {names}"
     return names[0]
-
-
-@contextmanager
-def _connect(pod: str, ports: dict[int, int]) -> Generator[ForwardedPorts]:
-    _ready(pod)
-    with _forward(pod, 6877, 6878) as forwarded:
-        c = ForwardedPorts(ports | forwarded)
-        try:
-            with q.catalog_connection(c) as conn:
-                print(conn.execute("SELECT mz_version()").fetchone())
-            yield c
-        finally:
-            for connection in c.conns.values():
-                connection.close()
 
 
 def _ready(pod: str) -> None:
@@ -275,66 +199,146 @@ def _memory_reader(pod: str, generation: int) -> q.MemoryReader:
     return read
 
 
+def _send_client(path: Path, **options: Any) -> None:
+    # Send only the selected input and Python sources. In particular, keep the
+    # credentials used to fetch the private repository outside the cluster.
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz", compresslevel=1) as archive:
+        root = MZ_ROOT / "misc" / "python"
+        sources = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "materialize/*.py"], cwd=root
+        ).decode()
+        for source in sources.rstrip("\0").split("\0"):
+            archive.add(root / source, arcname=source)
+        name = "capture.zst" if path.suffix == ".zst" else "capture"
+        archive.add(path, arcname=name)
+        data = json.dumps(dict(capture=name, **options)).encode()
+        info = tarfile.TarInfo("input.json")
+        info.size = len(data)
+        archive.addfile(info, io.BytesIO(data))
+    subprocess.run(
+        [
+            *KUBECTL,
+            "exec",
+            "-i",
+            "replay",
+            "--",
+            "sh",
+            "-ec",
+            "tar xzf - && touch start",
+        ],
+        input=buffer.getvalue(),
+        check=True,
+        timeout=300,
+    )
+
+
+def _exchange(seq: int, reply: Any) -> tuple[str, Any]:
+    # Only repeat the transfer for the current barrier if the API stream drops.
+    # The worker is PID 1 and continues running independently of kubectl exec.
+    script = """
+        if test "$1" -gt 0; then
+            printf '%s' "$2" > response-$$.tmp
+            mv response-$$.tmp "response-$(($1-1))"
+        fi
+        until test -f "request-$1"; do sleep 0.2; done
+        cat "request-$1"
+    """
+    for attempt in range(4):
+        result = subprocess.run(
+            [
+                *KUBECTL,
+                "exec",
+                "replay",
+                "--",
+                "sh",
+                "-ec",
+                script,
+                "--",
+                str(seq),
+                json.dumps(reply),
+            ],
+            stdout=subprocess.PIPE,
+        )
+        if result.returncode == 0 and result.stdout:
+            action, payload = json.loads(result.stdout)
+            return action, payload
+        status = _get("pod", "replay")["status"]
+        if status["phase"] == "Succeeded":
+            return "finished", None
+        if status["phase"] != "Running" or attempt == 3:
+            subprocess.run([*KUBECTL, "logs", "replay", "--tail=60"])
+            raise RuntimeError(
+                f"Replay client failed: {status.get('containerStatuses')}"
+            )
+        time.sleep(2)
+    raise AssertionError("Unreachable")
+
+
+def _pod_ip(pod: str) -> str:
+    _ready(pod)
+    return _get("pod", pod)["status"]["podIP"]
+
+
 def qualify(
-    workload: dict[str, Any],
+    workload: Path,
     previous: str,
     tag: str,
     request_upgrade: Callable[[str], None],
     scale: float,
     runtime: int,
     factor_initial_data: float,
+    seed: str = "1",
 ) -> None:
-    with ExitStack() as stack:
-        _ready("kafka")
-        _ready("postgres")
-        ports = stack.enter_context(_forward("postgres", 5432))
-        ports.update(stack.enter_context(_forward("kafka", 19092)))
-        ports.update(stack.enter_context(_forward("kafka", 8081)))
-        old = _environmentd(previous)
-        with _connect(old, ports) as c:
-            catalog = q.prepare_catalog(
-                c,
-                workload,
-                None,
-                factor_initial_data,
-                scale,
-                external=True,
-            )
-        if scale == 1 and workload.get("settings", {}).get("large"):
-            assert catalog.sizes["items"] >= 30_000, catalog.sizes
-        with q.timed("Restart", q.BOOT_SECONDS):
-            _restart(old)
-            leader = stack.enter_context(_connect(old, ports))
-        with q.upgrade_churn(leader, "materialized") as promoting:
-            with q.timed("Catch-up", q.CATCHUP_SECONDS):
-                request_upgrade(tag)
-                status = _wait_for("ReadyToPromote", q.CATCHUP_SECONDS)
-                candidate = _environmentd(tag)
-            q.check_coordinator(leader, "materialized")
-            with _forward(candidate, 6878) as metrics:
-                q.check_coordinator(ForwardedPorts(metrics), "candidate")
-            with q.timed("Promotion", q.PROMOTION_SECONDS):
-                promoting.set()
-                patch = {"spec": {"forcePromote": status["requestedRolloutHash"]}}
-                subprocess.run(
-                    [
-                        *KUBECTL,
-                        "patch",
-                        INSTANCE,
-                        "--type=merge",
-                        "-p",
-                        json.dumps(patch),
-                    ],
-                    check=True,
-                )
-                promoted = _wait_for("Applied", q.PROMOTION_SECONDS)
-                assert promoted["activeGeneration"] > status["activeGeneration"]
-                assert _environmentd(tag) == candidate
-                current = stack.enter_context(_connect(candidate, ports))
-        q.replay_promoted(
-            current,
-            workload,
-            runtime,
-            catalog,
-            _memory_reader(candidate, promoted["activeGeneration"]),
+    for pod in ("kafka", "postgres", "replay"):
+        _ready(pod)
+    old = _environmentd(previous)
+    _send_client(
+        workload,
+        ip=_pod_ip(old),
+        scale=scale,
+        runtime=runtime,
+        factor=factor_initial_data,
+        seed=seed,
+    )
+    with subprocess.Popen([*KUBECTL, "logs", "-f", "replay"]) as logs:
+        try:
+            _drive_upgrade(old, tag, request_upgrade)
+        finally:
+            logs.terminate()
+
+
+def _drive_upgrade(old: str, tag: str, request_upgrade: Callable[[str], None]) -> None:
+    seq = count()
+
+    def expect(expected: str, reply: Any = None) -> None:
+        action, _ = _exchange(next(seq), reply)
+        assert action == expected, f"Expected {expected}, got {action}"
+
+    expect("restart")
+    with q.timed("Restart", q.BOOT_SECONDS):
+        _restart(old)
+        expect("upgrade", _pod_ip(old))
+    with q.timed("Catch-up", q.CATCHUP_SECONDS):
+        request_upgrade(tag)
+        status = _wait_for("ReadyToPromote", q.CATCHUP_SECONDS)
+        candidate = _environmentd(tag)
+    expect("promote", _pod_ip(candidate))
+    with q.timed("Promotion", q.PROMOTION_SECONDS):
+        patch = {"spec": {"forcePromote": status["requestedRolloutHash"]}}
+        subprocess.run(
+            [*KUBECTL, "patch", INSTANCE, "--type=merge", "-p", json.dumps(patch)],
+            check=True,
         )
+        promoted = _wait_for("Applied", q.PROMOTION_SECONDS)
+        assert promoted["activeGeneration"] > status["activeGeneration"]
+        assert _environmentd(tag) == candidate
+        expect("ready", _pod_ip(candidate))
+    read = _memory_reader(candidate, promoted["activeGeneration"])
+    reply = None
+    while True:
+        action, replicas = _exchange(next(seq), reply)
+        if action == "finished":
+            return
+        assert action == "rss", action
+        reply = read(replicas)

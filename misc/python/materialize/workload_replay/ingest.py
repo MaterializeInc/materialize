@@ -112,11 +112,11 @@ def delivery_report(err: KafkaError | None, msg: Any) -> None:
 
 
 @cache
-def make_kafka_producer(kafka_port: int):
-    """Create (and cache per port) a confluent_kafka Producer."""
+def make_kafka_producer(kafka_addr: str):
+    """Create (and cache per address) a confluent_kafka Producer."""
     return confluent_kafka.Producer(
         {
-            "bootstrap.servers": f"127.0.0.1:{kafka_port}",
+            "bootstrap.servers": kafka_addr,
             "linger.ms": 20,
             "batch.num.messages": 10000,
             "queue.buffering.max.kbytes": 1048576,
@@ -194,7 +194,7 @@ async def ingest_webhook(
 ) -> None:
     """Ingest data into a webhook source via HTTP."""
     url = (
-        f"http://127.0.0.1:{c.port('materialized', 6876)}/api/webhook/"
+        f"http://{c.host('materialized')}:{c.port('materialized', 6876)}/api/webhook/"
         f"{urllib.parse.quote(db, safe='')}/"
         f"{urllib.parse.quote(schema, safe='')}/"
         f"{urllib.parse.quote(name, safe='')}"
@@ -279,17 +279,17 @@ def get_kafka_objects(
     topic: str,
     columns: tuple,
     debezium: bool,
-    schema_registry_port: int,
-    kafka_port: int,
+    registry_addr: str,
+    kafka_addr: str,
 ):
     """
     Build and cache Kafka producer + Avro serializers for a topic/schema combo.
     `columns` MUST be a tuple so this function can be cached.
     """
 
-    registry = SchemaRegistryClient({"url": f"http://127.0.0.1:{schema_registry_port}"})
+    registry = SchemaRegistryClient({"url": f"http://{registry_addr}"})
 
-    producer = make_kafka_producer(kafka_port)
+    producer = make_kafka_producer(kafka_addr)
 
     col_names = [c.name for c in columns]
 
@@ -472,7 +472,7 @@ def ingest(
         with _reference_connection(
             ("postgres", port, ref_database),
             lambda: psycopg.connect(
-                host="127.0.0.1",
+                host=c.host("postgres"),
                 port=port,
                 user="postgres",
                 password="postgres",
@@ -529,7 +529,7 @@ def ingest(
 
         if get_kafka_value_format(child["create_sql"]) == "json":
             produce_json(
-                make_kafka_producer(_reference_port(c, "kafka")),
+                make_kafka_producer(f"{c.host('kafka')}:{_reference_port(c, 'kafka')}"),
                 topic,
                 columns,
                 rng,
@@ -555,8 +555,8 @@ def ingest(
             topic,
             tuple(columns),
             debezium,
-            _reference_port(c, "schema-registry"),
-            _reference_port(c, "kafka"),
+            f"{c.host('schema-registry')}:{_reference_port(c, 'schema-registry')}",
+            f"{c.host('kafka')}:{_reference_port(c, 'kafka')}",
         )
         now_ms = int(time.time() * 1000)
         if debezium:

@@ -8,8 +8,6 @@
 # by the Apache License, Version 2.0.
 
 
-# Use the same in-cluster service names as the local replay. Only the replay
-# client uses the second broker listener via kubectl port-forward.
 locals {
   replay_services = {
     postgres        = { pod = "postgres", port = 5432 }
@@ -35,13 +33,16 @@ locals {
       disk  = "500Gi"
       args = [
         "redpanda", "start", "--mode=dev-container", "--smp=2", "--memory=6G",
-        "--kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092",
-        "--advertise-kafka-addr=internal://kafka:9092,external://127.0.0.1:19092",
+        "--kafka-addr=0.0.0.0:9092", "--advertise-kafka-addr=kafka:9092",
         "--schema-registry-addr=0.0.0.0:8081",
         "--set", "redpanda.topic_memory_per_partition=4096",
       ]
       env = {}
     }
+  }
+  replay_security_context = {
+    allowPrivilegeEscalation = false
+    capabilities             = { drop = ["ALL"] }
   }
 }
 
@@ -98,16 +99,13 @@ resource "kubectl_manifest" "replay" {
         seccompProfile = { type = "RuntimeDefault" }
       }
       containers = [{
-        name  = each.key
-        image = local.replay_upstreams[each.key].image
-        args  = local.replay_upstreams[each.key].args
-        env   = [for k, v in local.replay_upstreams[each.key].env : { name = k, value = v }]
-        securityContext = {
-          allowPrivilegeEscalation = false
-          capabilities             = { drop = ["ALL"] }
-        }
-        resources    = { requests = { cpu = "2", memory = "8Gi" } }
-        volumeMounts = [{ name = "data", mountPath = local.replay_upstreams[each.key].data }]
+        name            = each.key
+        image           = local.replay_upstreams[each.key].image
+        args            = local.replay_upstreams[each.key].args
+        env             = [for k, v in local.replay_upstreams[each.key].env : { name = k, value = v }]
+        securityContext = local.replay_security_context
+        resources       = { requests = { cpu = "2", memory = "8Gi" } }
+        volumeMounts    = [{ name = "data", mountPath = local.replay_upstreams[each.key].data }]
         readinessProbe = {
           tcpSocket = { port = local.replay_services[each.key].port }
         }
@@ -128,4 +126,43 @@ resource "kubectl_manifest" "replay" {
   })
 
   depends_on = [kubernetes_service_v1.replay]
+}
+
+# The client owns the long-lived SQL and ingestion sessions. Keep them off
+# Kubernetes API streams, which can disconnect during a rollout.
+resource "kubectl_manifest" "replay_client" {
+  count = var.replay == null ? 0 : 1
+  yaml_body = yamlencode({
+    apiVersion = "v1"
+    kind       = "Pod"
+    metadata = {
+      name        = "replay"
+      namespace   = local.materialize_instance_namespace
+      annotations = { "karpenter.sh/do-not-disrupt" = "true" }
+    }
+    spec = {
+      restartPolicy                = "Never"
+      automountServiceAccountToken = false
+      nodeSelector                 = local.generic_node_labels
+      securityContext = {
+        runAsNonRoot   = true
+        runAsUser      = 1000
+        seccompProfile = { type = "RuntimeDefault" }
+      }
+      containers = [{
+        name            = "replay"
+        image           = var.replay.client_image
+        workingDir      = "/tmp"
+        securityContext = local.replay_security_context
+        resources       = { requests = { cpu = "12", memory = "24Gi" } }
+        env = [
+          { name = "HOME", value = "/tmp" },
+          { name = "MZ_ROOT", value = "/tmp" },
+          { name = "MZ_REPLAY_IN_CLUSTER", value = "1" },
+        ]
+        command = ["sh", "-ec", "until test -f start; do sleep 1; done; exec python3 -u -m materialize.workload_replay.cluster_client"]
+      }]
+    }
+  })
+  depends_on = [module.materialize_instance]
 }

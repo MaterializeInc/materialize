@@ -225,7 +225,9 @@ def check_messages(metrics: str, service: str) -> None:
 
 def check_coordinator(c: Composition, service: str) -> None:
     with requests.get(
-        f"http://127.0.0.1:{c.port(service, 6878)}/metrics", timeout=30, stream=True
+        f"http://{c.host(service)}:{c.port(service, 6878)}/metrics",
+        timeout=30,
+        stream=True,
     ) as response:
         response.raise_for_status()
         buckets = (

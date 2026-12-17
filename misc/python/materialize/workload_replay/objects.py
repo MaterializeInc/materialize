@@ -242,7 +242,7 @@ def run_create_objects_part_1(
                     if ref_database not in existing_dbs["postgres"]:
                         if pg_conn is None:
                             pg_conn = psycopg.connect(
-                                host="127.0.0.1",
+                                host=c.host("postgres"),
                                 port=c.default_port("postgres"),
                                 user="postgres",
                                 password="postgres",
@@ -533,7 +533,7 @@ def run_create_objects_part_1(
                 if source["type"] == "kafka":
                     topic = get_kafka_topic(source)
                     kafka_conf: dict[str, str | int | float | bool] = {
-                        "bootstrap.servers": f"127.0.0.1:{c.default_port('kafka')}"
+                        "bootstrap.servers": f"{c.host('kafka')}:{c.default_port('kafka')}"
                     }
                     admin_client = AdminClient(kafka_conf)
                     admin_client.create_topics(
