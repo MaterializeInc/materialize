@@ -1647,7 +1647,39 @@ def azure_run_names() -> tuple[str, str]:
     return f"{prefix}-rg", prefix
 
 
-def delete_azure_resource_groups(resource_group: str, env: dict[str, str]) -> None:
+def azure_group_subscription(
+    path: Path, resource_group: str, env: dict[str, str]
+) -> str | None:
+    """Return the subscription of this run's resource group, if recorded."""
+    # A partial apply can leave a resource group without any root outputs.
+    try:
+        state = json.loads(
+            spawn.capture(["terraform", "state", "pull"], cwd=path, env=env)
+        )
+    except (subprocess.CalledProcessError, json.JSONDecodeError):
+        return None
+    for resource in state.get("resources", []):
+        if (
+            resource.get("module")
+            or resource.get("type") != "azurerm_resource_group"
+            or resource.get("name") != "materialize"
+        ):
+            continue
+        for instance in resource.get("instances", []):
+            group_id = instance.get("attributes", {}).get("id") or ""
+            match = re.fullmatch(
+                rf"/subscriptions/([^/]+)/resourceGroups/{re.escape(resource_group)}",
+                group_id,
+                re.IGNORECASE,
+            )
+            if match:
+                return match[1]
+    return None
+
+
+def delete_azure_resource_groups(
+    resource_group: str, subscription: str, env: dict[str, str]
+) -> None:
     """Requests deletion of the run's resource group and its AKS node resource
     groups, whatever `terraform destroy` left behind.
 
@@ -1658,11 +1690,13 @@ def delete_azure_resource_groups(resource_group: str, env: dict[str, str]) -> No
     submitted with --no-wait, because Azure finishes an accepted deletion
     server-side even if this job is killed before it completes.
     """
+    scope = ["--subscription", subscription]
     groups = spawn.capture(
         [
             "az",
             "group",
             "list",
+            *scope,
             "--query",
             f"[?starts_with(name, 'MC_{resource_group}_')].name",
             "--output",
@@ -1674,13 +1708,22 @@ def delete_azure_resource_groups(resource_group: str, env: dict[str, str]) -> No
     for group in [*groups, resource_group]:
         try:
             exists = spawn.capture(
-                ["az", "group", "exists", "--name", group], env=env
+                ["az", "group", "exists", *scope, "--name", group], env=env
             ).strip()
             if exists != "true":
                 continue
             print(f"--- Requesting deletion of resource group {group}")
             spawn.runv(
-                ["az", "group", "delete", "--name", group, "--yes", "--no-wait"],
+                [
+                    "az",
+                    "group",
+                    "delete",
+                    *scope,
+                    "--name",
+                    group,
+                    "--yes",
+                    "--no-wait",
+                ],
                 env=env,
             )
         except subprocess.CalledProcessError:
@@ -1723,31 +1766,35 @@ def workflow_azure_temporary(c: Composition, parser: WorkflowArgumentParser) -> 
         env=venv_env,
     )
 
+    if os.getenv("CI"):
+        username = os.getenv("AZURE_SERVICE_ACCOUNT_USERNAME")
+        password = os.getenv("AZURE_SERVICE_ACCOUNT_PASSWORD")
+        tenant = os.getenv("AZURE_SERVICE_ACCOUNT_TENANT")
+        assert username, "AZURE_SERVICE_ACCOUNT_USERNAME has to be set"
+        assert password, "AZURE_SERVICE_ACCOUNT_PASSWORD has to be set"
+        assert tenant, "AZURE_SERVICE_ACCOUNT_TENANT has to be set"
+        login = subprocess.run(
+            [
+                "az",
+                "login",
+                "--service-principal",
+                "--username",
+                username,
+                "--password",
+                password,
+                "--tenant",
+                tenant,
+            ],
+            env=venv_env,
+        )
+        # CalledProcessError would include the password in the command line.
+        if login.returncode:
+            raise UIError("az login failed")
+
     mz_debug_build_thread: threading.Thread | None = None
     try:
         if args.run_mz_debug:
             mz_debug_build_thread = build_mz_debug_async()
-        if os.getenv("CI"):
-            username = os.getenv("AZURE_SERVICE_ACCOUNT_USERNAME")
-            password = os.getenv("AZURE_SERVICE_ACCOUNT_PASSWORD")
-            tenant = os.getenv("AZURE_SERVICE_ACCOUNT_TENANT")
-            assert username, "AZURE_SERVICE_ACCOUNT_USERNAME has to be set"
-            assert password, "AZURE_SERVICE_ACCOUNT_PASSWORD has to be set"
-            assert tenant, "AZURE_SERVICE_ACCOUNT_TENANT has to be set"
-            subprocess.run(
-                [
-                    "az",
-                    "login",
-                    "--service-principal",
-                    "--username",
-                    username,
-                    "--password",
-                    password,
-                    "--tenant",
-                    tenant,
-                ],
-                env=venv_env,
-            )
 
         vars = [
             "-var",
@@ -1792,11 +1839,18 @@ def workflow_azure_temporary(c: Composition, parser: WorkflowArgumentParser) -> 
             env=venv_env,
         ).strip()
 
+        subscription = azure_group_subscription(path, resource_group_name, venv_env)
+        if not subscription:
+            raise UIError(
+                "could not verify the cluster subscription in Terraform state"
+            )
         spawn.runv(
             [
                 "az",
                 "aks",
                 "get-credentials",
+                "--subscription",
+                subscription,
                 "--overwrite-existing",
                 "--resource-group",
                 resource_group_name,
@@ -1845,7 +1899,11 @@ def workflow_azure_temporary(c: Composition, parser: WorkflowArgumentParser) -> 
             run_mz_debug(env=venv_env)
 
         if args.cleanup:
+            subscription = azure_group_subscription(path, resource_group, venv_env)
             try:
                 state.destroy(env=venv_env)
             finally:
-                delete_azure_resource_groups(resource_group, venv_env)
+                if subscription:
+                    delete_azure_resource_groups(resource_group, subscription, venv_env)
+                else:
+                    print("Skipping forced group deletion: no matching group in state")
