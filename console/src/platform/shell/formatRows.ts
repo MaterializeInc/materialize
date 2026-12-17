@@ -120,7 +120,7 @@ export default function formatRows(cols: Column[], rows: unknown[][]) {
     return row.map((cell, idx) => {
       const colType = cols[idx].type_oid;
       const formatFn = MZ_DATA_TYPE_TO_FORMAT_FN.get(colType);
-      if (formatFn) {
+      if (formatFn && cell !== null) {
         return formatFn(cell);
       }
       return formatCellDefault(cell);
