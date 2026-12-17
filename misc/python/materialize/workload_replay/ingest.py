@@ -60,11 +60,23 @@ def reuse_reference_connections() -> Generator[None]:
     """Reuse reference connections in this thread and close them on exit."""
     previous = getattr(_reference_connections, "scope", None)
     with ExitStack() as stack:
-        _reference_connections.scope = (stack, {})
+        _reference_connections.scope = (stack, {}, {})
         try:
             yield
         finally:
             _reference_connections.scope = previous
+
+
+def _reference_port(c: Composition, service: str) -> int:
+    # Resolving a port runs docker compose. The upstream containers keep their
+    # ports for the lifetime of an ingestion thread, even across a promotion.
+    scope = getattr(_reference_connections, "scope", None)
+    if scope is None:
+        return c.default_port(service)
+    _, _, ports = scope
+    if service not in ports:
+        ports[service] = c.default_port(service)
+    return ports[service]
 
 
 def _connection_open(conn: Any) -> bool:
@@ -76,8 +88,9 @@ def _reference_connection(
     key: tuple[str, int, str], connect: Callable[[], Any]
 ) -> Generator[Any]:
     with ExitStack() as temporary:
-        stack, connections = getattr(_reference_connections, "scope", None) or (
+        stack, connections, _ = getattr(_reference_connections, "scope", None) or (
             temporary,
+            {},
             {},
         )
         conn = connections.get(key)
@@ -455,7 +468,7 @@ def ingest(
         ref_database, ref_schema, ref_table = get_postgres_reference_db_schema_table(
             child
         )
-        port = c.default_port("postgres")
+        port = _reference_port(c, "postgres")
         with _reference_connection(
             ("postgres", port, ref_database),
             lambda: psycopg.connect(
@@ -484,7 +497,7 @@ def ingest(
     elif source["type"] == "mysql":
         ref_database, ref_table = get_mysql_reference_db_table(child)
 
-        port = c.default_port("mysql")
+        port = _reference_port(c, "mysql")
         with _reference_connection(
             ("mysql", port, ref_database),
             lambda: pymysql.connect(
@@ -516,7 +529,7 @@ def ingest(
 
         if get_kafka_value_format(child["create_sql"]) == "json":
             produce_json(
-                make_kafka_producer(c.default_port("kafka")),
+                make_kafka_producer(_reference_port(c, "kafka")),
                 topic,
                 columns,
                 rng,
@@ -542,8 +555,8 @@ def ingest(
             topic,
             tuple(columns),
             debezium,
-            c.default_port("schema-registry"),
-            c.default_port("kafka"),
+            _reference_port(c, "schema-registry"),
+            _reference_port(c, "kafka"),
         )
         now_ms = int(time.time() * 1000)
         if debezium:

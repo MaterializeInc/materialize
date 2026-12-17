@@ -23,7 +23,36 @@ from materialize.cli.mz_workload_capture import parse_mz_list
 from materialize.workload_replay import data
 from materialize.workload_replay import ingest as ingest_module
 from materialize.workload_replay.column import Column
+from materialize.workload_replay.qualification import (
+    MESSAGE_SECONDS,
+    check_memory,
+    check_messages,
+)
 from materialize.workload_replay.replay import pg_params_to_psycopg
+
+
+def test_coordinator_budget_per_message_kind() -> None:
+    def histogram(kind: str, within: int, total: int) -> str:
+        return (
+            f'mz_slow_message_handling_bucket{{message_kind="{kind}",le="{MESSAGE_SECONDS}"}} {within}\n'
+            f'mz_slow_message_handling_bucket{{message_kind="{kind}",le="+Inf"}} {total}\n'
+        )
+
+    fast = histogram("execute", 100000, 100000)
+    check_messages(fast, "leader")
+    with pytest.raises(AssertionError, match="follower: 1 caught_up"):
+        check_messages(fast + histogram("caught_up", 9, 10), "follower")
+    with pytest.raises(AssertionError, match="No coordinator"):
+        check_messages("", "leader")
+
+
+def test_memory_budget_ignores_warmup_and_isolated_spikes() -> None:
+    check_memory("mz_probe", [100] * 60 + [800] * 650 + [2000] * 10)
+
+
+def test_memory_budget_detects_late_growth() -> None:
+    with pytest.raises(AssertionError, match="mz_probe RSS grew"):
+        check_memory("mz_probe", [800] * 600 + [800 + 4 * i for i in range(120)])
 
 
 def test_pg_params_to_psycopg_rewrites_placeholders() -> None:
@@ -140,6 +169,7 @@ def test_continuous_ingestion_reuses_and_closes_connection(
             thread.join(timeout=5)
     assert batches == 3
     assert connect.call_count == 1
+    c.default_port.assert_called_once_with(source_type)
     if source_type == "mysql" and fail_write:
         conn.close.assert_not_called()
     else:

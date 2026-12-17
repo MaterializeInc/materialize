@@ -178,6 +178,40 @@ Prints statistics about captured workloads without running them.
 bin/mzcompose --find workload-replay run stats [files]
 ```
 
+#### Large upgrade workflow
+
+Release qualification runs `large-upgrade` once on a dedicated 192 GB agent.
+It selects the capture marked `settings.large: true`, applies its data multiplier
+and replays it on the previous published minor release. The workflow adds
+270 schemas with 100 items each, reusing view queries from the live catalog.
+Each schema gets a reader role with default privileges and a cluster. One in
+three added clusters is paused. The current capture brings the total to about
+30,500 items, 362 user clusters and 272 replicas.
+
+The workflow times a restart, then creates and drops views and renames a
+cluster while the candidate catches up and takes over. It checks the catalog
+counts across promotion and runs ingestion, queries and periodic DDL on the
+new leader for 12 hours. Both query and ingestion counters must advance every
+hour. The provisional limits in
+`misc/python/materialize/workload_replay/qualification.py` cover restart,
+catch-up, promotion, individual DDL statements and coordinator messages.
+
+The workflow samples resident memory for environmentd and each of
+`mz_probe`, `mz_system` and `mz_catalog_server` separately. It skips the first
+hour of warmup and compares median usage in the second and last hours. It
+fails if growth exceeds both 256 MiB and 20% of the baseline.
+
+For a local smoke test, choose a small capture with views, queries and ongoing ingestion.
+`--scale` controls the added schemas, `--factor-initial-data` controls the
+captured data, and `--runtime` sets the post-upgrade duration in seconds.
+The workflow clears the selected Compose project's volumes on startup.
+
+```bash
+bin/mzcompose --project-name replay-smoke --find workload-replay run large-upgrade \
+  --scale 0.01 --factor-initial-data 0.0001 --runtime 120 workload_example.yml
+bin/mzcompose --project-name replay-smoke --find workload-replay down
+```
+
 **Options:**
 | Option | Description | Default |
 |--------|-------------|---------|

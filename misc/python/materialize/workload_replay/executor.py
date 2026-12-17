@@ -19,7 +19,8 @@ import random
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from typing import Any
 
 from materialize.docker import mz_image
@@ -101,7 +102,52 @@ def test(
     When `during_continuous` is set, the continuous phase runs until the
     callback returns instead of for `runtime` seconds.
     """
+    stats = prepare_workload(
+        c,
+        workload,
+        file,
+        factor_initial_data,
+        verbose,
+        create_objects,
+        initial_data,
+        early_initial_data,
+    )
+    with continuous_workload(
+        c,
+        workload,
+        factor_ingestions,
+        factor_queries,
+        verbose,
+        run_ingestions,
+        run_queries,
+        max_concurrent_queries,
+    ) as (stop_event, replay_stats):
+        if during_continuous is not None:
+            during_continuous()
+        else:
+            stop_event.wait(timeout=runtime)
+    stats.update(replay_stats)
+    return stats
+
+
+def prepare_workload(
+    c: Composition,
+    workload: dict[str, Any],
+    file: pathlib.Path,
+    factor_initial_data: float,
+    verbose: bool,
+    create_objects: bool = True,
+    initial_data: bool = True,
+    early_initial_data: bool = True,
+) -> dict[str, Any]:
+    """Start the services and hydrate the captured workload."""
     print(f"--- {posixpath.relpath(file, LOCATION)}")
+    settings = workload.get("settings", {})
+    if settings.get("scale_data", True):
+        factor_initial_data *= settings.get("factor_initial_data_multiplier", 1.0)
+    else:
+        factor_initial_data = 1.0
+    print(f"Initial data factor: {factor_initial_data}")
     services = set()
 
     has_iceberg = False
@@ -146,13 +192,8 @@ def test(
     )
     print(f"Console available: http://127.0.0.1:{c.port('materialized', 6874)}")
 
-    threads = []
     stop_event = threading.Event()
-    query_stats: dict[str, Any] = {"total": 0, "failed": 0, "slow": 0}
-    stats: dict[str, Any] = {
-        "queries": query_stats,
-        "ingestions": {"total": 0, "failed": 0, "slow": 0},
-    }
+    stats: dict[str, Any] = {}
     if create_objects:
         start_time = time.time()
         run_create_objects_part_1(c, services, workload, verbose)
@@ -234,11 +275,32 @@ def test(
     finally:
         stop_event.set()
         stats_thread.join()
-        stop_event.clear()
 
     if not created_data:
         del stats["initial_data"]
 
+    return stats
+
+
+@contextmanager
+def continuous_workload(
+    c: Composition,
+    workload: dict[str, Any],
+    factor_ingestions: float = 1,
+    factor_queries: float = 1,
+    verbose: bool = False,
+    run_ingestions: bool = True,
+    run_queries: bool = True,
+    max_concurrent_queries: int = 1000,
+) -> Generator[tuple[threading.Event, dict[str, Any]]]:
+    """Replay until the caller exits. Signal early termination on worker failure."""
+    stop_event = threading.Event()
+    threads = []
+    query_stats: dict[str, Any] = {"total": 0, "failed": 0, "slow": 0}
+    stats: dict[str, Any] = {
+        "queries": query_stats,
+        "ingestions": {"total": 0, "failed": 0, "slow": 0},
+    }
     if run_ingestions:
         print("Starting continuous ingestions")
         threads.extend(
@@ -266,34 +328,29 @@ def test(
                 ),
             )
         )
-    if threads:
-        stats["docker"] = []
-        threads.append(
-            PropagatingThread(
-                target=docker_stats,
-                name="docker-stats",
-                args=(stats["docker"], stop_event),
-            )
-        )
-        for thread in threads:
-            thread.start()
-
-        try:
-            if during_continuous is not None:
-                during_continuous()
-            else:
-                stop_event.wait(timeout=runtime)
-        finally:
-            stop_event.set()
-            for thread in threads:
-                thread.join()
-            print_replay_stats(stats)
-    elif during_continuous is not None:
-        during_continuous()
-    else:
+    if not threads:
         print("No continuous ingestions or queries defined, skipping phase")
+        stop_event.set()
+        yield stop_event, stats
+        return
 
-    return stats
+    stats["docker"] = []
+    threads.append(
+        PropagatingThread(
+            target=docker_stats,
+            name="docker-stats",
+            args=(stats["docker"], stop_event),
+        )
+    )
+    for thread in threads:
+        thread.start()
+    try:
+        yield stop_event, stats
+    finally:
+        stop_event.set()
+        for thread in threads:
+            thread.join()
+        print_replay_stats(stats)
 
 
 def benchmark(
@@ -335,17 +392,6 @@ def benchmark(
         "minio",
         "azurite",
     ]
-
-    # When scale_data is false, use 100% initial data
-    settings = workload.get("settings", {})
-    if not settings.get("scale_data", True):
-        factor_initial_data = 1.0
-    else:
-        # A workload can shrink itself further via
-        # `settings.factor_initial_data_multiplier` — useful when a single
-        # captured workload is dramatically larger than the rest and would
-        # blow past the CI timeout at the global factor.
-        factor_initial_data *= settings.get("factor_initial_data_multiplier", 1.0)
 
     print_workload_stats(file, workload)
 

@@ -240,6 +240,18 @@ steps:
         agents:
           queue: hetzner-x86-64-dedi-48cpu-192gb
 
+      - id: large-workload-upgrade
+        topics: [0dt-migration, iceberg, kafka, kafka-sink, mysql, postgres, sql-server, ssh-tunnel, upgrade]
+        label: "Large catalog upgrade and 12-hour workload replay"
+        depends_on: build-x86_64
+        timeout_in_minutes: 1440
+        plugins:
+          - ./ci/plugins/mzcompose:
+              composition: workload-replay
+              run: large-upgrade
+        agents:
+          queue: hetzner-x86-64-dedi-48cpu-192gb
+
   - group: SQLsmith
     key: sqlsmith
     steps:
