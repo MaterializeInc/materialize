@@ -16,6 +16,7 @@
 
 import subprocess
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import psycopg2
 import pytest
@@ -119,3 +120,18 @@ def test_atomic_swap_raises_the_swap_error_when_rollback_fails():
     )
     with pytest.raises(PermissionDeniedError):
         swap_adapter(handle).try_atomic_swap(SWAP_SQL)
+
+
+@pytest.mark.parametrize("drop_error", [None, RuntimeError("drop failed")])
+def test_schema_inspection_cleans_up_after_type_error(drop_error):
+    adapter = MaterializeAdapter.__new__(MaterializeAdapter)
+    connections = Mock()
+    adapter.connections = connections
+    connections.get_thread_connection.return_value.handle.info.backend_pid = 42
+    connections.execute.side_effect = [None, (None, Mock(rows=[("n", 23)])), drop_error]
+    connections.data_type_code_to_name.side_effect = ValueError("type lookup failed")
+
+    with pytest.raises(ValueError, match="type lookup failed"):
+        adapter.get_column_schema_from_query("--#dbt_sbq_parse_header#--select 1 as n")
+
+    connections.execute.assert_called_with("drop view mz_temp.__dbt_sbq42")

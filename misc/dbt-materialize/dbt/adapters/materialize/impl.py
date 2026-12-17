@@ -299,30 +299,33 @@ class MaterializeAdapter(PostgresAdapter, SQLAdapter):
             self.connections.execute(sql_header)
         self.connections.execute(f"create temporary view {view_name} as {sql_view_def}")
 
-        # Fetch the names and types of each column in the view. Schema ID 0
-        # indicates the temporary schema.
-        _, table = self.connections.execute(
-            f"""select c.name, c.type_oid
-            from mz_columns c
-            join mz_relations r ON c.id = r.id
-            where r.schema_id = '0' AND r.name = '{view_name}'""",
-            fetch=True,
-        )
-        columns = [
-            self.Column.create(
-                column_name, self.connections.data_type_code_to_name(column_type_code)
+        drop_view = f"drop view mz_temp.{view_name}"
+        try:
+            # Schema ID 0 identifies temporary views.
+            _, table = self.connections.execute(
+                f"""select c.name, c.type_oid
+                from mz_columns c
+                join mz_relations r ON c.id = r.id
+                where r.schema_id = '0' AND r.name = '{view_name}'""",
+                fetch=True,
             )
-            # https://peps.python.org/pep-0249/#description
-            for column_name, column_type_code in table.rows
-        ]
+            columns = [
+                self.Column.create(
+                    column_name,
+                    self.connections.data_type_code_to_name(column_type_code),
+                )
+                # https://peps.python.org/pep-0249/#description
+                for column_name, column_type_code in table.rows
+            ]
+        except Exception:
+            # Preserve the inspection error if the session is already unusable.
+            try:
+                self.connections.execute(drop_view)
+            except Exception as exc:
+                logger.debug(f"Failed to drop temporary view {view_name}: {exc}")
+            raise
 
-        # Drop the temporary view, so that we can reuse its name if this
-        # function is called again on the same thread. It's okay if we leak this
-        # view (e.g., if an error above causes us to return early), as temporary
-        # views are automatically dropped by Materialize when the connection
-        # terminates.
-        self.connections.execute(f"drop view {view_name}")
-
+        self.connections.execute(drop_view)
         return columns
 
     # Serialization failures include DDL commits that would change an outcome
