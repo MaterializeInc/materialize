@@ -35,6 +35,11 @@ const ROUTES_SKIPPED_BY_LOGIN_BOX: ReadonlySet<string> = new Set([
   "stepUpUrl",
 ]);
 
+// Where the login box finishes a social sign-in and keeps its PKCE verifier.
+// These mirror Frontegg 7.138.0 too.
+export const SOCIAL_LOGIN_SUCCESS_PATH = "/account/social/success";
+export const CODE_VERIFIER_STORAGE_KEY = "FRONTEGG_CODE_VERIFIER";
+
 /**
  * True when Frontegg's login box would treat `pathname` as one of its own
  * pages after sign-in.
