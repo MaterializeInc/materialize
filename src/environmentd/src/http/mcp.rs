@@ -1681,10 +1681,14 @@ fn handle_tools_list(
     read_data_product_tool_enabled: bool,
     max_response_size: usize,
 ) -> Result<McpResult, McpRequestError> {
-    let size_hint = format!(
-        "Response limit: {:.1} MB.",
-        f64::cast_lossy(max_response_size) / 1_000_000.0
-    );
+    let size_hint = if max_response_size < 1_000_000 {
+        format!("Response limit: {max_response_size} bytes.")
+    } else {
+        format!(
+            "Response limit: {:.1} MB.",
+            f64::cast_lossy(max_response_size) / 1_000_000.0
+        )
+    };
 
     let tools = match endpoint_type {
         McpEndpointType::Agent => {
@@ -3497,6 +3501,18 @@ mod tests {
                 bind_with_stub_catalog(sql).is_err(),
                 "{sql} should be rejected"
             );
+        }
+    }
+
+    #[mz_ore::test]
+    fn test_tools_list_small_response_limit() {
+        let result = handle_tools_list(McpEndpointType::Developer, true, false, 1024).unwrap();
+        let McpResult::ToolsList(list) = result else {
+            panic!("Expected ToolsList result");
+        };
+        assert_eq!(list.tools.len(), 2);
+        for tool in list.tools {
+            assert!(tool.description.contains("Response limit: 1024 bytes."));
         }
     }
 
