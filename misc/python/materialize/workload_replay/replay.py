@@ -84,7 +84,7 @@ def _record_query_error(
         and INVALID_INPUT_SYNTAX not in message
         and "unknown catalog item" not in message
     ):
-        stats.setdefault("first_unexpected_error", (message, sql))
+        stats.setdefault("unexpected_errors", {}).setdefault(message, sql)
 
 
 def run_query(

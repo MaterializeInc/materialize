@@ -200,8 +200,9 @@ counts across promotion. For 12 hours the new leader runs ingestion and queries
 alongside periodic view creation, view deletion and cluster renames. Both query
 and ingestion counters must advance every hour. Once replay workers finish,
 the workflow fails if a query that succeeded in the capture failed after
-promotion, except for `invalid input syntax for type` and `unknown catalog item`.
-The provisional limits in
+promotion. It ignores `invalid input syntax for type` and `unknown catalog item`.
+A missing `_dbt_deploy` schema or cluster is tolerated only if it was already
+absent on the previous release. The provisional limits in
 `misc/python/materialize/workload_replay/qualification.py` cover restart,
 catch-up, promotion, individual DDL statements and coordinator messages.
 

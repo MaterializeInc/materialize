@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import random
+import subprocess
 import threading
 from collections import defaultdict
 from pathlib import Path
@@ -23,6 +24,7 @@ import pytest
 import zstandard
 
 from materialize.cli.mz_workload_capture import parse_mz_list
+from materialize.ui import CommandFailureCausedUIError
 from materialize.workload_replay import data, objects, qualification, replay, util
 from materialize.workload_replay import ingest as ingest_module
 from materialize.workload_replay.column import Column
@@ -32,6 +34,53 @@ from materialize.workload_replay.qualification import (
     check_messages,
 )
 from materialize.workload_replay.replay import pg_params_to_psycopg
+
+
+@pytest.mark.parametrize(
+    "exit_code, oom, failure",
+    [("137", "false", None), ("1", "false", "exit code 1"), ("137", "true", "OOM")],
+)
+def test_late_container_exit_before_restart(
+    monkeypatch: pytest.MonkeyPatch, exit_code: str, oom: str, failure: str | None
+) -> None:
+    c = Mock()
+    c.container_id.return_value = "old"
+    c.invoke.side_effect = CommandFailureCausedUIError(
+        "kill failed",
+        cmd=[],
+        stderr="tried to kill container, but did not receive an exit event",
+    )
+    output = Mock(side_effect=[exit_code, oom])
+    monkeypatch.setattr(subprocess, "check_output", output)
+    if failure:
+        with pytest.raises(AssertionError, match=failure):
+            qualification._kill_for_restart(c)
+    else:
+        qualification._kill_for_restart(c)
+    output.assert_any_call(["docker", "wait", "old"], text=True, timeout=30)
+
+
+def test_unrelated_kill_error_fails_restart() -> None:
+    c = Mock()
+    c.invoke.side_effect = CommandFailureCausedUIError(
+        "kill failed", cmd=[], stderr="permission denied"
+    )
+    with pytest.raises(CommandFailureCausedUIError):
+        qualification._kill_for_restart(c)
+
+
+@pytest.mark.parametrize("kind", ["schema", "cluster"])
+def test_missing_deploy_object_requires_preexisting_absence(kind: str) -> None:
+    name = "staging_dbt_deploy"
+    errors = {f"XX000: unknown {kind} '{name}'": "SELECT 1"}
+    stats = {"unexpected_errors": errors}
+    qualification.check_query_errors(stats, set())
+    with pytest.raises(AssertionError, match=f"unknown {kind}"):
+        qualification.check_query_errors(stats, {(kind, name)})
+
+    errors[f"XX000: unknown {kind} 'other'"] = "SELECT 2"
+    with pytest.raises(AssertionError, match="other"):
+        qualification.check_query_errors(stats, set())
 
 
 def test_query_errors_use_each_captured_outcome(
@@ -63,14 +112,14 @@ def test_query_errors_use_each_captured_outcome(
     run("error", "internal error")
     run("success", "invalid input syntax for type integer")
     run("success", "unknown catalog item")
-    qualification.check_query_errors(stats)
+    qualification.check_query_errors(stats, set())
 
     run("success", "internal error")
     run("success")
     assert stats["failed"] == 4
     assert len(stats["timings"]) == 1
     with pytest.raises(AssertionError, match="internal error"):
-        qualification.check_query_errors(stats)
+        qualification.check_query_errors(stats, set())
 
 
 def test_query_connection_error_fails_qualification(
@@ -83,7 +132,7 @@ def test_query_connection_error_fails_qualification(
     query = {"sql": "SELECT 1", "finished_status": "success"}
     replay.run_query(c, query, stats, False, threading.Event())
     with pytest.raises(AssertionError, match="connection refused"):
-        qualification.check_query_errors(stats)
+        qualification.check_query_errors(stats, set())
 
 
 def test_view_creation_time_excludes_failed_attempts(
