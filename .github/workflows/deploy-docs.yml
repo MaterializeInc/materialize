@@ -44,6 +44,7 @@ jobs:
 
   deploy:
     name: Deploy docs
+    if: github.repository == 'MaterializeInc/materialize'
     needs: lint
     runs-on: ubuntu-26.04
     timeout-minutes: 30
