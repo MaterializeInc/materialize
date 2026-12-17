@@ -1905,6 +1905,14 @@ async fn handle_tools_call(
         (McpEndpointType::Unified, ToolsCallParams::GetDataProductDetails(p)) => {
             get_data_product_read_details(client, &p.name, max_response_size).await
         }
+        (
+            McpEndpointType::Agent,
+            ToolsCallParams::ReadDataProduct(_) | ToolsCallParams::Query(_),
+        ) if !read_data_product_tool_enabled && !query_tool_enabled => {
+            Err(McpRequestError::ToolNotFound(format!(
+                "{tool_name} tool is not available. Only get_data_products and get_data_product_details are enabled."
+            )))
+        }
         (McpEndpointType::Agent, ToolsCallParams::ReadDataProduct(_))
             if !read_data_product_tool_enabled =>
         {
