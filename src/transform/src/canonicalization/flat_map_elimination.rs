@@ -37,6 +37,10 @@ use crate::TransformCtx;
 /// and 1000 took a full scan. Without an index the `Filter` costs time per row and element,
 /// 0.5 s at 100 elements and 1.7 s at 300 for that table, where the join took 0.06 s at any
 /// count.
+///
+/// The constant has to stay within what `LiteralConstraints` looks up, or an indexed input
+/// pays that per-row cost too. `test/sqllogictest/transform/flat_map_literal_filter.slt` plans
+/// exactly this many elements and fails when they are no longer looked up.
 const MAX_FILTER_ELEMENTS: usize = 100;
 
 /// Attempts to eliminate FlatMaps that are sure to have 0 or 1 results on each input row.
@@ -92,6 +96,7 @@ impl FlatMapElimination {
             return;
         }
         let e = inner.arity();
+        // Unpack `key = #e` or `#e = key`.
         let Some((pos, key, eq)) = predicates.iter().enumerate().find_map(|(i, p)| {
             let MirScalarExpr::CallBinary {
                 func: eq @ BinaryFunc::Eq(_),
@@ -145,16 +150,22 @@ impl FlatMapElimination {
         if let Some(elements) = elements {
             let elem_type = out_types.into_element().scalar_type;
             // `#e` is the element that matched. `key` can equal it and still differ from it, as
-            // a numeric with another scale does.
-            let mut matched = MirScalarExpr::literal_null(elem_type.clone());
+            // a numeric with another scale does. The `Filter` keeps only rows that match an
+            // element, so the last element needs no test and `#e` is never null.
+            let mut matched = None;
             let mut tests = Vec::new();
             for row in elements.iter().rev() {
                 let lit = MirScalarExpr::literal_ok(row.unpack_first(), elem_type.clone());
                 let test = key.clone().call_binary(lit.clone(), eq.clone());
-                matched = test.clone().if_then_else(lit, matched);
+                matched = Some(match matched {
+                    Some(rest) => test.clone().if_then_else(lit, rest),
+                    None => lit,
+                });
                 tests.push(test);
             }
             tests.reverse();
+            // Without elements the `Filter` keeps no rows.
+            let matched = matched.unwrap_or_else(|| MirScalarExpr::literal_null(elem_type));
             let test = match tests.len() {
                 0 => MirScalarExpr::literal_false(),
                 1 => tests.into_element(),

@@ -699,7 +699,7 @@ fn find_redundancy(
                     // then matches a row of `input` exactly if it satisfies them. If they read
                     // anything else, rows of the source that agree on `key` can differ in
                     // whether they reached `input`.
-                    let predicates_read_only = |key: &Vec<usize>| {
+                    let predicates_depend_only_on = |key: &Vec<usize>| {
                         let key_columns = key
                             .iter()
                             .filter_map(|c| input_prov.dereferenced_projection[*c].as_ref())
@@ -714,7 +714,7 @@ fn find_redundancy(
                     // Find an unique key for input that has all columns equated to other.
                     if keys
                         .iter()
-                        .any(|key| all_key_columns_equated(key) && predicates_read_only(key))
+                        .any(|key| all_key_columns_equated(key) && predicates_depend_only_on(key))
                     {
                         // Find out whether we can produce input's projection strictly with
                         // elements in other's projection.

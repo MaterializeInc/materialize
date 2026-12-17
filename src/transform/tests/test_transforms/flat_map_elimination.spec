@@ -175,7 +175,7 @@ Filter (#0 = #2)
   FlatMap unnest_array({1, 2, 3})
     Get t0
 ----
-Map (case when (#0 = 1) then 1 else case when (#0 = 2) then 2 else case when (#0 = 3) then 3 else null end end end)
+Map (case when (#0 = 1) then 1 else case when (#0 = 2) then 2 else 3 end end)
   Filter ((#0 = 1) OR (#0 = 2) OR (#0 = 3))
     Get t0
 
@@ -186,7 +186,7 @@ Filter (#2 = (#0 + #1)) AND (#1 > 5)
     Get t0
 ----
 Filter (#1 > 5)
-  Map (case when ((#0 + #1) = 1) then 1 else case when ((#0 + #1) = 2) then 2 else null end end)
+  Map (case when ((#0 + #1) = 1) then 1 else 2 end)
     Filter (((#0 + #1) = 1) OR ((#0 + #1) = 2))
       Get t0
 
@@ -196,7 +196,7 @@ Filter (#0 = #2)
   FlatMap wrap1(1, null::bigint, 3, null::bigint)
     Get t0
 ----
-Map (case when (#0 = 1) then 1 else case when (#0 = 3) then 3 else null end end)
+Map (case when (#0 = 1) then 1 else 3 end)
   Filter ((#0 = 1) OR (#0 = 3))
     Get t0
 
@@ -218,6 +218,20 @@ Filter (#0 = #2)
 Filter (#0 = #2)
   CrossJoin
     Get t0
+    FlatMap wrap1(1, 3, 3)
+      Constant
+        - ()
+
+# PredicatePushdown turns the filter over the cross join into a join on the equality.
+apply pipeline=(FlatMapElimination,PredicatePushdown) enable_flat_map_equality_rewrite=true
+Filter (#0 = #2)
+  FlatMap wrap1(1, 3, 3)
+    Get t0
+----
+Join on=(#0 = #2)
+  Filter true
+    Get t0
+  Filter (#0) IS NOT NULL
     FlatMap wrap1(1, 3, 3)
       Constant
         - ()
