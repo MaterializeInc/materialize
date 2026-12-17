@@ -197,3 +197,16 @@ mcp-agent
 ----
 200 OK
 {"jsonrpc":"2.0","id":41,"result":{"content":[{"type":"text","text":"Query validation failed: Invalid data product name: users\"; DROP TABLE users; --. Expected a valid object name, e.g. '\"database\".\"schema\".\"name\"' or 'my_view'"}],"isError":true}}
+
+# Reject blank overrides before the catalog lookup.
+mcp-agent
+{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"read_data_product","arguments":{"name":"nonexistent_product","cluster":""}}}
+----
+200 OK
+{"jsonrpc":"2.0","id":42,"result":{"content":[{"type":"text","text":"Query validation failed: cluster must not be empty or whitespace-only"}],"isError":true}}
+
+mcp-agent
+{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"read_data_product","arguments":{"name":"nonexistent_product","cluster":"   "}}}
+----
+200 OK
+{"jsonrpc":"2.0","id":43,"result":{"content":[{"type":"text","text":"Query validation failed: cluster must not be empty or whitespace-only"}],"isError":true}}
