@@ -460,17 +460,16 @@ impl RedundantJoin {
     }
 }
 
-/// A relationship between a collections columns and some source columns.
+/// Relates the columns of a collection, the bearer `B`, to the columns of a
+/// source `S`, named by `id`.
 ///
-/// An instance of this type indicates that some of the bearer's columns
-/// derive from `id`. In particular, the non-`None` elements in
-/// `dereferenced_projection` correspond to columns that can be derived
-/// from `id`'s projection.
+/// `π` projects `B` onto its columns with a `Some` entry in
+/// `dereferenced_projection`, and `S` onto those entries' expressions. Both
+/// yield sets of distinct rows. `σ(S)` is the rows of `S` that satisfy all of
+/// `predicates`. Then:
 ///
-/// The guarantee is that projected on to these columns, the distinct values
-/// of the bearer are contained in the set of distinct values of projected
-/// columns of `id`. In the case that `exact` is set, the bearer's set equals
-/// that of the rows of `id` that satisfy `predicates`.
+/// * `π(B) ⊆ π(S)`, always.
+/// * `π(B) = π(σ(S))` if `exact` is set.
 #[derive(Clone, Debug, Ord, Eq, PartialOrd, PartialEq)]
 pub struct ProvInfo {
     /// The Id (local or global) of the source.
@@ -480,9 +479,8 @@ pub struct ProvInfo {
     /// be expressed as scalar expression referencing only columns of the
     /// underlying Get operator.
     dereferenced_projection: Vec<Option<MirScalarExpr>>,
-    /// If true, all distinct projected source rows that satisfy `predicates` are
-    /// present in the rows of the projection of the current collection. This
-    /// constraint is lost as soon as a transformation may drop other records.
+    /// Whether `π(B) = π(σ(S))` holds. Unset by any operator that may drop rows
+    /// other than through a predicate over `id`.
     exact: bool,
     /// Predicates over the columns of `id`. Empty unless `exact` is set.
     predicates: Vec<MirScalarExpr>,
