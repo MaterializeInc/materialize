@@ -359,9 +359,10 @@ class State:
     version: int
     use_https: bool
 
-    def __init__(self, path: Path, use_https: bool = True):
+    def __init__(self, path: Path, endpoint_output: str, use_https: bool = True):
         """`use_https` must match whether the setup sets `issuer_ref`."""
         self.path = path
+        self.endpoint_output = endpoint_output
         self.use_https = use_https
         self.port_forward_processes = []
         self.version = 0
@@ -577,10 +578,48 @@ class State:
             os.killpg(os.getpgid(process.pid), signal.SIGTERM)
         self.port_forward_processes = []
 
+    def _delete_namespaces(self, env: dict[str, str] | None) -> None:
+        # Setup can fail before the credentials command selects this cluster.
+        try:
+            endpoint = json.loads(
+                spawn.capture(
+                    ["terraform", "output", "-json", self.endpoint_output],
+                    cwd=self.path,
+                    env=env,
+                )
+            )
+            server = spawn.capture(
+                [
+                    "kubectl",
+                    "config",
+                    "view",
+                    "--minify",
+                    "-o",
+                    "jsonpath={.clusters[0].cluster.server}",
+                ],
+                env=env,
+            ).strip()
+        except (subprocess.CalledProcessError, json.JSONDecodeError):
+            print("Skipping namespace deletion: could not verify the cluster")
+            return
+        # The GKE output is a bare host. EKS and AKS include the scheme.
+        if not server.startswith("https://") or endpoint not in (
+            server,
+            server.removeprefix("https://"),
+        ):
+            print("Skipping namespace deletion: kubeconfig does not match Terraform")
+            return
+
+        # Pin the verified server even if the current context changes.
+        for namespace in ("materialize-environment", "materialize"):
+            run_ignore_error(
+                ["kubectl", "--server", server, "delete", "namespace", namespace],
+                env=env,
+            )
+
     def destroy(self, env=None) -> None:
         print("--- Destroying")
-        run_ignore_error(["kubectl", "delete", "namespace", "materialize-environment"])
-        run_ignore_error(["kubectl", "delete", "namespace", "materialize"])
+        self._delete_namespaces(env)
 
         # Retry terraform destroy up to 3 times with delays
         # Security groups may fail to delete if ENIs are still being released
@@ -723,7 +762,7 @@ class AWS(State):
     base_vars: list[str]
 
     def __init__(self, path: Path):
-        super().__init__(path)
+        super().__init__(path, "eks_cluster_endpoint")
         self.base_vars = []
 
     def _list_node_groups(self, cluster: str) -> list[str]:
@@ -1503,7 +1542,7 @@ def workflow_gcp_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
     if args.setup:
         check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "gcp-temporary"
-    state = State(path, use_https=False)
+    state = State(path, "gke_cluster_endpoint", use_https=False)
     run_project = gcp_run_project()
     project = run_project or GCP_SHARED_PROJECT
 
@@ -1696,7 +1735,7 @@ def workflow_azure_temporary(c: Composition, parser: WorkflowArgumentParser) -> 
     if args.setup:
         check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "azure-temporary"
-    state = State(path)
+    state = State(path, "aks_cluster_endpoint")
     resource_group, name_prefix = azure_run_names()
 
     spawn.runv(
