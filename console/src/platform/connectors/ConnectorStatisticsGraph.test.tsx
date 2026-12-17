@@ -77,6 +77,28 @@ describe("ConnectorStatisticsGraph", () => {
     expect(screen.queryByText("updates")).not.toBeInTheDocument();
   });
 
+  it("picks a byte unit that fits a current value above the plotted data", async () => {
+    await renderGraph({
+      yAxisUnitType: "bytes",
+      unitLabel: (_, yAxisUnit) => `${yAxisUnit} WAL`,
+      currentValue: 10 * 1024 * 1024,
+      data: [{ timestamp: endTime.getTime() - 60_000, lag: 500 }],
+    });
+    const unit = await screen.findByText("MB WAL");
+    expect(unit.parentElement).toHaveTextContent("10 MB WAL");
+  });
+
+  it("keeps the axis's byte unit for a current value below the plotted data", async () => {
+    await renderGraph({
+      yAxisUnitType: "bytes",
+      unitLabel: (_, yAxisUnit) => `${yAxisUnit} WAL`,
+      currentValue: 512 * 1024,
+      data: [{ timestamp: endTime.getTime() - 60_000, lag: 10 * 1024 * 1024 }],
+    });
+    const unit = await screen.findByText("MB WAL");
+    expect(unit.parentElement).toHaveTextContent("0.5 MB WAL");
+  });
+
   it("shows zero when there is no data and no note", async () => {
     await renderGraph({});
     const unit = await screen.findByText("updates");

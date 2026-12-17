@@ -94,6 +94,7 @@ export const ConnectorStatisticsGraph = <GDP extends GraphDataPoint>(
   const {
     min: minY,
     max: maxY,
+    dataMax,
     ticks: yTicks,
     unit: yAxisUnit,
   } = React.useMemo(() => {
@@ -114,10 +115,17 @@ export const ConnectorStatisticsGraph = <GDP extends GraphDataPoint>(
     return {
       min: alignedMin,
       max: alignedMax,
+      dataMax: max,
       unit: yAxisInBytes ? largestPossibleByteUnit(max) : null,
       ticks,
     };
   }, [props.data, props.lines, yAxisInBytes]);
+
+  // The current value can be larger than anything plotted, for example before
+  // the first data point, so its unit has to fit it as well as the axis.
+  const currentValueUnit = yAxisInBytes
+    ? largestPossibleByteUnit(Math.max(dataMax, currentValue ?? 0))
+    : null;
 
   const xTickCount = 3;
   const xTicks = React.useMemo(() => {
@@ -164,7 +172,7 @@ export const ConnectorStatisticsGraph = <GDP extends GraphDataPoint>(
           ) : (
             <CurrentValue
               value={currentValue ?? 0}
-              yAxisUnit={yAxisUnit}
+              yAxisUnit={currentValueUnit}
               unitLabel={props.unitLabel}
             />
           )}
