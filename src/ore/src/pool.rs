@@ -3221,11 +3221,17 @@ impl ChunkHandle {
     /// The slot stays put until the borrow drops, so hold one only for a
     /// bounded stretch of work. Its bytes count toward the budget but cannot
     /// be evicted meanwhile.
+    ///
+    /// NOTE: a budget pass skips a borrowed chunk, and dropping the borrow
+    /// does not retry it. The overage waits for the next insert or budget
+    /// shrink to enforce again.
     pub fn read_in_place(&self) -> Option<SlotRead<'_>> {
         let mut state = self.meta.state();
         let slot = Self::readable_in_place(&state)?;
+        // Checked because a wrapped count would let the slot go while a read lives, and
+        // `mem::forget` on reads can drive it there from safe code.
+        state.readers = state.readers.checked_add(1)?;
         state.touched = true;
-        state.readers += 1;
         let start = self.meta.pool.region_of(&self.meta).slot_ptr(slot);
         Some(SlotRead {
             handle: self,
@@ -4090,6 +4096,21 @@ mod tests {
             "an evicted chunk reads by copy"
         );
         assert_eq!(read(&handle), orig);
+    }
+
+    #[mz_ore::test]
+    fn read_in_place_declines_at_the_reader_limit() {
+        let pool = test_pool(256 << 20);
+        let orig = payload(SMALL, 91);
+        let handle = insert(&pool, &mut orig.clone());
+        handle.meta.state().readers = u32::MAX;
+        assert!(
+            handle.read_in_place().is_none(),
+            "a saturated reader count falls back to a copy",
+        );
+        assert_eq!(handle.meta.state().readers, u32::MAX);
+        assert_eq!(read(&handle), orig);
+        handle.meta.state().readers = 0;
     }
 
     #[mz_ore::test]
