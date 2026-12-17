@@ -26,14 +26,49 @@
 //! pinning. That is why an item that cannot be pinned still gets a record,
 //! [`PinRecord::Unpinnable`].
 //!
-//! One process writes at a time. A writable open stores its catalog epoch as
-//! the fence, in the same append that removes stale records, and a write that
-//! finds a newer epoch there is dropped. Without it, a fenced-out leader's
-//! queued write could land after the new leader's open and overwrite the
-//! record the new leader wrote for the same key, since the LIR version need
-//! not change between releases. Compare-and-append orders the two, so the
-//! stale write either precedes the fence, and the open sees it, or never
-//! lands.
+//! # Why it is correct
+//!
+//! The shard changes only by compare-and-append, so its changes are totally
+//! ordered, and the [`DurableCache`] holds exactly the shard's state as of the
+//! upper it last synced to. Each property below is owned by one mechanism.
+//!
+//! 1. *One writer at a time.* A writable open appends its catalog epoch as the
+//!    fence. Every write checks the fence in its local copy and then appends
+//!    against that copy's upper, without syncing in between (it holds `&mut`),
+//!    so it checks exactly the state it appends to. A write ordered after a
+//!    newer fence therefore sees it and is dropped, and a write ordered before
+//!    it is seen by the open. Without the fence, a fenced-out leader's queued
+//!    write could overwrite the new leader's record for the same key, since
+//!    the LIR version need not change between releases. This relies on
+//!    catalog epochs increasing with each writable open. It does not hold for
+//!    a boot whose own fence write runs out of retries, which is logged.
+//! 2. *A writable open returns the state it fenced.* Each attempt rescans
+//!    before building its append, so the contents returned are those the
+//!    successful append was made against. A read-only open returns some
+//!    earlier state and writes nothing.
+//! 3. *An open removes only stale entries:* unparsable ones, records under ids
+//!    outside `pinnable_ids`, and records superseded by a newer version not
+//!    after the open's own. It never removes an id's newest record at or below
+//!    its version, nor any record at a newer version.
+//! 4. *A batch has the effect of its operations applied in order.* Each
+//!    operation sets an id's final state, a record or none, so merging keeps
+//!    the last one per id, and operations on different ids commute. Removing
+//!    an id's older versions is idempotent.
+//! 5. *A missing record at or above the watermark means a lost write.* User
+//!    `GlobalId`s are allocated in increasing order, so an item created before
+//!    pinning was enabled is below the watermark. A crash before the write, a
+//!    write dropped after its retries, and a fenced write all leave the same
+//!    missing record.
+//! 6. *Every write finishes or shows as stuck.* A batch is written, fenced, or
+//!    dropped within `pinned_plan_write_retry_max_duration` plus one persist
+//!    call, and its callers' futures resolve in every case. The queue is
+//!    applied in order, so the oldest pending write's age, which the metrics
+//!    expose, also grows while a persist call hangs.
+//!
+//! These rely on the caller to pass every pinnable id when opening (3), to
+//! record every index and materialized view created while pinning is enabled
+//! and to set the watermark before writing the first such record (5), and to
+//! pass its current catalog epoch when writable (1).
 //!
 //! The stored form must stay readable across releases. Keys are UTF-8:
 //! `fence`, whose value is a catalog epoch in decimal; `watermark`, whose
@@ -186,7 +221,8 @@ pub struct PinnedPlanStoreConfig {
     pub persist: PersistClient,
     pub shard_id: ShardId,
     /// The ids that may have records: each index's `GlobalId` and each
-    /// materialized view's write `GlobalId`.
+    /// materialized view's write `GlobalId`. A writable open removes the
+    /// records of any id left out.
     pub pinnable_ids: BTreeSet<GlobalId>,
     pub access: Access,
     /// Holds [`PINNED_PLAN_WRITE_RETRY_MAX_DURATION`], read at each write.
@@ -238,8 +274,8 @@ pub struct OpenedPins {
     pub records: BTreeMap<GlobalId, (u64, PinRecord)>,
     /// Ids whose newest record could not be decoded, and why.
     pub unreadable: BTreeMap<GlobalId, String>,
-    /// User ids at or above the watermark with no record. Their item committed
-    /// but the record was never written.
+    /// User ids at or above the watermark with no record: their item committed
+    /// but its record never landed. See the module docs, property 5.
     pub lost: BTreeSet<GlobalId>,
     /// The first user `GlobalId` allocated while pinning was enabled, if it
     /// ever was.
