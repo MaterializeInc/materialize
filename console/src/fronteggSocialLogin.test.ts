@@ -97,15 +97,18 @@ describe("restoreMicrosoftCodeVerifier", () => {
   });
 
   it("doesn't throw when writing to storage fails", () => {
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("Quota exceeded", "QuotaExceededError");
-    });
+    const setItem = vi
+      .spyOn(window.localStorage, "setItem")
+      .mockImplementation(() => {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      });
 
     expect(() =>
       restoreMicrosoftCodeVerifier(
         successPage({ provider: "microsoft", codeVerifier: VERIFIER }),
       ),
     ).not.toThrow();
+    expect(setItem).toHaveBeenCalled();
   });
 
   describe("when the browser blocks site data", () => {
