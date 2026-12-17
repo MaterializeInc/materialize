@@ -57,6 +57,26 @@ describe("ConnectorStatisticsGraph", () => {
     expect(screen.queryByText(note)).not.toBeInTheDocument();
   });
 
+  it("shows the current value instead of the last data point", async () => {
+    await renderGraph({
+      noDataNote: note,
+      currentValue: 7,
+      data: [{ timestamp: endTime.getTime() - 60_000, lag: 42 }],
+    });
+    const unit = await screen.findByText("updates");
+    expect(unit.parentElement).toHaveTextContent("7 updates");
+  });
+
+  it("shows the note when the current value is null, even with data", async () => {
+    await renderGraph({
+      noDataNote: note,
+      currentValue: null,
+      data: [{ timestamp: endTime.getTime() - 60_000, lag: 0 }],
+    });
+    expect(await screen.findByText(note)).toBeVisible();
+    expect(screen.queryByText("updates")).not.toBeInTheDocument();
+  });
+
   it("shows zero when there is no data and no note", async () => {
     await renderGraph({});
     const unit = await screen.findByText("updates");

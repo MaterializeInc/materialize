@@ -69,6 +69,32 @@ describe("SourceStatistics", () => {
     expect(screen.queryByText(note)).not.toBeInTheDocument();
   });
 
+  it("shows the current lag, even before the graph has loaded", async () => {
+    mockStatistics(false);
+    await renderComponent(
+      <SourceStatistics
+        source={source}
+        timePeriodMinutes={60}
+        currentOffsetDelta={7}
+      />,
+    );
+    const unit = await screen.findByText("updates");
+    expect(unit.parentElement).toHaveTextContent("7 updates");
+    expect(screen.queryByText(note)).not.toBeInTheDocument();
+  });
+
+  it("says no offset is committed when the current lag is null", async () => {
+    mockStatistics(false);
+    await renderComponent(
+      <SourceStatistics
+        source={source}
+        timePeriodMinutes={60}
+        currentOffsetDelta={null}
+      />,
+    );
+    expect(await screen.findByText(note)).toBeVisible();
+  });
+
   it("says no offset is committed once the statistics have loaded empty", async () => {
     mockStatistics(true);
     await renderComponent(

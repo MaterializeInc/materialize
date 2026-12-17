@@ -73,6 +73,7 @@ export const SourceOverview = ({ source }: { source: Source }) => {
             <SourceStatistics
               source={source}
               timePeriodMinutes={timePeriodMinutes}
+              currentOffsetDelta={stats ? stats.offsetDelta : undefined}
             />
           </VStack>
           <Stack

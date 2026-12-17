@@ -31,6 +31,12 @@ import { bucketAggregator, sourceReplicationMessagesAreRows } from "./utils";
 export interface SourceStatisticsProps {
   source: Source;
   timePeriodMinutes: number;
+  /**
+   * The source's current ingestion lag, from the latest statistics rather
+   * than the graph's buckets. Null when nothing counts yet, undefined when
+   * there are no current statistics.
+   */
+  currentOffsetDelta?: number | null;
 }
 
 export type SourceStatisticsGraphDataPoint = {
@@ -174,10 +180,15 @@ export const SourceStatisticsInner = (props: SourceStatisticsProps) => {
             }
           }}
           yAxisUnitType={props.source.type === "postgres" ? "bytes" : undefined}
+          // The buckets can trail the latest statistics, or end on a value
+          // that no longer holds, so the headline uses the current lag.
+          currentValue={props.currentOffsetDelta}
           noDataNote={
-            // Until the statistics have loaded, there being no data says
-            // nothing about the source.
-            snapshotComplete ? "No committed offset yet" : undefined
+            // Without a current lag, until the statistics have loaded, there
+            // being no data says nothing about the source.
+            props.currentOffsetDelta !== undefined || snapshotComplete
+              ? "No committed offset yet"
+              : undefined
           }
         />
       )}
