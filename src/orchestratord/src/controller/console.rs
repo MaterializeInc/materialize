@@ -39,7 +39,6 @@ use kube::{
 };
 use maplit::btreemap;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use tracing::{trace, warn};
 
 use crate::{
@@ -49,8 +48,8 @@ use crate::{
         replace_resource,
     },
     tls::{
-        DefaultCertificateSpecs, create_external_certificate, delete_replaced_certificate,
-        existing_certificate_secret, external_certificate_secret_name,
+        DefaultCertificateSpecs, certificate_secret_hash, create_external_certificate,
+        delete_replaced_certificate, existing_certificate_secret, external_certificate_secret_name,
         validate_external_certificate_spec,
     },
 };
@@ -279,7 +278,7 @@ impl Context {
         )
     }
 
-    /// `external_cert_hash` is the [`external_certificate_hash`] of the
+    /// `external_cert_hash` is the [`certificate_secret_hash`] of the
     /// console's external certificate Secret, if it exists yet.
     fn create_console_deployment_object(
         &self,
@@ -673,29 +672,6 @@ ssl_certificate_key /nginx/tls/tls.key;",
 /// certificate, so that a changed certificate rolls the console pods.
 pub const EXTERNAL_CERT_HASH_ANNOTATION: &str = "materialize.cloud/external-cert-hash";
 
-/// The keys of an external certificate Secret that nginx reads.
-const EXTERNAL_CERT_KEYS: [&str; 2] = ["tls.crt", "tls.key"];
-
-/// A hash of the certificate and key in an external certificate Secret, or
-/// `None` if the Secret holds neither.
-pub fn external_certificate_hash(secret: &Secret) -> Option<String> {
-    let data = secret.data.as_ref()?;
-    if !EXTERNAL_CERT_KEYS.iter().any(|key| data.contains_key(*key)) {
-        return None;
-    }
-    let mut hasher = Sha256::new();
-    for key in EXTERNAL_CERT_KEYS {
-        let value = data
-            .get(key)
-            .map(|value| value.0.as_slice())
-            .unwrap_or_default();
-        // Length-prefix each value so the boundary between them is unambiguous.
-        hasher.update(u64::try_from(value.len()).expect("fits").to_le_bytes());
-        hasher.update(value);
-    }
-    Some(hex::encode(hasher.finalize()))
-}
-
 /// The external certificate hash on a console deployment's pod template, if
 /// any.
 pub fn deployed_external_certificate_hash(deployment: &Deployment) -> Option<String> {
@@ -802,7 +778,7 @@ impl k8s_controller::Context for Context {
             Some(name) => {
                 let hash = get_resource(&secret_api, &name)
                     .await?
-                    .and_then(|secret| external_certificate_hash(&secret));
+                    .and_then(|secret| certificate_secret_hash(&secret));
                 match hash {
                     Some(hash) => Some(hash),
                     // The Secret is missing or has no certificate, for
@@ -1011,37 +987,6 @@ mod tests {
     }
 
     #[mz_ore::test]
-    fn external_certificate_hash_tracks_cert_and_key() {
-        let hash = external_certificate_hash(&tls_secret("cert", "key")).unwrap();
-        assert_eq!(
-            external_certificate_hash(&tls_secret("cert", "key")).as_ref(),
-            Some(&hash)
-        );
-        assert_ne!(
-            external_certificate_hash(&tls_secret("cert2", "key")).as_ref(),
-            Some(&hash)
-        );
-        assert_ne!(
-            external_certificate_hash(&tls_secret("cert", "key2")).as_ref(),
-            Some(&hash)
-        );
-        // Moving bytes between the values changes the hash.
-        assert_ne!(
-            external_certificate_hash(&tls_secret("cer", "tkey")).as_ref(),
-            Some(&hash)
-        );
-        // Other keys do not affect it.
-        let mut secret = tls_secret("cert", "key");
-        secret
-            .data
-            .as_mut()
-            .unwrap()
-            .insert("ca.crt".to_owned(), ByteString(b"other".to_vec()));
-        assert_eq!(external_certificate_hash(&secret), Some(hash));
-        assert_eq!(external_certificate_hash(&Secret::default()), None);
-    }
-
-    #[mz_ore::test]
     fn external_certificate_hash_annotates_pod_template() {
         // Reading the hash back off the deployment is what keeps it in place
         // while the Secret is missing.
@@ -1055,8 +1000,8 @@ mod tests {
             secret_name: Some("wildcard-tls".to_owned()),
             ..Default::default()
         });
-        let hash_a = external_certificate_hash(&tls_secret("a", "key")).unwrap();
-        let hash_b = external_certificate_hash(&tls_secret("b", "key")).unwrap();
+        let hash_a = certificate_secret_hash(&tls_secret("a", "key")).unwrap();
+        let hash_b = certificate_secret_hash(&tls_secret("b", "key")).unwrap();
         assert_eq!(annotation(&console, Some(&hash_a)), Some(hash_a.clone()));
         assert_eq!(annotation(&console, Some(&hash_b)), Some(hash_b));
         // No external certificate, so no Secret to hash.

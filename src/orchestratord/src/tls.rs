@@ -10,9 +10,10 @@
 use std::str::FromStr;
 
 use anyhow::bail;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::{api::core::v1::Secret, apimachinery::pkg::apis::meta::v1::ObjectMeta};
 use kube::{Api, Resource};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use mz_cloud_resources::crd::{
     ManagedResource, MaterializeCertSpec, MaterializeExternalCertSpec,
@@ -190,6 +191,33 @@ pub async fn delete_replaced_certificate(
     .await
 }
 
+/// The keys of a TLS Secret that hold the certificate and its private key.
+const CERTIFICATE_SECRET_KEYS: [&str; 2] = ["tls.crt", "tls.key"];
+
+/// A hash of the certificate and key in a TLS Secret, or `None` if the Secret
+/// holds neither. It changes exactly when either of them does, so a component
+/// that cannot reload its certificate can be rolled on it.
+pub fn certificate_secret_hash(secret: &Secret) -> Option<String> {
+    let data = secret.data.as_ref()?;
+    if !CERTIFICATE_SECRET_KEYS
+        .iter()
+        .any(|key| data.contains_key(*key))
+    {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    for key in CERTIFICATE_SECRET_KEYS {
+        let value = data
+            .get(key)
+            .map(|value| value.0.as_slice())
+            .unwrap_or_default();
+        // Length-prefix each value so the boundary between them is unambiguous.
+        hasher.update(u64::try_from(value.len()).expect("fits").to_le_bytes());
+        hasher.update(value);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
 /// Builds the cert-manager Certificate for an external certificate spec.
 ///
 /// Returns `None` when the spec names an existing Secret, or when no issuer is
@@ -264,6 +292,9 @@ pub fn resolved_dns_names(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use k8s_openapi::ByteString;
     use mz_cloud_resources::crd::generated::cert_manager::certificates::CertificateIssuerRef;
 
     use super::*;
@@ -347,5 +378,44 @@ mod tests {
         ));
         // An owner without a UID owns nothing.
         assert!(!owns_certificate(&certificate(Some("owner")), None));
+    }
+
+    #[mz_ore::test]
+    fn certificate_secret_hash_tracks_cert_and_key() {
+        let tls_secret = |cert: &str, key: &str| Secret {
+            data: Some(BTreeMap::from([
+                ("tls.crt".to_owned(), ByteString(cert.as_bytes().to_vec())),
+                ("tls.key".to_owned(), ByteString(key.as_bytes().to_vec())),
+                ("ca.crt".to_owned(), ByteString(b"ca".to_vec())),
+            ])),
+            ..Default::default()
+        };
+        let hash = certificate_secret_hash(&tls_secret("cert", "key")).unwrap();
+        assert_eq!(
+            certificate_secret_hash(&tls_secret("cert", "key")).as_ref(),
+            Some(&hash)
+        );
+        assert_ne!(
+            certificate_secret_hash(&tls_secret("cert2", "key")).as_ref(),
+            Some(&hash)
+        );
+        assert_ne!(
+            certificate_secret_hash(&tls_secret("cert", "key2")).as_ref(),
+            Some(&hash)
+        );
+        // Moving bytes between the values changes the hash.
+        assert_ne!(
+            certificate_secret_hash(&tls_secret("cer", "tkey")).as_ref(),
+            Some(&hash)
+        );
+        // Other keys do not affect it.
+        let mut secret = tls_secret("cert", "key");
+        secret
+            .data
+            .as_mut()
+            .unwrap()
+            .insert("ca.crt".to_owned(), ByteString(b"other".to_vec()));
+        assert_eq!(certificate_secret_hash(&secret), Some(hash));
+        assert_eq!(certificate_secret_hash(&Secret::default()), None);
     }
 }
