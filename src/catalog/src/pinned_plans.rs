@@ -16,8 +16,8 @@
 //! pins and by the LIR version it was written at. Applying a materialized view
 //! replacement keeps the replacement's `GlobalId` while its `CatalogItemId`
 //! goes away, so a record keyed by `GlobalId` survives the apply untouched. The
-//! LIR version is in the key because during a 0dt upgrade two live processes
-//! may run different versions.
+//! LIR version is in the key because live processes may run different
+//! versions, as during a 0dt upgrade.
 //!
 //! Records are written after the catalog transaction that creates their item
 //! commits, so a crash in between leaves the item without a record. The
@@ -26,30 +26,50 @@
 //! pinning. That is why an item that cannot be pinned still gets a record,
 //! [`PinRecord::Unpinnable`].
 //!
+//! One process writes at a time. A writable open stores its catalog epoch as
+//! the fence, in the same append that removes stale records, and a write that
+//! finds a newer epoch there is dropped. Without it, a fenced-out leader's
+//! queued write could land after the new leader's open and overwrite the
+//! record the new leader wrote for the same key, since the LIR version need
+//! not change between releases. Compare-and-append orders the two, so the
+//! stale write either precedes the fence, and the open sees it, or never
+//! lands.
+//!
 //! The stored form must stay readable across releases. Keys are UTF-8:
-//! `watermark`, whose value is a `GlobalId` in its string form, and
-//! `pin/<GlobalId>/<LIR version>`, whose value is a tag byte followed by the
-//! payload: `P` and the pin's JSON, or `U` and the UTF-8 reason it could not be
-//! pinned.
+//! `fence`, whose value is a catalog epoch in decimal; `watermark`, whose
+//! value is a `GlobalId` in its string form; and `pin/<GlobalId>/<LIR
+//! version>`, whose value is a tag byte followed by the payload, `P` and the
+//! pin's JSON or `U` and the UTF-8 reason it could not be pinned.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use mz_adapter_types::dyncfgs::PINNED_PLAN_WRITE_RETRY_MAX_DURATION;
 use mz_compute_types::plan::LIR_VERSION;
 use mz_compute_types::plan::pinned::{self, PinnedDataflow};
 use mz_durable_cache::{DurableCache, DurableCacheCodec};
+use mz_dyncfg::ConfigSet;
 use mz_ore::channel::trigger;
+use mz_ore::metric;
+use mz_ore::metrics::{IntCounter, MetricsRegistry};
 use mz_ore::soft_panic_or_log;
 use mz_ore::task::{spawn, spawn_blocking};
 use mz_persist_client::PersistClient;
 use mz_persist_types::codec_impls::VecU8Schema;
 use mz_persist_types::{Codec, ShardId};
 use mz_repr::GlobalId;
+use prometheus::Gauge;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{error, info, warn};
 
+use crate::durable::Epoch;
+
+const FENCE_KEY: &str = "fence";
 const WATERMARK_KEY: &str = "watermark";
 const PINNED_TAG: u8 = b'P';
 const UNPINNABLE_TAG: u8 = b'U';
@@ -58,6 +78,9 @@ const UNPINNABLE_TAG: u8 = b'U';
 // chunk per core, a chunk that draws several large plans delays the whole
 // decode, and more, smaller chunks even that out.
 const DECODE_CHUNKS_PER_CORE: usize = 4;
+
+const INITIAL_BACKOFF: Duration = Duration::from_millis(10);
+const MAX_BACKOFF: Duration = Duration::from_secs(1);
 
 /// What is stored for one index or materialized view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +120,7 @@ impl PinRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Key {
+    Fence,
     Watermark,
     Pin { id: GlobalId, lir_version: u64 },
 }
@@ -104,6 +128,7 @@ enum Key {
 impl Key {
     fn encode(&self) -> Bytes {
         match self {
+            Key::Fence => Bytes::from_static(FENCE_KEY.as_bytes()),
             Key::Watermark => Bytes::from_static(WATERMARK_KEY.as_bytes()),
             Key::Pin { id, lir_version } => Bytes::from(format!("pin/{id}/{lir_version}")),
         }
@@ -111,8 +136,10 @@ impl Key {
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let key = std::str::from_utf8(bytes).ok()?;
-        if key == WATERMARK_KEY {
-            return Some(Key::Watermark);
+        match key {
+            FENCE_KEY => return Some(Key::Fence),
+            WATERMARK_KEY => return Some(Key::Watermark),
+            _ => {}
         }
         let (id, lir_version) = key.strip_prefix("pin/")?.split_once('/')?;
         Some(Key::Pin {
@@ -149,6 +176,16 @@ impl DurableCacheCodec for PinCodec {
     }
 }
 
+/// How the opening process may use the store.
+#[derive(Debug, Clone, Copy)]
+pub enum Access {
+    /// Never writes: neither fences nor removes stale records at open, and
+    /// refuses writes.
+    ReadOnly,
+    /// Writes, fenced by the catalog epoch the process holds.
+    Writable { epoch: Epoch },
+}
+
 /// Configuration for [`PinnedPlanStoreHandle::spawn`].
 #[derive(Debug, Clone)]
 pub struct PinnedPlanStoreConfig {
@@ -157,8 +194,46 @@ pub struct PinnedPlanStoreConfig {
     /// The ids that may have records: each index's `GlobalId` and each
     /// materialized view's write `GlobalId`.
     pub pinnable_ids: BTreeSet<GlobalId>,
-    /// A read-only process neither removes stale records at open nor writes.
-    pub read_only: bool,
+    pub access: Access,
+    /// Holds [`PINNED_PLAN_WRITE_RETRY_MAX_DURATION`], read at each write.
+    pub dyncfgs: ConfigSet,
+    pub metrics: PinnedPlanStoreMetrics,
+}
+
+/// Metrics for the pinned plan store.
+#[derive(Debug, Clone)]
+pub struct PinnedPlanStoreMetrics {
+    write_retries: IntCounter,
+    writes_dropped: IntCounter,
+    writes_fenced: IntCounter,
+    oldest_pending_write: Gauge,
+}
+
+impl PinnedPlanStoreMetrics {
+    pub fn register(registry: &MetricsRegistry) -> Self {
+        PinnedPlanStoreMetrics {
+            write_retries: registry.register(metric!(
+                name: "mz_pinned_plan_store_write_retries_total",
+                help: "Writes to the pinned plan store retried after a conflict.",
+            )),
+            writes_dropped: registry.register(metric!(
+                name: "mz_pinned_plan_store_writes_dropped_total",
+                help: "Writes to the pinned plan store dropped after retrying for \
+                       pinned_plan_write_retry_max_duration. The next boot reports the \
+                       dropped pins as lost.",
+            )),
+            writes_fenced: registry.register(metric!(
+                name: "mz_pinned_plan_store_writes_fenced_total",
+                help: "Writes to the pinned plan store dropped because a newer process \
+                       fenced this one out.",
+            )),
+            oldest_pending_write: registry.register(metric!(
+                name: "mz_pinned_plan_store_oldest_pending_write_timestamp_seconds",
+                help: "When the oldest write not yet applied to the pinned plan store was \
+                       requested, in seconds since the Unix epoch, or 0 if none is pending.",
+            )),
+        }
+    }
 }
 
 /// The store's contents at open, restricted to `pinnable_ids`.
@@ -169,120 +244,122 @@ pub struct OpenedPins {
     pub records: BTreeMap<GlobalId, (u64, PinRecord)>,
     /// Ids whose newest record could not be decoded, and why.
     pub unreadable: BTreeMap<GlobalId, String>,
-    /// User ids at or above the watermark with no record. Their item committed
-    /// but the record was never written.
+    /// User ids at or above the watermark with no record at any LIR version.
+    /// Their item committed but the record was never written.
     pub lost: BTreeSet<GlobalId>,
     /// The first user `GlobalId` allocated while pinning was enabled, if it
     /// ever was.
     pub watermark: Option<GlobalId>,
 }
 
-/// Counts of what [`PinnedPlanStore::open_at`] drops, for its log line. A
-/// read-only open only leaves these out of its result.
+/// One reading of the store's entries, see [`PinnedPlanStore::scan`].
 #[derive(Debug, Default)]
-struct Dropped {
+struct Scan {
+    /// The newest record not after the store's LIR version for each pinnable
+    /// id, with that version.
+    newest: BTreeMap<GlobalId, (u64, Bytes)>,
+    /// Ids with a record at a version after the store's. Unreadable here, but
+    /// not lost.
+    newer: BTreeSet<GlobalId>,
+    watermark: Option<GlobalId>,
+    /// Entries a writable open removes.
+    stale: Vec<Bytes>,
     unparsable: usize,
     dropped_item: usize,
     superseded: usize,
 }
 
+enum WriteOutcome {
+    Written,
+    /// A newer process fenced this one out.
+    Fenced,
+    /// The write kept conflicting for the whole retry budget.
+    GaveUp,
+}
+
 struct PinnedPlanStore {
     lir_version: u64,
+    /// `None` in a read-only process.
+    epoch: Option<Epoch>,
     durable_cache: DurableCache<PinCodec>,
+    dyncfgs: ConfigSet,
+    metrics: PinnedPlanStoreMetrics,
+    // `fence` runs on every write attempt and `scan` on every open attempt.
+    // A process holds one epoch for its lifetime, so one report each is
+    // enough.
+    reported_unparsable_fence: AtomicBool,
+    reported_unparsable_watermark: AtomicBool,
 }
 
 impl PinnedPlanStore {
     /// Opens the store at `lir_version`, the running release's LIR version
     /// outside of tests.
     ///
-    /// Records under an id not in `pinnable_ids` are dropped, as are records
+    /// Records under an id not in `pinnable_ids` are stale, as are records
     /// superseded by one at a newer version not after `lir_version`. Records
     /// at versions after `lir_version` were written by a newer release and
-    /// are kept but not returned. A writable open durably removes what it
-    /// drops; the next writable open removes what a read-only open dropped.
+    /// are kept but not returned. A writable open fences and removes stale
+    /// records; a read-only open leaves both to the next writable open.
     async fn open_at(
         PinnedPlanStoreConfig {
             persist,
             shard_id,
             pinnable_ids,
-            read_only,
+            access,
+            dyncfgs,
+            metrics,
         }: PinnedPlanStoreConfig,
         lir_version: u64,
     ) -> (Self, OpenedPins) {
         let durable_cache = DurableCache::new(&persist, shard_id, "pinned plans").await;
+        let epoch = match access {
+            Access::ReadOnly => None,
+            Access::Writable { epoch } => Some(epoch),
+        };
         let mut store = PinnedPlanStore {
             lir_version,
+            epoch,
             durable_cache,
+            dyncfgs,
+            metrics,
+            reported_unparsable_fence: AtomicBool::new(false),
+            reported_unparsable_watermark: AtomicBool::new(false),
         };
 
-        const RETRIES: usize = 100;
-        for _ in 0..RETRIES {
-            match store.try_open(&pinnable_ids, read_only).await {
-                Ok(opened) => return (store, opened),
-                Err(err) => debug!("failed to open pinned plan store: {err} ... retrying"),
-            }
-        }
-        panic!("unable to open pinned plan store after {RETRIES} retries");
-    }
-
-    async fn try_open(
-        &mut self,
-        pinnable_ids: &BTreeSet<GlobalId>,
-        read_only: bool,
-    ) -> Result<OpenedPins, mz_durable_cache::Error> {
-        let mut to_remove = Vec::new();
-        let mut dropped = Dropped::default();
-        let mut watermark = None;
-        // The newest record not after `self.lir_version` for each id.
-        let mut newest: BTreeMap<GlobalId, (u64, &Bytes, &Bytes)> = BTreeMap::new();
-
-        for (key, val) in self.durable_cache.entries_local() {
-            match Key::decode(key) {
-                None => {
-                    warn!(?key, "unparsable pinned plan key");
-                    dropped.unparsable += 1;
-                    to_remove.push(key.clone());
-                }
-                Some(Key::Watermark) => {
-                    match std::str::from_utf8(val).ok().and_then(|s| s.parse().ok()) {
-                        Some(id) => watermark = Some(id),
-                        None => {
-                            warn!(?val, "unparsable pinned plan watermark");
-                            dropped.unparsable += 1;
-                            to_remove.push(key.clone());
-                        }
-                    }
-                }
-                Some(Key::Pin { lir_version, .. }) if lir_version > self.lir_version => {}
-                Some(Key::Pin { id, .. }) if !pinnable_ids.contains(&id) => {
-                    dropped.dropped_item += 1;
-                    to_remove.push(key.clone());
-                }
-                Some(Key::Pin { id, lir_version }) => {
-                    let superseded = match newest.get(&id) {
-                        Some((newest_version, _, _)) if *newest_version > lir_version => {
-                            key.clone()
-                        }
-                        Some((_, newest_key, _)) => {
-                            let superseded = (*newest_key).clone();
-                            newest.insert(id, (lir_version, key, val));
-                            superseded
-                        }
-                        None => {
-                            newest.insert(id, (lir_version, key, val));
-                            continue;
-                        }
-                    };
-                    dropped.superseded += 1;
-                    to_remove.push(superseded);
-                }
+        let mut scan = store.scan(&pinnable_ids);
+        if let Some(epoch) = epoch {
+            // Each attempt rescans, so on success the returned contents are
+            // exactly those the fence was written against.
+            let outcome = store
+                .write(|store| {
+                    scan = store.scan(&pinnable_ids);
+                    let fence = (Key::Fence.encode(), Some(Bytes::from(epoch.to_string())));
+                    let stale = scan.stale.iter().map(|key| (key.clone(), None));
+                    std::iter::once(fence).chain(stale).collect()
+                })
+                .await;
+            match outcome {
+                WriteOutcome::Written => store.durable_cache.upgrade_version().await,
+                WriteOutcome::Fenced => warn!(
+                    %epoch,
+                    "pinned plan store is fenced by a newer process; this process will not write"
+                ),
+                WriteOutcome::GaveUp => error!(
+                    %epoch,
+                    "could not fence the pinned plan store; stale records stay until the next open"
+                ),
             }
         }
 
-        let lost = match watermark {
+        let lost = match scan.watermark {
             Some(watermark @ GlobalId::User(_)) => pinnable_ids
                 .iter()
-                .filter(|id| id.is_user() && **id >= watermark && !newest.contains_key(id))
+                .filter(|id| {
+                    id.is_user()
+                        && **id >= watermark
+                        && !scan.newest.contains_key(id)
+                        && !scan.newer.contains(id)
+                })
                 .copied()
                 .collect(),
             Some(watermark) => {
@@ -291,87 +368,202 @@ impl PinnedPlanStore {
             }
             None => BTreeSet::new(),
         };
-
-        let undecoded: Vec<_> = newest
-            .into_iter()
-            .map(|(id, (lir_version, _, val))| (id, lir_version, val.clone()))
-            .collect();
+        let undecoded = std::mem::take(&mut scan.newest);
         let (records, unreadable) = decode_in_parallel(undecoded).await;
 
-        if !read_only && !to_remove.is_empty() {
-            let entries: Vec<_> = to_remove.iter().map(|key| (key, None)).collect();
-            self.durable_cache.try_set_many(&entries).await?;
-        }
-        let Dropped {
-            unparsable,
-            dropped_item,
-            superseded,
-        } = dropped;
         info!(
-            lir_version = self.lir_version,
-            read_only,
+            lir_version,
+            read_only = epoch.is_none(),
             records = records.len(),
             unreadable = unreadable.len(),
             lost = lost.len(),
-            ?watermark,
-            dropped_unparsable = unparsable,
-            dropped_item,
-            dropped_superseded = superseded,
+            watermark = ?scan.watermark,
+            stale_unparsable = scan.unparsable,
+            stale_dropped_item = scan.dropped_item,
+            stale_superseded = scan.superseded,
             "opened the pinned plan store"
         );
-
-        if !read_only {
-            self.durable_cache.upgrade_version().await;
-        }
-
-        Ok(OpenedPins {
+        let opened = OpenedPins {
             records,
             unreadable,
             lost,
-            watermark,
-        })
+            watermark: scan.watermark,
+        };
+        (store, opened)
     }
 
-    /// Durably writes `records` at this store's LIR version and removes every
-    /// record under an id in `remove`. Writing a record removes the id's
-    /// records at older versions.
-    async fn update(&mut self, records: Vec<(GlobalId, PinRecord)>, remove: BTreeSet<GlobalId>) {
-        let written: BTreeSet<_> = records.iter().map(|(id, _)| *id).collect();
-        let mut entries: BTreeMap<Bytes, Option<Bytes>> = BTreeMap::new();
-        for key in self.durable_cache.entries_local().map(|(key, _)| key) {
-            if let Some(Key::Pin { id, lir_version }) = Key::decode(key) {
-                let rewritten = lir_version < self.lir_version && written.contains(&id);
-                if remove.contains(&id) || rewritten {
-                    entries.insert(key.clone(), None);
+    /// Classify every entry in the local copy of the pinned plan shard.
+    ///
+    /// A pin record's disposition is that of the first row it matches:
+    ///
+    /// | pin record                                       | disposition |
+    /// | :---                                             |:---|
+    /// | at a version after the store's                   | kept, not returned, listed in `newer` |
+    /// | under an id not in `pinnable_ids`                | stale |
+    /// | its id's newest at or before the store's version | returned |
+    /// | otherwise                                        | stale, superseded |
+    fn scan(&self, pinnable_ids: &BTreeSet<GlobalId>) -> Scan {
+        let mut scan = Scan::default();
+        for (key, val) in self.durable_cache.entries_local() {
+            match Key::decode(key) {
+                None => {
+                    warn!(?key, "unparsable pinned plan key");
+                    scan.unparsable += 1;
+                    scan.stale.push(key.clone());
+                }
+                // Read before each write, see `fence`.
+                Some(Key::Fence) => {}
+                Some(Key::Watermark) => {
+                    match std::str::from_utf8(val).ok().and_then(|s| s.parse().ok()) {
+                        Some(id) => scan.watermark = Some(id),
+                        None => {
+                            if !self
+                                .reported_unparsable_watermark
+                                .swap(true, Ordering::Relaxed)
+                            {
+                                soft_panic_or_log!(
+                                    "unparsable pinned plan watermark {val:?}; lost writes go \
+                                     undetected until the watermark is set again"
+                                );
+                            }
+                            scan.unparsable += 1;
+                            scan.stale.push(key.clone());
+                        }
+                    }
+                }
+                Some(Key::Pin { id, lir_version }) if lir_version > self.lir_version => {
+                    scan.newer.insert(id);
+                }
+                Some(Key::Pin { id, .. }) if !pinnable_ids.contains(&id) => {
+                    scan.dropped_item += 1;
+                    scan.stale.push(key.clone());
+                }
+                Some(Key::Pin { id, lir_version }) => {
+                    let superseded = match scan.newest.get(&id).map(|(newest, _)| *newest) {
+                        None => {
+                            scan.newest.insert(id, (lir_version, val.clone()));
+                            continue;
+                        }
+                        Some(newest) if newest > lir_version => lir_version,
+                        Some(newest) => {
+                            scan.newest.insert(id, (lir_version, val.clone()));
+                            newest
+                        }
+                    };
+                    scan.superseded += 1;
+                    let superseded = Key::Pin {
+                        id,
+                        lir_version: superseded,
+                    };
+                    scan.stale.push(superseded.encode());
                 }
             }
         }
-        for (id, record) in records {
-            let key = Key::Pin {
-                id,
-                lir_version: self.lir_version,
-            };
-            entries.insert(key.encode(), Some(record.encode()));
-        }
-        let entries: Vec<_> = entries
-            .iter()
-            .map(|(key, val)| (key, val.as_ref()))
-            .collect();
-        self.durable_cache.set_many(&entries).await
+        scan
     }
 
-    async fn set_watermark(&mut self, watermark: GlobalId) {
-        let val = Bytes::from(watermark.to_string());
-        self.durable_cache
-            .set(&Key::Watermark.encode(), Some(&val))
-            .await
+    /// The epoch of the newest process to open the store writable, as of the
+    /// last sync.
+    fn fence(&self) -> Option<i64> {
+        let val = self.durable_cache.get_local(&Key::Fence.encode())?;
+        let fence = std::str::from_utf8(val).ok().and_then(|s| s.parse().ok());
+        // Failing closed would wedge the store, since the open's own fence
+        // write is checked here too. Every writable open upgrades the shard's
+        // persist version, and older builds halt rather than read it (see
+        // `assert_code_can_read_data` in persist), so a fence in a newer format
+        // never reaches this. Only corruption does.
+        if fence.is_none() && !self.reported_unparsable_fence.swap(true, Ordering::Relaxed) {
+            soft_panic_or_log!(
+                "unparsable pinned plan fence {val:?}; writes are unfenced until the next \
+                 writable open"
+            );
+        }
+        fence
+    }
+
+    /// Applies the entries `entries` computes, retrying conflicts with backoff
+    /// for up to [`PINNED_PLAN_WRITE_RETRY_MAX_DURATION`].
+    ///
+    /// A conflict syncs the cache, so `entries` is called again against the
+    /// state that won, and the fence is checked against it.
+    async fn write(
+        &mut self,
+        mut entries: impl FnMut(&Self) -> Vec<(Bytes, Option<Bytes>)>,
+    ) -> WriteOutcome {
+        let Some(epoch) = self.epoch else {
+            soft_panic_or_log!("read-only process writing pinned plans");
+            return WriteOutcome::Fenced;
+        };
+        let budget = PINNED_PLAN_WRITE_RETRY_MAX_DURATION.get(&self.dyncfgs);
+        let start = Instant::now();
+        let mut backoff = INITIAL_BACKOFF;
+        loop {
+            if self.fence().is_some_and(|fence| fence > epoch.get()) {
+                return WriteOutcome::Fenced;
+            }
+            let entries = entries(self);
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(key, val)| (key, val.as_ref()))
+                .collect();
+            let Err(err) = self.durable_cache.try_set_many(&entries).await else {
+                return WriteOutcome::Written;
+            };
+            if start.elapsed() + backoff > budget {
+                error!(
+                    "giving up on a pinned plan store write after {:?}: {err}",
+                    start.elapsed()
+                );
+                return WriteOutcome::GaveUp;
+            }
+            self.metrics.write_retries.inc();
+            warn!("pinned plan store write conflicted, retrying in {backoff:?}: {err}");
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    }
+
+    /// Writes `batch` at this store's LIR version. Writing a record removes
+    /// the id's records at older versions, and removing an id removes its
+    /// records at every version.
+    async fn write_batch(&mut self, batch: &Batch) -> WriteOutcome {
+        self.write(|store| {
+            let mut entries = BTreeMap::new();
+            for key in store.durable_cache.entries_local().map(|(key, _)| key) {
+                if let Some(Key::Pin { id, lir_version }) = Key::decode(key) {
+                    let obsolete = match batch.pins.get(&id) {
+                        Some(None) => true,
+                        Some(Some(_)) => lir_version < store.lir_version,
+                        None => false,
+                    };
+                    if obsolete {
+                        entries.insert(key.clone(), None);
+                    }
+                }
+            }
+            for (id, val) in &batch.pins {
+                if let Some(val) = val {
+                    let key = Key::Pin {
+                        id: *id,
+                        lir_version: store.lir_version,
+                    };
+                    entries.insert(key.encode(), Some(val.clone()));
+                }
+            }
+            if let Some(watermark) = batch.watermark {
+                let val = Bytes::from(watermark.to_string());
+                entries.insert(Key::Watermark.encode(), Some(val));
+            }
+            entries.into_iter().collect()
+        })
+        .await
     }
 }
 
 /// Decodes `undecoded` on blocking threads, [`DECODE_CHUNKS_PER_CORE`] chunks per
 /// available core.
 async fn decode_in_parallel(
-    undecoded: Vec<(GlobalId, u64, Bytes)>,
+    undecoded: BTreeMap<GlobalId, (u64, Bytes)>,
 ) -> (
     BTreeMap<GlobalId, (u64, PinRecord)>,
     BTreeMap<GlobalId, String>,
@@ -390,7 +582,7 @@ async fn decode_in_parallel(
             move || {
                 chunk
                     .into_iter()
-                    .map(|(id, lir_version, val)| (id, lir_version, PinRecord::decode(&val)))
+                    .map(|(id, (lir_version, val))| (id, lir_version, PinRecord::decode(&val)))
                     .collect::<Vec<_>>()
             },
         ));
@@ -418,18 +610,84 @@ enum Operation {
     Update {
         records: Vec<(GlobalId, PinRecord)>,
         remove: BTreeSet<GlobalId>,
-        _trigger: trigger::Trigger,
+        trigger: trigger::Trigger,
     },
     SetWatermark {
         watermark: GlobalId,
-        _trigger: trigger::Trigger,
+        trigger: trigger::Trigger,
     },
+}
+
+/// The operations queued since the last write, merged into one.
+#[derive(Default)]
+struct Batch {
+    /// For each id, its encoded record, or `None` to remove its records.
+    pins: BTreeMap<GlobalId, Option<Bytes>>,
+    watermark: Option<GlobalId>,
+    operations: usize,
+    /// Fired, by dropping them, once the batch is written or dropped.
+    _triggers: Vec<trigger::Trigger>,
+}
+
+impl Batch {
+    /// Merges `op` in. A later operation on an id supersedes an earlier one,
+    /// and within an update, a record supersedes a removal of its id.
+    fn add(&mut self, op: Operation) {
+        self.operations += 1;
+        match op {
+            Operation::Update {
+                records,
+                remove,
+                trigger,
+            } => {
+                self.pins.extend(remove.into_iter().map(|id| (id, None)));
+                self.pins.extend(
+                    records
+                        .into_iter()
+                        .map(|(id, record)| (id, Some(record.encode()))),
+                );
+                self._triggers.push(trigger);
+            }
+            Operation::SetWatermark { watermark, trigger } => {
+                self.watermark = Some(watermark);
+                self._triggers.push(trigger);
+            }
+        }
+    }
+}
+
+/// When each queued operation was requested, oldest first, mirrored into the
+/// `oldest_pending_write` gauge. The task applies operations in the order
+/// they were sent, so the oldest pending operation is always at the front.
+#[derive(Debug, Clone)]
+struct PendingWrites {
+    requested: Arc<Mutex<VecDeque<f64>>>,
+    gauge: Gauge,
+}
+
+impl PendingWrites {
+    fn push(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        let mut requested = self.requested.lock().expect("lock poisoned");
+        requested.push_back(now);
+        self.gauge.set(requested[0]);
+    }
+
+    fn pop(&self, n: usize) {
+        let mut requested = self.requested.lock().expect("lock poisoned");
+        let n = n.min(requested.len());
+        requested.drain(..n);
+        self.gauge.set(requested.front().copied().unwrap_or(0.0));
+    }
 }
 
 /// A handle to the task that owns the pinned plan store.
 #[derive(Debug, Clone)]
 pub struct PinnedPlanStoreHandle {
     tx: mpsc::UnboundedSender<Operation>,
+    pending: PendingWrites,
     read_only: bool,
 }
 
@@ -441,60 +699,74 @@ impl PinnedPlanStoreHandle {
     }
 
     async fn spawn_at(config: PinnedPlanStoreConfig, lir_version: u64) -> (Self, OpenedPins) {
-        let read_only = config.read_only;
+        let read_only = matches!(config.access, Access::ReadOnly);
+        let pending = PendingWrites {
+            requested: Arc::new(Mutex::new(VecDeque::new())),
+            gauge: config.metrics.oldest_pending_write.clone(),
+        };
         let (mut store, opened) = PinnedPlanStore::open_at(config, lir_version).await;
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let task_pending = pending.clone();
         spawn(|| "pinned-plan-store", async move {
             while let Some(op) = rx.recv().await {
-                match op {
-                    Operation::Update {
-                        records,
-                        remove,
-                        _trigger,
-                    } => store.update(records, remove).await,
-                    Operation::SetWatermark {
-                        watermark,
-                        _trigger,
-                    } => store.set_watermark(watermark).await,
+                let mut batch = Batch::default();
+                batch.add(op);
+                while let Ok(op) = rx.try_recv() {
+                    batch.add(op);
                 }
+                let operations = u64::try_from(batch.operations).expect("fits");
+                match store.write_batch(&batch).await {
+                    WriteOutcome::Written => {}
+                    WriteOutcome::Fenced => store.metrics.writes_fenced.inc_by(operations),
+                    WriteOutcome::GaveUp => store.metrics.writes_dropped.inc_by(operations),
+                }
+                task_pending.pop(batch.operations);
             }
         });
-        (PinnedPlanStoreHandle { tx, read_only }, opened)
+        let handle = PinnedPlanStoreHandle {
+            tx,
+            pending,
+            read_only,
+        };
+        (handle, opened)
     }
 
-    /// Durably writes `records` and removes every record under an id in
-    /// `remove`. The returned future resolves once the write is durable, or
-    /// at once in a read-only process, which never writes.
+    fn send(&self, op: Operation) {
+        if self.read_only {
+            soft_panic_or_log!("read-only process writing pinned plans");
+            return;
+        }
+        self.pending.push();
+        // If the send fails, we are shutting down.
+        let _ = self.tx.send(op);
+    }
+
+    /// Writes `records` and removes every record under an id in `remove`.
+    ///
+    /// The returned future resolves once the write is durable, dropped, or
+    /// refused, which happens at once in a read-only process. A write is
+    /// dropped when it conflicts for longer than
+    /// [`PINNED_PLAN_WRITE_RETRY_MAX_DURATION`] or the process is fenced, and
+    /// the next boot reports the dropped records as lost.
     pub fn update(
         &self,
         records: Vec<(GlobalId, PinRecord)>,
         remove: BTreeSet<GlobalId>,
     ) -> impl Future<Output = ()> + use<> {
         let (trigger, rx) = trigger::channel();
-        if self.read_only {
-            soft_panic_or_log!("read-only process writing pinned plans");
-        } else {
-            // If the send fails, we are shutting down.
-            let _ = self.tx.send(Operation::Update {
-                records,
-                remove,
-                _trigger: trigger,
-            });
-        }
+        self.send(Operation::Update {
+            records,
+            remove,
+            trigger,
+        });
         rx
     }
 
-    /// Durably sets the watermark. See [`OpenedPins::watermark`].
+    /// Sets the watermark, see [`OpenedPins::watermark`]. Resolves as
+    /// [`Self::update`] does.
     pub fn set_watermark(&self, watermark: GlobalId) -> impl Future<Output = ()> + use<> {
         let (trigger, rx) = trigger::channel();
-        if self.read_only {
-            soft_panic_or_log!("read-only process writing the pinned plan watermark");
-        } else {
-            let _ = self.tx.send(Operation::SetWatermark {
-                watermark,
-                _trigger: trigger,
-            });
-        }
+        self.send(Operation::SetWatermark { watermark, trigger });
         rx
     }
 }
@@ -504,12 +776,18 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use bytes::Bytes;
-    use mz_durable_cache::DurableCache;
+    use mz_dyncfg::ConfigUpdates;
     use mz_persist_client::PersistClient;
     use mz_persist_types::ShardId;
     use mz_repr::GlobalId;
 
     use super::*;
+
+    fn epoch(n: i64) -> Access {
+        Access::Writable {
+            epoch: Epoch::new(n).expect("nonzero"),
+        }
+    }
 
     /// A distinct pin per `n`. The store never instantiates what it holds,
     /// so the pin need not describe a dataflow `PinnedDataflow::pin` accepts.
@@ -524,17 +802,27 @@ mod tests {
         })
     }
 
+    fn dyncfgs(retry_max_duration: Duration) -> ConfigSet {
+        let dyncfgs = ConfigSet::default().add(&PINNED_PLAN_WRITE_RETRY_MAX_DURATION);
+        let mut updates = ConfigUpdates::default();
+        updates.add(&PINNED_PLAN_WRITE_RETRY_MAX_DURATION, retry_max_duration);
+        updates.apply(&dyncfgs);
+        dyncfgs
+    }
+
     fn config(
         persist: &PersistClient,
         shard_id: ShardId,
         pinnable_ids: impl IntoIterator<Item = u64>,
-        read_only: bool,
+        access: Access,
     ) -> PinnedPlanStoreConfig {
         PinnedPlanStoreConfig {
             persist: persist.clone(),
             shard_id,
             pinnable_ids: pinnable_ids.into_iter().map(GlobalId::User).collect(),
-            read_only,
+            access,
+            dyncfgs: dyncfgs(Duration::from_secs(30)),
+            metrics: PinnedPlanStoreMetrics::register(&MetricsRegistry::new()),
         }
     }
 
@@ -549,7 +837,12 @@ mod tests {
         cache.set_many(&entries).await;
     }
 
-    fn keys(opened: &OpenedPins) -> BTreeMap<GlobalId, u64> {
+    async fn raw_keys(persist: &PersistClient, shard_id: ShardId) -> BTreeSet<Bytes> {
+        let raw = DurableCache::<PinCodec>::new(persist, shard_id, "test").await;
+        raw.entries_local().map(|(key, _)| key.clone()).collect()
+    }
+
+    fn versions(opened: &OpenedPins) -> BTreeMap<GlobalId, u64> {
         opened
             .records
             .iter()
@@ -594,7 +887,7 @@ mod tests {
         let unpinnable = PinRecord::Unpinnable("reads a builtin".to_string());
 
         let (handle, opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], false)).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1))).await;
         assert!(opened.records.is_empty());
         assert_eq!(opened.watermark, None);
         handle.set_watermark(GlobalId::User(1)).await;
@@ -609,7 +902,7 @@ mod tests {
             .await;
 
         let (_, opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], false)).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], epoch(1))).await;
         assert_eq!(opened.watermark, Some(GlobalId::User(1)));
         assert_eq!(
             opened.records,
@@ -628,14 +921,15 @@ mod tests {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
 
-        let (handle, _) = PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], false)).await;
+        let (handle, _) =
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1))).await;
         handle.set_watermark(GlobalId::User(5)).await;
         handle
             .update(vec![(GlobalId::User(6), pin(6))], BTreeSet::new())
             .await;
 
         let (_, opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [4, 5, 6], false)).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [4, 5, 6], epoch(1))).await;
         assert_eq!(
             opened.lost,
             BTreeSet::from([GlobalId::User(5)]),
@@ -645,11 +939,33 @@ mod tests {
 
     #[mz_ore::test(tokio::test)]
     #[cfg_attr(miri, ignore)] // unsupported operation: returning ready events from epoll_wait is not yet implemented
+    async fn a_record_from_a_newer_release_is_not_lost() {
+        let persist = PersistClient::new_for_tests().await;
+        let shard_id = ShardId::new();
+        let newer = pin(1).encode();
+        write_raw(
+            &persist,
+            shard_id,
+            &[("watermark", b"u1"), ("pin/u1/2", &newer[..])],
+        )
+        .await;
+
+        let (_, opened) =
+            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1], epoch(1)), 1).await;
+        assert!(opened.records.is_empty());
+        assert!(
+            opened.lost.is_empty(),
+            "u1's only record is at a version after the store's"
+        );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: returning ready events from epoll_wait is not yet implemented
     async fn nothing_is_lost_without_a_watermark() {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
         let (_, opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], false)).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], epoch(1))).await;
         assert!(opened.lost.is_empty());
     }
 
@@ -659,7 +975,7 @@ mod tests {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
         let (handle, _) =
-            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [], false), 1).await;
+            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [], epoch(1)), 1).await;
         handle
             .update(
                 vec![(GlobalId::User(1), pin(1)), (GlobalId::User(2), pin(2))],
@@ -667,7 +983,7 @@ mod tests {
             )
             .await;
         let (handle, _) =
-            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1, 2], false), 2).await;
+            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1, 2], epoch(1)), 2).await;
         handle
             .update(
                 vec![(GlobalId::User(2), pin(2))],
@@ -675,14 +991,9 @@ mod tests {
             )
             .await;
 
-        let (_, opened) =
-            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1, 2], true), 2).await;
-        assert_eq!(keys(&opened), BTreeMap::from([(GlobalId::User(2), 2)]));
-        let raw = DurableCache::<PinCodec>::new(&persist, shard_id, "test").await;
-        let raw: BTreeSet<_> = raw.entries_local().map(|(key, _)| key.clone()).collect();
         assert_eq!(
-            raw,
-            BTreeSet::from([Bytes::from("pin/u2/2")]),
+            raw_keys(&persist, shard_id).await,
+            BTreeSet::from([Bytes::from("fence"), Bytes::from("pin/u2/2")]),
             "u1 is removed at every version and u2's version 1 is rewritten"
         );
     }
@@ -705,9 +1016,10 @@ mod tests {
         write_raw(&persist, shard_id, &entries).await;
 
         let (_, opened) =
-            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1, 2, 3], false), 2).await;
+            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1, 2, 3], epoch(1)), 2)
+                .await;
         assert_eq!(
-            keys(&opened),
+            versions(&opened),
             BTreeMap::from([
                 (GlobalId::User(1), 1),
                 (GlobalId::User(2), 2),
@@ -715,11 +1027,10 @@ mod tests {
             ]),
             "u3's version 3 record is from a newer release"
         );
-        let raw = DurableCache::<PinCodec>::new(&persist, shard_id, "test").await;
-        let raw: BTreeSet<_> = raw.entries_local().map(|(key, _)| key.clone()).collect();
         assert_eq!(
-            raw,
+            raw_keys(&persist, shard_id).await,
             BTreeSet::from([
+                Bytes::from("fence"),
                 Bytes::from("pin/u1/1"),
                 Bytes::from("pin/u2/2"),
                 Bytes::from("pin/u3/2"),
@@ -734,7 +1045,8 @@ mod tests {
     async fn only_a_writable_open_removes_dropped_items() {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
-        let (handle, _) = PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], false)).await;
+        let (handle, _) =
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1))).await;
         handle
             .update(
                 vec![(GlobalId::User(1), pin(1)), (GlobalId::User(2), pin(2))],
@@ -742,25 +1054,145 @@ mod tests {
             )
             .await;
 
-        let (_, opened) = PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [2], true)).await;
+        let (_, opened) =
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [2], Access::ReadOnly)).await;
         assert_eq!(
-            keys(&opened),
+            versions(&opened),
             BTreeMap::from([(GlobalId::User(2), LIR_VERSION)])
         );
         let (_, opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], true)).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], Access::ReadOnly))
+                .await;
         assert_eq!(
-            keys(&opened).len(),
+            versions(&opened).len(),
             2,
             "the read-only open left u1's record in place"
         );
 
-        PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [2], false)).await;
+        PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [2], epoch(1))).await;
         let (_, opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], true)).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], Access::ReadOnly))
+                .await;
         assert_eq!(
-            keys(&opened),
+            versions(&opened),
             BTreeMap::from([(GlobalId::User(2), LIR_VERSION)])
+        );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: returning ready events from epoll_wait is not yet implemented
+    async fn a_read_only_open_does_not_fence() {
+        let persist = PersistClient::new_for_tests().await;
+        let shard_id = ShardId::new();
+        PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], Access::ReadOnly)).await;
+        assert!(raw_keys(&persist, shard_id).await.is_empty());
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: returning ready events from epoll_wait is not yet implemented
+    async fn a_fenced_writer_drops_its_writes() {
+        let persist = PersistClient::new_for_tests().await;
+        let shard_id = ShardId::new();
+        let old_config = config(&persist, shard_id, [], epoch(1));
+        let old_metrics = old_config.metrics.clone();
+        let (old, _) = PinnedPlanStoreHandle::spawn(old_config).await;
+        old.update(vec![(GlobalId::User(1), pin(1))], BTreeSet::new())
+            .await;
+
+        let (new, opened) =
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], epoch(2))).await;
+        assert_eq!(
+            versions(&opened),
+            BTreeMap::from([(GlobalId::User(1), LIR_VERSION)]),
+            "a write before the fence is seen by the open"
+        );
+        new.update(vec![(GlobalId::User(2), pin(2))], BTreeSet::new())
+            .await;
+        old.update(
+            vec![(GlobalId::User(2), PinRecord::Unpinnable("stale".into()))],
+            BTreeSet::new(),
+        )
+        .await;
+        assert_eq!(old_metrics.writes_fenced.get(), 1);
+
+        let (_, opened) =
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], Access::ReadOnly))
+                .await;
+        assert_eq!(opened.records[&GlobalId::User(2)], (LIR_VERSION, pin(2)));
+
+        // An open with an older epoch neither fences nor removes anything.
+        let stale_config = config(&persist, shard_id, [2], epoch(1));
+        let stale_metrics = stale_config.metrics.clone();
+        let (stale, _) = PinnedPlanStoreHandle::spawn(stale_config).await;
+        assert!(
+            raw_keys(&persist, shard_id)
+                .await
+                .contains("pin/u1/1".as_bytes())
+        );
+        stale
+            .update(vec![(GlobalId::User(3), pin(3))], BTreeSet::new())
+            .await;
+        assert_eq!(stale_metrics.writes_fenced.get(), 1);
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: returning ready events from epoll_wait is not yet implemented
+    async fn a_write_that_keeps_conflicting_is_dropped() {
+        let persist = PersistClient::new_for_tests().await;
+        let shard_id = ShardId::new();
+        let mut writer_config = config(&persist, shard_id, [1], epoch(1));
+        // No time to retry, so the first conflict drops the write.
+        writer_config.dyncfgs = dyncfgs(Duration::ZERO);
+        let metrics = writer_config.metrics.clone();
+        let (handle, _) = PinnedPlanStoreHandle::spawn(writer_config).await;
+        // Another writer advances the shard past what the store last saw.
+        write_raw(&persist, shard_id, &[("not a key", b"")]).await;
+
+        handle
+            .update(vec![(GlobalId::User(1), pin(1))], BTreeSet::new())
+            .await;
+        assert_eq!(metrics.write_retries.get(), 0);
+        assert_eq!(metrics.writes_dropped.get(), 1);
+        assert_eq!(metrics.oldest_pending_write.get(), 0.0);
+        assert!(
+            !raw_keys(&persist, shard_id)
+                .await
+                .contains("pin/u1/1".as_bytes())
+        );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: returning ready events from epoll_wait is not yet implemented
+    async fn queued_operations_are_merged_in_order() {
+        let persist = PersistClient::new_for_tests().await;
+        let shard_id = ShardId::new();
+        let writer_config = config(&persist, shard_id, [], epoch(1));
+        let metrics = writer_config.metrics.clone();
+        let (handle, _) = PinnedPlanStoreHandle::spawn(writer_config).await;
+
+        let writes = [
+            handle.update(
+                vec![(GlobalId::User(1), pin(1)), (GlobalId::User(2), pin(2))],
+                BTreeSet::new(),
+            ),
+            handle.update(Vec::new(), BTreeSet::from([GlobalId::User(1)])),
+            handle.update(
+                vec![(GlobalId::User(2), PinRecord::Unpinnable("later".into()))],
+                BTreeSet::new(),
+            ),
+        ];
+        futures::future::join_all(writes).await;
+        assert_eq!(metrics.oldest_pending_write.get(), 0.0);
+
+        let (_, opened) =
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], Access::ReadOnly))
+                .await;
+        assert_eq!(
+            opened.records,
+            BTreeMap::from([(
+                GlobalId::User(2),
+                (LIR_VERSION, PinRecord::Unpinnable("later".into()))
+            )])
         );
     }
 
@@ -783,16 +1215,16 @@ mod tests {
         .await;
 
         let (_, opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2, 3], false)).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2, 3], epoch(1))).await;
         assert!(opened.records.is_empty());
         assert_eq!(
             opened.unreadable.keys().copied().collect::<Vec<_>>(),
             [GlobalId::User(1), GlobalId::User(2), GlobalId::User(3)],
         );
-        let raw = DurableCache::<PinCodec>::new(&persist, shard_id, "test").await;
         assert!(
-            raw.entries_local()
-                .all(|(key, _)| key != &Bytes::from("not a key")),
+            !raw_keys(&persist, shard_id)
+                .await
+                .contains("not a key".as_bytes()),
             "the unparsable key is removed"
         );
     }
@@ -803,7 +1235,8 @@ mod tests {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
         let ids = 1..=200;
-        let (handle, _) = PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], false)).await;
+        let (handle, _) =
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1))).await;
         handle
             .update(
                 ids.clone()
@@ -814,7 +1247,8 @@ mod tests {
             .await;
 
         let (_, opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, ids.clone(), true)).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, ids.clone(), Access::ReadOnly))
+                .await;
         let expected: BTreeMap<_, _> = ids
             .map(|id| (GlobalId::User(id), (LIR_VERSION, pin(id))))
             .collect();

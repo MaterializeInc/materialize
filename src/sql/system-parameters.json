@@ -3910,6 +3910,15 @@
       "dyncfg": true
     },
     {
+      "name": "pinned_plan_write_retry_max_duration",
+      "typeName": "duration",
+      "default": "30 s",
+      "description": "How long the pinned plan store retries a batch of writes that conflicts with another writer before dropping it.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "plan_insights_notice_fast_path_clusters_optimize_duration",
       "typeName": "duration",
       "default": "10 ms",
