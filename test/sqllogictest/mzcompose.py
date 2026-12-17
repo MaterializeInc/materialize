@@ -564,6 +564,7 @@ def compileFastSltConfig() -> SltRunConfig:
         "test/sqllogictest/cockroach/distinct_on.slt",
         "test/sqllogictest/cockroach/subquery_correlated.slt",
         "test/sqllogictest/transform/notice/*.slt",
+        "test/sqllogictest/lir-corpus/*.slt",
         "test/sqllogictest/advent-of-code/2023/*.slt",
     }
 
@@ -1053,6 +1054,7 @@ def compileSlowSltConfig() -> SltRunConfig:
         "test/sqllogictest/transform/*.slt",
         "test/sqllogictest/transform/fold_vs_dataflow/*.slt",
         "test/sqllogictest/transform/notice/*.slt",
+        "test/sqllogictest/lir-corpus/*.slt",
         "test/sqllogictest/special/*",
     }
     tests_without_views_and_replica = {

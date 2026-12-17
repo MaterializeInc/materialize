@@ -66,6 +66,22 @@ changes anywhere under `src/compute-types/src/plan`, including `*Func`
 payloads. Regenerate with
 `REWRITE=1 cargo test -p mz-compute-types --test lir_schema`.
 
+### LIR corpus
+
+`cargo test -p mz-sqllogictest --test lir_corpus` checks that the queries in
+`test/sqllogictest/lir-corpus/` plan to every variant of the LIR enums. It
+fails when a new variant has no query, or when a planning change (optimizer,
+lowering) stops every query from reaching a variant. The failure names the
+queries whose `# should cover:` comments claim the variant: change those
+queries, or add one, so that the variant is reached again. Check the plan with
+`EXPLAIN PHYSICAL PLAN`. A new variant also needs a `# should cover:` comment,
+which the cheap `lir_corpus_dialect` test checks.
+
+Exempt a variant in `src/sqllogictest/tests/lir_corpus/exemptions.rs` only
+when no SQL can reach it, or as a last resort with a `TODO` naming a Linear
+issue. Ask the user before adding one. The adapter and cluster teams own the
+corpus, so the PR needs their review.
+
 Some tests require access to a metadata store.
 Set environment variables to `COCKROACH_URL=postgres://root@localhost:26257 METADATA_BACKEND_URL=postgres://root@localhost:26257`.
 

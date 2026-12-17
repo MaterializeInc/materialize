@@ -131,6 +131,7 @@
 /src/sql-lexer                      @MaterializeInc/adapter
 /src/sql-parser                     @MaterializeInc/adapter
 /src/sqllogictest                   @MaterializeInc/testing @ggevay
+/src/sqllogictest/tests/lir_corpus  @MaterializeInc/adapter @MaterializeInc/cluster
 /src/ssh-util                       @MaterializeInc/cluster
 /src/storage                        @MaterializeInc/sources-sinks
 /src/storage-client                 @MaterializeInc/sources-sinks
@@ -144,3 +145,4 @@
 /src/txn-wal                        @aljoscha
 /src/walkabout                      @MaterializeInc/adapter
 /test
+/test/sqllogictest/lir-corpus       @MaterializeInc/adapter @MaterializeInc/cluster
