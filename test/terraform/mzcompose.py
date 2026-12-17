@@ -711,7 +711,8 @@ class State:
                 cur.execute("ALTER CLUSTER mz_system SET (REPLICATION FACTOR 2)")
                 cur.execute("ALTER SYSTEM SET enable_create_table_from_source = true")
 
-        with c.override(testdrive(no_reset=False, use_https=self.use_https)):
+        # The persistent workload needs the objects created by its setup run.
+        with c.override(testdrive(no_reset=True, use_https=self.use_https)):
             c.up(Service("testdrive", idle=True))
             c.testdrive(dedent("""
                > SELECT 1
