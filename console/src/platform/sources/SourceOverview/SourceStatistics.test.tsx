@@ -108,6 +108,19 @@ describe("SourceStatistics", () => {
     expect(screen.queryByText(note)).not.toBeInTheDocument();
   });
 
+  it("says the lag is unavailable when the refresh failed and the graph is empty", async () => {
+    mockStatistics(false);
+    await renderComponent(
+      <SourceStatistics
+        source={source}
+        timePeriodMinutes={60}
+        currentLagUnavailable
+      />,
+    );
+    expect(await screen.findByText("Lag unavailable")).toBeVisible();
+    expect(screen.queryByText("updates")).not.toBeInTheDocument();
+  });
+
   it("says no offset is committed once the statistics have loaded empty", async () => {
     mockStatistics(true);
     await renderComponent(

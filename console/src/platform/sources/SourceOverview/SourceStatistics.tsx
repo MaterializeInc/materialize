@@ -31,12 +31,10 @@ import { bucketAggregator, sourceReplicationMessagesAreRows } from "./utils";
 export interface SourceStatisticsProps {
   source: Source;
   timePeriodMinutes: number;
-  /**
-   * The source's current ingestion lag, from the latest statistics rather
-   * than the graph's buckets. Null when nothing counts yet, undefined when
-   * there are no current statistics.
-   */
+  /** The current lag, from the latest statistics rather than the graph. */
   currentOffsetDelta?: number | null;
+  /** The latest refresh of the current statistics failed. */
+  currentLagUnavailable?: boolean;
 }
 
 export type SourceStatisticsGraphDataPoint = {
@@ -156,12 +154,12 @@ export const SourceStatisticsInner = (props: SourceStatisticsProps) => {
     [colors.accent.purple],
   );
 
-  // A paused source has no replica reporting statistics, which doesn't mean
-  // nothing was committed.
   const ingestionLagNote =
     props.source.status === "paused"
       ? "Unavailable while paused"
-      : "No committed offset yet";
+      : props.currentLagUnavailable
+        ? "Lag unavailable"
+        : "No committed offset yet";
 
   return (
     <VStack alignItems="flex-start" width="100%" spacing="64px" mb="64px">
@@ -187,13 +185,12 @@ export const SourceStatisticsInner = (props: SourceStatisticsProps) => {
             }
           }}
           yAxisUnitType={props.source.type === "postgres" ? "bytes" : undefined}
-          // The buckets can trail the latest statistics, or end on a value
-          // that no longer holds, so the headline uses the current lag.
           currentValue={props.currentOffsetDelta}
           noDataNote={
-            // Without a current lag, until the statistics have loaded, there
-            // being no data says nothing about the source.
-            props.currentOffsetDelta !== undefined || snapshotComplete
+            // No note while loading: no data yet says nothing.
+            props.currentOffsetDelta !== undefined ||
+            snapshotComplete ||
+            props.currentLagUnavailable
               ? ingestionLagNote
               : undefined
           }

@@ -76,6 +76,7 @@ export const SourceOverview = ({ source }: { source: Source }) => {
               source={source}
               timePeriodMinutes={timePeriodMinutes}
               currentOffsetDelta={currentIngestionLag(stats, isRefetchError)}
+              currentLagUnavailable={isRefetchError}
             />
           </VStack>
           <Stack

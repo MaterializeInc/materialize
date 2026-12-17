@@ -63,11 +63,8 @@ export function bucketAggregator(
 }
 
 /**
- * The ingestion lag for the lag card's headline, from the current statistics.
- *
- * Undefined when there are no current statistics, or when the latest refresh
- * failed: the query keeps its last result then, which could hide a lag the
- * live graph shows, so the card falls back to the graph.
+ * The lag card's current lag, or undefined to fall back to the graph, as a
+ * failed refresh keeps showing its last result.
  */
 export function currentIngestionLag(
   stats: { offsetDelta: number | null } | undefined,

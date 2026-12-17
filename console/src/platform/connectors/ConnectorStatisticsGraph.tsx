@@ -67,11 +67,7 @@ export interface ConnectorStatisticsGraphProps<GDP extends GraphDataPoint> {
     label: string | undefined,
     yAxisUnit: ByteUnit | null,
   ) => string | undefined;
-  /**
-   * The current value, when it is known apart from the plotted data, which
-   * can trail it by a bucket or two. Null means there is none. When omitted,
-   * the last data point is used.
-   */
+  /** Overrides the last data point as the current value. Null for none. */
   currentValue?: number | null;
   /** Shown in place of the current value while there is none. */
   noDataNote?: string;
@@ -121,8 +117,7 @@ export const ConnectorStatisticsGraph = <GDP extends GraphDataPoint>(
     };
   }, [props.data, props.lines, yAxisInBytes]);
 
-  // The current value can be larger than anything plotted, for example before
-  // the first data point, so its unit has to fit it as well as the axis.
+  // The current value can exceed everything plotted.
   const currentValueUnit = yAxisInBytes
     ? largestPossibleByteUnit(Math.max(dataMax, currentValue ?? 0))
     : null;
