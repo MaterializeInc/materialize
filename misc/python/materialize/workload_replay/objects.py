@@ -576,8 +576,8 @@ def run_create_objects_part_1(
 
 def run_create_objects_part_2(
     c: Composition, services: set[str], workload: dict[str, Any], verbose: bool
-) -> None:
-    """Create sources, tables, views, materialized views, indexes, and sinks."""
+) -> dict[str, float]:
+    """Create the remaining objects and return creation times for views and sinks in seconds."""
     print("Creating sources")
     for schemas in workload["databases"].values():
         for items in schemas.values():
@@ -707,28 +707,35 @@ def run_create_objects_part_2(
     # Any leftovers (cycles or missed dependencies) go at the end.
     ordered.extend(sorted(remaining))
 
+    create_seconds: dict[str, float] = {}
+
+    def create(fqn: str) -> None:
+        start = time.monotonic()
+        c.sql(to_create[fqn], user="mz_system", port=6877, print_statement=verbose)
+        create_seconds[fqn] = time.monotonic() - start
+
     # Execute in dependency order, falling back to retry for any edge cases.
     pending = []
     for fqn in ordered:
         try:
-            c.sql(to_create[fqn], user="mz_system", port=6877, print_statement=verbose)
+            create(fqn)
         except psycopg.Error as e:
             if "unknown catalog item" in str(e):
-                pending.append(to_create[fqn])
+                pending.append(fqn)
                 continue
             raise
 
     # Retry any that failed due to missed dependencies.
     while pending:
         progress = False
-        for create in pending.copy():
+        for fqn in pending.copy():
             try:
-                c.sql(create, user="mz_system", port=6877, print_statement=verbose)
+                create(fqn)
             except psycopg.Error as e:
                 if "unknown catalog item" in str(e):
                     continue
                 raise
-            pending.remove(create)
+            pending.remove(fqn)
             progress = True
         if not progress:
             raise RuntimeError(f"No progress, remaining creates: {pending}")
@@ -743,3 +750,4 @@ def run_create_objects_part_2(
                     port=6877,
                     print_statement=verbose,
                 )
+    return create_seconds

@@ -22,7 +22,7 @@ import pytest
 import zstandard
 
 from materialize.cli.mz_workload_capture import parse_mz_list
-from materialize.workload_replay import data, util
+from materialize.workload_replay import data, objects, qualification, util
 from materialize.workload_replay import ingest as ingest_module
 from materialize.workload_replay.column import Column
 from materialize.workload_replay.qualification import (
@@ -31,6 +31,45 @@ from materialize.workload_replay.qualification import (
     check_messages,
 )
 from materialize.workload_replay.replay import pg_params_to_psycopg
+
+
+def test_view_creation_time_excludes_failed_attempts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    items = {
+        "sources": {},
+        "tables": {},
+        "views": {"a": {"create_sql": "CREATE VIEW a AS SELECT * FROM b"}},
+        "materialized_views": {
+            "b": {"create_sql": "CREATE MATERIALIZED VIEW b AS SELECT 1"}
+        },
+        "indexes": {},
+    }
+    c = Mock()
+    c.sql.side_effect = [psycopg.Error("unknown catalog item"), None, None]
+    monkeypatch.setattr(
+        objects, "time", Mock(monotonic=Mock(side_effect=[0, 40, 75, 76, 77]))
+    )
+    times = objects.run_create_objects_part_2(
+        c, set(), {"databases": {"db": {"s": items}}}, verbose=False
+    )
+    assert times == {"db.s.a": 1, "db.s.b": 35}
+
+
+def test_view_templates_respect_ddl_budget() -> None:
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = [
+        ("db.s1.v", "x", "SELECT 1"),
+        ("db.s2.v", "y", "SELECT 2"),
+        ("db.s3.v", "z", "SELECT 3"),
+    ]
+    times: dict[str, float] = {
+        "db.s1.v": qualification.DDL_SECONDS,
+        "db.s2.v": qualification.DDL_SECONDS + 1,
+    }
+    assert qualification._view_templates(conn, times) == [("x", "SELECT 1")]
+    with pytest.raises(AssertionError, match="No captured views"):
+        qualification._view_templates(conn, {"db.s2.v": qualification.DDL_SECONDS + 1})
 
 
 def test_shard_workloads_filters_before_splitting(

@@ -198,7 +198,9 @@ def prepare_workload(
         start_time = time.time()
         run_create_objects_part_1(c, services, workload, verbose)
         if not early_initial_data:
-            run_create_objects_part_2(c, services, workload, verbose)
+            stats["create_seconds"] = run_create_objects_part_2(
+                c, services, workload, verbose
+            )
         stats["object_creation"] = time.time() - start_time
     stats["initial_data"] = {"docker": [], "time": 0.0}
     stats_thread = PropagatingThread(
@@ -220,7 +222,9 @@ def prepare_workload(
             )
             if early_initial_data:
                 obj_start = time.time()
-                run_create_objects_part_2(c, services, workload, verbose)
+                stats["create_seconds"] = run_create_objects_part_2(
+                    c, services, workload, verbose
+                )
                 stats["initial_data"]["sources_created_at"] = time.time()
                 stats["object_creation"] += time.time() - obj_start
             created_data_requiring_mz = create_initial_data_requiring_mz(
@@ -233,7 +237,9 @@ def prepare_workload(
             stats["initial_data"]["time"] = time.time() - start_time
         elif early_initial_data:
             start_time = time.time()
-            run_create_objects_part_2(c, services, workload, verbose)
+            stats["create_seconds"] = run_create_objects_part_2(
+                c, services, workload, verbose
+            )
             stats["object_creation"] += time.time() - start_time
 
         # Wait for all user objects to hydrate before starting queries.
