@@ -40,6 +40,16 @@ steps:
         agents:
           queue: builder-linux-x86_64
 
+      - id: devel-docker-tags
+        label: Tag development docker images
+        command: bin/ci-builder run min bin/pyactivate -m ci.test.dev_tag
+        inputs: ["*"]
+        depends_on: [build-x86_64, build-aarch64]
+        if: build.source == "ui" || build.source == "schedule" || build.source == "api"
+        timeout_in_minutes: 20
+        agents:
+          queue: linux-aarch64-small
+
 
   - id: testdrive-in-cloudtest
     topics: [copy-to-s3, kafka, kafka-sink, mysql, postgres, self-managed]
@@ -241,17 +251,23 @@ steps:
           queue: hetzner-x86-64-dedi-48cpu-192gb
 
       - id: large-workload-upgrade
-        topics: [0dt-migration, iceberg, kafka, kafka-sink, mysql, postgres, sql-server, ssh-tunnel, upgrade]
-        label: "Large catalog upgrade and 12-hour workload replay"
-        depends_on: build-x86_64
+        topics: [0dt-migration, kafka-sink, self-managed, upgrade]
+        label: "Terraform large catalog upgrade and 12-hour workload replay"
+        depends_on: devel-docker-tags
         timeout_in_minutes: 1440
-        parallelism: 4
+        concurrency: 1
+        concurrency_group: terraform-aws-workload-replay
         plugins:
+          - ./ci/plugins/scratch-aws-access:
+              refresh: true
           - ./ci/plugins/mzcompose:
-              composition: workload-replay
-              run: large-upgrade
+              composition: terraform
+              run: aws-workload-replay
+              args: [--no-cleanup]
+              ci-builder: stable
+              run-timeout: 22h
         agents:
-          queue: hetzner-x86-64-dedi-48cpu-192gb
+          queue: linux-aarch64-medium-ondemand
 
   - group: SQLsmith
     key: sqlsmith

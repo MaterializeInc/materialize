@@ -17,10 +17,11 @@ resource "random_password" "db_password" {
 module "networking" {
   source = "git::https://github.com/MaterializeInc/materialize-terraform-self-managed.git//aws/modules/networking?ref=v19.4.0"
 
-  name_prefix          = var.name_prefix
-  vpc_cidr             = "10.0.0.0/16"
-  availability_zones   = ["us-east-1a", "us-east-1b"]
-  private_subnet_cidrs = ["10.0.1.0/24", "10.0.2.0/24"]
+  name_prefix        = var.name_prefix
+  vpc_cidr           = "10.0.0.0/16"
+  availability_zones = ["us-east-1a", "us-east-1b"]
+  # Two generations exceed 520 replica pods, before the CNI reserves spare IPs.
+  private_subnet_cidrs = var.replay == null ? ["10.0.1.0/24", "10.0.2.0/24"] : ["10.0.16.0/20", "10.0.32.0/20"]
   public_subnet_cidrs  = ["10.0.101.0/24", "10.0.102.0/24"]
   enable_vpc_endpoints = true
   tags                 = var.tags
@@ -328,6 +329,10 @@ module "operator" {
       args = {
         enableLicenseKeyChecks = true
       }
+      clusters = var.replay == null ? {} : {
+        defaultReplicationFactor = { system = 1, probe = 1 }
+        defaultSizes             = { system = "100cc", catalogServer = "100cc" }
+      }
     }
   }
 
@@ -361,6 +366,14 @@ module "materialize_instance" {
   persist_backend_url  = local.persist_backend_url
 
   environmentd_version = var.environmentd_version
+
+  system_parameters = try(var.replay.system_parameters, {})
+  cpu_request       = var.replay != null ? "4" : null
+  memory_request    = var.replay != null ? "31Gi" : null
+  memory_limit      = var.replay != null ? "32Gi" : null
+  # The initial install needs automatic promotion. The replay starts the
+  # cutover timer after the operator has caught up with the old generation.
+  rollout_strategy = var.manual_promotion ? "ManuallyPromote" : "WaitUntilReady"
 
   # Rollout configuration
   force_rollout   = var.force_rollout

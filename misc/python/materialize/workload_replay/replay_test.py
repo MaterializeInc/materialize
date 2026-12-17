@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import subprocess
 import threading
@@ -25,11 +26,19 @@ import zstandard
 
 from materialize.cli.mz_workload_capture import parse_mz_list
 from materialize.ui import CommandFailureCausedUIError
-from materialize.workload_replay import data, objects, qualification, replay, util
+from materialize.workload_replay import (
+    data,
+    kubernetes,
+    objects,
+    qualification,
+    replay,
+    util,
+)
 from materialize.workload_replay import ingest as ingest_module
 from materialize.workload_replay.column import Column
 from materialize.workload_replay.qualification import (
     MESSAGE_SECONDS,
+    catalog_layout,
     check_memory,
     check_messages,
 )
@@ -189,6 +198,52 @@ def test_shard_workloads_filters_before_splitting(
         monkeypatch.setenv("BUILDKITE_PARALLEL_JOB", str(index))
         workloads = util.shard_workloads(["*.yml"], skip_without_data_scale=True)
         assert list(workloads) == [tmp_path / name]
+
+
+@pytest.mark.parametrize(
+    "clusters, replicas, total_clusters, total_replicas",
+    [(92, 92, 362, 272), (3, 3, 350, 260), (7, 7, 350, 260), (10, 4, 350, 260)],
+)
+def test_catalog_layout_keeps_table_count_across_captures(
+    clusters: int, replicas: int, total_clusters: int, total_replicas: int
+) -> None:
+    layout = catalog_layout(1, clusters, replicas)
+    assert clusters + len(layout) == total_clusters
+    assert replicas + sum(rf for rf, _ in layout) == total_replicas
+    assert sum(tables for _, tables in layout) == 2700
+    assert all(tables > 0 for _, tables in layout)
+
+
+def test_catalog_layout_scales_down_for_smoke_tests() -> None:
+    layout = catalog_layout(0.05, 3, 3)
+    assert len(layout) == 15
+    assert sum(rf for rf, _ in layout) == 10
+    assert sum(tables for _, tables in layout) == 140
+
+
+def test_slow_ddl_only_defers_completed_seed_statements(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    conn = Mock()
+    before = {"disk": Mock(read_count=30, write_count=20)}
+    after = {"disk": Mock(read_count=230, write_count=120)}
+    monkeypatch.setattr(
+        qualification, "time", Mock(monotonic=Mock(side_effect=[0, 100] * 3))
+    )
+    monkeypatch.setattr(
+        qualification.psutil, "disk_io_counters", Mock(side_effect=[before, after] * 3)
+    )
+    slow: list[str] = []
+    sql = "CREATE VIEW v AS SELECT 1"
+    qualification._ddl(conn, sql, slow_seed_ddl=slow)
+    assert len(slow) == 1 and "CREATE VIEW v" in slow[0]
+    assert "2.0 read IOPS, 1.0 write IOPS" in capsys.readouterr().out
+    with pytest.raises(AssertionError, match="DDL took"):
+        qualification._ddl(conn, sql)
+    conn.execute.side_effect = psycopg.OperationalError("statement failed")
+    with pytest.raises(psycopg.OperationalError, match="statement failed"):
+        qualification._ddl(conn, sql, slow_seed_ddl=slow)
+    assert len(slow) == 1
 
 
 def test_coordinator_budget_per_message_kind() -> None:
@@ -354,3 +409,118 @@ def test_reference_connection_replaces_closed_connection(source_type: str) -> No
     assert connect.call_count == 2
     old.close.assert_not_called()
     new.close.assert_called_once_with()
+
+
+def test_select_scalable_capture_by_metadata(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def capture(clusters: int, **settings: bool):
+        return {
+            "settings": settings,
+            "clusters": {
+                n: {"create_sql": "CREATE CLUSTER c SIZE = '25cc'"}
+                for n in range(clusters)
+            },
+            "queries": [{}],
+        }
+
+    workloads = {
+        "disabled": capture(1, large=True, scale_data=False),
+        "small": capture(2),
+        "large": capture(3, large=True),
+    }
+    monkeypatch.setattr(kubernetes, "get_paths", lambda globs: workloads.keys())
+    monkeypatch.setattr(kubernetes, "load_workload", workloads.__getitem__)
+    assert kubernetes.select_workload(False) is workloads["large"]
+    assert kubernetes.select_workload(True) is workloads["small"]
+    output = capsys.readouterr().out
+    assert all(name not in output for name in workloads)
+    workloads["duplicate"] = capture(4, large=True)
+    with pytest.raises(ValueError, match="single large"):
+        kubernetes.select_workload(False)
+
+
+@pytest.mark.parametrize(
+    "size,expected",
+    [("25cc", "25cc"), ("balanced_xxsmall_1_7", "50cc"), ("800cc", "200cc")],
+)
+def test_operator_replica_size(size: str, expected: str) -> None:
+    template = "CREATE CLUSTER c (SIZE = '{}', REPLICATION FACTOR = 2)"
+    assert kubernetes.operator_cluster_sql(template.format(size)) == template.format(
+        expected
+    )
+
+
+def test_promotion_ignores_stale_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    def instance(generation: int):
+        return {
+            "metadata": {"generation": 4},
+            "status": {
+                "conditions": [
+                    {
+                        "type": "UpToDate",
+                        "reason": "ReadyToPromote",
+                        "status": "Unknown",
+                        "observedGeneration": generation,
+                    },
+                ],
+                "requestedRolloutHash": str(generation),
+            },
+        }
+
+    monkeypatch.setattr(
+        kubernetes, "_get", Mock(side_effect=[instance(3), instance(4)])
+    )
+    monkeypatch.setattr(kubernetes.time, "sleep", Mock())
+    assert kubernetes._wait_for("ReadyToPromote", 15)["requestedRolloutHash"] == "4"
+
+
+def test_replay_rss_tracks_promoted_pods(monkeypatch: pytest.MonkeyPatch) -> None:
+    def pod(name: str):
+        return {
+            "metadata": {"name": name, "uid": name},
+            "spec": {"nodeName": "node"},
+            "status": {
+                "containerStatuses": [{"restartCount": 0, "state": {"running": {}}}]
+            },
+        }
+
+    names = [
+        "mz-environmentd-2-0",
+        "mz-cluster-s2-replica-s1-gen-1-0",
+        "mz-cluster-s2-replica-s1-gen-2-0",
+    ]
+    pods = [pod(name) for name in names]
+    leader = pods[0]["status"]["containerStatuses"][0]
+    leader.update(restartCount=1, lastState={"terminated": {"exitCode": 166}})
+    monkeypatch.setattr(kubernetes, "_get", Mock(return_value={"items": pods}))
+    summary = {
+        "pods": [
+            {
+                "podRef": {"name": name, "namespace": kubernetes.NAMESPACE},
+                "memory": {"rssBytes": 123 * 2**20},
+            }
+            for name in names
+        ]
+    }
+    monkeypatch.setattr(
+        subprocess, "check_output", Mock(return_value=json.dumps(summary))
+    )
+    read = kubernetes._memory_reader(names[0], 2)
+    replicas = {"cluster-s2-replica-s1": "mz_system"}
+    assert read(replicas) == {"environmentd": 123, "mz_system": 123}
+    leader["restartCount"] = 2
+    with pytest.raises(AssertionError, match="restartCount"):
+        read(replicas)
+    leader["restartCount"] = 1
+    leader["lastState"]["terminated"]["exitCode"] = 137
+    with pytest.raises(AssertionError, match="restartCount"):
+        read(replicas)
+    leader["lastState"]["terminated"]["exitCode"] = 166
+    pods[2]["metadata"]["uid"] = "replacement"
+    with pytest.raises(AssertionError, match="replaced"):
+        read(replicas)
+    pods[2]["metadata"]["uid"] = names[2]
+    pods[2]["status"]["containerStatuses"][0]["restartCount"] = 1
+    with pytest.raises(AssertionError, match="restartCount"):
+        read(replicas)

@@ -61,7 +61,10 @@ def wait_for_freshness(c: Composition) -> None:
     time.sleep(10)
     prev_lagging: set[str] = set()
     while True:
-        lagging: set[str] = {entry[0] for entry in c.sql_query("""
+        lagging: set[str] = {
+            entry[0]
+            for entry in c.sql_query(
+                """
             SELECT o.name
             FROM mz_internal.mz_materialization_lag l
             JOIN mz_objects o ON o.id = l.object_id
@@ -69,7 +72,11 @@ def wait_for_freshness(c: Composition) -> None:
               AND o.id NOT IN (SELECT id FROM mz_sinks)
               AND (l.global_lag IS NULL OR l.global_lag > INTERVAL '10 seconds')
             ORDER BY l.global_lag DESC NULLS FIRST
-            LIMIT 5;""")}
+            LIMIT 5;""",
+                user="mz_system",
+                port=6877,
+            )
+        }
         if lagging:
             if lagging != prev_lagging:
                 print(f"  Lagging: {', '.join(sorted(lagging))}")
@@ -133,15 +140,17 @@ def test(
 def prepare_workload(
     c: Composition,
     workload: dict[str, Any],
-    file: pathlib.Path,
+    file: pathlib.Path | None,
     factor_initial_data: float,
     verbose: bool,
     create_objects: bool = True,
     initial_data: bool = True,
     early_initial_data: bool = True,
+    external: bool = False,
 ) -> dict[str, Any]:
     """Start the services and hydrate the captured workload."""
-    print(f"--- {posixpath.relpath(file, LOCATION)}")
+    if file is not None:
+        print(f"--- {posixpath.relpath(file, LOCATION)}")
     settings = workload.get("settings", {})
     if settings.get("scale_data", True):
         factor_initial_data *= settings.get("factor_initial_data_multiplier", 1.0)
@@ -177,20 +186,27 @@ def prepare_workload(
 
     print(f"Required services for connections: {services}")
 
-    c.up(
-        "materialized",
-        *services,
-        Service("testdrive", idle=True),
-        *(
-            [
-                Service("polaris-bootstrap", idle=True),
-                Service("polaris", idle=True),
-            ]
-            if has_iceberg
-            else []
-        ),
-    )
-    print(f"Console available: http://127.0.0.1:{c.port('materialized', 6874)}")
+    if external:
+        unsupported = services - {"postgres", "kafka", "schema-registry"}
+        if unsupported or has_iceberg:
+            raise ValueError(
+                f"Unsupported external replay services: {unsupported}, iceberg={has_iceberg}"
+            )
+    else:
+        c.up(
+            "materialized",
+            *services,
+            Service("testdrive", idle=True),
+            *(
+                [
+                    Service("polaris-bootstrap", idle=True),
+                    Service("polaris", idle=True),
+                ]
+                if has_iceberg
+                else []
+            ),
+        )
+        print(f"Console available: http://127.0.0.1:{c.port('materialized', 6874)}")
 
     stop_event = threading.Event()
     stats: dict[str, Any] = {}
@@ -208,7 +224,8 @@ def prepare_workload(
         name="docker-stats",
         args=(stats["initial_data"]["docker"], stop_event),
     )
-    stats_thread.start()
+    if not external:
+        stats_thread.start()
     try:
         created_data = False
         if initial_data:
@@ -246,7 +263,10 @@ def prepare_workload(
         print("Waiting for hydration")
         prev_not_hydrated: list[str] = []
         while True:
-            not_hydrated: list[str] = [entry[0] for entry in c.sql_query("""
+            not_hydrated: list[str] = [
+                entry[0]
+                for entry in c.sql_query(
+                    """
                 SELECT DISTINCT name
                     FROM (
                       SELECT o.name
@@ -267,7 +287,11 @@ def prepare_workload(
                         AND o.name NOT LIKE 'mz_%'
                         AND o.id NOT IN (SELECT id FROM mz_sinks)
                     ) x
-                    ORDER BY 1;""")]
+                    ORDER BY 1;""",
+                    user="mz_system",
+                    port=6877,
+                )
+            ]
             if not_hydrated:
                 if not_hydrated != prev_not_hydrated:
                     print(f"  Not yet hydrated: {', '.join(not_hydrated)}")
@@ -280,7 +304,8 @@ def prepare_workload(
         wait_for_freshness(c)
     finally:
         stop_event.set()
-        stats_thread.join()
+        if not external:
+            stats_thread.join()
 
     if not created_data:
         del stats["initial_data"]
@@ -298,6 +323,7 @@ def continuous_workload(
     run_ingestions: bool = True,
     run_queries: bool = True,
     max_concurrent_queries: int = 1000,
+    collect_docker_stats: bool = True,
 ) -> Generator[tuple[threading.Event, dict[str, Any]]]:
     """Replay until the caller exits. Signal early termination on worker failure."""
     stop_event = threading.Event()
@@ -340,14 +366,15 @@ def continuous_workload(
         yield stop_event, stats
         return
 
-    stats["docker"] = []
-    threads.append(
-        PropagatingThread(
-            target=docker_stats,
-            name="docker-stats",
-            args=(stats["docker"], stop_event),
+    if collect_docker_stats:
+        stats["docker"] = []
+        threads.append(
+            PropagatingThread(
+                target=docker_stats,
+                name="docker-stats",
+                args=(stats["docker"], stop_event),
+            )
         )
-    )
     for thread in threads:
         thread.start()
     try:
