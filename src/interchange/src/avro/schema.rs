@@ -798,7 +798,8 @@ impl GlueSchemaCache {
                     // future variant a compile error rather than a
                     // silent reclassification.
                     Err(e @ mz_aws_glue_schema_registry::GetSchemaVersionError::Other(_)) => {
-                        return Err(e.into());
+                        return Err(anyhow::Error::from(e)
+                            .context(format!("failed to fetch Avro schema (uuid = {uuid})")));
                     }
                 };
                 v.insert(parsed)
