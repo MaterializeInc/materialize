@@ -26,7 +26,8 @@ use k8s_openapi::{
     api::{
         apps::v1::Deployment,
         core::v1::{
-            Affinity, ConfigMap, Probe, ResourceRequirements, Service, ServiceAccount, Toleration,
+            Affinity, ConfigMap, Probe, ResourceRequirements, Secret, Service, ServiceAccount,
+            Toleration,
         },
         networking::v1::NetworkPolicy,
         policy::v1::PodDisruptionBudget,
@@ -36,7 +37,12 @@ use k8s_openapi::{
         CustomResourceColumnDefinition, CustomResourceDefinition,
     },
 };
-use kube::{Api, api::ListParams, runtime::watcher};
+use kube::{
+    Api,
+    api::ListParams,
+    core::PartialObjectMeta,
+    runtime::{reflector::ObjectRef, watcher},
+};
 use tokio::signal::unix::{SignalKind, signal};
 
 use mz_cloud_provider::CloudProvider;
@@ -987,6 +993,39 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
                             .labels("materialize.cloud/mz-resource-id")
                             .timeout(29),
                     );
+                // nginx reads the console's external certificate only at
+                // startup, so reconcile a console when its certificate Secret
+                // changes, which rolls its pods. Only `kubernetes.io/tls`
+                // Secrets are watched, to avoid listing every Secret in the
+                // cluster; other Secrets are noticed on the periodic requeue.
+                //
+                // The watch asks for metadata only, which is all the mapper
+                // needs, so the keys in these Secrets are not sent to the
+                // operator. A change to a Secret's data still produces an
+                // event. The reconcile then reads the one Secret it needs.
+                let consoles = controller.store();
+                let (secrets, secrets_config) = console_certificate_secret_watch(client.clone());
+                let controller = controller.watches(
+                    secrets,
+                    secrets_config,
+                    move |secret: PartialObjectMeta<Secret>| {
+                        let (Some(namespace), Some(name)) =
+                            (secret.metadata.namespace, secret.metadata.name)
+                        else {
+                            return Vec::new();
+                        };
+                        consoles
+                            .state()
+                            .into_iter()
+                            .filter(|console| {
+                                controller::console::console_uses_external_certificate_secret(
+                                    console, &namespace, &name,
+                                )
+                            })
+                            .map(|console| ObjectRef::from_obj(&*console))
+                            .collect()
+                    },
+                );
                 if has_cert_manager {
                     controller.owns(
                         Api::<Certificate>::all(client.clone()),
@@ -1136,11 +1175,31 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
     future::pending().await
 }
 
+/// The API and watch configuration for the Secrets that can hold a console's
+/// external certificate.
+///
+/// An `Api` of [`PartialObjectMeta`] makes kube ask the API server for
+/// metadata only, for both the initial list and the watch, so the contents of
+/// the Secrets never reach the operator through this watch.
+fn console_certificate_secret_watch(
+    client: kube::Client,
+) -> (Api<PartialObjectMeta<Secret>>, watcher::Config) {
+    (
+        Api::all(client),
+        watcher::Config::default()
+            .fields("type=kubernetes.io/tls")
+            .timeout(29),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use futures::StreamExt;
+    use kube::runtime::watcher;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::Args;
+    use super::{Args, console_certificate_secret_watch};
 
     const REQUIRED_ARGS: &[&str] = &[
         "orchestratord",
@@ -1225,6 +1284,84 @@ mod tests {
         assert_eq!(
             args.teleport_cluster_name.as_deref(),
             Some("mzcloud-test-us-east-1-0")
+        );
+    }
+
+    /// Reads one HTTP request head from `stream`.
+    async fn read_request_head(stream: &mut tokio::net::TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "connection closed before the request head ended");
+            head.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(head).unwrap().to_ascii_lowercase()
+    }
+
+    // The watch on certificate Secrets covers every `kubernetes.io/tls` Secret
+    // in the cluster, so it must not be sent their contents. This runs the
+    // watcher the controller runs against a fake API server and checks that
+    // both of its requests ask for metadata only.
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `socket` on OS `linux`
+    async fn console_certificate_secret_watch_is_metadata_only() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (heads_tx, mut heads_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _server = mz_ore::task::spawn(|| "fake-apiserver", async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let heads_tx = heads_tx.clone();
+                mz_ore::task::spawn(|| "fake-apiserver-conn", async move {
+                    // The initial list, answered with an empty list.
+                    heads_tx.send(read_request_head(&mut stream).await).unwrap();
+                    let body = r#"{"kind":"PartialObjectMetadataList","apiVersion":"meta.k8s.io/v1","metadata":{"resourceVersion":"1"},"items":[]}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    // The watch, left unanswered.
+                    heads_tx.send(read_request_head(&mut stream).await).unwrap();
+                    std::future::pending::<()>().await;
+                });
+            }
+        })
+        .abort_on_drop();
+
+        let config = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        let client = kube::Client::try_from(config).unwrap();
+        let (api, watcher_config) = console_certificate_secret_watch(client);
+        let _watch = mz_ore::task::spawn(|| "watch", async move {
+            let mut events = std::pin::pin!(watcher(api, watcher_config));
+            while events.next().await.is_some() {}
+        })
+        .abort_on_drop();
+
+        let list = heads_rx.recv().await.unwrap();
+        assert!(list.starts_with("get /api/v1/secrets?"), "{list}");
+        assert!(
+            list.contains("fieldselector=type%3dkubernetes.io%2ftls"),
+            "{list}"
+        );
+        assert!(
+            list.contains(
+                "accept: application/json;as=partialobjectmetadatalist;g=meta.k8s.io;v=v1"
+            ),
+            "{list}"
+        );
+        let watch_head = heads_rx.recv().await.unwrap();
+        assert!(
+            watch_head.starts_with("get /api/v1/secrets?"),
+            "{watch_head}"
+        );
+        assert!(watch_head.contains("watch=true"), "{watch_head}");
+        assert!(
+            watch_head
+                .contains("accept: application/json;as=partialobjectmetadata;g=meta.k8s.io;v=v1"),
+            "{watch_head}"
         );
     }
 }
