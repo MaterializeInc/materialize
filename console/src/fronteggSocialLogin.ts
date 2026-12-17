@@ -7,48 +7,23 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-/**
- * Where Frontegg's login box keeps the PKCE code verifier for a social
- * sign-in, and the page it finishes the sign-in on.
- *
- * This mirrors the login box as of Frontegg 7.138.0. That code isn't in any
- * npm package: `@frontegg/js` loads it at runtime from
- * `assets.frontegg.com/admin-box/<version>/login-box/`. Re-check both when
- * upgrading Frontegg.
- */
-export const CODE_VERIFIER_STORAGE_KEY = "FRONTEGG_CODE_VERIFIER";
-export const SOCIAL_LOGIN_SUCCESS_PATH = "/account/social/success";
+import {
+  CODE_VERIFIER_STORAGE_KEY,
+  SOCIAL_LOGIN_SUCCESS_PATH,
+} from "~/fronteggRoutes";
 
 // The characters and lengths RFC 7636 allows in a code verifier.
 const CODE_VERIFIER_PATTERN = /^[A-Za-z0-9\-._~]{43,128}$/;
 
 /**
- * Hands Frontegg's login box the PKCE code verifier of a Microsoft sign-in
- * that started on materialize.com.
+ * Saves the PKCE verifier that materialize.com passes in a Microsoft sign-in's
+ * `state` where Frontegg's login box reads it.
  *
- * The register page on materialize.com sends people to Microsoft itself, and
- * Microsoft sends them back here. Frontegg's sign-in with Microsoft needs a
- * PKCE code verifier, and on this page the login box reads it from this
- * origin's localStorage, where it saves it when the sign-in starts on the
- * Console. materialize.com can't write to that, so it puts the verifier in
- * the OAuth `state` instead, and this copies it into localStorage before the
- * login box reads it.
- *
- * The verifier is not a secret in this flow: when the sign-in starts on the
- * Console, the login box puts the verifier itself in Microsoft's URL as the
- * `code_challenge`, without a `code_challenge_method`, which Microsoft reads
- * as the "plain" method.
- *
- * It only does this when Microsoft sent back a `code`, which is when the
- * login box reads and removes the verifier. A sign-in that was cancelled
- * comes back with no `code`, and must not replace the verifier that a
- * sign-in in another tab is waiting on.
- *
- * Runs before the app renders, so before the login box loads.
+ * Only when Microsoft returned a `code`: a cancelled sign-in has none, and must
+ * not replace a verifier that another tab is waiting on.
  */
 export function restoreMicrosoftCodeVerifier(
   location: Pick<Location, "pathname" | "search"> = window.location,
-  storage?: Pick<Storage, "setItem">,
 ) {
   if (location.pathname !== SOCIAL_LOGIN_SUCCESS_PATH) {
     return;
@@ -76,13 +51,8 @@ export function restoreMicrosoftCodeVerifier(
     return;
   }
   try {
-    // Even reading `window.localStorage` throws when the browser blocks
-    // site data, so it is read here, inside the `try`.
-    (storage ?? window.localStorage).setItem(
-      CODE_VERIFIER_STORAGE_KEY,
-      codeVerifier,
-    );
+    window.localStorage.setItem(CODE_VERIFIER_STORAGE_KEY, codeVerifier);
   } catch {
-    // The sign-in then fails as it would have without this.
+    // The browser blocks site data. The sign-in then fails as it would have.
   }
 }

@@ -9,12 +9,15 @@
 
 import {
   CODE_VERIFIER_STORAGE_KEY,
-  restoreMicrosoftCodeVerifier,
   SOCIAL_LOGIN_SUCCESS_PATH,
-} from "./fronteggSocialLogin";
+} from "~/fronteggRoutes";
+
+import { restoreMicrosoftCodeVerifier } from "./fronteggSocialLogin";
 
 // A verifier the way materialize.com makes one: 32 random bytes, base64url.
 const VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+// One a sign-in in another tab is waiting on.
+const OTHER_VERIFIER = "another-tab-verifier-0123456789abcdefghijklmnop";
 
 const successPage = (
   state: object | string,
@@ -29,9 +32,16 @@ const successPage = (
 };
 
 describe("restoreMicrosoftCodeVerifier", () => {
-  it("saves the verifier from a Microsoft sign-in's state where the login box reads it", () => {
-    const storage = { setItem: vi.fn() };
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
 
+  afterEach(() => {
+    vi.restoreAllMocks();
+    window.localStorage.clear();
+  });
+
+  it("saves the verifier from a Microsoft sign-in's state where the login box reads it", () => {
     restoreMicrosoftCodeVerifier(
       successPage({
         oauthState: btoa("{}"),
@@ -39,11 +49,9 @@ describe("restoreMicrosoftCodeVerifier", () => {
         action: "login",
         codeVerifier: VERIFIER,
       }),
-      storage,
     );
 
-    expect(storage.setItem).toHaveBeenCalledWith(
-      CODE_VERIFIER_STORAGE_KEY,
+    expect(window.localStorage.getItem(CODE_VERIFIER_STORAGE_KEY)).toBe(
       VERIFIER,
     );
   });
@@ -78,25 +86,24 @@ describe("restoreMicrosoftCodeVerifier", () => {
     ],
     ["a state that isn't JSON", successPage("not json")],
     ["no state", { pathname: SOCIAL_LOGIN_SUCCESS_PATH, search: "?code=x" }],
-  ])("leaves storage alone for %s", (_, location) => {
-    const storage = { setItem: vi.fn() };
+  ])("leaves the stored verifier alone for %s", (_, location) => {
+    window.localStorage.setItem(CODE_VERIFIER_STORAGE_KEY, OTHER_VERIFIER);
 
-    restoreMicrosoftCodeVerifier(location, storage);
+    restoreMicrosoftCodeVerifier(location);
 
-    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(CODE_VERIFIER_STORAGE_KEY)).toBe(
+      OTHER_VERIFIER,
+    );
   });
 
   it("doesn't throw when writing to storage fails", () => {
-    const storage = {
-      setItem: vi.fn(() => {
-        throw new Error("SecurityError");
-      }),
-    };
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    });
 
     expect(() =>
       restoreMicrosoftCodeVerifier(
         successPage({ provider: "microsoft", codeVerifier: VERIFIER }),
-        storage,
       ),
     ).not.toThrow();
   });
@@ -107,10 +114,6 @@ describe("restoreMicrosoftCodeVerifier", () => {
       vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
         throw new DOMException("Access is denied", "SecurityError");
       });
-    });
-
-    afterEach(() => {
-      vi.restoreAllMocks();
     });
 
     it.each([
