@@ -3576,6 +3576,28 @@ metrics:
     stored since process start.
   source: src/adapter/src/metrics.rs
   visibility: internal
+- name: mz_pinned_plan_store_oldest_pending_write_timestamp_seconds
+  help: >-
+    When the oldest write not yet applied to the pinned plan store was requested,
+    in seconds since the Unix epoch, or 0 if none is pending.
+  source: src/catalog/src/pinned_plans.rs
+  visibility: internal
+- name: mz_pinned_plan_store_write_retries_total
+  help: Writes to the pinned plan store retried after a conflict.
+  source: src/catalog/src/pinned_plans.rs
+  visibility: internal
+- name: mz_pinned_plan_store_writes_dropped_total
+  help: >-
+    Writes to the pinned plan store dropped after retrying for
+    pinned_plan_write_retry_max_duration. The next boot reports the dropped pins as lost.
+  source: src/catalog/src/pinned_plans.rs
+  visibility: internal
+- name: mz_pinned_plan_store_writes_fenced_total
+  help: >-
+    Writes to the pinned plan store dropped because a newer process fenced this one
+    out.
+  source: src/catalog/src/pinned_plans.rs
+  visibility: internal
 - name: mz_postgres_per_source_deletes
   help: The number of deletes for all tables in this source
   labels:
