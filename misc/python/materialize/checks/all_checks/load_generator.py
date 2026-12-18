@@ -59,7 +59,7 @@ class LoadGeneratorAsOfUpTo(Check):
 class LoadGeneratorTpch(Check):
     def initialize(self) -> Testdrive:
         return Testdrive(dedent("""
-            > CREATE SOURCE lg_tpch FROM LOAD GENERATOR TPCH (SCALE FACTOR 0.0001, UP TO 10);
+            > CREATE SOURCE lg_tpch FROM LOAD GENERATOR TPCH (SCALE FACTOR 0.0004, UP TO 10);
             > CREATE TABLE lg_tpch_customer FROM SOURCE lg_tpch (REFERENCE customer);
             > CREATE TABLE lg_tpch_nation FROM SOURCE lg_tpch (REFERENCE nation);
             > CREATE TABLE lg_tpch_region FROM SOURCE lg_tpch (REFERENCE region);
@@ -88,15 +88,17 @@ class LoadGeneratorTpch(Check):
             > SELECT count(*) FROM lg_tpch_region;
             5
             > SELECT count(*) FROM lg_tpch_customer;
-            15
+            60
             > SELECT count(*) FROM lg_tpch_supplier;
-            1
+            4
             > SELECT count(*) FROM lg_tpch_orders;
-            150
+            600
             > SELECT count(*) FROM lg_tpch_part;
-            20
-            > SELECT count(*) FROM lg_tpch_partsupp;
             80
+            # Four rows per part, also in versions where a part's suppliers
+            # repeat. With fewer than four suppliers these versions differ.
+            > SELECT count(*) FROM lg_tpch_partsupp;
+            320
             # Every lineitem belongs to an existing order.
             > SELECT count(*) > 0 FROM lg_tpch_lineitem;
             true
