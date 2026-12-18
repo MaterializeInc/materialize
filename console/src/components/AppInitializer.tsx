@@ -15,6 +15,7 @@ import { hasDatabaseAccessPermission } from "~/api/auth";
 import { AppConfigSwitch } from "~/config/AppConfigSwitch";
 import { User } from "~/external-library-wrappers/frontegg";
 import useIntercom from "~/hooks/useIntercom";
+import { useNewOrganizationAdminRefresh } from "~/hooks/useNewOrganizationAdminRefresh";
 import { usePrivileges } from "~/hooks/usePrivileges";
 import { useSetInitialRegion } from "~/hooks/useSetInitialRegion";
 import { useShowEnvironmentErrors } from "~/hooks/useShowEnvironmentErrors";
@@ -53,6 +54,7 @@ export const CloudAppInitializer = ({ user }: { user: User }) => {
   useSegmentPageTracking({ user });
   useSentryIdentifyOrganization({ user });
   useIntercom();
+  useNewOrganizationAdminRefresh({ user });
   return <IncidentStatusWidget />;
 };
 
