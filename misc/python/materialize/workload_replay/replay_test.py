@@ -236,14 +236,14 @@ def test_slow_ddl_only_defers_completed_seed_statements(
     )
     slow: list[str] = []
     sql = "CREATE VIEW v AS SELECT 1"
-    qualification._ddl(conn, sql, slow_seed_ddl=slow)
+    qualification._ddl(conn, sql, deferred=slow)
     assert len(slow) == 1 and "CREATE VIEW v" in slow[0]
     assert "2.0 read IOPS, 1.0 write IOPS" in capsys.readouterr().out
     with pytest.raises(AssertionError, match="DDL took"):
         qualification._ddl(conn, sql)
     conn.execute.side_effect = psycopg.OperationalError("statement failed")
     with pytest.raises(psycopg.OperationalError, match="statement failed"):
-        qualification._ddl(conn, sql, slow_seed_ddl=slow)
+        qualification._ddl(conn, sql, deferred=slow)
     assert len(slow) == 1
 
 
@@ -258,8 +258,44 @@ def test_coordinator_budget_per_message_kind() -> None:
     check_messages(fast, "leader")
     with pytest.raises(AssertionError, match="follower: 1 caught_up"):
         check_messages(fast + histogram("caught_up", 9, 10), "follower")
+    failures: list[str] = []
+    check_messages(
+        histogram("command-execute", 90, 97) + histogram("other", 0, 1),
+        "baseline",
+        deferred=failures,
+    )
+    assert len(failures) == 2
+    assert "7 command-execute" in failures[0]
+    assert "1 other" in failures[1]
     with pytest.raises(AssertionError, match="No coordinator"):
-        check_messages("", "leader")
+        check_messages("", "leader", deferred=failures)
+
+
+def test_baseline_latency_fails_after_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    c = MagicMock()
+    sizes = {"items": 1}
+    monkeypatch.setattr(
+        qualification, "prepare_workload", Mock(return_value={"create_seconds": {}})
+    )
+    monkeypatch.setattr(qualification, "seed_catalog", Mock(return_value=sizes))
+    response = MagicMock()
+    response.__enter__.return_value.iter_lines.return_value = [
+        b'mz_slow_message_handling_bucket{message_kind="command-execute",le="8"} 90',
+        b'mz_slow_message_handling_bucket{message_kind="command-execute",le="+Inf"} 97',
+    ]
+    monkeypatch.setattr(qualification.requests, "get", Mock(return_value=response))
+    catalog = qualification.prepare_catalog(c, {}, None, 1, 1)
+    monkeypatch.setattr(qualification, "_catalog_sizes", Mock(return_value=sizes))
+    workload = MagicMock()
+    workload.__enter__.return_value = (threading.Event(), {"queries": {}})
+    monkeypatch.setattr(
+        qualification, "continuous_workload", Mock(return_value=workload)
+    )
+    monitor = Mock()
+    monkeypatch.setattr(qualification, "_monitor", monitor)
+    with pytest.raises(AssertionError, match="7 command-execute"):
+        qualification.replay_promoted(c, {}, 1, catalog)
+    monitor.assert_called_once()
 
 
 def test_memory_budget_ignores_warmup_and_isolated_spikes() -> None:

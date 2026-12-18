@@ -206,6 +206,12 @@ volume and runs three minutes of replay. The workflow uses the `replay`
 Terraform workspace and destroys the deployment on exit. To clean up after
 an interrupted local run, use the same command with `--no-setup --no-test`.
 
+For a faster check of the large capture in release qualification, select
+`large-workload-upgrade` and set
+`CI_EXTRA_ARGS={"large-workload-upgrade":"--scale 0.1 --runtime 600"}`.
+This keeps the captured catalog and initial data, adds 27 schemas and
+replays for ten minutes. Omit the override for the full qualification run.
+
 The workflow adds 27,000 items and 27 million rows, reusing view queries from
 the live catalog. It distributes them across enough clusters to reach at least
 350 user clusters and 260 replicas, and checks both counts before restart.
@@ -229,9 +235,10 @@ absent on the previous release. The provisional limits in
 `misc/python/materialize/workload_replay/qualification.py` cover restart,
 catch-up, promotion, individual DDL statements and coordinator messages.
 For slow DDL the workflow logs average read and write IOPS on the replay client
-over the statement. A completed seed statement over budget on the previous
-release fails the job after replay so the candidate still gets measured.
-SQL errors and slow DDL during the upgrade and replay fail immediately.
+over the statement. Slow seed statements and coordinator messages during
+initial setup fail the job after replay so the candidate still gets measured.
+SQL errors, missing metrics and latency violations during the upgrade and
+replay fail immediately.
 
 The workflow samples resident memory for environmentd and each of
 `mz_probe`, `mz_system` and `mz_catalog_server` separately. It skips the first

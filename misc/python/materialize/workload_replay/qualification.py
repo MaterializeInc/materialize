@@ -81,8 +81,15 @@ def timed(operation: str, limit: int) -> Generator[None]:
     assert elapsed <= limit, f"{operation} exceeded {limit}s by {elapsed - limit:.1f}s"
 
 
+def _latency_failure(message: str, deferred: list[str] | None) -> None:
+    if deferred is None:
+        raise AssertionError(message)
+    print(message, flush=True)
+    deferred.append(message)
+
+
 def _ddl(
-    conn: psycopg.Connection, sql: str, *, slow_seed_ddl: list[str] | None = None
+    conn: psycopg.Connection, sql: str, *, deferred: list[str] | None = None
 ) -> None:
     before = psutil.disk_io_counters(perdisk=True, nowrap=False)
     start = time.monotonic()
@@ -101,11 +108,10 @@ def _ddl(
                         f"{reads / elapsed:.1f} read IOPS, {writes / elapsed:.1f} write IOPS"
                     )
     if elapsed > DDL_SECONDS:
-        message = f"DDL took {elapsed:.2f}s (limit {DDL_SECONDS}s): {sql.split(' AS ', 1)[0][:200]}"
-        if slow_seed_ddl is None:
-            raise AssertionError(message)
-        print(message, flush=True)
-        slow_seed_ddl.append(message)
+        _latency_failure(
+            f"DDL took {elapsed:.2f}s (limit {DDL_SECONDS}s): {sql.split(' AS ', 1)[0][:200]}",
+            deferred,
+        )
 
 
 def catalog_layout(scale: float, clusters: int, replicas: int) -> list[tuple[int, int]]:
@@ -150,7 +156,7 @@ def _view_templates(
 def seed_catalog(
     conn: psycopg.Connection,
     scale: float,
-    slow_seed_ddl: list[str],
+    setup_failures: list[str],
     create_seconds: dict[str, float],
     replica_size: str = "bootstrap",
 ) -> dict[str, int]:
@@ -158,7 +164,7 @@ def seed_catalog(
     initial = _catalog_sizes(conn)
     layout = catalog_layout(scale, initial["clusters"], initial["replicas"])
     queries = cycle(_view_templates(conn, create_seconds))
-    ddl = partial(_ddl, conn, slow_seed_ddl=slow_seed_ddl)
+    ddl = partial(_ddl, conn, deferred=setup_failures)
     ddl("CREATE DATABASE replay_scale")
     for i, (replicas, tables) in enumerate(layout):
         schema = f"replay_scale.s{i}"
@@ -206,8 +212,10 @@ def _catalog_sizes(conn: psycopg.Connection) -> dict[str, int]:
     return sizes
 
 
-def check_messages(metrics: str, service: str) -> None:
-    """Fail on any coordinator message above budget since this process started."""
+def check_messages(
+    metrics: str, service: str, *, deferred: list[str] | None = None
+) -> None:
+    """Report each coordinator message kind above budget since process start."""
     counts: dict[str, dict[float, float]] = {}
     for family in text_string_to_metric_families(metrics):
         for sample in family.samples:
@@ -218,12 +226,16 @@ def check_messages(metrics: str, service: str) -> None:
     assert counts, f"No coordinator latency histogram for {service}"
     for kind, buckets in counts.items():
         slow = buckets[math.inf] - buckets[MESSAGE_SECONDS]
-        assert (
-            slow == 0
-        ), f"{service}: {slow:g} {kind} messages took over {MESSAGE_SECONDS}s"
+        if slow:
+            _latency_failure(
+                f"{service}: {slow:g} {kind} messages took over {MESSAGE_SECONDS}s",
+                deferred,
+            )
 
 
-def check_coordinator(c: Composition, service: str) -> None:
+def check_coordinator(
+    c: Composition, service: str, *, deferred: list[str] | None = None
+) -> None:
     with requests.get(
         f"http://{c.host(service)}:{c.port(service, 6878)}/metrics",
         timeout=30,
@@ -235,7 +247,7 @@ def check_coordinator(c: Composition, service: str) -> None:
             for line in response.iter_lines(chunk_size=65536)
             if line.startswith(b"mz_slow_message_handling_bucket{")
         )
-        check_messages("\n".join(buckets), service)
+        check_messages("\n".join(buckets), service, deferred=deferred)
 
 
 def _churn(conn: psycopg.Connection, *, upgrading: bool) -> None:
@@ -450,7 +462,7 @@ def _monitor(
 class Catalog:
     sizes: dict[str, int]
     namespaces: set[tuple[str, str]]
-    slow_ddl: list[str]
+    setup_failures: list[str]
 
 
 def prepare_catalog(
@@ -462,9 +474,9 @@ def prepare_catalog(
     *,
     external: bool = False,
 ) -> Catalog:
-    # A slow statement on the previous release should still let us measure the
-    # candidate's startup and memory use. Failed statements abort immediately.
-    slow_seed_ddl: list[str] = []
+    # Keep baseline latency violations across the restart so we can still
+    # measure the candidate's startup and memory use.
+    setup_failures: list[str] = []
     setup = prepare_workload(
         c, workload, path, factor_initial_data, verbose=False, external=external
     )
@@ -472,7 +484,7 @@ def prepare_catalog(
         seeded = seed_catalog(
             conn,
             scale,
-            slow_seed_ddl,
+            setup_failures,
             setup["create_seconds"],
             "25cc" if external else "bootstrap",
         )
@@ -480,8 +492,8 @@ def prepare_catalog(
             SELECT 'schema', name FROM mz_schemas
             UNION ALL SELECT 'cluster', name FROM mz_clusters
         """))
-    check_coordinator(c, "materialized")
-    return Catalog(seeded, namespaces, slow_seed_ddl)
+    check_coordinator(c, "materialized", deferred=setup_failures)
+    return Catalog(seeded, namespaces, setup_failures)
 
 
 def replay_promoted(
@@ -511,9 +523,9 @@ def replay_promoted(
             )
         # Exiting continuous_workload waits for in-flight queries to finish.
         check_query_errors(stats["queries"], catalog.namespaces)
-    assert (
-        not catalog.slow_ddl
-    ), f"{len(catalog.slow_ddl)} slow seed statements. First: {catalog.slow_ddl[0]}"
+    assert not catalog.setup_failures, "Setup exceeded latency budgets:\n" + "\n".join(
+        catalog.setup_failures
+    )
 
 
 def qualify(
