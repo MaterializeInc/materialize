@@ -1245,6 +1245,58 @@ SELECT to_jsonb((1,2,'hello',NULL,NULL))
 ----
 {"f1":1,"f2":2,"f3":"hello","f4":null,"f5":null}
 
+# A NULL record converts to SQL NULL, and to JSON null inside an array or record.
+
+query B
+SELECT to_jsonb((SELECT row(true) WHERE false)) IS NULL
+----
+true
+
+query T
+SELECT to_jsonb(array[(SELECT row(true) WHERE false)])
+----
+[null]
+
+query T
+SELECT to_jsonb(row((SELECT row(true) WHERE false), row(NULL::bool)))
+----
+{"f1":null,"f2":{"f1":null}}
+
+query T rowsort
+SELECT to_jsonb(r) FROM (SELECT (SELECT row(1, row('a', NULL::int)) WHERE b) AS r FROM (VALUES (true), (false)) t(b))
+----
+NULL
+{"f1":1,"f2":{"f1":"a","f2":null}}
+
+# A record that is not a row constructor is evaluated once, not once per field.
+
+query T multiline
+EXPLAIN RAW PLAN FOR SELECT to_jsonb((SELECT row(1, 2)))
+----
+With
+  cte [l1 as subquery-1] =
+    Map (row(1, 2))
+      Constant
+        - ()
+Return
+  Map (recordtojsonb(select(Get l1)))
+    Constant
+      - ()
+
+Target cluster: quickstart
+
+EOF
+
+# The record of a row with only NOT NULL columns converts to a NOT NULL value.
+
+statement ok
+CREATE VIEW to_jsonb_row AS SELECT to_jsonb(t) AS j FROM (SELECT 1 AS a) t
+
+query B
+SELECT c.nullable FROM mz_columns c JOIN mz_views v ON c.id = v.id WHERE v.name = 'to_jsonb_row'
+----
+false
+
 ## jsonb_array_elements
 
 query T rowsort
@@ -2261,3 +2313,12 @@ SELECT jsonb_build_array(ARRAY[mz_internal.make_mz_aclitem('u1', 'u2', 'USAGE')]
 
 query error to_jsonb does not support casting from regclass to text
 SELECT to_jsonb(ARRAY['mz_databases'::regclass])
+
+query error to_jsonb does not support casting from regclass to text
+SELECT to_jsonb((SELECT row('mz_databases'::regclass)))
+
+# A row constructor converts its fields in the calling context.
+query T
+SELECT to_jsonb(row('mz_databases'::regclass))
+----
+{"f1":"mz_databases"}
