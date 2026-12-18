@@ -40,8 +40,8 @@ pub enum SourceEnvelope {
 }
 
 impl SourceEnvelope {
-    /// Reports whether versions that predate the fix for database-issues#1850 declared a
-    /// relation key for this envelope that `UnplannedSourceEnvelope::desc` no longer declares.
+    /// Reports whether earlier versions declared a relation key for this envelope that
+    /// `UnplannedSourceEnvelope::desc` no longer declares.
     ///
     /// Those versions declared the columns of an unnamed key included under `ENVELOPE NONE` as
     /// a unique key of the relation. Only `Coordinator::bootstrap_storage_collections` needs

@@ -3130,8 +3130,7 @@ impl Coordinator {
         };
 
         // For an envelope where `SourceEnvelope::legacy_desc_declared_key` holds, a shard written
-        // by a version that predates the fix for database-issues#1850 has a keyed schema
-        // registered. Once a shard has a schema registered, a writer whose schema is not
+        // by a version that declared the key has a keyed schema registered. Once a shard has a schema registered, a writer whose schema is not
         // registered panics on its first append, in `WriteHandle::compare_and_append_batch`, so
         // these shards are evolved to the current schema. The `KafkaIncludeKeyEnvelopeNone`
         // platform check covers the upgrade.
