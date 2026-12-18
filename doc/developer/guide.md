@@ -420,7 +420,7 @@ Linting requires the following tools and Cargo packages to be installed:
 * buf ([installation guide](https://buf.build/docs/installation))
 * shellcheck ([installation guide](https://hackage.haskell.org/package/ShellCheck#installing))
 * npx (`brew install node`)
-* helm-docs (`brew install norwoodj/tap/helm-docs`)
+* helm-docs (`brew install helm-docs`)
 * trufflehog (`brew install trufflehog`)
 * cargo-about (`cargo install cargo-about`)
 * cargo-deplint (`cargo install cargo-deplint`)
