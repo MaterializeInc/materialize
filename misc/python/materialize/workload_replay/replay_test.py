@@ -222,6 +222,39 @@ def test_catalog_layout_scales_down_for_smoke_tests() -> None:
     assert sum(tables for _, tables in layout) == 140
 
 
+def test_generated_replicas_start_after_seeding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = Mock()
+    sizes = {"clusters": 362, "replicas": 272}
+    monkeypatch.setattr(qualification, "_catalog_sizes", Mock(return_value=sizes))
+    monkeypatch.setattr(
+        qualification, "_view_templates", Mock(return_value=[("x", "SELECT 1")])
+    )
+    monkeypatch.setattr(
+        qualification, "catalog_layout", Mock(return_value=[(1, 1), (0, 1)])
+    )
+    sleep = Mock()
+    monkeypatch.setattr(qualification.time, "sleep", sleep)
+    conn.execute.side_effect = [None, None, [("other",)], [("replay_compute_0",)]]
+    ddl = Mock()
+    monkeypatch.setattr(qualification, "_ddl", ddl)
+    qualification.seed_catalog(conn, 1, [], {})
+    statements = [call.args[1] for call in ddl.call_args_list]
+    assert sum("REPLICATION FACTOR 0" in sql for sql in statements) == 2
+    assert statements[-1] == "ALTER CLUSTER replay_compute_0 SET (REPLICATION FACTOR 1)"
+    assert sum(sql.startswith("ALTER CLUSTER") for sql in statements) == 1
+    sleep.assert_called_once()
+
+
+def test_replica_wait_reports_missing_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = Mock()
+    conn.execute.return_value = [("ready",)]
+    monkeypatch.setattr(qualification, "BOOT_SECONDS", 0)
+    with pytest.raises(TimeoutError, match=r"still offline: \['waiting'\]"):
+        qualification._wait_for_replicas(conn, {"ready", "waiting"})
+
+
 def test_slow_ddl_only_defers_completed_seed_statements(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

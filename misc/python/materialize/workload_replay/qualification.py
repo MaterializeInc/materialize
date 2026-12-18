@@ -166,12 +166,15 @@ def seed_catalog(
     queries = cycle(_view_templates(conn, create_seconds))
     ddl = partial(_ddl, conn, deferred=setup_failures)
     ddl("CREATE DATABASE replay_scale")
+    active = []
     for i, (replicas, tables) in enumerate(layout):
         schema = f"replay_scale.s{i}"
         cluster = f"replay_compute_{i}"
+        if replicas:
+            active.append(cluster)
         # Both generations run concurrently. Omit introspection on added clusters.
         ddl(
-            f"CREATE CLUSTER {cluster} SIZE '{replica_size}', REPLICATION FACTOR {replicas}, "
+            f"CREATE CLUSTER {cluster} SIZE '{replica_size}', REPLICATION FACTOR 0, "
             "INTROSPECTION INTERVAL '0s'",
         )
         ddl(f"CREATE ROLE replay_reader_{i}")
@@ -196,10 +199,34 @@ def seed_catalog(
                 columns, definition = next(queries)
                 ddl(f"CREATE VIEW {schema}.v_{j}_{k} ({columns}) AS {definition}")
         print(f"Seeded {i + 1}/{len(layout)} schemas")
+
+    # Keep generated dataflows idle while the coordinator builds the catalog.
+    print(f"Starting {len(active)} generated replicas")
+    for cluster in active:
+        ddl(f"ALTER CLUSTER {cluster} SET (REPLICATION FACTOR 1)")
+    _wait_for_replicas(conn, set(active))
     seeded = _catalog_sizes(conn)
     assert seeded["clusters"] >= math.ceil(MIN_CLUSTERS * scale), seeded
     assert seeded["replicas"] >= math.ceil(MIN_REPLICAS * scale), seeded
     return seeded
+
+
+def _wait_for_replicas(conn: psycopg.Connection, expected: set[str]) -> None:
+    """Keep initial replica provisioning outside the restart measurement."""
+    deadline = time.monotonic() + BOOT_SECONDS
+    while True:
+        online = conn.execute("""
+            SELECT c.name FROM mz_clusters c
+            JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+            JOIN mz_internal.mz_cluster_replica_statuses s ON s.replica_id = r.id
+            WHERE s.status = 'online'
+        """)
+        missing = expected.difference(name for (name,) in online)
+        if not missing:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Generated replicas still offline: {sorted(missing)}")
+        time.sleep(2)
 
 
 def _catalog_sizes(conn: psycopg.Connection) -> dict[str, int]:

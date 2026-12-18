@@ -216,6 +216,8 @@ The workflow adds 27,000 items and 27 million rows, reusing view queries from
 the live catalog. It distributes them across enough clusters to reach at least
 350 user clusters and 260 replicas, and checks both counts before restart.
 Each added cluster has its own schema and reader role with default privileges.
+The workflow starts the generated replicas after creating the objects and
+waits for them to come online before measuring restart time.
 The largest capture brings the total to about 30,500 items, 362 user clusters
 and 272 replicas.
 
