@@ -1,0 +1,15 @@
+diff --git a/src/compute/src/compute_state.rs b/src/compute/src/compute_state.rs
+index 9282b71465..2a78da220b 100644
+--- a/src/compute/src/compute_state.rs
++++ b/src/compute/src/compute_state.rs
+@@ -2167,6 +2167,10 @@ impl CollectionState {
+             export = ?self.logging.as_ref().map(|l| l.export_id()),
+             "allowing writes for dataflow",
+         );
++        debug_assert!(
++            *self.read_only_tx.borrow(),
++            "writes were already allowed for this dataflow",
++        );
+         let _ = self.read_only_tx.send(false);
+     }
+ }
