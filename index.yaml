@@ -14,6 +14,18 @@ entries:
         - https://materializeinc.github.io/materialize/materialize-operator-v26.56.0-rc.1.tgz
       version: v26.56.0-rc.1
     - apiVersion: v2
+      appVersion: v26.55.0
+      created: "2026-12-18T15:16:06Z"
+      description: Materialize Kubernetes Operator Helm Chart
+      digest: 3e9cf65ccd82d8c4676460f63a999af2e8dd1c799a714fef32d27e2cbf8663f1
+      home: https://materialize.com
+      icon: https://materialize.com/favicon.ico
+      name: materialize-operator
+      type: application
+      urls:
+        - https://materializeinc.github.io/materialize/materialize-operator-v26.55.0.tgz
+      version: v26.55.0
+    - apiVersion: v2
       appVersion: v26.55.0-rc.3
       created: "2026-12-12T23:02:05Z"
       description: Materialize Kubernetes Operator Helm Chart
@@ -1969,4 +1981,4 @@ entries:
       urls:
         - https://materializeinc.github.io/materialize/materialize-operator-v25.1.0.tgz
       version: v25.1.0
-generated: "2026-12-18T02:51:46.198699701Z"
+generated: "2026-12-18T15:16:06.18368169Z"
