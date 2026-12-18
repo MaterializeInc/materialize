@@ -61,3 +61,23 @@ describe("getFronteggTheme badge", () => {
     });
   });
 });
+
+describe("getFronteggTheme palette", () => {
+  // MUI parses every palette colour to build an alert's styles, and throws on
+  // a format it does not know, which unmounts the auth box.
+  const MUI_COLOR = /^(#[0-9a-f]{3,8}|(rgb|rgba|hsl|hsla|color)\(.+\))$/i;
+
+  it("only uses colour formats that MUI can parse", () => {
+    const theme = getFronteggTheme({ requiresExternalRegistration: true });
+    const shades = [theme.palette, theme.loginBox?.palette].flatMap((palette) =>
+      Object.values(palette ?? {}).flatMap((entry) =>
+        typeof entry === "string" ? [entry] : Object.values(entry ?? {}),
+      ),
+    );
+
+    expect(shades.length).toBeGreaterThan(0);
+    for (const shade of shades) {
+      expect(shade).toMatch(MUI_COLOR);
+    }
+  });
+});

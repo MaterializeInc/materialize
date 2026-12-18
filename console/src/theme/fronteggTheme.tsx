@@ -289,7 +289,9 @@ export const buildFronteggTheme: ({
     // What Frontegg draws in its error colour on the card: the message under
     // a wrong field, and its error notes. The console's red stays as it is
     // everywhere else.
-    palette: { error: { main: AUTH_COLORS.error } },
+    palette: {
+      error: { main: AUTH_COLORS.error, light: AUTH_COLORS.errorBackground },
+    },
     // The message under a wrong field, a size up from Frontegg's and with a
     // little more room over it. Frontegg sets its size again for an error,
     // from the form around it; the doubled class outranks that.
@@ -379,6 +381,11 @@ export const buildFronteggTheme: ({
       // 4.4:1 on this card. Its palette, typography and per-page message
       // styles don't reach that line, so it is set from the card.
       "& .MuiTypography-subtitle2": { color: AUTH_COLORS.textMuted },
+      // Frontegg's dark body text, as on the MFA "Don't ask again on this
+      // device" option, is about 2:1 on this card.
+      "& .MuiTypography-body1, & .MuiTypography-body1Bold": {
+        color: AUTH_COLORS.textMuted,
+      },
       // A dashed ghost frame around the solid card.
       outline: `1px dashed ${AUTH_COLORS.cardFrame}`,
       outlineOffset: "10px",
