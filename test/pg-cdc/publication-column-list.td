@@ -91,7 +91,7 @@ contains:columns "b", "c" of table public.t_listed are missing from the replicat
 hint:WITH (EXCLUDE COLUMNS ("b", "c"))
 
 # The same error and hint are surfaced in the table's status.
-> SELECT status, error ~~ '%columns "b", "c" of table public.t_listed are missing from the replication stream', details->'hints'->>0 = E'Either a publication column list leaves out columns that the table ingests, or a column was renamed upstream and back again while the source was behind. If the publication has a column list for the upstream table, remove it or add the missing columns to it. Then recreate the table in a new versioned schema and swap your views to the new table:\n  CREATE SCHEMA v2;\n  CREATE TABLE v2."t_listed"\n  FROM SOURCE <source> (REFERENCE "public"."t_listed");\nTo keep a column list that leaves columns out, add WITH (EXCLUDE COLUMNS ("b", "c")) to the statement.'
+> SELECT status, error ~~ '%columns "b", "c" of table public.t_listed are missing from the replication stream', details->'hints'->>0 = E'Either a publication column list leaves out columns that the table ingests, or a column was renamed upstream and back again while the source was behind. If the publication has a column list for the upstream table, remove it or add the missing columns to it. Then recreate the table in a new versioned schema, with the options of the original table, and swap your views to the new table:\n  CREATE SCHEMA v2;\n  CREATE TABLE v2."t_listed"\n  FROM SOURCE <source> (REFERENCE "public"."t_listed");\nTo keep a column list that leaves columns out, add WITH (EXCLUDE COLUMNS ("b", "c")) to the statement, and list there too any columns that the original table excludes.'
   FROM mz_internal.mz_source_statuses
   WHERE name = 't_listed'
 stalled true true

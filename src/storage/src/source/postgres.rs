@@ -437,10 +437,12 @@ impl DefiniteError {
                      ingests, or a column was renamed upstream and back again while the source \
                      was behind. If the publication has a column list for the upstream table, \
                      remove it or add the missing columns to it. Then recreate the table in a \
-                     new versioned schema and swap your views to the new table:\n  CREATE \
-                     SCHEMA v2;\n  CREATE TABLE v2.{table}\n  FROM SOURCE <source> (REFERENCE \
-                     {schema}.{table});\nTo keep a column list that leaves columns out, add \
-                     WITH (EXCLUDE COLUMNS ({columns})) to the statement."
+                     new versioned schema, with the options of the original table, and swap \
+                     your views to the new table:\n  CREATE SCHEMA v2;\n  CREATE TABLE \
+                     v2.{table}\n  FROM SOURCE <source> (REFERENCE {schema}.{table});\nTo keep \
+                     a column list that leaves columns out, add WITH (EXCLUDE COLUMNS \
+                     ({columns})) to the statement, and list there too any columns that the \
+                     original table excludes."
                 ))
             }
             _ => None,
