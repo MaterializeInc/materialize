@@ -294,7 +294,13 @@ def prepare_workload(
             ]
             if not_hydrated:
                 if not_hydrated != prev_not_hydrated:
-                    print(f"  Not yet hydrated: {', '.join(not_hydrated)}")
+                    if external:
+                        print(
+                            f"  {len(not_hydrated)} names pending hydration: "
+                            f"{', '.join(not_hydrated[:5])}"
+                        )
+                    else:
+                        print(f"  Not yet hydrated: {', '.join(not_hydrated)}")
                     prev_not_hydrated = not_hydrated
                 time.sleep(1)
             else:

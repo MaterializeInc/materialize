@@ -516,6 +516,28 @@ def test_repeat_reply_after_dropped_exec(
     assert attempts == 2
 
 
+@pytest.mark.parametrize("state", ["state", "lastState"])
+def test_oom_during_hydration_fails_before_restart(
+    monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    pod = {
+        "metadata": {"name": "replica"},
+        "status": {
+            "containerStatuses": [
+                {"name": "clusterd", state: {"terminated": {"reason": "OOMKilled"}}}
+            ]
+        },
+    }
+    monkeypatch.setattr(kubernetes, "_get", Mock(return_value={"items": [pod]}))
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        Mock(return_value=subprocess.CompletedProcess([], 0, stdout=b"")),
+    )
+    with pytest.raises(AssertionError, match="replica/clusterd OOMKilled"):
+        kubernetes._exchange(0, None)
+
+
 @pytest.mark.parametrize("phase", ["Succeeded", "Failed"])
 def test_client_exit_interrupts_pending_exec(
     monkeypatch: pytest.MonkeyPatch, phase: str

@@ -235,6 +235,18 @@ def _send_client(path: Path, **options: Any) -> None:
     )
 
 
+def _check_setup_pods() -> None:
+    # A replica in a restart loop may never finish hydrating.
+    for pod in _get("pods")["items"]:
+        for container in pod["status"].get("containerStatuses", []):
+            for state in ("state", "lastState"):
+                exit_status = container.get(state, {}).get("terminated", {})
+                if exit_status.get("reason") == "OOMKilled":
+                    raise AssertionError(
+                        f"{pod['metadata']['name']}/{container['name']} OOMKilled during setup"
+                    )
+
+
 def _exchange(seq: int, reply: Any) -> tuple[str, Any]:
     # Only repeat the transfer for the current barrier if the API stream drops.
     # Limit each wait to a minute so disconnects hours apart during setup
@@ -267,6 +279,8 @@ def _exchange(seq: int, reply: Any) -> tuple[str, Any]:
             capture_output=True,
         )
         if result.returncode == 0:
+            if seq == 0:
+                _check_setup_pods()
             if not result.stdout:
                 failures = 0
                 continue
