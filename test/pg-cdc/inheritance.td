@@ -72,8 +72,7 @@ INSERT INTO pt VALUES (8, 'PT');
 > SELECT * FROM child WHERE id = 100
 100 CHANGED
 
-> SELECT count(*) FROM parent WHERE stage LIKE '%C%'
-0
+> SELECT * FROM parent WHERE id = 100
 
 > SELECT count(*), max(id) FROM pt1
 8 8
