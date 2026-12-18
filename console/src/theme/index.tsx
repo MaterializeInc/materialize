@@ -27,11 +27,9 @@ import {
 import { mode, StyleFunctionProps } from "@chakra-ui/theme-tools";
 import { GroupBase, mergeStyles, StylesConfig } from "react-select";
 
-import { type FronteggThemeOptions } from "~/external-library-wrappers/frontegg";
 import { SELECT_MENU_Z_INDEX } from "~/layouts/zIndex";
 import colors from "~/theme/colors";
 import * as components from "~/theme/components";
-import { buildFronteggTheme } from "~/theme/fronteggTheme";
 
 import { darkColors, darkShadows } from "./dark";
 import { lightColors, lightShadows } from "./light";
@@ -382,25 +380,3 @@ export const buildReactSelectFilterStyles = <
     overrides,
   );
 };
-
-export const getFronteggTheme = ({
-  requiresExternalRegistration,
-}: {
-  requiresExternalRegistration: boolean;
-}): FronteggThemeOptions => ({
-  ...buildFronteggTheme({ requiresExternalRegistration }),
-  palette: {
-    error: {
-      main: colors.red[500],
-    },
-    primary: {
-      main: colors.purple[600],
-      light: colors.purple[200],
-      active: colors.purple[800],
-      hover: colors.purple[800],
-    },
-    background: {
-      default: colors.white,
-    },
-  },
-});

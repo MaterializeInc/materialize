@@ -7,13 +7,16 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+import { ThemeProvider } from "@chakra-ui/react";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 
 import { REGISTER_URL } from "~/externalUrls";
+import { SIGN_UP_PATH } from "~/fronteggRoutes";
 
-import { getFronteggTheme } from "./index";
+import { getFronteggTheme } from "./fronteggTheme";
+import { lightTheme } from "./index";
 
 type SignupMessage = (props?: { goToSignup?: () => void }) => React.ReactNode;
 
@@ -23,7 +26,11 @@ const renderSignupMessage = (
 ) => {
   const signupMessage = getFronteggTheme({ requiresExternalRegistration })
     .loginBox?.login?.signupMessage as SignupMessage;
-  render(<>{signupMessage({ goToSignup })}</>);
+  render(
+    <ThemeProvider theme={lightTheme}>
+      {signupMessage({ goToSignup })}
+    </ThemeProvider>,
+  );
   return screen.getByRole("link", { name: "Sign up" });
 };
 
@@ -41,7 +48,7 @@ describe("getFronteggTheme sign-up link", () => {
     const goToSignup = vi.fn();
     const link = renderSignupMessage(false, goToSignup);
 
-    expect(link).toHaveAttribute("href", "/account/sign-up");
+    expect(link).toHaveAttribute("href", SIGN_UP_PATH);
     await userEvent.click(link);
     expect(goToSignup).toHaveBeenCalledOnce();
   });
