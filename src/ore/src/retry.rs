@@ -203,7 +203,7 @@ impl Retry {
         let mut next_backoff = Some(cmp::min(self.initial_backoff, self.clamp_backoff));
         loop {
             let elapsed = start.elapsed();
-            if elapsed > self.max_duration || i + 1 >= self.max_tries {
+            if elapsed > self.max_duration || i >= self.max_tries {
                 next_backoff = None;
             } else if elapsed + next_backoff.unwrap() > self.max_duration {
                 next_backoff = Some(self.max_duration - elapsed);
