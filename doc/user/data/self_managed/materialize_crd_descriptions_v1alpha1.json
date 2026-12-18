@@ -85,7 +85,7 @@
       {
         "name": "clusterdTolerations",
         "type": "Array<io.k8s.api.core.v1.Toleration>",
-        "description": "Tolerations for clusterd pods, added to the operator's clusterd\ntolerations.",
+        "description": "Tolerations for clusterd pods, added to the operator's clusterd\ntolerations. Ignored for environmentd versions before v0.144.",
         "default": null,
         "required": false,
         "deprecated": false

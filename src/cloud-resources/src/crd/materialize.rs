@@ -314,7 +314,7 @@ pub mod v1alpha1 {
         #[serde(skip_serializing_if = "Option::is_none")]
         pub clusterd_node_selector: Option<BTreeMap<String, String>>,
         /// Tolerations for clusterd pods, added to the operator's clusterd
-        /// tolerations.
+        /// tolerations. Ignored for environmentd versions before v0.144.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub clusterd_tolerations: Option<Vec<Toleration>>,
         /// Resource requirements for the balancerd pod.
@@ -1768,7 +1768,7 @@ pub mod v1 {
         #[serde(skip_serializing_if = "Option::is_none")]
         pub clusterd_node_selector: Option<BTreeMap<String, String>>,
         /// Tolerations for clusterd pods, added to the operator's clusterd
-        /// tolerations.
+        /// tolerations. Ignored for environmentd versions before v0.144.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub clusterd_tolerations: Option<Vec<Toleration>>,
         /// Resource requirements for the balancerd pod.
