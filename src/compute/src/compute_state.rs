@@ -2186,7 +2186,10 @@ impl CollectionState {
             export = ?self.logging.as_ref().map(|l| l.export_id()),
             "allowing writes for dataflow",
         );
-        let _ = self.read_only_tx.send(false);
+        debug_assert!(
+            self.read_only_tx.send(false).is_ok(),
+            "read-only receiver dropped before writes were allowed",
+        );
     }
 }
 
