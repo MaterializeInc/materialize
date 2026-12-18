@@ -296,10 +296,12 @@ def _client_logs(stop: Event) -> None:
             cmd.append(f"--since-time={cursor}")
         result = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
         if result.returncode == 0:
-            previous = cursor
+            # --since-time can repeat the entire last second. Compare UTC
+            # timestamps at nanosecond precision, including whole seconds.
+            previous = cursor.removesuffix("Z")
             for line in result.stdout.splitlines():
                 timestamp, _, message = line.partition(" ")
-                if timestamp != previous:
+                if timestamp.removesuffix("Z") > previous:
                     print(message, flush=True)
                     cursor = timestamp
         if final:

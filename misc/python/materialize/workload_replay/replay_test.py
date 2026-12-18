@@ -539,19 +539,20 @@ def test_client_logs_resume_across_disconnect(
     stop = Mock()
     stop.is_set.side_effect = [False, False, True]
     timestamp = "2026-01-01T00:00:00.123456789Z"
+    first = f"2026-01-01T00:00:00Z first\n{timestamp} second\n"
     logs = Mock(
         side_effect=[
-            subprocess.CompletedProcess([], 0, stdout=f"{timestamp} first\n"),
+            subprocess.CompletedProcess([], 0, stdout=first),
             subprocess.CompletedProcess([], 1, stdout=""),
             subprocess.CompletedProcess(
-                [], 0, stdout=f"{timestamp} first\n2026-01-01T00:00:01Z second\n"
+                [], 0, stdout=f"{first}2026-01-01T00:00:00.123456790Z third\n"
             ),
         ]
     )
     monkeypatch.setattr(subprocess, "run", logs)
     kubernetes._client_logs(stop)
     assert f"--since-time={timestamp}" in logs.call_args.args[0]
-    assert capsys.readouterr().out.splitlines() == ["first", "second"]
+    assert capsys.readouterr().out.splitlines() == ["first", "second", "third"]
 
 
 def test_replay_rss_tracks_promoted_pods(monkeypatch: pytest.MonkeyPatch) -> None:
