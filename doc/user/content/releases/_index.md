@@ -52,18 +52,11 @@ We've done this by removing the need for `environmentd` to read through the cata
 The improvements also speed up restarts of `environmentd`, so an environment recovers faster after a node failure or another unplanned restart. On Materialize Cloud, Materialize manages `environmentd` and handles these restarts for you. On Materialize Self-Managed, this means faster disaster recovery.
 
 ### Improvements {#v26.55-improvements}
-- **Lower CPU for multi-process clusters**: Data exchanged between the processes of a multi-process cluster replica is now encoded as byte strings instead of one byte at a time, which cut `clusterd` CPU by 10-12% on reduce, top-k, and materialized view sink workloads, 13% on a Kafka sink, and 17-18% on `COPY FROM` of CSV and Parquet.
-- **Faster batch `INSERT` over the extended query protocol**: Binding a prepared statement's parameters is now linear rather than quadratic in their number, so a 1,000-row batch `INSERT` carrying 10,000 parameters dropped from 495-540 ms to 100-120 ms of `environmentd` CPU.
-- **Faster joins on `IS NOT DISTINCT FROM`**: These joins are now planned as equi-joins rather than as a cross join with a filter, which took a 100,000-row join on a nullable key from 59 s to 1.2 s of CPU; as a result an erroring join key is now reported even when the other input is empty, matching how joins on `=` already behaved.
-- **Faster redeploys of unchanged comments**: `mz-deploy apply` now reads an object's live comments and sends only the `COMMENT` statements that change one, and the server returns early from a `COMMENT ON` that sets the comment an object already has, which took re-applying an unchanged 100-table project from 116 s to 26 s; an unchanged `COMMENT` no longer writes an event to `mz_audit_events`.
-- **Faster Iceberg sinks**: The Iceberg sink now buffers up to 1,024 rows or 8 MiB into a shared record batch instead of writing one batch per row, which made the Iceberg sink feature benchmark 2.0 times faster.
-- **Lower memory for idle connections**: A connection now releases read and write buffers of 1 MiB or more once it is ready for its next query, so 200 pooled connections that had each fetched one 2.2 MB `jsonb` document went from holding 800 MiB of `environmentd` memory to no measurable growth.
-- **Faster environment creation**: The operator now polls every second during an environment's first rollout instead of waiting 5 to 10 seconds between checks, which took the median time from applying a `Materialize` resource to it reporting `UpToDate` from 8.1 s to 3.3 s in a local measurement; upgrade rollouts poll as before.
-- **A more responsive Console Object Explorer**: Expanding or collapsing a node no longer rebuilds the whole object tree, which took one click from 50 ms to 0.016 ms of state-update time on a catalog of 10,000 objects in 50 schemas.
-- **The MCP server reports where it reads each data product**: `get_data_product_details` and `list_data_products` now return the single cluster the server picks to read a data product, along with the index it uses, its hydration state, and whether a faster read exists on a cluster the role cannot access.
-- **MCP tool failures come back as tool results**: A refused query, a failed query, a data product that is not found, and a timed-out call now return a `tools/call` result with `isError` set and the message text, as the MCP specification asks, so an agent can read the error and correct its call.
-- **More actionable MCP errors**: A failed MCP tool query now passes the SQL error's detail to the agent, which for a missing privilege names the privilege the role needs.
-- **Kafka sinks stall instead of restarting on an incompatible schema**: A sink whose schema the Confluent Schema Registry or AWS Glue rejects as incompatible now reports `stalled` once and suspends, rather than restarting and failing the same way every few seconds; recover by dropping and recreating the sink.
+- **Lower CPU for multi-process clusters**: `clusterd` uses 10-18% less CPU on reduce, top-k, sink, and `COPY FROM` workloads.
+- **Faster queries and inserts**: Joins on `IS NOT DISTINCT FROM` are now planned as equi-joins, and batch `INSERT`s with many parameters use about 5x less CPU.
+- **Faster Iceberg sinks**: Iceberg sinks now write rows in shared batches, about 2x faster in our benchmark.
+- **Kafka sinks stall on an incompatible schema**: A sink whose schema the registry rejects now reports `stalled` and suspends instead of restarting in a loop; drop and recreate it to recover.
+- **Better MCP errors**: MCP tool failures now return the SQL error to the agent, so it can correct its call.
 
 ### Guides {#v26.55-guides}
 - [Reference architecture: Query offload](/fundamentals/architecture-patterns/query-offload/)
@@ -77,35 +70,13 @@ The improvements also speed up restarts of `environmentd`, so an environment rec
 - [Use AWS Context with the Materialize MCP server](/serve-results/agent-platforms/aws-context/)
 
 ### Bug Fixes {#v26.55-bug-fixes}
-- Materialize Cloud now rejects any credential whose role does not grant database access, on every connection path, so a user holding only billing permissions can no longer run SQL with their Console session or with an app password created under an earlier role.
-- Fixed a WebSocket session continuing to run SQL with the privileges from its last successful refresh after the user lost database access; it now closes with an authentication-expired error, as `psql` connections already did.
-- Fixed a `FETCH` from a `SUBSCRIBE` cursor with no rows yet leaving the protocol messages that precede it, such as `BindComplete`, unsent until the first row arrived, a regression introduced in v26.54.0 that affected any read whose batch came back empty.
-- Fixed wrong results from filter pushdown when a `jsonb` key holds JSON null in every row of a part, which silently dropped matching rows from predicates such as `COALESCE(((j ->> 'k') = 'a')::int, 2) = 2`.
-- Fixed wrong results for queries served by an index on a cast, where contradictory equalities such as `s::int = 5 AND s::int::bigint = 0` were dropped instead of recognized as impossible.
-- Fixed Parquet exports silently writing the wrong number when rescaling a `numeric` value overflowed, which now reports an out-of-range error.
-- Fixed text `COPY FROM` rejecting the value `NULLABLE` under `NULL 'NULL'`, and fixed parallel `COPY FROM STDIN` splitting a row in two at a backslash-escaped newline that fell on a batch boundary.
-- Fixed a catalog-only function in `FROM`, such as `mod()`, silently reading a same-named column from an outer query, and fixed the cross joins that panicked in the same code path.
-- Views and materialized views created before this release keep their previous `mod` or `pow` binding, results, and column types, rather than silently changing or failing to plan on upgrade; re-creating such an object from its original SQL applies the corrected binding, which can change a column's type or make a column reference ambiguous.
-- Fixed planning failures for `CREATE SINK ... PARTITION BY` expressions that call a catalog-only function such as `mod()`.
-- Fixed a planner failure for whole-row `LATERAL` references across `RIGHT` and `FULL` joins.
-- Fixed `CREATE TEMPORARY TABLE` with the name of a built-in type or function, such as `int4`, breaking every cast to that type for the rest of the session.
-- Fixed a parse error for a `CREATE TABLE` followed in the same batch by a statement containing `FROM SOURCE` or `FROM WEBHOOK`.
-- Fixed the result type of `lag()` and `lead()` ignoring the nullability of their default, which made a record default return internal errors and panic a replica maintaining a materialized view over the result.
-- Fixed webhook request header names being matched case-sensitively.
-- Fixed a panic when a sink's Avro schema names a `"char"` column.
-- Fixed role passwords being recorded in the activity log, which now redacts them.
-- Fixed a panic on startup when migrating a legacy Kafka source whose `TOPIC` was written as a quoted identifier rather than a string literal.
-- Fixed a Kafka sink falling behind indefinitely once committing took longer than its input advanced, by committing all queued frontier steps in one transaction.
-- Fixed a sink altered with `ALTER SINK` or `ALTER CONNECTION` while it was restarting reverting to its previous definition and stalling.
-- Fixed PostgreSQL source snapshots restarting from zero when the upstream server's `idle_in_transaction_session_timeout` was shorter than the snapshot took, by overriding that timeout for snapshot sessions.
-- Fixed SQL Server source snapshots stalling with no timeout behind an open upstream transaction, by estimating a table's size instead of counting its rows.
-- Fixed SQL Server statements being left running upstream after a `DROP SOURCE`, a replica restart, or a transient error, where a queued snapshot query could stall later writers to the same table.
-- Fixed the MCP `query` tools accepting calls to side-effecting functions such as `pg_cancel_backend()` even though the tools are marked read-only.
-- Fixed a panic in a read-only `environmentd` during a zero-downtime upgrade whose leader was running DDL, which repeated on every restart and kept the new deployment from becoming ready.
-- Fixed a panic in a read-only `environmentd` when the zero-downtime caught-up cutoff or allowed lag was set to a very large value, which likewise kept the new deployment from being promoted.
-- Fixed a coordinator panic when the wallclock lag histogram period was configured beyond the supported range.
-- Fixed the operator losing its leader lease when renewals queued behind the controllers' watches, by giving leader election its own connection and bounding each renewal attempt.
-- Fixed the operator's `/metrics` endpoint serving no content type, which Prometheus 3 refuses to scrape.
+- **Security**: Materialize Cloud now rejects credentials whose role lacks database access on every connection path, role passwords are redacted from the activity log, and the MCP read-only query tools reject side-effecting functions.
+- **Wrong results**: Fixed rows silently dropped by `jsonb` filter pushdown and by indexes on casts, and wrong numbers in Parquet exports of overflowing `numeric` values.
+- **`mod` and `pow` in `FROM`**: Fixed these functions reading a same-named column from an outer query; views created before this release keep their previous behavior until you re-create them.
+- **Kafka and other sinks**: Fixed Kafka sinks falling behind when commits were slow, and sinks reverting to an old definition after `ALTER SINK`.
+- **PostgreSQL and SQL Server sources**: Fixed PostgreSQL snapshots restarting from zero on a short upstream idle timeout, and SQL Server snapshots stalling behind open upstream transactions.
+- **Upgrades and operator**: Fixed panics that kept a zero-downtime upgrade from becoming ready, and the operator's `/metrics` endpoint failing to scrape with Prometheus 3.
+- **`SUBSCRIBE` cursors**: Fixed a v26.54.0 regression where `FETCH` from an empty `SUBSCRIBE` cursor held back protocol messages until the first row.
 
 ## v26.54.0
 *Released to Materialize Cloud: 2026-12-10* <br>
