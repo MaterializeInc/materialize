@@ -454,3 +454,99 @@ Used Indexes:
   - materialize.public.envelope_none_with_key_tbl_primary_idx (*** full scan ***)
 
 Target cluster: quickstart
+
+#
+# Regression test for database-issues#1850
+#
+
+# ENVELOPE NONE keeps one row per message, so the columns of an unnamed
+# included key can repeat and are not a unique key. ENVELOPE UPSERT keeps one
+# row per key, so there they are.
+
+$ set repeated-keys-keyschema={
+    "type": "record",
+    "name": "Key",
+    "fields": [
+        {"name": "k", "type": "long"}
+    ]
+  }
+
+$ set repeated-keys-schema={
+    "type": "record",
+    "name": "row",
+    "fields": [
+        {"name": "v", "type": "long"}
+    ]
+  }
+
+$ kafka-create-topic topic=repeated-keys partitions=1
+
+$ kafka-ingest format=avro key-format=avro topic=repeated-keys key-schema=${repeated-keys-keyschema} schema=${repeated-keys-schema}
+{"k": 1} {"v": 10}
+{"k": 1} {"v": 11}
+{"k": 2} {"v": 20}
+
+> CREATE CLUSTER repeated_keys_cluster SIZE '${arg.default-storage-size}';
+> BEGIN
+> CREATE SOURCE repeated_keys
+  IN CLUSTER repeated_keys_cluster
+  FROM KAFKA CONNECTION kafka_conn (TOPIC 'testdrive-repeated-keys-${testdrive.seed}')
+
+> CREATE TABLE repeated_keys_none_tbl FROM SOURCE repeated_keys (REFERENCE "testdrive-repeated-keys-${testdrive.seed}")
+  KEY FORMAT AVRO USING SCHEMA '${repeated-keys-keyschema}'
+  VALUE FORMAT AVRO USING SCHEMA '${repeated-keys-schema}'
+  INCLUDE KEY
+  ENVELOPE NONE
+
+> CREATE TABLE repeated_keys_upsert_tbl FROM SOURCE repeated_keys (REFERENCE "testdrive-repeated-keys-${testdrive.seed}")
+  KEY FORMAT AVRO USING SCHEMA '${repeated-keys-keyschema}'
+  VALUE FORMAT AVRO USING SCHEMA '${repeated-keys-schema}'
+  INCLUDE KEY
+  ENVELOPE UPSERT
+> COMMIT
+
+> SELECT k, v FROM repeated_keys_none_tbl
+1 10
+1 11
+2 20
+
+> SELECT DISTINCT k FROM repeated_keys_none_tbl
+1
+2
+
+> SELECT k, count(*) FROM repeated_keys_none_tbl GROUP BY k
+1 2
+2 1
+
+> CREATE TABLE repeated_keys_dim (k bigint)
+
+> INSERT INTO repeated_keys_dim VALUES (1), (2), (3)
+
+> SELECT k FROM repeated_keys_dim WHERE k IN (SELECT k FROM repeated_keys_none_tbl)
+1
+2
+
+? EXPLAIN OPTIMIZED PLAN WITH(keys) AS VERBOSE TEXT FOR SELECT * FROM repeated_keys_none_tbl;
+Explained Query:
+  ReadStorage materialize.public.repeated_keys_none_tbl // { keys: "()" }
+
+Source materialize.public.repeated_keys_none_tbl
+
+Target cluster: quickstart
+
+? EXPLAIN OPTIMIZED PLAN WITH(keys) AS VERBOSE TEXT FOR SELECT * FROM repeated_keys_upsert_tbl;
+Explained Query:
+  ReadStorage materialize.public.repeated_keys_upsert_tbl // { keys: "([0])" }
+
+Source materialize.public.repeated_keys_upsert_tbl
+
+Target cluster: quickstart
+
+! CREATE SINK repeated_keys_none_sink
+  IN CLUSTER repeated_keys_cluster
+  FROM repeated_keys_none_tbl
+  INTO KAFKA CONNECTION kafka_conn (TOPIC 'testdrive-repeated-keys-sink-${testdrive.seed}')
+  KEY (k)
+  FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION csr_conn
+  ENVELOPE UPSERT
+contains:upsert key could not be validated as unique

@@ -435,3 +435,67 @@ Used Indexes:
   - materialize.public.envelope_none_with_key_primary_idx (*** full scan ***)
 
 Target cluster: quickstart
+
+#
+# Regression test for database-issues#1850
+#
+
+# ENVELOPE NONE keeps one row per message, so the columns of an unnamed
+# included key can repeat and are not a unique key.
+
+$ set repeated-keys-keyschema={
+    "type": "record",
+    "name": "Key",
+    "fields": [
+        {"name": "k", "type": "long"}
+    ]
+  }
+
+$ set repeated-keys-schema={
+    "type": "record",
+    "name": "row",
+    "fields": [
+        {"name": "v", "type": "long"}
+    ]
+  }
+
+$ kafka-create-topic topic=repeated-keys partitions=1
+
+$ kafka-ingest format=avro key-format=avro topic=repeated-keys key-schema=${repeated-keys-keyschema} schema=${repeated-keys-schema}
+{"k": 1} {"v": 10}
+{"k": 1} {"v": 11}
+{"k": 2} {"v": 20}
+
+> CREATE CLUSTER repeated_keys_cluster SIZE '${arg.default-storage-size}';
+> CREATE SOURCE repeated_keys_none
+  IN CLUSTER repeated_keys_cluster
+  FROM KAFKA CONNECTION kafka_conn (TOPIC 'testdrive-repeated-keys-${testdrive.seed}')
+  KEY FORMAT AVRO USING SCHEMA '${repeated-keys-keyschema}'
+  VALUE FORMAT AVRO USING SCHEMA '${repeated-keys-schema}'
+  INCLUDE KEY
+  ENVELOPE NONE
+
+> SELECT k, v FROM repeated_keys_none
+1 10
+1 11
+2 20
+
+> SELECT DISTINCT k FROM repeated_keys_none
+1
+2
+
+> SELECT k, count(*) FROM repeated_keys_none GROUP BY k
+1 2
+2 1
+
+$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
+ALTER SYSTEM SET enable_primary_key_not_enforced = true
+
+# The relation declares no key, so a key constraint does not conflict with one.
+> CREATE SOURCE repeated_keys_none_pk (PRIMARY KEY (k) NOT ENFORCED)
+  IN CLUSTER repeated_keys_cluster
+  FROM KAFKA CONNECTION kafka_conn (TOPIC 'testdrive-repeated-keys-${testdrive.seed}')
+  KEY FORMAT AVRO USING SCHEMA '${repeated-keys-keyschema}'
+  VALUE FORMAT AVRO USING SCHEMA '${repeated-keys-schema}'
+  INCLUDE KEY
+  ENVELOPE NONE
