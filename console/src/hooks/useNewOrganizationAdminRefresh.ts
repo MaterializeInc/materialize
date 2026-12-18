@@ -7,6 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+import * as Sentry from "@sentry/react";
 import React from "react";
 
 import { hasEnvironmentWritePermission } from "~/api/auth";
@@ -23,8 +24,23 @@ import {
  */
 export const NEW_ORGANIZATION_WINDOW_MS = 60 * 60 * 1000;
 
-/** The wait before each token refresh, in order. After the last, give up. */
-export const REFRESH_DELAYS_MS = [1_000, 2_000, 3_000, 5_000, 10_000];
+/**
+ * The wait before each token refresh, in order. After the last, give up.
+ *
+ * The fast attempts cover the usual case, where the sync server assigns the
+ * role within seconds of the sign-up. The slow tail, every 15 seconds for five
+ * more minutes, covers a retried webhook or a slow sync server. The hook only
+ * runs for a user who cannot enable a region in a new organization, so the
+ * extra refreshes are cheap.
+ */
+export const REFRESH_DELAYS_MS = [
+  1_000,
+  2_000,
+  3_000,
+  5_000,
+  10_000,
+  ...Array<number>(20).fill(15_000),
+];
 
 /**
  * Whether the user may be the first user of a new organization whose token
@@ -55,7 +71,8 @@ export function isAwaitingFirstUserAdmin(
  * region until the token expired or they reloaded the page.
  *
  * A member invited to an organization in its first hour also matches. For
- * them the refreshes change nothing and stop after `REFRESH_DELAYS_MS`.
+ * them the refreshes change nothing and stop after `REFRESH_DELAYS_MS`. When
+ * the refreshes run out without the role, a warning goes to Sentry.
  */
 export function useNewOrganizationAdminRefresh({ user }: { user: User }) {
   const { tenantsState } = useAuth();
@@ -68,6 +85,17 @@ export function useNewOrganizationAdminRefresh({ user }: { user: User }) {
     Date.now(),
   );
   const delayMs = awaiting ? REFRESH_DELAYS_MS[attempt] : undefined;
+  const gaveUp = awaiting && attempt >= REFRESH_DELAYS_MS.length;
+
+  React.useEffect(() => {
+    if (!gaveUp) return;
+    // Either the sync server never assigned the role, or this is a member
+    // invited in the organization's first hour, who is not meant to get it.
+    Sentry.captureMessage(
+      "New organization user still cannot enable a region after token refreshes",
+      { level: "warning", extra: { tenantId: user.tenantId } },
+    );
+  }, [gaveUp, user.tenantId]);
 
   React.useEffect(() => {
     if (delayMs === undefined) return;

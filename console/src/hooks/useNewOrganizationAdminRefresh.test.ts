@@ -7,6 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+import * as Sentry from "@sentry/react";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -24,6 +25,8 @@ import {
   REFRESH_DELAYS_MS,
   useNewOrganizationAdminRefresh,
 } from "./useNewOrganizationAdminRefresh";
+
+vi.mock("@sentry/react");
 
 const NOW_MS = 1_793_000_000_000;
 
@@ -101,6 +104,7 @@ describe("useNewOrganizationAdminRefresh", () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(NOW_MS);
     requestAuthorize.mockClear();
+    vi.mocked(Sentry.captureMessage).mockClear();
     vi.mocked(useAuthActions).mockReturnValue({
       requestAuthorize,
     } as unknown as ReturnType<typeof useAuthActions>);
@@ -127,11 +131,17 @@ describe("useNewOrganizationAdminRefresh", () => {
 
     // The second refresh brought the role.
     rerender({ user: admin });
-    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    await act(() => vi.advanceTimersByTimeAsync(10 * 60_000));
     expect(requestAuthorize).toHaveBeenCalledTimes(2);
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
   });
 
-  it("gives up after the last delay", async () => {
+  it("keeps refreshing for several minutes before giving up", () => {
+    const totalMs = REFRESH_DELAYS_MS.reduce((a, b) => a + b, 0);
+    expect(totalMs).toBeGreaterThanOrEqual(5 * 60_000);
+  });
+
+  it("gives up after the last delay and reports it once", async () => {
     renderHook(() => useNewOrganizationAdminRefresh({ user: member }));
     // One `act` per refresh: React schedules the next wait only once the
     // `act` that ran the previous refresh has returned.
@@ -142,6 +152,7 @@ describe("useNewOrganizationAdminRefresh", () => {
 
     await act(() => vi.advanceTimersByTimeAsync(10 * 60_000));
     expect(requestAuthorize).toHaveBeenCalledTimes(REFRESH_DELAYS_MS.length);
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
   });
 
   it("keeps going when a refresh fails", async () => {
