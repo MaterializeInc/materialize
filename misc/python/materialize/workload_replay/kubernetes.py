@@ -57,11 +57,16 @@ def select_workload(smoke: bool) -> Path:
 
 
 def operator_cluster_sql(sql: str) -> str:
-    """Map captured sizes to the operator sizes that fit a single worker node."""
+    """Map captured replicas to operator sizes that fit the replay node pool."""
 
     def size(match: re.Match[str]) -> str:
         cpu = float(captured_replica_sizes[match[1]]["cpu_limit"])
-        cc = next(n for n in (25, 50, 100, 200) if n >= min(cpu * 50, 200))
+        # Share the scratch quota between generations. Keep small replicas
+        # intact and leave room for system pods on the largest 32-vCPU node.
+        target = min(cpu, max(4, cpu / 2), 24)
+        cc = next(
+            n for n in (25, 50, 100, 200, 300, 400, 600, 800, 1200) if n >= target * 50
+        )
         return f"SIZE = '{cc}cc'"
 
     result, count = re.subn(r"\bSIZE\s*=?\s*'([^']+)'", size, sql)

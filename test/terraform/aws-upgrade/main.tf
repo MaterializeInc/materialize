@@ -470,7 +470,7 @@ locals {
 
   instance_types_base        = ["t4g.medium"]
   instance_types_generic     = var.replay == null ? ["t4g.xlarge"] : ["m7g.4xlarge"]
-  instance_types_materialize = ["r7gd.2xlarge"]
+  instance_types_materialize = var.replay == null ? ["r7gd.2xlarge"] : ["r7gd.2xlarge", "r7gd.4xlarge", "r7gd.8xlarge"]
 
   nodeclass_name_generic     = "generic"
   nodeclass_name_materialize = "materialize"

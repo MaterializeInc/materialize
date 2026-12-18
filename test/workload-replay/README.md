@@ -190,6 +190,10 @@ promotion and RSS sampling. The client pod has no service account token.
 The default `--factor-initial-data=10` multiplies the capture's 0.01 factor
 to load 10% of the recorded volume.
 
+Both generations need to fit the same compute quota. Replicas up to four
+CPUs keep their size. For larger replicas, the workflow requests half the
+captured CPUs, rounded up to an operator size between four and 24 CPUs.
+
 To try a short upgrade, authenticate to the scratch account and install the
 AWS CLI, Terraform, Helm and kubectl. Set `TAG` to a published release.
 

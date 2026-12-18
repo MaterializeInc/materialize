@@ -443,7 +443,14 @@ def test_select_scalable_capture_by_metadata(
 
 @pytest.mark.parametrize(
     "size,expected",
-    [("25cc", "25cc"), ("balanced_xxsmall_1_7", "50cc"), ("800cc", "200cc")],
+    [
+        ("25cc", "25cc"),
+        ("balanced_xxsmall_1_7", "50cc"),
+        ("balanced_medium_7_45", "200cc"),
+        ("balanced_large_14_90", "400cc"),
+        ("800cc", "400cc"),
+        ("3200cc", "1200cc"),
+    ],
 )
 def test_operator_replica_size(size: str, expected: str) -> None:
     template = "CREATE CLUSTER c (SIZE = '{}', REPLICATION FACTOR = 2)"
