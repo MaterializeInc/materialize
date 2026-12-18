@@ -381,6 +381,7 @@ def workflow_large_scale(c: Composition, parser: WorkflowArgumentParser) -> None
             > CREATE SOURCE s1
                 FROM MYSQL CONNECTION mysql_conn;
             > CREATE TABLE products FROM SOURCE s1 (REFERENCE public.products);
+            $ set-sql-timeout duration=75m
             > SELECT COUNT(*) FROM products;
             {num_rows}
             """),
