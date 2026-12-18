@@ -3876,6 +3876,20 @@ mod tests {
     }
 
     #[mz_ore::test]
+    fn test_text_response_byte_limit() {
+        for text in ["abc", "aé"] {
+            let McpResult::ToolContent(result) = text_response(text.to_string(), 3).unwrap() else {
+                panic!("Expected ToolContent");
+            };
+            assert_eq!(result.content[0].text, text);
+            assert!(matches!(
+                text_response(text.to_string(), 2),
+                Err(McpRequestError::QueryExecutionFailed(_))
+            ));
+        }
+    }
+
+    #[mz_ore::test]
     fn test_format_rows_response_within_limit() {
         let rows = vec![vec![json!("a"), json!(1)], vec![json!("b"), json!(2)]];
         let result = format_rows_response(raw_rows(rows), 1_000_000).unwrap();
