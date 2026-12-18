@@ -3737,6 +3737,29 @@ mod tests {
     }
 
     #[mz_ore::test]
+    fn test_parse_mcp_request_content_types() {
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let parse = |content_type: &'static str| {
+            let headers = HeaderMap::from_iter([(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(content_type),
+            )]);
+            parse_mcp_request(&headers, body)
+        };
+
+        for mime in ["application/json; charset=utf-8", "application/rpc+json"] {
+            assert!(parse(mime).is_ok(), "expected to accept {mime}");
+        }
+        for mime in ["text/json", "application/xml", "not a mime type"] {
+            assert_eq!(
+                parse(mime).unwrap_err().status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "for {mime}"
+            );
+        }
+    }
+
+    #[mz_ore::test]
     fn test_parse_mcp_request_keeps_other_rejections() {
         for (headers, body, want) in [
             (
