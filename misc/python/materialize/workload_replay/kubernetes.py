@@ -18,9 +18,11 @@ import time
 from collections.abc import Callable
 from itertools import count
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from materialize import MZ_ROOT
+from materialize.util import PropagatingThread
 from materialize.workload_replay import qualification as q
 from materialize.workload_replay.config import captured_replica_sizes
 from materialize.workload_replay.util import get_paths, load_workload
@@ -235,16 +237,20 @@ def _send_client(path: Path, **options: Any) -> None:
 
 def _exchange(seq: int, reply: Any) -> tuple[str, Any]:
     # Only repeat the transfer for the current barrier if the API stream drops.
-    # The worker is PID 1 and continues running independently of kubectl exec.
+    # Limit each wait to a minute so disconnects hours apart during setup
+    # don't exhaust a single retry budget.
     script = """
-        if test "$1" -gt 0; then
+        if test "$1" -gt 0 && ! test -f "response-$(($1-1))"; then
             printf '%s' "$2" > response-$$.tmp
             mv response-$$.tmp "response-$(($1-1))"
         fi
-        until test -f "request-$1"; do sleep 0.2; done
-        cat "request-$1"
+        for i in $(seq 1 300); do
+            if test -f "request-$1"; then exec cat "request-$1"; fi
+            sleep 0.2
+        done
     """
-    for attempt in range(4):
+    failures = 0
+    while True:
         result = subprocess.run(
             [
                 *KUBECTL,
@@ -258,21 +264,47 @@ def _exchange(seq: int, reply: Any) -> tuple[str, Any]:
                 str(seq),
                 json.dumps(reply),
             ],
-            stdout=subprocess.PIPE,
+            capture_output=True,
         )
-        if result.returncode == 0 and result.stdout:
+        if result.returncode == 0:
+            if not result.stdout:
+                failures = 0
+                continue
             action, payload = json.loads(result.stdout)
             return action, payload
+        # A normal client exit also kills any outstanding exec. Only the
+        # main container's exit status tells us whether replay succeeded.
         status = _get("pod", "replay")["status"]
         if status["phase"] == "Succeeded":
             return "finished", None
-        if status["phase"] != "Running" or attempt == 3:
-            subprocess.run([*KUBECTL, "logs", "replay", "--tail=60"])
+        failures += 1
+        if status["phase"] != "Running" or failures >= 4:
             raise RuntimeError(
-                f"Replay client failed: {status.get('containerStatuses')}"
+                f"Replay client failed: {status.get('containerStatuses')}, {result.stderr!r}"
             )
         time.sleep(2)
-    raise AssertionError("Unreachable")
+
+
+def _client_logs(stop: Event) -> None:
+    # EKS can close a long-lived log stream with HTTP/2 GOAWAY. Resume from
+    # the last container timestamp, even if the CI agent's clock differs.
+    cursor = ""
+    while True:
+        final = stop.is_set()
+        cmd = [*KUBECTL, "logs", "replay", "--timestamps", "--request-timeout=30s"]
+        if cursor:
+            cmd.append(f"--since-time={cursor}")
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+        if result.returncode == 0:
+            previous = cursor
+            for line in result.stdout.splitlines():
+                timestamp, _, message = line.partition(" ")
+                if timestamp != previous:
+                    print(message, flush=True)
+                    cursor = timestamp
+        if final:
+            return
+        stop.wait(30)
 
 
 def _pod_ip(pod: str) -> str:
@@ -301,11 +333,14 @@ def qualify(
         factor=factor_initial_data,
         seed=seed,
     )
-    with subprocess.Popen([*KUBECTL, "logs", "-f", "replay"]) as logs:
-        try:
-            _drive_upgrade(old, tag, request_upgrade)
-        finally:
-            logs.terminate()
+    stop = Event()
+    logs = PropagatingThread(target=_client_logs, args=(stop,), name="replay-logs")
+    logs.start()
+    try:
+        _drive_upgrade(old, tag, request_upgrade)
+    finally:
+        stop.set()
+        logs.join()
 
 
 def _drive_upgrade(old: str, tag: str, request_upgrade: Callable[[str], None]) -> None:

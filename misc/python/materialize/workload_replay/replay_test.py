@@ -516,6 +516,44 @@ def test_repeat_reply_after_dropped_exec(
     assert attempts == 2
 
 
+@pytest.mark.parametrize("phase", ["Succeeded", "Failed"])
+def test_client_exit_interrupts_pending_exec(
+    monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    monkeypatch.setattr(
+        subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], 137))
+    )
+    monkeypatch.setattr(
+        kubernetes, "_get", Mock(return_value={"status": {"phase": phase}})
+    )
+    if phase == "Succeeded":
+        assert kubernetes._exchange(5, None) == ("finished", None)
+    else:
+        with pytest.raises(RuntimeError, match="Replay client failed"):
+            kubernetes._exchange(5, None)
+
+
+def test_client_logs_resume_across_disconnect(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stop = Mock()
+    stop.is_set.side_effect = [False, False, True]
+    timestamp = "2026-01-01T00:00:00.123456789Z"
+    logs = Mock(
+        side_effect=[
+            subprocess.CompletedProcess([], 0, stdout=f"{timestamp} first\n"),
+            subprocess.CompletedProcess([], 1, stdout=""),
+            subprocess.CompletedProcess(
+                [], 0, stdout=f"{timestamp} first\n2026-01-01T00:00:01Z second\n"
+            ),
+        ]
+    )
+    monkeypatch.setattr(subprocess, "run", logs)
+    kubernetes._client_logs(stop)
+    assert f"--since-time={timestamp}" in logs.call_args.args[0]
+    assert capsys.readouterr().out.splitlines() == ["first", "second"]
+
+
 def test_replay_rss_tracks_promoted_pods(monkeypatch: pytest.MonkeyPatch) -> None:
     def pod(name: str):
         return {

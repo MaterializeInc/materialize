@@ -158,7 +158,6 @@ resource "kubectl_manifest" "replay_client" {
         env = [
           { name = "HOME", value = "/tmp" },
           { name = "MZ_ROOT", value = "/tmp" },
-          { name = "MZ_REPLAY_IN_CLUSTER", value = "1" },
         ]
         command = ["sh", "-ec", "until test -f start; do sleep 1; done; exec python3 -u -m materialize.workload_replay.cluster_client"]
       }]
