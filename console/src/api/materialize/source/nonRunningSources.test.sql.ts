@@ -12,13 +12,15 @@ import { explainOnCatalogServer } from "~/test/sql/materializeSqlClient";
 import { buildNonRunningSourcesQuery } from "./nonRunningSources";
 
 describe("buildNonRunningSourcesQuery plan", () => {
-  it("reads upstream dependencies by key for 400 ids", async () => {
+  it("reads upstream dependencies by key, with no cross join, for 400 ids", async () => {
     const query = buildNonRunningSourcesQuery({
       objectIds: Array.from({ length: 400 }, (_, i) => `u${i + 1}`),
     });
 
-    expect(await explainOnCatalogServer(query.compile())).toContain(
+    const plan = await explainOnCatalogServer(query.compile());
+    expect(plan).toContain(
       "mz_internal.mz_object_transitive_dependencies_ind (differential join)",
     );
+    expect(plan).not.toContain("Cross Join");
   });
 });

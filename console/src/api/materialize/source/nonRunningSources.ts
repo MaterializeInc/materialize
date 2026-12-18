@@ -36,17 +36,19 @@ export function buildNonRunningSourcesQuery({
     .where("sources.type", "<>", "subsource")
     .where("sources.type", "<>", "progress")
     .where("ss.status", "!=", "running")
-    .where((eb) =>
-      eb.or([
-        eb("sources.id", "in", (qb) => qb.selectFrom("ids").select("ids.id")),
-        // Get sources that are upstream of the current object ids
-        eb("sources.id", "in", (qb) =>
+    .where("sources.id", "in", (qb) =>
+      // One candidate list. Two `IN` subqueries under an `OR` plan as a cross
+      // join of every non-running source with every id.
+      qb
+        .selectFrom("ids")
+        .select("ids.id")
+        .union(
+          // Get sources that are upstream of the current object ids
           qb
             .selectFrom("mz_object_transitive_dependencies as deps")
             .innerJoin("ids", "ids.id", "deps.object_id")
-            .select("deps.referenced_object_id"),
+            .select("deps.referenced_object_id as id"),
         ),
-      ]),
     )
     .select([
       "ss.id",
