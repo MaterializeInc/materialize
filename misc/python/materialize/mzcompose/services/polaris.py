@@ -77,10 +77,10 @@ class Polaris(Service):
             "image": f"{image}:{tag}",
             "ports": ports,
             "environment": [
-                *environment,
-                *extra_environment,
                 # The default heap limit of 80% of host RAM can crowd out other services.
                 "JAVA_OPTS_APPEND=-Xmx2g",
+                *environment,
+                *extra_environment,
             ],
             "depends_on": {
                 "polaris-bootstrap": {"condition": "service_completed_successfully"},
