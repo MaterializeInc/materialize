@@ -189,6 +189,8 @@ connections independent of the Kubernetes API. The CI agent handles Terraform,
 promotion and RSS sampling. The client pod has no service account token.
 The default `--factor-initial-data=1` uses the capture's 0.01 factor and
 loads 1% of the recorded volume.
+When both releases are v26.33 or later, the replay uses READ COMMITTED
+for PostgreSQL consensus to avoid serialization retries during cutover.
 
 Both generations need to fit the same compute quota. Replicas up to four
 CPUs keep their size. For larger replicas, the workflow requests half the
@@ -237,10 +239,9 @@ absent on the previous release. The provisional limits in
 `misc/python/materialize/workload_replay/qualification.py` cover restart,
 catch-up, promotion, individual DDL statements and coordinator messages.
 For slow DDL the workflow logs average read and write IOPS on the replay client
-over the statement. Slow seed statements and coordinator messages during
-initial setup fail the job after replay so the candidate still gets measured.
-SQL errors, missing metrics and latency violations during the upgrade and
-replay fail immediately.
+over the statement. Slow DDL and coordinator messages on the previous release
+fail the job after replay so the candidate still gets measured. SQL errors,
+missing metrics and candidate latency violations fail immediately.
 
 The workflow samples resident memory for environmentd and each of
 `mz_probe`, `mz_system` and `mz_catalog_server` separately. It skips the first

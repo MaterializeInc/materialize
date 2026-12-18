@@ -1307,29 +1307,32 @@ def workflow_aws_workload_replay(
         text=True,
         env={**os.environ, "MZ_DEV_CI_BUILDER_ARCH": "aarch64"},
     ).strip()
-    os.environ["TF_VAR_replay"] = json.dumps(
-        {
-            "client_image": f"ghcr.io/materializeinc/materialize/ci-builder:{client_tag}",
-            "broker_image": f"redpandadata/redpanda:{REDPANDA_VERSION}",
-            "system_parameters": {
-                k: v
-                for k, v in additional_system_parameter_defaults.items()
-                if k != "ore_overflowing_behavior"
-            },
-        }
-    )
+    parameters = {
+        k: v
+        for k, v in additional_system_parameter_defaults.items()
+        if k != "ore_overflowing_behavior"
+    }
     if args.setup:
         tag = get_tag(args.tag or os.getenv("BUILDKITE_TAG"))
         check_deployable(tag)
-        previous = str(
-            get_previous_published_version(
-                MzVersion.parse_mz(tag.split("--")[0]), previous_minor=True
-            )
+        previous_version = get_previous_published_version(
+            MzVersion.parse_mz(tag.split("--")[0]), previous_minor=True
         )
+        # Both generations must support READ COMMITTED on the metadata database.
+        if previous_version >= MzVersion.parse_mz("v26.33.0"):
+            parameters["persist_pg_consensus_read_committed"] = "true"
+        previous = str(previous_version)
         if args.test:
             update_captured_workloads_repo()
             workload = kubernetes.select_workload(args.smoke)
 
+    os.environ["TF_VAR_replay"] = json.dumps(
+        {
+            "client_image": f"ghcr.io/materializeinc/materialize/ci-builder:{client_tag}",
+            "broker_image": f"redpandadata/redpanda:{REDPANDA_VERSION}",
+            "system_parameters": parameters,
+        }
+    )
     try:
         if args.setup:
             aws.setup(

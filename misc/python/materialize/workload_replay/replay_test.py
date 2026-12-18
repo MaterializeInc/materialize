@@ -280,6 +280,21 @@ def test_slow_ddl_only_defers_completed_seed_statements(
     assert len(slow) == 1
 
 
+def test_slow_leader_ddl_keeps_churn_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = Mock()
+    monkeypatch.setattr(
+        qualification, "time", Mock(monotonic=Mock(side_effect=[0, 73] * 5))
+    )
+    monkeypatch.setattr(qualification.psutil, "disk_io_counters", Mock(return_value={}))
+    failures: list[str] = []
+    qualification._churn(conn, upgrading=True, deferred=failures)
+    assert len(failures) == 4
+    assert "CREATE SCHEMA" in failures[0]
+    assert "RENAME TO replay_compute_0" in failures[-1]
+    with pytest.raises(AssertionError, match="CREATE VIEW"):
+        qualification._churn(conn, upgrading=False)
+
+
 def test_coordinator_budget_per_message_kind() -> None:
     def histogram(kind: str, within: int, total: int) -> str:
         return (
@@ -304,7 +319,9 @@ def test_coordinator_budget_per_message_kind() -> None:
         check_messages("", "leader", deferred=failures)
 
 
-def test_baseline_latency_fails_after_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_baseline_latency_fails_after_replay(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     c = MagicMock()
     sizes = {"items": 1}
     monkeypatch.setattr(
@@ -315,9 +332,13 @@ def test_baseline_latency_fails_after_replay(monkeypatch: pytest.MonkeyPatch) ->
     response.__enter__.return_value.iter_lines.return_value = [
         b'mz_slow_message_handling_bucket{message_kind="command-execute",le="8"} 90',
         b'mz_slow_message_handling_bucket{message_kind="command-execute",le="+Inf"} 97',
+        b'mz_catalog_transact_phase_seconds_bucket{phase="transact",le="8"} 36',
+        b'mz_catalog_transact_phase_seconds_bucket{phase="transact",le="+Inf"} 39',
     ]
     monkeypatch.setattr(qualification.requests, "get", Mock(return_value=response))
     catalog = qualification.prepare_catalog(c, {}, None, 1, 1)
+    assert "3 catalog transact phases" in capsys.readouterr().out
+    assert len(catalog.baseline_failures) == 1
     monkeypatch.setattr(qualification, "_catalog_sizes", Mock(return_value=sizes))
     workload = MagicMock()
     workload.__enter__.return_value = (threading.Event(), {"queries": {}})

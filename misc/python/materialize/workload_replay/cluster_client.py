@@ -83,9 +83,13 @@ def run(
         assert catalog.sizes["items"] >= 30_000, catalog.sizes
 
     with _connect(_request("restart")) as leader:
-        with q.upgrade_churn(leader, "materialized") as promoting:
+        with q.upgrade_churn(
+            leader, "materialized", catalog.baseline_failures
+        ) as promoting:
             candidate = _request("upgrade")
-            q.check_coordinator(leader, "materialized")
+            q.check_coordinator(
+                leader, "materialized", deferred=catalog.baseline_failures
+            )
             q.check_coordinator(ClusterServices(candidate), "materialized")
             promoting.set()
             promoted = _request("promote")

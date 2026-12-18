@@ -156,7 +156,7 @@ def _view_templates(
 def seed_catalog(
     conn: psycopg.Connection,
     scale: float,
-    setup_failures: list[str],
+    baseline_failures: list[str],
     create_seconds: dict[str, float],
     replica_size: str = "bootstrap",
 ) -> dict[str, int]:
@@ -164,7 +164,7 @@ def seed_catalog(
     initial = _catalog_sizes(conn)
     layout = catalog_layout(scale, initial["clusters"], initial["replicas"])
     queries = cycle(_view_templates(conn, create_seconds))
-    ddl = partial(_ddl, conn, deferred=setup_failures)
+    ddl = partial(_ddl, conn, deferred=baseline_failures)
     ddl("CREATE DATABASE replay_scale")
     active = []
     for i, (replicas, tables) in enumerate(layout):
@@ -244,13 +244,25 @@ def check_messages(
 ) -> None:
     """Report each coordinator message kind above budget since process start."""
     counts: dict[str, dict[float, float]] = {}
+    phases: dict[str, dict[float, float]] = {}
     for family in text_string_to_metric_families(metrics):
         for sample in family.samples:
             if sample.name == "mz_slow_message_handling_bucket":
                 counts.setdefault(sample.labels["message_kind"], {})[
                     float(sample.labels["le"])
                 ] = sample.value
+            elif sample.name == "mz_catalog_transact_phase_seconds_bucket":
+                phases.setdefault(sample.labels["phase"], {})[
+                    float(sample.labels["le"])
+                ] = sample.value
     assert counts, f"No coordinator latency histogram for {service}"
+    for phase, buckets in phases.items():
+        if MESSAGE_SECONDS in buckets and math.inf in buckets:
+            slow = buckets[math.inf] - buckets[MESSAGE_SECONDS]
+            if slow:
+                print(
+                    f"{service}: {slow:g} catalog {phase} phases took over {MESSAGE_SECONDS}s"
+                )
     for kind, buckets in counts.items():
         slow = buckets[math.inf] - buckets[MESSAGE_SECONDS]
         if slow:
@@ -272,25 +284,32 @@ def check_coordinator(
         buckets = (
             line.decode()
             for line in response.iter_lines(chunk_size=65536)
-            if line.startswith(b"mz_slow_message_handling_bucket{")
+            if line.startswith(
+                (
+                    b"mz_slow_message_handling_bucket{",
+                    b"mz_catalog_transact_phase_seconds_bucket{",
+                )
+            )
         )
         check_messages("\n".join(buckets), service, deferred=deferred)
 
 
-def _churn(conn: psycopg.Connection, *, upgrading: bool) -> None:
+def _churn(
+    conn: psycopg.Connection, *, upgrading: bool, deferred: list[str] | None = None
+) -> None:
+    ddl = partial(_ddl, conn, deferred=deferred)
     if upgrading:
         # Preflight restarts the candidate if it sees a change in user item or
         # replica IDs. Empty schemas have their own IDs outside both sets.
-        _ddl(conn, "CREATE SCHEMA replay_scale.pending")
-        _ddl(conn, "DROP SCHEMA replay_scale.pending")
+        ddl("CREATE SCHEMA replay_scale.pending")
+        ddl("DROP SCHEMA replay_scale.pending")
     else:
-        _ddl(
-            conn,
+        ddl(
             "CREATE VIEW replay_scale.s0.pending AS SELECT * FROM replay_scale.s0.totals_0",
         )
-        _ddl(conn, "DROP VIEW replay_scale.s0.pending")
-    _ddl(conn, "ALTER CLUSTER replay_compute_0 RENAME TO replay_green")
-    _ddl(conn, "ALTER CLUSTER replay_green RENAME TO replay_compute_0")
+        ddl("DROP VIEW replay_scale.s0.pending")
+    ddl("ALTER CLUSTER replay_compute_0 RENAME TO replay_green")
+    ddl("ALTER CLUSTER replay_green RENAME TO replay_compute_0")
 
 
 def _kill_for_restart(c: Composition) -> None:
@@ -323,7 +342,9 @@ def _kill_for_restart(c: Composition) -> None:
 
 
 @contextmanager
-def upgrade_churn(c: Composition, service: str) -> Generator[Event]:
+def upgrade_churn(
+    c: Composition, service: str, baseline_failures: list[str]
+) -> Generator[Event]:
     """Keep DDL running until promotion fences the old leader."""
 
     stop = Event()
@@ -334,7 +355,7 @@ def upgrade_churn(c: Composition, service: str) -> Generator[Event]:
         with catalog_connection(c, service) as conn:
             try:
                 while not stop.is_set():
-                    _churn(conn, upgrading=True)
+                    _churn(conn, upgrading=True, deferred=baseline_failures)
                     cycles += 1
                     stop.wait(1)
             except psycopg.OperationalError:
@@ -354,14 +375,14 @@ def upgrade_churn(c: Composition, service: str) -> Generator[Event]:
     assert cycles, "No DDL completed during upgrade"
 
 
-def _upgrade(c: Composition) -> None:
-    with upgrade_churn(c, "mz_old") as promoting:
+def _upgrade(c: Composition, baseline_failures: list[str]) -> None:
+    with upgrade_churn(c, "mz_old", baseline_failures) as promoting:
         with timed("Catch-up", CATCHUP_SECONDS):
             c.up("materialized", wait=False, max_tries=1)
             c.await_mz_deployment_status(
                 DeploymentStatus.READY_TO_PROMOTE, timeout=CATCHUP_SECONDS
             )
-        check_coordinator(c, "mz_old")
+        check_coordinator(c, "mz_old", deferred=baseline_failures)
         check_coordinator(c, "materialized")
         with timed("Promotion", PROMOTION_SECONDS):
             promoting.set()
@@ -489,7 +510,7 @@ def _monitor(
 class Catalog:
     sizes: dict[str, int]
     namespaces: set[tuple[str, str]]
-    setup_failures: list[str]
+    baseline_failures: list[str]
 
 
 def prepare_catalog(
@@ -503,7 +524,7 @@ def prepare_catalog(
 ) -> Catalog:
     # Keep baseline latency violations across the restart so we can still
     # measure the candidate's startup and memory use.
-    setup_failures: list[str] = []
+    baseline_failures: list[str] = []
     setup = prepare_workload(
         c, workload, path, factor_initial_data, verbose=False, external=external
     )
@@ -511,7 +532,7 @@ def prepare_catalog(
         seeded = seed_catalog(
             conn,
             scale,
-            setup_failures,
+            baseline_failures,
             setup["create_seconds"],
             "25cc" if external else "bootstrap",
         )
@@ -519,8 +540,8 @@ def prepare_catalog(
             SELECT 'schema', name FROM mz_schemas
             UNION ALL SELECT 'cluster', name FROM mz_clusters
         """))
-    check_coordinator(c, "materialized", deferred=setup_failures)
-    return Catalog(seeded, namespaces, setup_failures)
+    check_coordinator(c, "materialized", deferred=baseline_failures)
+    return Catalog(seeded, namespaces, baseline_failures)
 
 
 def replay_promoted(
@@ -550,8 +571,10 @@ def replay_promoted(
             )
         # Exiting continuous_workload waits for in-flight queries to finish.
         check_query_errors(stats["queries"], catalog.namespaces)
-    assert not catalog.setup_failures, "Setup exceeded latency budgets:\n" + "\n".join(
-        catalog.setup_failures
+    assert (
+        not catalog.baseline_failures
+    ), "Previous release exceeded latency budgets:\n" + "\n".join(
+        catalog.baseline_failures
     )
 
 
@@ -597,5 +620,5 @@ def qualify(
     ):
         with timed("Restart", BOOT_SECONDS):
             c.up("mz_old", max_tries=1)
-        _upgrade(c)
+        _upgrade(c, catalog.baseline_failures)
         replay_promoted(c, workload, runtime, catalog)
