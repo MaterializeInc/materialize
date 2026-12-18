@@ -187,8 +187,8 @@ and loads synthetic data into private PostgreSQL and Kafka pods in EKS.
 The replay client runs in the same namespace to keep long-lived database
 connections independent of the Kubernetes API. The CI agent handles Terraform,
 promotion and RSS sampling. The client pod has no service account token.
-The default `--factor-initial-data=10` multiplies the capture's 0.01 factor
-to load 10% of the recorded volume.
+The default `--factor-initial-data=1` uses the capture's 0.01 factor and
+loads 1% of the recorded volume.
 
 Both generations need to fit the same compute quota. Replicas up to four
 CPUs keep their size. For larger replicas, the workflow requests half the

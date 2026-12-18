@@ -1283,7 +1283,7 @@ def workflow_aws_workload_replay(
     factor = (
         args.factor_initial_data
         if args.factor_initial_data is not None
-        else (0.0001 if args.smoke else 10)
+        else (0.0001 if args.smoke else 1.0)
     )
     runtime = (
         args.runtime if args.runtime is not None else (180 if args.smoke else 12 * 3600)
