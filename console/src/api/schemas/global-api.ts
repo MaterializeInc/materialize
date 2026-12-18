@@ -860,12 +860,28 @@ export interface components {
          */
         Marketplace: "aws" | "direct";
         /** @description One of the Stack's OIDC IdPs in `PATCH /api/stack/{name}`. */
-        OidcProviderRequest: components["schemas"]["PutOidcProviderRequest"] & {
+        OidcProviderRequest: {
             /**
              * @description Lowercase letters, digits and `-`. Part of the redirect URI to register
              *     at the IdP, so it can't be renamed: drop the provider and add a new one.
              */
             id: string;
+            /** @description Text of the sign-in button. Defaults to the id. */
+            label?: string | null;
+            clientId: string;
+            /** @description Required for a new provider. Leave unset to keep the stored one. */
+            clientSecret?: string | null;
+            issuerUrl: string;
+            /** @description Defaults to `openid email profile`. */
+            scope?: string[] | null;
+            /** @description Email domains this IdP may sign in, matched exactly. */
+            allowedEmailDomains: string[];
+            /** @description Keep only these groups from the IdP's groups claim. */
+            allowedGroups?: string[] | null;
+            /** @description Keep only groups starting with this prefix. */
+            groupPrefix?: string | null;
+            /** @description Defaults to true. Entra ID doesn't send `email_verified`. */
+            requireEmailVerified?: boolean | null;
         };
         /**
          * @description One of the IdPs users sign in to a Stack with. The client secret is never
@@ -1092,28 +1108,6 @@ export interface components {
          * @enum {string}
          */
         PlanType: "capacity" | "evaluation" | "internal" | "on-demand" | "partner" | "uncategorized";
-        /**
-         * @description One of a Stack's OIDC IdPs, without the id. The internal API takes the id
-         *     in the path.
-         */
-        PutOidcProviderRequest: {
-            /** @description Text of the sign-in button. Defaults to the id. */
-            label?: string | null;
-            clientId: string;
-            /** @description Required for a new provider. Leave unset to keep the stored one. */
-            clientSecret?: string | null;
-            issuerUrl: string;
-            /** @description Defaults to `openid email profile`. */
-            scope?: string[] | null;
-            /** @description Email domains this IdP may sign in, matched exactly. */
-            allowedEmailDomains: string[];
-            /** @description Keep only these groups from the IdP's groups claim. */
-            allowedGroups?: string[] | null;
-            /** @description Keep only groups starting with this prefix. */
-            groupPrefix?: string | null;
-            /** @description Defaults to true. Entra ID doesn't send `email_verified`. */
-            requireEmailVerified?: boolean | null;
-        };
         /** @description Cloud Region */
         Region: {
             regionInfo?: components["schemas"]["RegionInfo"] | null;
