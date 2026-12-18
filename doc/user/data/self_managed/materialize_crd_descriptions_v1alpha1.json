@@ -75,6 +75,22 @@
         "deprecated": false
       },
       {
+        "name": "clusterdNodeSelector",
+        "type": "Map<String, String>",
+        "description": "Node selector for clusterd pods, merged over the operator's clusterd\nnode selector. Keys set here take precedence.",
+        "default": null,
+        "required": false,
+        "deprecated": false
+      },
+      {
+        "name": "clusterdTolerations",
+        "type": "Array<io.k8s.api.core.v1.Toleration>",
+        "description": "Tolerations for clusterd pods, added to the operator's clusterd\ntolerations.",
+        "default": null,
+        "required": false,
+        "deprecated": false
+      },
+      {
         "name": "consoleExternalCertificateSpec",
         "type": "MaterializeExternalCertSpec",
         "description": "The x509 certificate the console presents to incoming connections.\nEither set `issuerRef` (and `dnsNames`) to have cert-manager issue it,\nor set `secretName` to use an existing Secret.",
@@ -147,6 +163,14 @@
         "deprecated": false
       },
       {
+        "name": "environmentdNodeSelector",
+        "type": "Map<String, String>",
+        "description": "Node selector for the environmentd pod, merged over the operator's\nenvironmentd node selector. Keys set here take precedence.",
+        "default": null,
+        "required": false,
+        "deprecated": false
+      },
+      {
         "name": "environmentdReadinessProbe",
         "type": "io.k8s.api.core.v1.Probe",
         "description": "Readiness probe for the environmentd container.\n\nFields set here are overlaid onto the operator's default probe, so only the fields\nbeing changed need to be set. If no handler (`exec`, `grpc`, `httpGet`, `tcpSocket`)\nis set, the default TCP check against environmentd's SQL port is kept.",
@@ -174,6 +198,14 @@
         "name": "environmentdStartupProbe",
         "type": "io.k8s.api.core.v1.Probe",
         "description": "Startup probe for the environmentd container. Liveness and readiness checks are held\noff until it succeeds, so it can allow a long startup without loosening the liveness\nprobe.\n\nNo startup probe runs unless this field or the operator's default sets one. Fields set\nhere are overlaid onto the operator's default probe, so only the fields being changed\nneed to be set. If no handler (`exec`, `grpc`, `httpGet`, `tcpSocket`) is set, the\ndefault TCP check against environmentd's SQL port is used.",
+        "default": null,
+        "required": false,
+        "deprecated": false
+      },
+      {
+        "name": "environmentdTolerations",
+        "type": "Array<io.k8s.api.core.v1.Toleration>",
+        "description": "Tolerations for the environmentd pod, added to the operator's\nenvironmentd tolerations.",
         "default": null,
         "required": false,
         "deprecated": false
@@ -510,6 +542,51 @@
         "description": "The name of the ConfigMap or Secret.",
         "default": null,
         "required": true,
+        "deprecated": false
+      }
+    ]
+  ],
+  [
+    "io.k8s.api.core.v1.Toleration",
+    [
+      {
+        "name": "effect",
+        "type": "String",
+        "description": "Effect indicates the taint effect to match. Empty means match all taint effects. When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.",
+        "default": null,
+        "required": false,
+        "deprecated": false
+      },
+      {
+        "name": "key",
+        "type": "String",
+        "description": "Key is the taint key that the toleration applies to. Empty means match all taint keys. If the key is empty, operator must be Exists; this combination means to match all values and all keys.",
+        "default": null,
+        "required": false,
+        "deprecated": false
+      },
+      {
+        "name": "operator",
+        "type": "String",
+        "description": "Operator represents a key's relationship to the value. Valid operators are Exists and Equal. Defaults to Equal. Exists is equivalent to wildcard for value, so that a pod can tolerate all taints of a particular category.",
+        "default": null,
+        "required": false,
+        "deprecated": false
+      },
+      {
+        "name": "tolerationSeconds",
+        "type": "Integer",
+        "description": "TolerationSeconds represents the period of time the toleration (which must be of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default, it is not set, which means tolerate the taint forever (do not evict). Zero and negative values will be treated as 0 (evict immediately) by the system.",
+        "default": null,
+        "required": false,
+        "deprecated": false
+      },
+      {
+        "name": "value",
+        "type": "String",
+        "description": "Value is the taint value the toleration matches to. If the operator is Exists, the value should be empty, otherwise just a regular string.",
+        "default": null,
+        "required": false,
         "deprecated": false
       }
     ]

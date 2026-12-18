@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use k8s_openapi::{
-    api::core::v1::{EnvVar, Probe, ResourceRequirements},
+    api::core::v1::{EnvVar, Probe, ResourceRequirements, Toleration},
     apimachinery::pkg::{
         api::resource::Quantity,
         apis::meta::v1::{Condition, Time},
@@ -301,6 +301,22 @@ pub mod v1alpha1 {
         /// default TCP check against environmentd's SQL port is used.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub environmentd_startup_probe: Option<Probe>,
+        /// Node selector for the environmentd pod, merged over the operator's
+        /// environmentd node selector. Keys set here take precedence.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_node_selector: Option<BTreeMap<String, String>>,
+        /// Tolerations for the environmentd pod, added to the operator's
+        /// environmentd tolerations.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_tolerations: Option<Vec<Toleration>>,
+        /// Node selector for clusterd pods, merged over the operator's clusterd
+        /// node selector. Keys set here take precedence.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub clusterd_node_selector: Option<BTreeMap<String, String>>,
+        /// Tolerations for clusterd pods, added to the operator's clusterd
+        /// tolerations.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub clusterd_tolerations: Option<Vec<Toleration>>,
         /// Resource requirements for the balancerd pod.
         pub balancerd_resource_requirements: Option<ResourceRequirements>,
         /// The name of an externally managed ConfigMap in this namespace containing
@@ -1015,6 +1031,10 @@ pub mod v1alpha1 {
                     environmentd_readiness_probe: value.spec.environmentd_readiness_probe,
                     environmentd_liveness_probe: value.spec.environmentd_liveness_probe,
                     environmentd_startup_probe: value.spec.environmentd_startup_probe,
+                    environmentd_node_selector: value.spec.environmentd_node_selector,
+                    environmentd_tolerations: value.spec.environmentd_tolerations,
+                    clusterd_node_selector: value.spec.clusterd_node_selector,
+                    clusterd_tolerations: value.spec.clusterd_tolerations,
                     balancerd_resource_requirements: value.spec.balancerd_resource_requirements,
                     balancerd_configmap_name: value.spec.balancerd_configmap_name,
                     console_resource_requirements: value.spec.console_resource_requirements,
@@ -1136,6 +1156,30 @@ pub mod v1alpha1 {
             skip_serializing_if = "Option::is_none"
         )]
         pub environmentd_startup_probe: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub environmentd_node_selector: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub environmentd_tolerations: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub clusterd_node_selector: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub clusterd_tolerations: PartialField,
         #[serde(
             default,
             with = "double_option",
@@ -1377,6 +1421,10 @@ pub mod v1alpha1 {
                 environmentd_readiness_probe,
                 environmentd_liveness_probe,
                 environmentd_startup_probe,
+                environmentd_node_selector,
+                environmentd_tolerations,
+                clusterd_node_selector,
+                clusterd_tolerations,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
@@ -1417,6 +1465,10 @@ pub mod v1alpha1 {
                 environmentd_readiness_probe: present_opt(environmentd_readiness_probe),
                 environmentd_liveness_probe: present_opt(environmentd_liveness_probe),
                 environmentd_startup_probe: present_opt(environmentd_startup_probe),
+                environmentd_node_selector: present_opt(environmentd_node_selector),
+                environmentd_tolerations: present_opt(environmentd_tolerations),
+                clusterd_node_selector: present_opt(clusterd_node_selector),
+                clusterd_tolerations: present_opt(clusterd_tolerations),
                 balancerd_resource_requirements: present_opt(balancerd_resource_requirements),
                 balancerd_configmap_name: present_opt(balancerd_configmap_name),
                 console_resource_requirements: present_opt(console_resource_requirements),
@@ -1508,6 +1560,10 @@ pub mod v1alpha1 {
                 environmentd_readiness_probe,
                 environmentd_liveness_probe,
                 environmentd_startup_probe,
+                environmentd_node_selector,
+                environmentd_tolerations,
+                clusterd_node_selector,
+                clusterd_tolerations,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
@@ -1545,6 +1601,10 @@ pub mod v1alpha1 {
                 environmentd_readiness_probe,
                 environmentd_liveness_probe,
                 environmentd_startup_probe,
+                environmentd_node_selector,
+                environmentd_tolerations,
+                clusterd_node_selector,
+                clusterd_tolerations,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
@@ -1695,6 +1755,22 @@ pub mod v1 {
         /// default TCP check against environmentd's SQL port is used.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub environmentd_startup_probe: Option<Probe>,
+        /// Node selector for the environmentd pod, merged over the operator's
+        /// environmentd node selector. Keys set here take precedence.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_node_selector: Option<BTreeMap<String, String>>,
+        /// Tolerations for the environmentd pod, added to the operator's
+        /// environmentd tolerations.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_tolerations: Option<Vec<Toleration>>,
+        /// Node selector for clusterd pods, merged over the operator's clusterd
+        /// node selector. Keys set here take precedence.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub clusterd_node_selector: Option<BTreeMap<String, String>>,
+        /// Tolerations for clusterd pods, added to the operator's clusterd
+        /// tolerations.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub clusterd_tolerations: Option<Vec<Toleration>>,
         /// Resource requirements for the balancerd pod.
         ///
         /// This field is excluded from the rollout hash and changes will not trigger a rollout.
@@ -1868,6 +1944,10 @@ pub mod v1 {
                 environmentd_readiness_probe: self.spec.environmentd_readiness_probe.clone(),
                 environmentd_liveness_probe: self.spec.environmentd_liveness_probe.clone(),
                 environmentd_startup_probe: self.spec.environmentd_startup_probe.clone(),
+                environmentd_node_selector: self.spec.environmentd_node_selector.clone(),
+                environmentd_tolerations: self.spec.environmentd_tolerations.clone(),
+                clusterd_node_selector: self.spec.clusterd_node_selector.clone(),
+                clusterd_tolerations: self.spec.clusterd_tolerations.clone(),
                 balancerd_resource_requirements: None,
                 balancerd_configmap_name: None,
                 console_resource_requirements: None,
@@ -2349,6 +2429,10 @@ pub mod v1 {
                     environmentd_readiness_probe: value.spec.environmentd_readiness_probe,
                     environmentd_liveness_probe: value.spec.environmentd_liveness_probe,
                     environmentd_startup_probe: value.spec.environmentd_startup_probe,
+                    environmentd_node_selector: value.spec.environmentd_node_selector,
+                    environmentd_tolerations: value.spec.environmentd_tolerations,
+                    clusterd_node_selector: value.spec.clusterd_node_selector,
+                    clusterd_tolerations: value.spec.clusterd_tolerations,
                     balancerd_resource_requirements: value.spec.balancerd_resource_requirements,
                     balancerd_configmap_name: value.spec.balancerd_configmap_name,
                     console_resource_requirements: value.spec.console_resource_requirements,
@@ -2493,6 +2577,30 @@ pub mod v1 {
             skip_serializing_if = "Option::is_none"
         )]
         pub environmentd_startup_probe: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub environmentd_node_selector: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub environmentd_tolerations: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub clusterd_node_selector: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub clusterd_tolerations: PartialField,
         #[serde(
             default,
             with = "double_option",
@@ -2715,6 +2823,10 @@ pub mod v1 {
                 environmentd_readiness_probe,
                 environmentd_liveness_probe,
                 environmentd_startup_probe,
+                environmentd_node_selector,
+                environmentd_tolerations,
+                clusterd_node_selector,
+                clusterd_tolerations,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
@@ -2752,6 +2864,10 @@ pub mod v1 {
                 environmentd_readiness_probe: present_opt(environmentd_readiness_probe),
                 environmentd_liveness_probe: present_opt(environmentd_liveness_probe),
                 environmentd_startup_probe: present_opt(environmentd_startup_probe),
+                environmentd_node_selector: present_opt(environmentd_node_selector),
+                environmentd_tolerations: present_opt(environmentd_tolerations),
+                clusterd_node_selector: present_opt(clusterd_node_selector),
+                clusterd_tolerations: present_opt(clusterd_tolerations),
                 balancerd_resource_requirements: present_opt(balancerd_resource_requirements),
                 balancerd_configmap_name: present_opt(balancerd_configmap_name),
                 console_resource_requirements: present_opt(console_resource_requirements),
@@ -2840,6 +2956,10 @@ pub mod v1 {
                 environmentd_readiness_probe,
                 environmentd_liveness_probe,
                 environmentd_startup_probe,
+                environmentd_node_selector,
+                environmentd_tolerations,
+                clusterd_node_selector,
+                clusterd_tolerations,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
@@ -2888,6 +3008,10 @@ pub mod v1 {
                 environmentd_readiness_probe,
                 environmentd_liveness_probe,
                 environmentd_startup_probe,
+                environmentd_node_selector,
+                environmentd_tolerations,
+                clusterd_node_selector,
+                clusterd_tolerations,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
@@ -3121,6 +3245,7 @@ fn parse_image_ref(image_ref: &str) -> Option<Version> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::time::Duration;
 
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
@@ -3344,6 +3469,56 @@ mod tests {
             let roundtrip = super::convert_v1_to_v1alpha1(v1).unwrap();
             assert_eq!(roundtrip, subset);
         }
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)]
+    fn node_placement_triggers_rollout_and_survives_conversion() {
+        let mut mz = super::v1::Materialize {
+            spec: super::v1::MaterializeSpec {
+                environmentd_image_ref: "materialize/environmentd:v26.0.0".to_owned(),
+                ..Default::default()
+            },
+            metadata: ObjectMeta::default(),
+            status: None,
+        };
+        let hash = mz.generate_rollout_hash();
+        // Omitting unset fields preserves hashes calculated by older operators.
+        let spec = serde_json::to_value(&mz.spec).unwrap();
+        for field in [
+            "environmentdNodeSelector",
+            "environmentdTolerations",
+            "clusterdNodeSelector",
+            "clusterdTolerations",
+        ] {
+            assert!(spec.get(field).is_none(), "{field} serialized when unset");
+        }
+
+        let selector = BTreeMap::from([("pool".to_owned(), "trial".to_owned())]);
+        let tolerations = vec![k8s_openapi::api::core::v1::Toleration {
+            key: Some("pool".to_owned()),
+            operator: Some("Exists".to_owned()),
+            ..Default::default()
+        }];
+        let mut hashes = vec![hash];
+        mz.spec.environmentd_node_selector = Some(selector.clone());
+        hashes.push(mz.generate_rollout_hash());
+        mz.spec.environmentd_tolerations = Some(tolerations.clone());
+        hashes.push(mz.generate_rollout_hash());
+        mz.spec.clusterd_node_selector = Some(selector);
+        hashes.push(mz.generate_rollout_hash());
+        mz.spec.clusterd_tolerations = Some(tolerations);
+        hashes.push(mz.generate_rollout_hash());
+        hashes.sort();
+        hashes.dedup();
+        assert_eq!(
+            hashes.len(),
+            5,
+            "each field change must change the rollout hash"
+        );
+
+        let roundtrip = super::v1::Materialize::from(Materialize::from(mz.clone()));
+        assert_eq!(roundtrip.spec, mz.spec);
     }
 
     #[mz_ore::test]
