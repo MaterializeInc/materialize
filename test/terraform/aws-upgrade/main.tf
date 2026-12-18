@@ -256,11 +256,14 @@ module "self_signed_cluster_issuer" {
 module "database" {
   source = "git::https://github.com/MaterializeInc/materialize-terraform-self-managed.git//aws/modules/database?ref=v19.4.0"
 
-  name_prefix               = var.name_prefix
-  postgres_version          = "15"
-  instance_class            = "db.t3.large"
-  allocated_storage         = 20
-  max_allocated_storage     = 100
+  name_prefix      = var.name_prefix
+  postgres_version = "15"
+  # The captured catalog alone saturated two burstable vCPUs before adding
+  # the generated clusters or starting the second generation.
+  instance_class            = var.replay == null ? "db.t3.large" : "db.r7g.4xlarge"
+  storage_type              = var.replay == null ? null : "gp3"
+  allocated_storage         = var.replay == null ? 20 : 100
+  max_allocated_storage     = var.replay == null ? 100 : 500
   database_name             = "materialize"
   database_username         = "materialize"
   database_password         = random_password.db_password.result
@@ -367,10 +370,14 @@ module "materialize_instance" {
 
   environmentd_version = var.environmentd_version
 
-  system_parameters = try(var.replay.system_parameters, {})
-  cpu_request       = var.replay != null ? "4" : null
-  memory_request    = var.replay != null ? "31Gi" : null
-  memory_limit      = var.replay != null ? "32Gi" : null
+  # Two generations of 272 user replicas at eight connections per pool
+  # leave headroom for system processes under the 5,000 connection cap.
+  system_parameters = var.replay == null ? {} : merge(var.replay.system_parameters, {
+    persist_consensus_connection_pool_max_size = "8"
+  })
+  cpu_request    = var.replay != null ? "4" : null
+  memory_request = var.replay != null ? "31Gi" : null
+  memory_limit   = var.replay != null ? "32Gi" : null
   # The initial install needs automatic promotion. The replay starts the
   # cutover timer after the operator has caught up with the old generation.
   rollout_strategy = var.manual_promotion ? "ManuallyPromote" : "WaitUntilReady"
