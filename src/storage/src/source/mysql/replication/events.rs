@@ -42,6 +42,9 @@ enum QueryStatement {
     DropTable(Vec<MySqlTableName>),
     /// `TRUNCATE [TABLE] <tbl>`.
     TruncateTable(MySqlTableName),
+    /// The named kind of statement, which is `ALTER TABLE`, `RENAME TABLE` or `TRUNCATE`,
+    /// with a table name that could not be read.
+    UnreadableTableName(&'static str),
     /// `COMMIT`, which ends a transaction on a storage engine that is not XA capable.
     Commit,
     /// `CREATE TABLE`. `ctas` is set for `CREATE TABLE ... SELECT`, whose row events
@@ -59,6 +62,7 @@ impl QueryStatement {
             QueryStatement::AlterOrRenameTable(_)
             | QueryStatement::DropTable(_)
             | QueryStatement::TruncateTable(_)
+            | QueryStatement::UnreadableTableName(_)
             | QueryStatement::Commit => true,
             QueryStatement::CreateTable { ctas } => !ctas,
             QueryStatement::Other => false,
@@ -69,64 +73,222 @@ impl QueryStatement {
 /// Identifies the statement in the query text of a `QueryEvent`. Unqualified table names
 /// resolve to `current_schema`.
 fn parse_query(query: &str, current_schema: &str) -> Result<QueryStatement, TransientError> {
-    let mut query_iter = query.split_ascii_whitespace();
-    let first = query_iter.next();
-    let second = query_iter.next();
-    let mut next_table = || {
-        let name = query_iter.next().ok_or_else(|| {
-            TransientError::Generic(anyhow::anyhow!("Invalid DDL query: {}", query))
-        })?;
-        table_ident(name, current_schema)
-    };
-    Ok(
-        match (
-            first.map(str::to_ascii_lowercase).as_deref(),
-            second.map(str::to_ascii_lowercase).as_deref(),
-        ) {
-            (Some("alter") | Some("rename"), Some("table")) => {
-                QueryStatement::AlterOrRenameTable(next_table()?)
+    // MySQL writes a `DROP TABLE` statement to the binlog in its own words
+    // (`mysql_rm_table_no_locks` in `sql/sql_table.cc`), so its first two words tell it apart.
+    let mut words = query.split_ascii_whitespace();
+    let mut next_word_is = |word: &str| words.next().is_some_and(|w| w.eq_ignore_ascii_case(word));
+    if next_word_is("DROP") && next_word_is("TABLE") {
+        let tables = drop_table_identifiers(current_schema, query)?;
+        return Ok(QueryStatement::DropTable(tables));
+    }
+
+    let mut lexer = Lexer { rest: query };
+    // NOTE: Unlike in a `DROP TABLE` statement, a table name that cannot be read is no error
+    // in the statements below. `handle_query_event` would return the error before the
+    // frontier advances beyond the statement, and a source that restarts resumes at the
+    // frontier, with the same statement.
+    let on_table =
+        |lexer: &mut Lexer, kind: &'static str, found: fn(MySqlTableName) -> QueryStatement| {
+            lexer
+                .table_ident(current_schema)
+                .map_or(QueryStatement::UnreadableTableName(kind), found)
+        };
+
+    let first = lexer.word().unwrap_or_default();
+    let is = |keyword: &str| first.eq_ignore_ascii_case(keyword);
+    Ok(if is("ALTER") && lexer.keyword("TABLE") {
+        on_table(
+            &mut lexer,
+            "ALTER TABLE",
+            QueryStatement::AlterOrRenameTable,
+        )
+    } else if is("RENAME") && (lexer.keyword("TABLE") || lexer.keyword("TABLES")) {
+        // `TABLES` stands for `TABLE` here (`table_or_tables` in MySQL's `sql/sql_yacc.yy`).
+        on_table(
+            &mut lexer,
+            "RENAME TABLE",
+            QueryStatement::AlterOrRenameTable,
+        )
+    } else if is("TRUNCATE") {
+        lexer.keyword("TABLE");
+        on_table(&mut lexer, "TRUNCATE", QueryStatement::TruncateTable)
+    } else if is("COMMIT") && lexer.at_end() {
+        QueryStatement::Commit
+    } else if is("CREATE") && lexer.keyword("TABLE") {
+        // CREATE TABLE ... SELECT will have subsequent `RowEvent`s, to account for this, the statement contains the clause "START TRANSACTION".
+        // https://dev.mysql.com/worklog/task/?id=13355
+        // NOTE: The replication loop panics on an event of a transaction that it took for
+        // complete, and a clause that is found by mistake only delays the frontier. So this
+        // looks at every `START` in the statement, and takes the start or the end of a
+        // comment after one for `TRANSACTION`. Skipping each of those comments takes time
+        // that is quadratic in the length of a statement of `START/*`.
+        let ctas = query.as_bytes().windows(5).enumerate().any(|(i, start)| {
+            start.eq_ignore_ascii_case(b"START") && {
+                let rest = query[i + 5..].trim_start_matches(WHITESPACE);
+                let word = rest.as_bytes().get(..11);
+                word.is_some_and(|word| word.eq_ignore_ascii_case(b"TRANSACTION"))
+                    || ["/*", "*/", "#", "--"]
+                        .iter()
+                        .any(|comment| rest.starts_with(comment))
             }
-            (Some("drop"), Some("table")) => {
-                QueryStatement::DropTable(drop_table_identifiers(current_schema, query)?)
-            }
-            (Some("truncate"), Some(_)) => {
-                // We need the original un-lowercased version of 'second' since it might be a table ref
-                let second = second.expect("known to be Some");
-                QueryStatement::TruncateTable(if second.eq_ignore_ascii_case("table") {
-                    next_table()?
-                } else {
-                    table_ident(second, current_schema)?
-                })
-            }
-            (Some("commit"), None) => QueryStatement::Commit,
-            (Some("create"), Some("table")) => {
-                // CREATE TABLE ... SELECT will have subsequent `RowEvent`s, to account for this, the statement contains the clause "START TRANSACTION".
-                // https://dev.mysql.com/worklog/task/?id=13355
-                let mut peek_stream = query_iter.peekable();
-                let mut ctas = false;
-                while let Some(token) = peek_stream.next() {
-                    if token.eq_ignore_ascii_case("start")
-                        && peek_stream
-                            .peek()
-                            .is_some_and(|t| t.eq_ignore_ascii_case("transaction"))
-                    {
-                        ctas = true;
-                        break;
-                    }
-                }
-                QueryStatement::CreateTable { ctas }
-            }
-            _ => QueryStatement::Other,
-        },
-    )
+        });
+        QueryStatement::CreateTable { ctas }
+    } else {
+        QueryStatement::Other
+    })
 }
 
-/// Returns the MySqlTableName for the given table name referenced in a
-/// SQL statement, using the current schema if the table name is unqualified.
-fn table_ident(name: &str, current_schema: &str) -> Result<MySqlTableName, TransientError> {
-    let stripped = name.replace('`', "");
-    let mut name_iter = stripped.split('.');
-    mysql_table_name(name_iter.next(), name_iter.next(), current_schema, name)
+const WHITESPACE: [char; 6] = [' ', '\t', '\n', '\r', '\x0b', '\x0c'];
+
+/// A lexer for the start of a MySQL statement, up to the table that the statement names.
+///
+/// It reads the following after `lex_one_token` in MySQL's `sql/sql_lex.cc`, and knows
+/// nothing else of the language:
+///
+///  * Whitespace: the characters in [`WHITESPACE`].
+///  * Comments: `/* ... */`, and `# ...` or `-- ...` up to the end of the line. `--` starts
+///    a comment only ahead of whitespace or a control character.
+///  * Version comments: the contents of `/*! ... */` are read as part of the statement.
+///  * Unquoted identifiers and keywords: ASCII letters and digits, `_`, `$`, and every
+///    character outside of ASCII.
+///  * Quoted identifiers: within `` ` `` or `"`. The quote character stands for itself where
+///    it is doubled.
+///
+/// sqlparser is not used for these statements. With its MySQL dialect it rejects `ALTER
+/// TABLE` statements such as `ALTER TABLE t ENGINE=InnoDB`, and unquoted names such as
+/// `1e_commerce`, which the test `sqlparser_rejects_statements_that_the_lexer_reads` pins.
+///
+/// NOTE: MySQL before 8.0.20 keeps a comment that is nested in a version comment as it is
+/// when it turns the version comment into a comment. This lexer ends that comment at the
+/// first `*/`.
+struct Lexer<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Lexer<'a> {
+    fn is_word_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()
+    }
+
+    fn skip_whitespace_and_comments(&mut self) {
+        loop {
+            self.rest = self.rest.trim_start_matches(WHITESPACE);
+            if let Some(comment) = self.rest.strip_prefix("/*") {
+                self.rest = match comment.strip_prefix('!') {
+                    // MySQL either executes the contents of a `/*!` comment, or overwrites the
+                    // `!` with a space in the query text, which is the text that it logs (the
+                    // `MY_LEX_LONG_COMMENT` case of `lex_one_token`). A `/*!` in the binlog was
+                    // therefore executed, so its contents are lexed, and the closing `*/` is
+                    // skipped where it is reached.
+                    Some(sql) => &sql[version_len(sql)..],
+                    None => comment.split_once("*/").map_or("", |(_, rest)| rest),
+                };
+            } else if let Some(rest) = self.rest.strip_prefix("*/") {
+                self.rest = rest;
+            } else if self.rest.starts_with('#')
+                || self.rest.strip_prefix("--").is_some_and(|rest| {
+                    rest.chars()
+                        .next()
+                        .is_none_or(|c| c == ' ' || c.is_ascii_control())
+                })
+            {
+                self.rest = self.rest.split_once('\n').map_or("", |(_, rest)| rest);
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Consumes an unquoted identifier or a keyword.
+    fn word(&mut self) -> Option<&'a str> {
+        self.skip_whitespace_and_comments();
+        let end = self
+            .rest
+            .find(|c| !Self::is_word_char(c))
+            .unwrap_or(self.rest.len());
+        let (word, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        (!word.is_empty()).then_some(word)
+    }
+
+    /// Consumes `keyword` if it is the next word.
+    fn keyword(&mut self, keyword: &str) -> bool {
+        let start = self.rest;
+        let found = self.word().is_some_and(|w| w.eq_ignore_ascii_case(keyword))
+            // MySQL takes a word for an identifier, whatever the word, where a period and an
+            // identifier character follow it directly (the `MY_LEX_IDENT` case of
+            // `lex_one_token`). `TRUNCATE table.t` names the table `t` of the schema `table`.
+            && !self
+                .rest
+                .strip_prefix('.')
+                .is_some_and(|rest| rest.starts_with(Self::is_word_char));
+        if !found {
+            self.rest = start;
+        }
+        found
+    }
+
+    /// Consumes an identifier and returns it unquoted.
+    fn ident(&mut self) -> Option<String> {
+        self.skip_whitespace_and_comments();
+        // NOTE: Without the `ANSI_QUOTES` SQL mode `"` delimits a string. `table_ident` in
+        // `sql/sql_yacc.yy` takes no string, so a `"` here was written under that mode.
+        let Some(quote) = self.rest.chars().next().filter(|c| matches!(c, '`' | '"')) else {
+            return self.word().map(str::to_owned);
+        };
+        let mut ident = String::new();
+        let mut chars = self.rest[1..].chars();
+        loop {
+            match chars.next()? {
+                c if c != quote => ident.push(c),
+                _ if chars.as_str().starts_with(quote) => {
+                    chars.next();
+                    ident.push(quote);
+                }
+                _ => break,
+            }
+        }
+        self.rest = chars.as_str();
+        Some(ident)
+    }
+
+    /// Consumes a table name. `current_schema` is the schema of a name that gives none.
+    fn table_ident(&mut self, current_schema: &str) -> Option<MySqlTableName> {
+        let first = self.ident()?;
+        if !self.period() {
+            return Some(MySqlTableName::new(current_schema, &first));
+        }
+        let second = self.ident()?;
+        (!self.period()).then(|| MySqlTableName::new(&first, &second))
+    }
+
+    fn period(&mut self) -> bool {
+        self.skip_whitespace_and_comments();
+        let rest = self.rest.strip_prefix('.');
+        self.rest = rest.unwrap_or(self.rest);
+        rest.is_some()
+    }
+
+    fn at_end(&mut self) -> bool {
+        self.skip_whitespace_and_comments();
+        self.rest.is_empty()
+    }
+}
+
+/// Returns the length of the version that starts the contents of a `/*!` comment.
+///
+/// This is the rule of MySQL 8.4: six digits ahead of whitespace, or else five digits, or
+/// else no version (`lex_one_token` in `sql/sql_lex.cc`). MySQL 8.0 reads five digits or
+/// none.
+fn version_len(sql: &str) -> usize {
+    let is_digit = |i: usize| sql.as_bytes().get(i).is_some_and(u8::is_ascii_digit);
+    if !(0..5).all(is_digit) {
+        0
+    } else if is_digit(5) && sql[6..].starts_with(WHITESPACE) {
+        6
+    } else {
+        5
+    }
 }
 
 fn mysql_table_name(
@@ -145,7 +307,7 @@ fn mysql_table_name(
     }
 }
 
-/// This function has the same intent as table_ident except handles the object name type parsed out of the sql by sqlparser rather than a raw string.
+/// Returns the MySqlTableName for the given object name parsed out of a SQL statement by sqlparser, using the current schema if the table name is unqualified.
 /// The ObjectName type is more flexible than the constraints for an identifier in mysql. i.e. it has a function type, which appears to only be supported
 /// in snowflake. It also has a vector for identifier components, however a table identifier from the binlog should only have 1 or 2 components - never 0 or more than 2
 fn table_ident_from_object_name(
@@ -291,6 +453,10 @@ pub(super) async fn handle_query_event(
                     }
                 }
             }
+        }
+        QueryStatement::UnreadableTableName(kind) => {
+            tracing::warn!(%id, "timely-{worker_id} could not read the table name of the \
+                   {kind} statement at {new_gtid:?}");
         }
         QueryStatement::Commit | QueryStatement::CreateTable { .. } | QueryStatement::Other => {}
     }
@@ -519,6 +685,24 @@ mod tests {
         }
     }
 
+    #[track_caller]
+    fn assert_parses(query: &str, expected: QueryStatement) {
+        let statement = parse_query(query, "shop").unwrap();
+        assert_eq!(statement, expected, "{query}");
+    }
+
+    /// Asserts that each `(query, schema, table)` parses to `statement` on that table, with
+    /// `shop` as the current schema.
+    #[track_caller]
+    fn assert_tables(
+        statement: fn(MySqlTableName) -> QueryStatement,
+        cases: &[(&str, &str, &str)],
+    ) {
+        for &(query, schema, name) in cases {
+            assert_parses(query, statement(table(schema, name)));
+        }
+    }
+
     #[mz_ore::test]
     fn statements_that_complete_the_transaction() {
         for (query, completes) in [
@@ -527,9 +711,13 @@ mod tests {
             ("DROP TABLE orders", true),
             ("TRUNCATE TABLE orders", true),
             ("TRUNCATE orders", true),
+            ("/* c */TRUNCATE orders", true),
+            ("ALTER TABLE `unterminated", true),
             ("COMMIT", true),
+            ("COMMIT /* c */", true),
             ("CREATE TABLE orders (c INT)", true),
             ("CREATE TABLE orders (c INT) START TRANSACTION", false),
+            ("CREATE TABLE`orders`(c INT)START TRANSACTION", false),
             ("BEGIN", false),
             ("CREATE INDEX i ON orders (c)", false),
         ] {
@@ -539,27 +727,174 @@ mod tests {
     }
 
     #[mz_ore::test]
-    fn table_ident_unqualified_uses_current_schema() {
-        assert_eq!(
-            table_ident("orders", "shop").unwrap(),
-            table("shop", "orders")
+    fn alter_and_rename_table() {
+        assert_tables(
+            QueryStatement::AlterOrRenameTable,
+            &[
+                ("ALTER TABLE t ADD c INT", "shop", "t"),
+                ("alter table db.t add c int", "db", "t"),
+                ("ALTER TABLE `a``b.c` ADD c INT", "shop", "a`b.c"),
+                ("ALTER TABLE \"a.b\".\"c\" ADD c INT", "a.b", "c"),
+                ("ALTER TABLE`db`.`t`ADD c INT", "db", "t"),
+                ("/* c */ALTER/**/TABLE t ADD c INT", "shop", "t"),
+                ("/*!40000 ALTER TABLE `t` DISABLE KEYS */", "shop", "t"),
+                ("ALTER TABLE t ADD c CHAR(1) DEFAULT '\\'", "shop", "t"),
+                ("RENAME TABLE t TO u", "shop", "t"),
+                ("RENAME TABLES `a.b` TO u", "shop", "a.b"),
+                // Of several tables, the first.
+                ("RENAME TABLE t TO u, v TO t", "shop", "t"),
+            ],
         );
     }
 
     #[mz_ore::test]
-    fn table_ident_qualified_overrides_current_schema() {
-        assert_eq!(
-            table_ident("inventory.orders", "shop").unwrap(),
-            table("inventory", "orders"),
+    fn truncate_table() {
+        assert_tables(
+            QueryStatement::TruncateTable,
+            &[
+                ("TRUNCATE TABLE t", "shop", "t"),
+                ("TRUNCATE t", "shop", "t"),
+                ("truncate table db.t", "db", "t"),
+                // Quoted names.
+                ("TRUNCATE `db`.`t`", "db", "t"),
+                ("TRUNCATE \"db\".\"t\"", "db", "t"),
+                ("TRUNCATE db.`t`", "db", "t"),
+                ("TRUNCATE `a``b`", "shop", "a`b"),
+                ("TRUNCATE ```a```", "shop", "`a`"),
+                ("TRUNCATE \"a\"\"b\"", "shop", "a\"b"),
+                ("TRUNCATE \"a`b\"", "shop", "a`b"),
+                ("TRUNCATE `a.b.c`", "shop", "a.b.c"),
+                ("TRUNCATE `a.b`.`c.d`", "a.b", "c.d"),
+                ("TRUNCATE `db`.`a``.``b`", "db", "a`.`b"),
+                ("TRUNCATE `t /* c */`", "shop", "t /* c */"),
+                // Unquoted names that start like a number, or with no ASCII letter.
+                ("TRUNCATE 2024_orders", "shop", "2024_orders"),
+                ("TRUNCATE db.1e_commerce", "db", "1e_commerce"),
+                ("TRUNCATE 0xfoo", "shop", "0xfoo"),
+                ("TRUNCATE $t", "shop", "$t"),
+                ("TRUNCATE été", "shop", "été"),
+                // A reserved word is a name after a period, and directly ahead of a period
+                // and an identifier character.
+                ("TRUNCATE db.table", "db", "table"),
+                ("TRUNCATE table.t", "table", "t"),
+                ("TRUNCATE TABLE.t", "TABLE", "t"),
+                ("TRUNCATE TABLE `table`", "shop", "table"),
+                // Whitespace and comments.
+                ("truncate`t`", "shop", "t"),
+                ("TRUNCATE\tTABLE\r\n\x0b\x0cdb\n.\nt", "db", "t"),
+                ("/* c */TRUNCATE t", "shop", "t"),
+                ("-- c\nTRUNCATE t", "shop", "t"),
+                ("--\tc\nTRUNCATE t", "shop", "t"),
+                ("# c\nTRUNCATE t", "shop", "t"),
+                ("/**/TRUNCATE/**/TABLE/**/db/**/./**/t", "db", "t"),
+                ("/* TRUNCATE u */ TRUNCATE t", "shop", "t"),
+                // Version comments, with a version of five digits, of six, and with none.
+                ("/*!80023 TRUNCATE t */", "shop", "t"),
+                ("/*!080023 TRUNCATE t */", "shop", "t"),
+                ("/*! TRUNCATE t */", "shop", "t"),
+                ("TRUNCATE /*!50100 db. */ t", "db", "t"),
+                // Digits that are no version start a name.
+                ("TRUNCATE /*!800231e_t */", "shop", "1e_t"),
+                ("TRUNCATE /*!2024_t */", "shop", "2024_t"),
+            ],
         );
     }
 
     #[mz_ore::test]
-    fn table_ident_strips_backtick_quoting() {
-        assert_eq!(
-            table_ident("`inventory`.`orders`", "shop").unwrap(),
-            table("inventory", "orders"),
-        );
+    fn commit_and_create_table() {
+        assert_parses("COMMIT", QueryStatement::Commit);
+        assert_parses("/* c */ commit -- c", QueryStatement::Commit);
+        for (query, ctas) in [
+            ("CREATE TABLE t (c INT)", false),
+            ("/* c */ CREATE TABLE t (c INT)", false),
+            ("CREATE TABLE restart (transaction INT)", false),
+            ("CREATE TABLE t (c INT COMMENT 'start transaction')", true),
+            // The start or the end of a comment after `START` is taken for the clause.
+            ("CREATE TABLE t (c INT COMMENT 'start -- today')", true),
+            ("CREATE TABLE t (c INT) /*!80021 START */ TRANSACTION", true),
+            ("CREATE TABLE été (c INT)", false),
+            ("CREATE TABLE été (c INT) START TRANSACTION", true),
+            ("CREATE TABLE `t` (\n  `c` int\n) START TRANSACTION", true),
+            ("create table t (c int) start transaction", true),
+            ("CREATE TABLE`t`(c INT)START TRANSACTION", true),
+            ("CREATE TABLE t (c INT)START TRANSACTION", true),
+            ("/**/CREATE TABLE t (c INT) START/**/TRANSACTION", true),
+        ] {
+            assert_parses(query, QueryStatement::CreateTable { ctas });
+        }
+    }
+
+    #[mz_ore::test]
+    fn unreadable_table_name_is_not_an_error() {
+        for (query, statement) in [
+            ("ALTER TABLE", "ALTER TABLE"),
+            ("RENAME TABLES", "RENAME TABLE"),
+            ("TRUNCATE TABLE", "TRUNCATE"),
+            ("TRUNCATE", "TRUNCATE"),
+            ("ALTER TABLE ;", "ALTER TABLE"),
+            ("ALTER TABLE `t", "ALTER TABLE"),
+            ("ALTER TABLE \"t", "ALTER TABLE"),
+            ("TRUNCATE db.`t", "TRUNCATE"),
+            ("TRUNCATE db.", "TRUNCATE"),
+            ("TRUNCATE def.db.t", "TRUNCATE"),
+            // MySQL 8.0.1 reads `.t` as `t` in the current schema. Later versions reject it.
+            ("TRUNCATE .t", "TRUNCATE"),
+            ("TRUNCATE TABLE .t", "TRUNCATE"),
+            // The query text of a name in a character set like GBK, where the second byte of
+            // a character can be a backtick, after its lossy conversion to UTF-8.
+            ("TRUNCATE `a\u{FFFD}``", "TRUNCATE"),
+        ] {
+            assert_parses(query, QueryStatement::UnreadableTableName(statement));
+        }
+    }
+
+    #[mz_ore::test]
+    fn sqlparser_rejects_statements_that_the_lexer_reads() {
+        for query in [
+            "ALTER TABLE t COMMENT = 'c'",
+            "ALTER TABLE t ENGINE=InnoDB",
+            "ALTER TABLE 1e_commerce ADD c INT",
+            "ALTER TABLE 0xfoo ADD c INT",
+        ] {
+            assert!(
+                Parser::parse_sql(&MySqlDialect {}, query).is_err(),
+                "{query}"
+            );
+            let table = table("shop", query.split(' ').nth(2).unwrap());
+            assert_parses(query, QueryStatement::AlterOrRenameTable(table));
+        }
+    }
+
+    #[mz_ore::test]
+    fn other_statements_are_not_detected() {
+        for query in [
+            "",
+            "  ",
+            "BEGIN",
+            "XA COMMIT 'xid'",
+            "COMMIT AND CHAIN",
+            "ALTERTABLE t",
+            "ALTER TABLES t ADD c INT",
+            "`ALTER` TABLE t",
+            "ALTER TABLESPACE ts ADD DATAFILE 'f.ibd'",
+            "ALTER DATABASE db CHARACTER SET utf8mb4",
+            "RENAME USER a TO b",
+            "CREATE INDEX i ON t (c)",
+            "CREATE TEMPORARY TABLE t (c INT)",
+            "INSERT INTO log VALUES ('ALTER TABLE t')",
+            "'unterminated",
+            "/* ALTER TABLE t ADD c INT",
+            // A version comment for a later version, as MySQL before 8.0.20 logs it.
+            "/* 999999 a /* b */ c */ ALTER TABLE t ADD c INT",
+            "# c ALTER TABLE t ADD c INT",
+            // `--` is not ahead of whitespace, so it starts no comment.
+            "--c\nALTER TABLE t ADD c INT",
+            // MySQL writes `DROP TABLE` statements itself, and in none of these ways.
+            "/* c */DROP TABLE t",
+            "DROP TABLE`t`",
+        ] {
+            assert_parses(query, QueryStatement::Other);
+        }
     }
 
     #[mz_ore::test]
