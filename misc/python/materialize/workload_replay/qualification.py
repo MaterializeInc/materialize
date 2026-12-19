@@ -239,10 +239,20 @@ def _catalog_sizes(conn: psycopg.Connection) -> dict[str, int]:
     return sizes
 
 
+@dataclass(frozen=True)
+class SlowCounts:
+    executions: float = 0
+    transactions: float = 0
+
+
 def check_messages(
-    metrics: str, service: str, *, deferred: list[str] | None = None
-) -> None:
-    """Report each coordinator message kind above budget since process start."""
+    metrics: str,
+    service: str,
+    *,
+    previous: SlowCounts = SlowCounts(),
+    deferred: list[str] | None = None,
+) -> SlowCounts:
+    """Check coordinator latency since the previous scrape of this process."""
     counts: dict[str, dict[float, float]] = {}
     phases: dict[str, dict[float, float]] = {}
     for family in text_string_to_metric_families(metrics):
@@ -256,25 +266,47 @@ def check_messages(
                     float(sample.labels["le"])
                 ] = sample.value
     assert counts, f"No coordinator latency histogram for {service}"
+    transactions = executions = 0.0
     for phase, buckets in phases.items():
         if MESSAGE_SECONDS in buckets and math.inf in buckets:
             slow = buckets[math.inf] - buckets[MESSAGE_SECONDS]
+            if phase == "transact":
+                transactions = slow
+                slow -= previous.transactions
             if slow:
                 print(
                     f"{service}: {slow:g} catalog {phase} phases took over {MESSAGE_SECONDS}s"
                 )
+    assert transactions >= previous.transactions, "Catalog latency counters reset"
     for kind, buckets in counts.items():
         slow = buckets[math.inf] - buckets[MESSAGE_SECONDS]
+        if kind == "command-execute":
+            executions = slow
+            slow -= previous.executions
+            # TODO: Remove this exception after SQL-585. The histograms have no
+            # shared event ID, so require matching counts in the same interval.
+            if slow > 0 and slow == transactions - previous.transactions:
+                print(
+                    f"{service}: ignoring {slow:g} slow {kind} messages matching "
+                    f"catalog transactions over {MESSAGE_SECONDS}s (SQL-585)"
+                )
+                continue
         if slow:
             _latency_failure(
                 f"{service}: {slow:g} {kind} messages took over {MESSAGE_SECONDS}s",
                 deferred,
             )
+    assert executions >= previous.executions, "Coordinator latency counters reset"
+    return SlowCounts(executions, transactions)
 
 
 def check_coordinator(
-    c: Composition, service: str, *, deferred: list[str] | None = None
-) -> None:
+    c: Composition,
+    service: str,
+    *,
+    previous: SlowCounts = SlowCounts(),
+    deferred: list[str] | None = None,
+) -> SlowCounts:
     with requests.get(
         f"http://{c.host(service)}:{c.port(service, 6878)}/metrics",
         timeout=30,
@@ -291,7 +323,9 @@ def check_coordinator(
                 )
             )
         )
-        check_messages("\n".join(buckets), service, deferred=deferred)
+        return check_messages(
+            "\n".join(buckets), service, previous=previous, deferred=deferred
+        )
 
 
 def _churn(
@@ -375,7 +409,7 @@ def upgrade_churn(
     assert cycles, "No DDL completed during upgrade"
 
 
-def _upgrade(c: Composition, baseline_failures: list[str]) -> None:
+def _upgrade(c: Composition, baseline_failures: list[str]) -> SlowCounts:
     with upgrade_churn(c, "mz_old", baseline_failures) as promoting:
         with timed("Catch-up", CATCHUP_SECONDS):
             c.up("materialized", wait=False, max_tries=1)
@@ -383,7 +417,7 @@ def _upgrade(c: Composition, baseline_failures: list[str]) -> None:
                 DeploymentStatus.READY_TO_PROMOTE, timeout=CATCHUP_SECONDS
             )
         check_coordinator(c, "mz_old", deferred=baseline_failures)
-        check_coordinator(c, "materialized")
+        previous = check_coordinator(c, "materialized")
         with timed("Promotion", PROMOTION_SECONDS):
             promoting.set()
             c.promote_mz(retire_mz_service=None)
@@ -391,6 +425,7 @@ def _upgrade(c: Composition, baseline_failures: list[str]) -> None:
                 DeploymentStatus.IS_LEADER, timeout=PROMOTION_SECONDS
             )
     c.kill_fenced_mz("mz_old")
+    return previous
 
 
 def check_memory(name: str, samples: list[float]) -> None:
@@ -459,6 +494,7 @@ def _monitor(
     stats: dict[str, Any],
     runtime: int,
     read_memory: MemoryReader,
+    previous: SlowCounts,
 ) -> None:
     replicas = {
         f"cluster-{cluster}-replica-{replica}": name
@@ -480,7 +516,7 @@ def _monitor(
     checkpoint = min(3600, runtime)
     queries = ingestions = 0
     while True:
-        check_coordinator(c, "materialized")
+        previous = check_coordinator(c, "materialized", previous=previous)
         memory = read_memory(replicas)
         for name, series in samples.items():
             assert name in memory, f"No RSS sample for {name}"
@@ -550,6 +586,8 @@ def replay_promoted(
     runtime: int,
     catalog: Catalog,
     read_memory: MemoryReader | None = None,
+    *,
+    previous: SlowCounts = SlowCounts(),
 ) -> None:
     with catalog_connection(c) as conn:
         # Fencing can interrupt a churn cycle between any two statements.
@@ -567,7 +605,13 @@ def replay_promoted(
             c, workload, collect_docker_stats=read_memory is None
         ) as (stop, stats):
             _monitor(
-                c, conn, stop, stats, runtime, read_memory or partial(_docker_memory, c)
+                c,
+                conn,
+                stop,
+                stats,
+                runtime,
+                read_memory or partial(_docker_memory, c),
+                previous,
             )
         # Exiting continuous_workload waits for in-flight queries to finish.
         check_query_errors(stats["queries"], catalog.namespaces)
@@ -620,5 +664,5 @@ def qualify(
     ):
         with timed("Restart", BOOT_SECONDS):
             c.up("mz_old", max_tries=1)
-        _upgrade(c, catalog.baseline_failures)
-        replay_promoted(c, workload, runtime, catalog)
+        previous = _upgrade(c, catalog.baseline_failures)
+        replay_promoted(c, workload, runtime, catalog, previous=previous)

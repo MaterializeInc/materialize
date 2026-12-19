@@ -319,6 +319,32 @@ def test_coordinator_budget_per_message_kind() -> None:
         check_messages("", "leader", deferred=failures)
 
 
+def test_slow_catalog_execution_requires_matching_interval(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def metrics(executions: int, transactions: int, phase: str = "transact") -> str:
+        return (
+            'mz_slow_message_handling_bucket{message_kind="command-execute",le="8"} 90\n'
+            f'mz_slow_message_handling_bucket{{message_kind="command-execute",le="+Inf"}} {90 + executions}\n'
+            f'mz_catalog_transact_phase_seconds_bucket{{phase="{phase}",le="8"}} 36\n'
+            f'mz_catalog_transact_phase_seconds_bucket{{phase="{phase}",le="+Inf"}} {36 + transactions}\n'
+        )
+
+    previous = check_messages(metrics(1, 1), "leader")
+    assert "SQL-585" in capsys.readouterr().out
+    assert check_messages(metrics(1, 1), "leader", previous=previous) == previous
+    assert "SQL-585" not in capsys.readouterr().out
+    previous = check_messages(metrics(1, 2), "leader", previous=previous)
+    with pytest.raises(AssertionError, match="1 command-execute"):
+        check_messages(metrics(2, 2), "leader", previous=previous)
+    with pytest.raises(AssertionError, match="1 command-execute"):
+        check_messages(metrics(1, 1, "prep"), "leader")
+    with pytest.raises(AssertionError, match="1 caught_up"):
+        check_messages(metrics(1, 1).replace("command-execute", "caught_up"), "leader")
+    with pytest.raises(AssertionError, match="counters reset"):
+        check_messages(metrics(0, 0), "leader", previous=previous)
+
+
 def test_baseline_latency_fails_after_replay(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

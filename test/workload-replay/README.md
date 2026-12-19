@@ -243,6 +243,12 @@ over the statement. Slow DDL and coordinator messages on the previous release
 fail the job after replay so the candidate still gets measured. SQL errors,
 missing metrics and candidate latency violations fail immediately.
 
+Until [SQL-585](https://linear.app/materializeinc/issue/SQL-585) is resolved,
+the workflow logs and ignores slow `command-execute` messages only when the
+same number of catalog `transact` phases exceeded eight seconds in the same
+sampling interval. These histograms cannot identify individual transactions.
+The 30-second DDL limit still applies.
+
 The workflow samples resident memory for environmentd and each of
 `mz_probe`, `mz_system` and `mz_catalog_server` separately. It skips the first
 hour of warmup and compares median usage in the second and last hours. It
