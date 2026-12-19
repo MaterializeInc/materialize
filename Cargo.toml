@@ -383,7 +383,9 @@ gcp_auth = { version = "0.12.6", default-features = false, features = ["aws-lc-r
 glob = "0.3.3"
 globset = "0.4.18"
 google-cloud-gax = "1.4.0"
-google-cloud-storage = "1.20.0"
+# Held back: 1.23 requires jiff 1.x and base16ct 1.x. Most other crates still
+# require jiff 0.2 and base16ct 0.2.
+google-cloud-storage = "~1.22.0"
 governor = "0.10.1"
 half = "2"
 headers = "0.4.1"
@@ -563,10 +565,8 @@ tempfile = "3.27.0"
 termcolor = "1.4.1"
 thiserror = "2.0.18"
 tiberius = { version = "0.12", default-features = false, features = ["chrono", "native-tls", "sql-browser-tokio", "tds73"] }
-# Held back: jemalloc_pprof 0.9.0 requires 0.7. Bump both together once a
-# jemalloc_pprof release on 0.8 is out (polarsignals/rust-jemalloc-pprof#42).
-tikv-jemalloc-ctl = { version = "0.7", features = ["stats", "use_std"] }
-tikv-jemallocator = { version = "0.7", features = ["background_threads", "profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats", "use_std"] }
+tikv-jemallocator = { version = "0.8", features = ["background_threads", "profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
 time = "0.3.17"
 timely = "0.32.0"
 tokio = { version = "1.52.3", features = ["full", "test-util"] }
