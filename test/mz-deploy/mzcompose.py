@@ -37,7 +37,7 @@ PROJECTS_DIR = MZ_ROOT / "test" / "mz-deploy" / "projects"
 SERVICES = [
     Postgres(
         # renovate: datasource=docker depName=postgres versioning=docker
-        image="postgres:19@sha256:d11f64f5fe04413b7d4bf43d18aca59096bc6150926f310ee2b2dea9cfea8ba3",
+        image="postgres:19@sha256:f8f9045d6c44914ba11f543c384de341695e210d2af440c6b82a409de20a80c6",
         environment=[
             "POSTGRES_HOST_AUTH_METHOD=trust",
             "POSTGRES_PASSWORD=postgres",

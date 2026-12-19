@@ -22,7 +22,7 @@ SERVICES = [
         name="adbc",
         config={
             # renovate: datasource=docker depName=python versioning=docker
-            "image": "python:3.15.3-trixie@sha256:4150102bd245c4ac13cad52d3ab4f6e9ecfc725283a6b3775fcb00a6934fdeeb",
+            "image": "python:3.15.3-trixie@sha256:2cb1768904e783e3368e1238e4151de6f8ad8a98d5671a274ffec4b3f2f6beb6",
             "volumes": [
                 "../../:/workdir",
             ],
