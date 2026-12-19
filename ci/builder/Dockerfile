@@ -85,7 +85,7 @@ RUN TRUFFLEHOG_VERSION=${TRUFFLEHOG_AMD64%@*} \
 # Install Python dependencies. These are necessary to run some of our base tooling.
 COPY requirements.txt /workdir/
 # renovate: datasource=github-releases depName=astral-sh/uv
-ARG UV_VERSION=0.13.15
+ARG UV_VERSION=0.13.16
 RUN curl -LsSf https://astral.sh/uv/$UV_VERSION/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_UNMANAGED_INSTALL=1 sh \
     && uv pip install --system --break-system-packages -r /workdir/requirements.txt && rm /workdir/requirements*.txt \
     && rm -rf /root/.cache/uv
@@ -408,9 +408,9 @@ RUN curl -fsSL https://get.helm.sh/helm-${HELM_VERSION}-linux-$ARCH_GO.tar.gz > 
     && rm helm.tar.gz
 
 # renovate: datasource=github-release-attachments depName=norwoodj/helm-docs
-ARG HELM_DOCS_AMD64=v1.15.1@cf91a800baa3da3443ffb0842317b0f9d2ecffb2deb598ddefd2bc53cd634b88
+ARG HELM_DOCS_AMD64=v1.16.0@7dd43f8d36b79eaba79bc9e5b20d5164cf0f04afbc75892c848cd6ab9c643b97
 # renovate: datasource=github-release-attachments depName=norwoodj/helm-docs
-ARG HELM_DOCS_ARM64=v1.15.1@fdaa292e52579a70b12af9c88c8c43707099d8d7fe924200c8cd762170d759e0
+ARG HELM_DOCS_ARM64=v1.16.0@9e05944b6cdb41f1cbc282e69894a279b1619b1319ef03d768b7d121fd4be286
 
 RUN arch_helm_docs=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm64/" -e "s/amd64/x86_64/") \
     && HELM_DOCS_VERSION=${HELM_DOCS_AMD64%@*} \
