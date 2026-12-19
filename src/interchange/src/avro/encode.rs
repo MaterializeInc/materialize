@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::LazyLock;
 
-use anyhow::Ok;
+use anyhow::{Context, Ok};
 use byteorder::{NetworkEndian, WriteBytesExt};
 use chrono::Timelike;
 use itertools::Itertools;
@@ -220,7 +220,10 @@ impl AvroSchemaGenerator {
                 doc_comments: doc_options,
             },
         )?;
-        let schema = Schema::parse(&row_schema).expect("valid schema constructed");
+        // User input can make this schema invalid, for example a fullname that
+        // collides with the name of a nested type, or a type nested deeper than
+        // the parser allows.
+        let schema = Schema::parse(&row_schema).context("generated Avro schema is invalid")?;
         Ok(AvroSchemaGenerator { columns, schema })
     }
 
@@ -595,5 +598,63 @@ mod tests {
         let cb = confluent.encode_unchecked(row());
         let gb = glue.encode_unchecked(row());
         assert_eq!(confluent.hash(&cb), glue.hash(&gb));
+    }
+
+    fn generate(
+        typ: SqlScalarType,
+        debezium: bool,
+        fullname: &str,
+    ) -> Result<AvroSchemaGenerator, anyhow::Error> {
+        let desc = RelationDesc::builder()
+            .with_column("a", typ.nullable(false))
+            .finish();
+        AvroSchemaGenerator::new(desc, debezium, BTreeMap::new(), fullname, false, None, true)
+    }
+
+    #[mz_ore::test]
+    fn invalid_generated_schema_is_error() {
+        generate(SqlScalarType::Int64, true, "abc.def.ghi").expect("namespaced fullname");
+        generate(SqlScalarType::Interval, false, "row").expect("interval column");
+        let deeply_nested = (0..100).fold(SqlScalarType::Int64, |typ, _| SqlScalarType::List {
+            element_type: Box::new(typ),
+            custom_id: None,
+        });
+        let record = SqlScalarType::Record {
+            fields: vec![(ColumnName::from("f"), SqlScalarType::Int64.nullable(false))].into(),
+            custom_id: None,
+        };
+        let duplicate = "encountered multiple times";
+        let cases = [
+            // The nested Debezium record `row` inherits the top-level namespace.
+            (SqlScalarType::Int64, true, "row", duplicate),
+            (SqlScalarType::Int64, true, "abc.def.row", duplicate),
+            (
+                SqlScalarType::Interval,
+                false,
+                "com.materialize.sink.interval",
+                duplicate,
+            ),
+            (record, false, "com.materialize.sink.record0", duplicate),
+            (
+                SqlScalarType::Int64,
+                false,
+                "abc.int",
+                "may not be used as a custom type name",
+            ),
+            (
+                deeply_nested,
+                false,
+                "row",
+                "schema nesting depth exceeds limit",
+            ),
+        ];
+        for (typ, debezium, fullname, expected) in cases {
+            let err = generate(typ, debezium, fullname).expect_err(fullname);
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(expected),
+                "{fullname}: unexpected error: {msg}"
+            );
+        }
     }
 }
