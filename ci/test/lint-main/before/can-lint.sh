@@ -40,11 +40,11 @@ if ! command_exists gsed && ! grep -q "GNU sed" < <(sed --version 2>/dev/null); 
     exit 1
 fi
 
-# Check that Python dependencies are importable. A broken httpx (transitive
+# Check that Python dependencies are importable. A broken httpx2 (transitive
 # dependency of confluent-kafka) is a common symptom of a stale virtualenv.
 if [[ ! "${MZDEV_NO_PYTHON:-}" ]]; then
-    if ! bin/pyactivate -c "import httpx" 2>/dev/null; then
-        echo -e "lint: $(red fatal:) Python virtualenv has broken dependencies (cannot import \`httpx\`)" >&2
+    if ! bin/pyactivate -c "import httpx2" 2>/dev/null; then
+        echo -e "lint: $(red fatal:) Python virtualenv has broken dependencies (cannot import \`httpx2\`)" >&2
         echo -e "hint: rebuild the virtualenv: rm -rf misc/python/venv" >&2
         exit 1
     fi
