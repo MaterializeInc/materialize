@@ -88,6 +88,7 @@ export const useAuth = vi.fn(() => ({
 
 export const useAuthActions = vi.fn(() => ({
   switchTenant: vi.fn(),
+  requestAuthorize: vi.fn(() => Promise.resolve()),
 }));
 
 export const useAuthUser = vi.fn(() => dummyValidUser);
