@@ -18,6 +18,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use differential_dataflow::Collection;
 use mz_repr::{Diff, GlobalId, Row};
@@ -404,5 +405,29 @@ mod tests {
             exports: BTreeMap::from([(GlobalId::User(3), Antichain::<MzOffset>::new())]),
         };
         assert_eq!(pending.to_string(), "source=pending exports={u3: {}}");
+    }
+}
+
+/// Test-only pause point, run before a snapshot emits data of `table`. Configuring `failpoint` as
+/// `return(<table name>)` holds the snapshot of that table until the failpoint is deactivated.
+/// `return(<table name>:<millis>)` holds it for that long instead, so the snapshot completes in
+/// the same dataflow incarnation.
+pub(crate) async fn snapshot_failpoint_pause(failpoint: &str, table: &str) {
+    let held_since = std::time::Instant::now();
+    loop {
+        let held = fail::eval(failpoint, |payload| {
+            let (paused_table, millis) = payload
+                .as_deref()
+                .map(|p| p.split_once(':').unwrap_or((p, "")))
+                .unwrap_or_default();
+            paused_table == table
+                && millis.parse::<u64>().map_or(true, |millis| {
+                    held_since.elapsed() < Duration::from_millis(millis)
+                })
+        });
+        match held {
+            Some(true) => tokio::time::sleep(Duration::from_millis(100)).await,
+            _ => break,
+        }
     }
 }

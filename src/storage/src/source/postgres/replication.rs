@@ -89,7 +89,6 @@ use mz_postgres_util::{Client, Sql, execute, query_opt, simple_query_opt, sql};
 use mz_repr::{Datum, DatumVec, Diff, GlobalId, Row};
 use mz_storage_types::dyncfgs::PG_SCHEMA_VALIDATION_INTERVAL;
 use mz_storage_types::dyncfgs::PG_SOURCE_VALIDATE_TIMELINE;
-use mz_storage_types::dyncfgs::STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD;
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::SourceTimestamp;
 use mz_storage_types::sources::{MzOffset, PostgresSourceConnection};
@@ -217,13 +216,7 @@ pub(crate) fn render<'scope>(
     let op_name = format!("ReplicationReader({})", config.id);
     let mut builder = AsyncOperatorBuilder::new(op_name, scope.clone());
 
-    // Read at render time, matching the value the persist sink reads in the same dataflow build.
-    // A read in the async body can observe an `UpdateConfiguration` sequenced after this dataflow's
-    // creation and disagree with the sink because the `ConfigSet` is updated in place.
-    // A nonzero lookahead is the switch, see `STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD`.
-    let concurrent_replication = !STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD
-        .get(config.config.config_set())
-        .is_zero();
+    let concurrent_replication = config.concurrent_replication();
 
     let slot_reader = u64::cast_from(config.responsible_worker("slot"));
     // One data output port per source export, in output index order. With concurrent
