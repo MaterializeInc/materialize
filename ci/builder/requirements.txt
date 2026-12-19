@@ -449,7 +449,7 @@ pyarrow==26.0.1
     # via
     #   -r requirements.in
     #   pyarrow-stubs
-pyarrow-stubs==20.0.0.20260819
+pyarrow-stubs==26.0.1.20261216
     # via -r requirements.in
 pycparser==3.12 ; implementation_name != 'PyPy'
     # via cffi
