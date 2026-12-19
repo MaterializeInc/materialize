@@ -45,6 +45,8 @@ from typing import IO, Any, NoReturn, cast
 import requests
 import yaml
 from requests.auth import HTTPBasicAuth
+from urllib3.exceptions import InvalidHeader
+from urllib3.util import Retry
 
 from materialize import MZ_ROOT, buildkite, cargo, git, rustc_flags, spawn, ui, xcompile
 from materialize.docker import check_image_publishing, image_registry, image_suffix
@@ -475,38 +477,41 @@ def is_ghcr_image_pushed(name: str) -> bool:
     return exists
 
 
-# Registry HTTP statuses that indicate a transient problem rather than a
-# definitive answer about visibility, so the public check retries instead of
-# concluding the image is private.
+# The visibility checks must stay anonymous and uncached. The existence
+# checks in `is_*_image_pushed` can succeed for private repositories.
 _TRANSIENT_REGISTRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+# A boolean is a definitive verdict. A string explains an inconclusive check.
+type ImageVisibility = bool | str
 
 
 def _get_with_retries(url: str, **kwargs: Any) -> requests.Response | None:
-    """GET `url`, retrying transient failures; returns None if all retries fail."""
-    for sleep_time in [2, 5, 10, None]:
+    """Return the final HTTP response, or None if the last request failed in transit."""
+    # Allow one full minute for the metadata API's rate limit to reset.
+    sleep_budget = 60.0
+    for delay in (2, 5, 10, None):
         try:
             response = requests.get(url, timeout=10, **kwargs)
         except requests.RequestException as e:
-            if sleep_time is None:
+            if delay is None or delay > sleep_budget:
                 print(f"Error requesting {url}: {e}")
                 return None
         else:
-            if response.status_code not in _TRANSIENT_REGISTRY_STATUSES:
+            if (
+                delay is None
+                or response.status_code not in _TRANSIENT_REGISTRY_STATUSES
+            ):
                 return response
-        if sleep_time is not None:
-            time.sleep(sleep_time)
+            if retry_after := response.headers.get("Retry-After"):
+                try:
+                    delay = Retry().parse_retry_after(retry_after)
+                except (InvalidHeader, ValueError):
+                    pass
+            if delay > sleep_budget:
+                return response
+        time.sleep(delay)
+        sleep_budget -= delay
     return None
-
-
-# These intentionally do *not* share code with `is_*_image_pushed`: those check
-# existence, authenticate when possible, and cache hits in `known-docker-images`.
-# These check *public visibility*, so they must stay anonymous (no auth
-# fallback) and uncached. They return a tri-state so callers can tell a private
-# repo (actionable) apart from a registry blip (retry the build), see
-# `_get_with_retries` returning None:
-#   True  -> definitively public
-#   False -> definitively not public (private, or repo does not exist)
-#   None  -> could not determine (transient registry/network error)
 
 
 def _json_dict_or_none(response: requests.Response) -> dict[str, Any] | None:
@@ -522,28 +527,30 @@ def _json_dict_or_none(response: requests.Response) -> dict[str, Any] | None:
     return body if isinstance(body, dict) else None
 
 
-def is_docker_image_public(name: str) -> bool | None:
-    """Whether the Docker Hub repository for `name` is public (tri-state).
+def is_docker_image_public(name: str) -> ImageVisibility:
+    """Whether the Docker Hub repository for `name` is public.
 
     Reads repository metadata (`is_private`) via the Hub API rather than the
     registry, which both avoids the registry's anonymous pull-rate limit (see
     `mz_image_tag_exists`) and is tag-independent. A 404 means the repo is
-    private or absent; transient errors yield None rather than a false "private".
+    private or absent.
     """
     repo = name.rsplit(":", 1)[0]
     response = _get_with_retries(f"https://hub.docker.com/v2/repositories/{repo}/")
     if response is None:
-        return None
+        return "network error"
     if response.status_code == 404:
         return False
     if response.status_code != 200:
-        return None
+        return f"HTTP {response.status_code}"
     body = _json_dict_or_none(response)
-    return None if body is None else not body.get("is_private", True)
+    if body is None:
+        return "HTTP 200, invalid response"
+    return not body.get("is_private", True)
 
 
-def is_ghcr_image_public(name: str) -> bool | None:
-    """Whether the GHCR repository for `name` is public (tri-state).
+def is_ghcr_image_public(name: str) -> ImageVisibility:
+    """Whether the GHCR repository for `name` is public.
 
     Requests an *anonymous* pull token and lists tags: a public repo authorizes
     the anonymous client (200), a private or missing one rejects it (401/403/404).
@@ -554,14 +561,14 @@ def is_ghcr_image_public(name: str) -> bool | None:
         "https://ghcr.io/token", params={"scope": f"repository:{image}:pull"}
     )
     if token_response is None:
-        return None
+        return "network error"
     if token_response.status_code in (401, 403):
         return False
     if token_response.status_code != 200:
-        return None
+        return f"HTTP {token_response.status_code}"
     body = _json_dict_or_none(token_response)
     if body is None or "token" not in body:
-        return None
+        return "HTTP 200, invalid token response"
     token = body["token"]
     response = _get_with_retries(
         f"https://ghcr.io/v2/{image}/tags/list",
@@ -569,12 +576,12 @@ def is_ghcr_image_public(name: str) -> bool | None:
         headers={"Authorization": f"Bearer {token}"},
     )
     if response is None:
-        return None
+        return "network error"
     if response.status_code == 200:
         return True
     if response.status_code in (401, 403, 404):
         return False
-    return None
+    return f"HTTP {response.status_code}"
 
 
 def chmod_x(path: Path) -> None:
@@ -1560,11 +1567,10 @@ class ResolvedImage:
             return True
         return False
 
-    def is_public(self) -> tuple[bool | None, bool | None]:
+    def is_public(self) -> tuple[ImageVisibility, ImageVisibility]:
         """Report whether the image's repo is public on (Docker Hub, GHCR).
 
-        Each element is True (public), False (private/absent), or None (could
-        not determine). Non-publishable images are reported as public on both,
+        Non-publishable images are reported as public on both,
         since they are never pushed and so the check does not apply to them.
         """
         if not self.publish:
