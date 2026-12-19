@@ -319,7 +319,7 @@ def test_coordinator_budget_per_message_kind() -> None:
         check_messages("", "leader", deferred=failures)
 
 
-def test_slow_catalog_execution_requires_matching_interval(
+def test_slow_catalog_execution_requires_recent_transaction(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     def metrics(executions: int, transactions: int, phase: str = "transact") -> str:
@@ -334,9 +334,18 @@ def test_slow_catalog_execution_requires_matching_interval(
     assert "SQL-585" in capsys.readouterr().out
     assert check_messages(metrics(1, 1), "leader", previous=previous) == previous
     assert "SQL-585" not in capsys.readouterr().out
-    previous = check_messages(metrics(1, 2), "leader", previous=previous)
+    split = check_messages(metrics(1, 2), "leader", previous=previous)
+    matched = check_messages(metrics(2, 2), "leader", previous=split)
+    assert "SQL-585" in capsys.readouterr().out
     with pytest.raises(AssertionError, match="1 command-execute"):
-        check_messages(metrics(2, 2), "leader", previous=previous)
+        check_messages(metrics(3, 2), "leader", previous=matched)
+    expired = check_messages(metrics(1, 2), "leader", previous=split)
+    with pytest.raises(AssertionError, match="1 command-execute"):
+        check_messages(metrics(2, 2), "leader", previous=expired)
+    overlapping = check_messages(metrics(2, 3), "leader", previous=split)
+    check_messages(metrics(3, 3), "leader", previous=overlapping)
+    with pytest.raises(AssertionError, match="3 command-execute"):
+        check_messages(metrics(4, 3), "leader", previous=split)
     with pytest.raises(AssertionError, match="1 command-execute"):
         check_messages(metrics(1, 1, "prep"), "leader")
     with pytest.raises(AssertionError, match="1 caught_up"):

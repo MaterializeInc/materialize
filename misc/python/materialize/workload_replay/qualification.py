@@ -243,6 +243,7 @@ def _catalog_sizes(conn: psycopg.Connection) -> dict[str, int]:
 class SlowCounts:
     executions: float = 0
     transactions: float = 0
+    pending: float = 0
 
 
 def check_messages(
@@ -273,19 +274,22 @@ def check_messages(
             if phase == "transact":
                 transactions = slow
                 slow -= previous.transactions
-            if slow:
+            if slow > 0:
                 print(
                     f"{service}: {slow:g} catalog {phase} phases took over {MESSAGE_SECONDS}s"
                 )
-    assert transactions >= previous.transactions, "Catalog latency counters reset"
+    pending = transactions - previous.transactions
+    assert pending >= 0, "Catalog latency counters reset"
     for kind, buckets in counts.items():
         slow = buckets[math.inf] - buckets[MESSAGE_SECONDS]
         if kind == "command-execute":
             executions = slow
             slow -= previous.executions
-            # TODO: Remove this exception after SQL-585. The histograms have no
-            # shared event ID, so require matching counts in the same interval.
-            if slow > 0 and slow == transactions - previous.transactions:
+            # TODO: Remove after SQL-585. A scrape can fall between observing
+            # transact and finishing the command. Use the previous interval's
+            # unmatched transactions first and expire any left over.
+            pending -= max(0, slow - previous.pending)
+            if slow > 0 and pending >= 0:
                 print(
                     f"{service}: ignoring {slow:g} slow {kind} messages matching "
                     f"catalog transactions over {MESSAGE_SECONDS}s (SQL-585)"
@@ -297,7 +301,7 @@ def check_messages(
                 deferred,
             )
     assert executions >= previous.executions, "Coordinator latency counters reset"
-    return SlowCounts(executions, transactions)
+    return SlowCounts(executions, transactions, max(0, pending))
 
 
 def check_coordinator(
