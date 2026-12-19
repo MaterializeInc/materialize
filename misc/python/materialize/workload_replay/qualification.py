@@ -244,6 +244,7 @@ class SlowCounts:
     executions: float = 0
     transactions: float = 0
     pending: float = 0
+    view_stages: float = 0
 
 
 def check_messages(
@@ -267,7 +268,7 @@ def check_messages(
                     float(sample.labels["le"])
                 ] = sample.value
     assert counts, f"No coordinator latency histogram for {service}"
-    transactions = executions = 0.0
+    transactions = executions = view_stages = 0.0
     for phase, buckets in phases.items():
         if MESSAGE_SECONDS in buckets and math.inf in buckets:
             slow = buckets[math.inf] - buckets[MESSAGE_SECONDS]
@@ -282,6 +283,15 @@ def check_messages(
     assert pending >= 0, "Catalog latency counters reset"
     for kind, buckets in counts.items():
         slow = buckets[math.inf] - buckets[MESSAGE_SECONDS]
+        if kind == "create_view_stage_ready":
+            view_stages = slow
+            slow -= previous.view_stages
+            if slow > 0:
+                print(
+                    f"{service}: ignoring {slow:g} {kind} messages over "
+                    f"{MESSAGE_SECONDS}s (SQL-579)"
+                )
+            continue
         if kind == "command-execute":
             executions = slow
             slow -= previous.executions
@@ -295,13 +305,14 @@ def check_messages(
                     f"catalog transactions over {MESSAGE_SECONDS}s (SQL-585)"
                 )
                 continue
-        if slow:
+        if slow > 0:
             _latency_failure(
                 f"{service}: {slow:g} {kind} messages took over {MESSAGE_SECONDS}s",
                 deferred,
             )
     assert executions >= previous.executions, "Coordinator latency counters reset"
-    return SlowCounts(executions, transactions, max(0, pending))
+    assert view_stages >= previous.view_stages, "View latency counters reset"
+    return SlowCounts(executions, transactions, max(0, pending), view_stages)
 
 
 def check_coordinator(

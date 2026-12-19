@@ -247,8 +247,10 @@ Until [SQL-585](https://linear.app/materializeinc/issue/SQL-585) is resolved,
 the workflow logs and ignores a slow `command-execute` only if a catalog
 `transact` phase exceeded eight seconds in the same or immediately preceding
 sampling interval. Each slow transaction can account for one command.
-These histograms cannot identify individual transactions. The 30-second
-DDL limit still applies.
+These histograms cannot identify individual transactions. The workflow also
+logs slow `create_view_stage_ready` messages without failing the run while
+[SQL-579](https://linear.app/materializeinc/issue/SQL-579) is open. The
+30-second DDL limit still applies.
 
 The workflow samples resident memory for environmentd and each of
 `mz_probe`, `mz_system` and `mz_catalog_server` separately. It skips the first

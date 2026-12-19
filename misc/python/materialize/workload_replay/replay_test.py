@@ -319,39 +319,65 @@ def test_coordinator_budget_per_message_kind() -> None:
         check_messages("", "leader", deferred=failures)
 
 
+def _catalog_metrics(
+    executions: int, transactions: int, phase: str = "transact"
+) -> str:
+    return (
+        'mz_slow_message_handling_bucket{message_kind="command-execute",le="8"} 90\n'
+        f'mz_slow_message_handling_bucket{{message_kind="command-execute",le="+Inf"}} {90 + executions}\n'
+        f'mz_catalog_transact_phase_seconds_bucket{{phase="{phase}",le="8"}} 36\n'
+        f'mz_catalog_transact_phase_seconds_bucket{{phase="{phase}",le="+Inf"}} {36 + transactions}\n'
+    )
+
+
 def test_slow_catalog_execution_requires_recent_transaction(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def metrics(executions: int, transactions: int, phase: str = "transact") -> str:
-        return (
-            'mz_slow_message_handling_bucket{message_kind="command-execute",le="8"} 90\n'
-            f'mz_slow_message_handling_bucket{{message_kind="command-execute",le="+Inf"}} {90 + executions}\n'
-            f'mz_catalog_transact_phase_seconds_bucket{{phase="{phase}",le="8"}} 36\n'
-            f'mz_catalog_transact_phase_seconds_bucket{{phase="{phase}",le="+Inf"}} {36 + transactions}\n'
-        )
-
-    previous = check_messages(metrics(1, 1), "leader")
+    previous = check_messages(_catalog_metrics(1, 1), "leader")
     assert "SQL-585" in capsys.readouterr().out
-    assert check_messages(metrics(1, 1), "leader", previous=previous) == previous
+    assert (
+        check_messages(_catalog_metrics(1, 1), "leader", previous=previous) == previous
+    )
     assert "SQL-585" not in capsys.readouterr().out
-    split = check_messages(metrics(1, 2), "leader", previous=previous)
-    matched = check_messages(metrics(2, 2), "leader", previous=split)
+
+    split = check_messages(_catalog_metrics(1, 2), "leader", previous=previous)
+    matched = check_messages(_catalog_metrics(2, 2), "leader", previous=split)
     assert "SQL-585" in capsys.readouterr().out
     with pytest.raises(AssertionError, match="1 command-execute"):
-        check_messages(metrics(3, 2), "leader", previous=matched)
-    expired = check_messages(metrics(1, 2), "leader", previous=split)
+        check_messages(_catalog_metrics(3, 2), "leader", previous=matched)
+    expired = check_messages(_catalog_metrics(1, 2), "leader", previous=split)
     with pytest.raises(AssertionError, match="1 command-execute"):
-        check_messages(metrics(2, 2), "leader", previous=expired)
-    overlapping = check_messages(metrics(2, 3), "leader", previous=split)
-    check_messages(metrics(3, 3), "leader", previous=overlapping)
+        check_messages(_catalog_metrics(2, 2), "leader", previous=expired)
+    overlapping = check_messages(_catalog_metrics(2, 3), "leader", previous=split)
+    check_messages(_catalog_metrics(3, 3), "leader", previous=overlapping)
     with pytest.raises(AssertionError, match="3 command-execute"):
-        check_messages(metrics(4, 3), "leader", previous=split)
+        check_messages(_catalog_metrics(4, 3), "leader", previous=split)
     with pytest.raises(AssertionError, match="1 command-execute"):
-        check_messages(metrics(1, 1, "prep"), "leader")
+        check_messages(_catalog_metrics(1, 1, "prep"), "leader")
     with pytest.raises(AssertionError, match="1 caught_up"):
-        check_messages(metrics(1, 1).replace("command-execute", "caught_up"), "leader")
+        check_messages(
+            _catalog_metrics(1, 1).replace("command-execute", "caught_up"), "leader"
+        )
     with pytest.raises(AssertionError, match="counters reset"):
-        check_messages(metrics(0, 0), "leader", previous=previous)
+        check_messages(_catalog_metrics(0, 0), "leader", previous=previous)
+
+
+def test_slow_view_stage_is_independent_of_catalog_execution(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    view = (
+        'mz_slow_message_handling_bucket{message_kind="create_view_stage_ready",le="8"} 12\n'
+        'mz_slow_message_handling_bucket{message_kind="create_view_stage_ready",le="+Inf"} 13\n'
+    )
+    combined = check_messages(view + _catalog_metrics(1, 1), "leader")
+    output = capsys.readouterr().out
+    assert "SQL-579" in output and "SQL-585" in output
+    check_messages(view + _catalog_metrics(1, 1), "leader", previous=combined)
+    assert "SQL-579" not in capsys.readouterr().out
+    with pytest.raises(AssertionError, match="1 command-execute"):
+        check_messages(view + _catalog_metrics(1, 0), "leader")
+    with pytest.raises(AssertionError, match="1 create_index_stage_ready"):
+        check_messages(view.replace("create_view", "create_index"), "leader")
 
 
 def test_baseline_latency_fails_after_replay(
