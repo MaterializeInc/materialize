@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use mz_adapter_types::compaction::CompactionWindow;
 use mz_catalog_protos::objects::CatalogItemType;
+use mz_orchestrator::DiskLimit;
 use mz_pgrepr::oid;
 use mz_repr::adt::mz_acl_item::MzAclItem;
 use mz_repr::namespaces::MZ_INTERNAL_SCHEMA;
@@ -1516,19 +1517,18 @@ WHERE
 /// `mz_clusters.disk` and `mz_cluster_replicas.disk` are computed as
 /// `NOT swap_enabled AND disk_bytes != 0`. The orchestrator-supplied
 /// `swap_enabled` flag wasn't SQL-visible before the table→MV conversion,
-/// so this table is locked down with `access: vec![]` (same pattern as
+/// so this view is locked down with `access: vec![]` (same pattern as
 /// `mz_catalog_raw`): builtin MVs read it at bootstrap, but direct user
 /// `SELECT` is denied.
-pub static MZ_CLUSTER_REPLICA_SIZE_INTERNAL: LazyLock<BuiltinTable> = LazyLock::new(|| {
-    BuiltinTable {
+pub static MZ_CLUSTER_REPLICA_SIZE_INTERNAL: LazyLock<BuiltinView> = LazyLock::new(|| {
+    BuiltinView {
         name: "mz_cluster_replica_size_internal",
         schema: MZ_INTERNAL_SCHEMA,
-        oid: oid::TABLE_MZ_CLUSTER_REPLICA_SIZE_INTERNAL_OID,
+        oid: oid::VIEW_MZ_CLUSTER_REPLICA_SIZE_INTERNAL_OID,
         desc: RelationDesc::builder()
             .with_column("size", SqlScalarType::String.nullable(false))
             .with_column("swap_enabled", SqlScalarType::Bool.nullable(false))
             .with_column("disk_bytes", SqlScalarType::UInt64.nullable(false))
-            .with_key(vec![0])
             .finish(),
         column_comments: BTreeMap::from_iter([
             ("size", "The human-readable replica size."),
@@ -1541,20 +1541,23 @@ pub static MZ_CLUSTER_REPLICA_SIZE_INTERNAL: LazyLock<BuiltinTable> = LazyLock::
                 "The replica size's disk limit in bytes (0 if explicitly disabled). Used internally to compute the public `disk` column.",
             ),
         ]),
-        is_retained_metrics_object: true,
+        sql: Box::leak(
+            format!(
+                "
+SELECT
+    COALESCE(data->'value'->>'name', '') AS size,
+    COALESCE((data->'value'->>'swap_enabled')::bool, false) AS swap_enabled,
+    COALESCE((data->'value'->>'disk_limit')::uint8, {disk_bytes}::uint8) AS disk_bytes
+FROM mz_internal.mz_catalog_state
+WHERE kind = 'ClusterReplicaSize'",
+                disk_bytes = DiskLimit::ARBITRARY.0.as_u64(),
+            )
+            .into_boxed_str(),
+        ),
         access: vec![],
         ontology: None,
     }
 });
-
-pub const MZ_CLUSTER_REPLICA_SIZE_INTERNAL_IND: BuiltinIndex = BuiltinIndex {
-    name: "mz_cluster_replica_size_internal_ind",
-    schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::INDEX_MZ_CLUSTER_REPLICA_SIZE_INTERNAL_IND_OID,
-    sql: "IN CLUSTER mz_catalog_server
-ON mz_internal.mz_cluster_replica_size_internal (size)",
-    is_retained_metrics_object: true,
-};
 
 pub static MZ_CLUSTER_REPLICA_STATUS_HISTORY: LazyLock<BuiltinSource> = LazyLock::new(|| {
     BuiltinSource {

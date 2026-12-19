@@ -38,7 +38,7 @@ _STABLE_BUILTINS: dict[str, MzVersion | None] = {
     "mz_audit_events": MzVersion.parse_mz("v26.33.0"),
     "mz_aws_privatelink_connections": MzVersion.parse_mz("v26.37.0"),
     "mz_base_types": MzVersion.parse_mz("v26.55.0"),
-    "mz_cluster_replica_sizes": None,
+    "mz_cluster_replica_sizes": MzVersion.parse_mz("v26.55.0"),
     "mz_cluster_replicas": MzVersion.parse_mz("v26.30.0"),
     "mz_clusters": MzVersion.parse_mz("v26.30.0"),
     "mz_columns": MzVersion.parse_mz("v26.49.0"),
