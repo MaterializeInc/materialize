@@ -2017,11 +2017,9 @@ Explained Query:
                   Get l0 // { arity: 17 }
             ArrangeBy keys=[[#0{rootpostlanguage}]] // { arity: 1 }
               Distinct project=[#0{rootpostlanguage}] // { arity: 1 }
-                Project (#0{rootpostlanguage}) // { arity: 1 }
-                  Filter (#0{rootpostlanguage} = #1{right_col0_0}) // { arity: 2 }
-                    FlatMap unnest_array({"es", "ta", "pt"}) // { arity: 2 }
-                      Project (#13{rootpostlanguage}) // { arity: 1 }
-                        Get l0 // { arity: 17 }
+                Project (#13{rootpostlanguage}) // { arity: 1 }
+                  Filter ((#13{rootpostlanguage} = "es") OR (#13{rootpostlanguage} = "pt") OR (#13{rootpostlanguage} = "ta")) // { arity: 17 }
+                    Get l0 // { arity: 17 }
     Return // { arity: 2 }
       Reduce group_by=[#0{count_messageid}] aggregates=[count(*)] // { arity: 2 }
         Project (#1{count_messageid}) // { arity: 1 }
