@@ -10,7 +10,7 @@
 # Pinned by rolling tag + multi-arch index digest so Renovate refreshes the
 # digest for security fixes. mzbuild only rebuilds when this directory changes,
 # so an unpinned tag kept serving whatever Node it resolved to at the last edit.
-FROM node:26-trixie-slim@sha256:733cc443cf6497f7bbaa3e522c0367f36a806b53713eae68cbc28bfbc5e8849b
+FROM node:26-trixie-slim@sha256:93330489917cc57bb5e8a42bed374e39b892d93bb7b8389b61e2a139f434016c
 
 COPY package.json /tmp/playwright-package.json
 RUN playwright_version=$(node -p 'require("/tmp/playwright-package.json").devDependencies["@playwright/test"]') \
