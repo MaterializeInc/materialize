@@ -148,6 +148,7 @@ impl OidcError {
             detail: self.detail(),
             hint: self.hint(),
             position: None,
+            routine: None,
         }
     }
 }

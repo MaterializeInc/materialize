@@ -77,10 +77,10 @@ Sync
 
 # Postgres sends a ParameterDescription, but that seems wrong, so ignore it and
 # just look for the error.
-until ignore=ParameterDescription
+until ignore=ParameterDescription err_field_typs=SCMR
 ReadyForQuery
 ----
-ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"0A000"},{"typ":"M","value":"cached plan must not change result type"}]}
+ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"0A000"},{"typ":"M","value":"cached plan must not change result type"},{"typ":"R","value":"RevalidateCachedQuery"}]}
 ReadyForQuery {"status":"I"}
 
 send
@@ -90,10 +90,10 @@ Query {"query": "EXECUTE q"}
 # TODO(mjibson): We send a RowDescription before the error. This isn't wrong
 # (feels about as wrong as Postgres sending ParameterDescription above), it's
 # just not what Postgres does, so ignore it to be in sync with them.
-until ignore=RowDescription
+until ignore=RowDescription err_field_typs=SCMR
 ReadyForQuery
 ----
-ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"0A000"},{"typ":"M","value":"cached plan must not change result type"}]}
+ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"0A000"},{"typ":"M","value":"cached plan must not change result type"},{"typ":"R","value":"RevalidateCachedQuery"}]}
 ReadyForQuery {"status":"I"}
 
 # Changing it back fixes it.
@@ -157,10 +157,10 @@ Bind {"statement": "q", "portal": "p"}
 Sync
 ----
 
-until
+until err_field_typs=SCMR
 ReadyForQuery
 ----
-ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"0A000"},{"typ":"M","value":"cached plan must not change result type"}]}
+ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"0A000"},{"typ":"M","value":"cached plan must not change result type"},{"typ":"R","value":"RevalidateCachedQuery"}]}
 ReadyForQuery {"status":"I"}
 
 # Changing it back fixes it.

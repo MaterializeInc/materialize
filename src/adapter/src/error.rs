@@ -60,11 +60,12 @@ pub enum AdapterError {
     AmbiguousSystemColumnReference,
     /// An error occurred in a catalog operation.
     Catalog(mz_catalog::memory::error::Error),
-    /// 1. The cached plan or descriptor changed,
-    /// 2. or some dependency of a statement disappeared during sequencing.
-    /// TODO(ggevay): we should refactor 2. usages to use `ConcurrentDependencyDrop` instead
-    /// (e.g., in MV sequencing)
+    /// Some dependency of a statement changed or disappeared during sequencing.
+    /// TODO(ggevay): we should refactor the usages to use `ConcurrentDependencyDrop` or
+    /// `ConcurrentDependencyMutation` instead (e.g., in MV sequencing)
     ChangedPlan(String),
+    /// The result type of a prepared statement or portal changed since it was prepared or bound.
+    ChangedResultType,
     /// The cursor already exists.
     DuplicateCursor(String),
     /// An error while evaluating an expression.
@@ -559,12 +560,23 @@ impl AdapterError {
             detail: self.detail(),
             hint: self.hint(),
             position: self.position(),
+            routine: self.routine(),
         }
     }
 
     pub fn position(&self) -> Option<usize> {
         match self {
             AdapterError::ParseError(err) => Some(err.error.pos),
+            _ => None,
+        }
+    }
+
+    /// Reports the PostgreSQL server function that raises the equivalent error, if any.
+    pub fn routine(&self) -> Option<&'static str> {
+        match self {
+            // Drivers such as pgjdbc, asyncpg and Rails re-prepare a statement by themselves only
+            // on SQLSTATE 0A000 with this routine name.
+            AdapterError::ChangedResultType => Some("RevalidateCachedQuery"),
             _ => None,
         }
     }
@@ -987,6 +999,7 @@ impl AdapterError {
                 _ => SqlState::INTERNAL_ERROR,
             },
             AdapterError::ChangedPlan(_) => SqlState::FEATURE_NOT_SUPPORTED,
+            AdapterError::ChangedResultType => SqlState::FEATURE_NOT_SUPPORTED,
             AdapterError::DuplicateCursor(_) => SqlState::DUPLICATE_CURSOR,
             // Evaluation errors are almost all user-facing data exceptions, not
             // internal errors. `eval_error_code` matches every variant
@@ -1325,6 +1338,9 @@ impl fmt::Display for AdapterError {
                 )
             }
             AdapterError::ChangedPlan(e) => write!(f, "{}", e),
+            AdapterError::ChangedResultType => {
+                f.write_str("cached plan must not change result type")
+            }
             AdapterError::Catalog(e) => e.fmt(f),
             AdapterError::DuplicateCursor(name) => {
                 write!(f, "cursor {} already exists", name.quoted())
