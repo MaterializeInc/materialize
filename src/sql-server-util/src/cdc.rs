@@ -13,9 +13,10 @@
 //!
 //! 1. [`SnapshotFence::acquire`] locks a set of tables against writes and returns the
 //!    [`Lsn`] that their snapshot represents.
-//! 2. [`SnapshotTransaction::begin`], called while the fence is held, opens a transaction
-//!    that reads every fenced table as of that [`Lsn`]. Several connections can each begin
-//!    one under the same fence.
+//! 2. [`SnapshotTransaction::begin`] opens a transaction.
+//!    [`PendingSnapshotTransaction::establish_xsn`] is then called while the fence is held. The
+//!    transaction reads every fenced table as of that [`Lsn`]. Several connections can each
+//!    establish an `XSN` under the same fence.
 //! 3. [`CdcStream::into_stream`] returns a [`futures::Stream`] of [`CdcEvent`]s
 //!    optionally from the [`Lsn`] returned in step 1.
 //!
@@ -332,8 +333,8 @@ impl<'a> CdcStream<'a> {
 
 /// Shared locks that block writes to a set of tables until they are released.
 ///
-/// See the module documentation for why a [`SnapshotTransaction`] begun while the fence is held
-/// reads each fenced table as of [`SnapshotFence::lsn`].
+/// See the module documentation for why a [`SnapshotTransaction`] whose `XSN` is established while
+/// the fence is held reads each fenced table as of [`SnapshotFence::lsn`].
 pub struct SnapshotFence<'a, M: SqlServerCdcMetrics> {
     txn: Transaction<'a>,
     lsn: Lsn,
@@ -424,37 +425,21 @@ impl<M: SqlServerCdcMetrics> Drop for LockGauges<M> {
     }
 }
 
-/// A [`TransactionIsolationLevel::Snapshot`] transaction whose view of the database is fixed.
+/// A [`TransactionIsolationLevel::Snapshot`] transaction whose `XSN` is established.
 pub struct SnapshotTransaction<'a> {
     txn: Transaction<'a>,
 }
 
 impl<'a> SnapshotTransaction<'a> {
-    /// Begins a transaction on `client` and fixes its view of the database before returning.
-    ///
-    /// Begun while a [`SnapshotFence`] is held, the transaction reads every fenced table as of
-    /// [`SnapshotFence::lsn`].
-    pub async fn begin(client: &'a mut Client) -> Result<Self, SqlServerError> {
+    /// Begins a transaction on `client` that has no `XSN` yet.
+    pub async fn begin(
+        client: &'a mut Client,
+    ) -> Result<PendingSnapshotTransaction<'a>, SqlServerError> {
         client
             .set_transaction_isolation(TransactionIsolationLevel::Snapshot)
             .await?;
-        let mut txn = client.transaction().await?;
-        // The view is fixed by the transaction's first read. A savepoint does not fix it, and no
-        // entries have been observed in `sys.dm_tran_active_snapshot_database_transactions` after
-        // creating one.
-        //
-        // We choose cdc.change_tables because it is a system table that will exist
-        // when CDC is enabled, it has a well known schema, and as a CDC client,
-        // we should be able to read from it already.
-        let res = txn
-            .simple_query("SELECT TOP 1 object_id FROM cdc.change_tables")
-            .await?;
-        if res.len() != 1 {
-            Err(SqlServerError::InvariantViolated(
-                "No objects found in cdc.change_tables".into(),
-            ))?
-        }
-        Ok(SnapshotTransaction { txn })
+        let txn = client.transaction().await?;
+        Ok(PendingSnapshotTransaction { txn })
     }
 
     /// Streams every row of `table` as the transaction sees it.
@@ -468,6 +453,38 @@ impl<'a> SnapshotTransaction<'a> {
     /// Ends the transaction.
     pub async fn rollback(self) -> Result<(), SqlServerError> {
         self.txn.rollback().await
+    }
+}
+
+/// A [`TransactionIsolationLevel::Snapshot`] transaction that has not read anything, and so has
+/// no `XSN`.
+pub struct PendingSnapshotTransaction<'a> {
+    txn: Transaction<'a>,
+}
+
+impl<'a> PendingSnapshotTransaction<'a> {
+    /// Establishes the transaction's `XSN` before returning.
+    ///
+    /// Called while a [`SnapshotFence`] is held, the transaction reads every fenced table as of
+    /// [`SnapshotFence::lsn`].
+    pub async fn establish_xsn(mut self) -> Result<SnapshotTransaction<'a>, SqlServerError> {
+        // The `XSN` is assigned at the transaction's first read. A savepoint does not assign it,
+        // and no entries have been observed in
+        // `sys.dm_tran_active_snapshot_database_transactions` after creating one.
+        //
+        // We choose cdc.change_tables because it is a system table that will exist
+        // when CDC is enabled, it has a well known schema, and as a CDC client,
+        // we should be able to read from it already.
+        let res = self
+            .txn
+            .simple_query("SELECT TOP 1 object_id FROM cdc.change_tables")
+            .await?;
+        if res.len() != 1 {
+            Err(SqlServerError::InvariantViolated(
+                "No objects found in cdc.change_tables".into(),
+            ))?
+        }
+        Ok(SnapshotTransaction { txn: self.txn })
     }
 }
 
