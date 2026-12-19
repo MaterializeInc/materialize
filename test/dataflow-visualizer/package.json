@@ -8,10 +8,10 @@
     "typecheck": "tsc -p tsconfig.typecheck.json"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.2",
+    "@playwright/test": "1.66.0",
     "@types/d3": "7.4.3",
-    "@types/node": "26.6.11",
-    "@types/react": "16.14.71",
+    "@types/node": "26.6.12",
+    "@types/react": "16.14.72",
     "@types/react-dom": "16.9.25",
     "typescript": "7.0.2"
   }
