@@ -490,6 +490,8 @@ pub(crate) fn rebuild_connection(
 
     let mut system_catalog = catalog.for_system_session();
     system_catalog.mark_id_unresolvable_for_replanning(id);
+    // Notices about the rebuilt connection belong to the session that altered it.
+    system_catalog.notices_tx = catalog.notices_tx.clone();
 
     let plan = match mz_sql::plan::plan(
         None,

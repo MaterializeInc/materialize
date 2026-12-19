@@ -170,7 +170,8 @@ const NewPostgresSourceContent = ({
       password: state.password
         ? getSecretFromOption(state.password)
         : undefined,
-      sslMode: state.sslAuthentication ? state.sslMode : undefined,
+      // An omitted SSL MODE means `require`, so turning SSL off has to say so.
+      sslMode: state.sslAuthentication ? state.sslMode : "disable",
       sslCertificate:
         state.sslAuthentication && !!state.sslCertificate
           ? getSecretFromOption(state.sslCertificate)

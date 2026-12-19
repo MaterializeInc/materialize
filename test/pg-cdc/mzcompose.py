@@ -93,6 +93,16 @@ def create_postgres(
         image = None
     else:
         image = f"postgres:{pg_version}"
+        # Postgres connections default to SSL MODE require. The stock image
+        # ships a self-signed certificate that is enough for that.
+        extra_command = extra_command + [
+            "-c",
+            "ssl=on",
+            "-c",
+            "ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem",
+            "-c",
+            "ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key",
+        ]
 
     return Postgres(
         image=image, extra_command=extra_command, volumes=["secrets:/certs:ro"]
