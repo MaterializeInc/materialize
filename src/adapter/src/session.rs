@@ -1220,10 +1220,11 @@ pub type RowBatchStream = Box<dyn futures::Stream<Item = PeekResponseUnary> + Un
 /// (`mz-pgwire`) part of the lifecycle.
 #[derive(Debug, Clone)]
 pub struct LifecycleTimestamps {
-    /// When the query was received. More specifically, when the tokio recv returned.
-    /// For a Simple Query, this is for the whole query, for the Extended Query flow, this is only
-    /// for `FrontendMessage::Execute`. (This means that this is after parsing for the
-    /// Extended Query flow.)
+    /// When the statement was received. For the Extended Query flow, this is when the tokio recv
+    /// of its `FrontendMessage::Execute` returned, which is after parsing. For the first statement
+    /// of a Simple Query, this is when the recv of the whole query returned, which is before
+    /// parsing. For a later statement of a Simple Query, this is when pgwire started that
+    /// statement, once it was done with the statements before it.
     pub received: EpochMillis,
 }
 
