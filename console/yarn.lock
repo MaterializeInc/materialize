@@ -461,14 +461,14 @@ __metadata:
   linkType: hard
 
 "@codemirror/view@npm:^6.43.13":
-  version: 6.44.2
-  resolution: "@codemirror/view@npm:6.44.2"
+  version: 6.44.3
+  resolution: "@codemirror/view@npm:6.44.3"
   dependencies:
     "@codemirror/state": "npm:^6.7.0"
     crelt: "npm:^1.0.6"
     style-mod: "npm:^4.1.0"
     w3c-keyname: "npm:^2.2.4"
-  checksum: 10c0/7f1ec7e22b56ebcaf6c57d919dedfa2b4f234a979b120635c8fc52f46c53aa297b5fd2c2bf355b6b6da01de0d21001e2f9175adfb7ec7bc17573d6eaba1230bc
+  checksum: 10c0/e34c52cd7113cfac531b901a77d341701048a1f03d01f28b4172b84be69f8c80ec6b00427fbd4b62eccaca5c6524bb2957465195fd6eb9e08df02a5fe49cbd59
   languageName: node
   linkType: hard
 
