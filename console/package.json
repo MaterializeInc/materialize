@@ -116,7 +116,7 @@
     "stripe": "^23.1.0",
     "style-mod": "^4.1.4",
     "ts-node": "^10.9.2",
-    "typescript": "^6.0.3",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
     "use-resize-observer": "^10.0.0",
     "uuid": "^14.0.3",
     "zod": "^4.6.7"
@@ -150,6 +150,7 @@
     "@types/react-router-dom": "^5.3.3",
     "@types/react-window": "^2.0.0",
     "@types/semver": "^7.8.0",
+    "@typescript/native": "npm:typescript@^7.0.0",
     "@vitejs/plugin-react": "^6.1.1",
     "browserslist-to-esbuild": "^2.1.1",
     "cacheable-lookup": "7.0.0",

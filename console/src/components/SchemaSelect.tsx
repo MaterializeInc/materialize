@@ -67,7 +67,7 @@ function buildSchemaSelectOptions(schemas: SchemaOption[]) {
 const SingleValue = ({
   children,
   ...props
-}: SingleValueProps<SchemaOption>) => (
+}: SingleValueProps<SchemaOption, false>) => (
   <components.SingleValue
     {...props}
   >{`${props.data.databaseName}.${props.data.name}`}</components.SingleValue>
