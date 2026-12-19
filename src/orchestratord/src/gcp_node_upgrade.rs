@@ -65,7 +65,7 @@ use crate::k8s::get_resource;
 use mz_cloud_resources::crd::materialize::{FORCE_ROLLOUT_ANNOTATION, v1::Materialize};
 
 /// The node label GKE uses to record which node pool a node belongs to.
-const GKE_NODE_POOL_LABEL: &str = "cloud.google.com/gke-nodepool";
+pub(crate) const GKE_NODE_POOL_LABEL: &str = "cloud.google.com/gke-nodepool";
 
 /// Label selector matching the pods which must be moved before their node
 /// goes away: environmentd and clusterd pods, which are moved between
@@ -411,42 +411,16 @@ async fn check_armed_pool(
         "found cordoned nodes in armed node pool"
     );
 
-    // Pods which are already terminating are ignored: the old generation's
-    // pods are deleted asynchronously after a rollout completes and must not
-    // re-trigger another rollout.
-    let pod_api: Api<Pod> = Api::all(client.clone());
-    let pods = pod_api
-        .list(&ListParams::default().labels(DATA_PLANE_POD_SELECTOR))
-        .await?;
-    let mut affected_instances: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-    for pod in pods.items {
-        if pod.metadata.deletion_timestamp.is_some() {
-            continue;
-        }
-        let Some(node_name) = pod.spec.as_ref().and_then(|spec| spec.node_name.clone()) else {
-            continue;
-        };
-        if !cordoned_nodes.contains(&node_name) {
-            continue;
-        }
-        let Some(labels) = &pod.metadata.labels else {
-            continue;
-        };
-        let (Some(namespace), Some(name)) = (
-            labels.get("materialize.cloud/organization-namespace"),
-            labels.get("materialize.cloud/organization-name"),
-        ) else {
-            continue;
-        };
-        affected_instances
-            .entry((namespace.clone(), name.clone()))
-            .or_default()
-            .insert(node_name);
-    }
-
-    for ((namespace, name), nodes) in affected_instances {
-        if let Err(e) =
-            maybe_trigger_rollout(client, config, last_triggered, &namespace, &name, &nodes).await
+    for ((namespace, name), nodes) in instances_on_nodes(client, &cordoned_nodes).await? {
+        if let Err(e) = maybe_trigger_rollout(
+            client,
+            config.trigger_cooldown,
+            last_triggered,
+            &namespace,
+            &name,
+            &nodes,
+        )
+        .await
         {
             warn!(
                 namespace,
@@ -458,26 +432,59 @@ async fn check_armed_pool(
     Ok(PoolCheckOutcome::StillUpgrading)
 }
 
-/// Triggers a forced rollout of the given Materialize instance, unless one
-/// is already in progress or was triggered very recently.
-async fn maybe_trigger_rollout(
+/// Returns the Materialize instances, keyed by namespace and name, with data
+/// plane pods on any of the given nodes, along with which of the nodes.
+pub(crate) async fn instances_on_nodes(
     client: &Client,
-    config: &Config,
+    nodes: &BTreeSet<String>,
+) -> Result<BTreeMap<(String, String), BTreeSet<String>>, anyhow::Error> {
+    // Pods which are already terminating are ignored: the old generation's
+    // pods are deleted asynchronously after a rollout completes and must not
+    // re-trigger another rollout.
+    let pod_api: Api<Pod> = Api::all(client.clone());
+    let pods = pod_api
+        .list(&ListParams::default().labels(DATA_PLANE_POD_SELECTOR))
+        .await?;
+    let mut instances: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for pod in pods.items {
+        if pod.metadata.deletion_timestamp.is_some() {
+            continue;
+        }
+        let Some(node_name) = pod.spec.as_ref().and_then(|spec| spec.node_name.clone()) else {
+            continue;
+        };
+        if !nodes.contains(&node_name) {
+            continue;
+        }
+        let Some(labels) = &pod.metadata.labels else {
+            continue;
+        };
+        let (Some(namespace), Some(name)) = (
+            labels.get("materialize.cloud/organization-namespace"),
+            labels.get("materialize.cloud/organization-name"),
+        ) else {
+            continue;
+        };
+        instances
+            .entry((namespace.clone(), name.clone()))
+            .or_default()
+            .insert(node_name);
+    }
+    Ok(instances)
+}
+
+/// Triggers a forced rollout of the given Materialize instance, unless one
+/// is already in progress, or was triggered or seen in progress within
+/// `trigger_cooldown`. Returns whether a rollout was triggered.
+pub(crate) async fn maybe_trigger_rollout(
+    client: &Client,
+    trigger_cooldown: Duration,
     last_triggered: &mut BTreeMap<(String, String), Instant>,
     namespace: &str,
     name: &str,
     nodes: &BTreeSet<String>,
-) -> Result<(), anyhow::Error> {
+) -> Result<bool, anyhow::Error> {
     let key = (namespace.to_owned(), name.to_owned());
-    if let Some(triggered_at) = last_triggered.get(&key) {
-        if triggered_at.elapsed() < config.trigger_cooldown {
-            debug!(
-                namespace,
-                name, "skipping rollout trigger: instance is in the trigger cooldown period"
-            );
-            return Ok(());
-        }
-    }
 
     let mz_api: Api<Materialize> = Api::namespaced(client.clone(), namespace);
     let Some(mz) = get_resource(&mz_api, name).await? else {
@@ -485,14 +492,26 @@ async fn maybe_trigger_rollout(
             namespace,
             name, "pods on cordoned nodes belong to a Materialize instance which no longer exists"
         );
-        return Ok(());
+        return Ok(false);
     };
     if mz.rollout_requested() {
         debug!(
             namespace,
             name, "skipping rollout trigger: a rollout is already in progress"
         );
-        return Ok(());
+        // Restart the cooldown, so that it also spaces out the retries of a
+        // rollout that failed.
+        last_triggered.insert(key, Instant::now());
+        return Ok(false);
+    }
+    if let Some(triggered_at) = last_triggered.get(&key) {
+        if triggered_at.elapsed() < trigger_cooldown {
+            debug!(
+                namespace,
+                name, "skipping rollout trigger: instance is in the trigger cooldown period"
+            );
+            return Ok(false);
+        }
     }
 
     let force_rollout = Uuid::new_v4();
@@ -501,7 +520,7 @@ async fn maybe_trigger_rollout(
         name,
         %force_rollout,
         ?nodes,
-        "triggering rollout: instance has pods on nodes which are being upgraded away",
+        "triggering rollout: instance has pods on nodes which are going away",
     );
     // Trigger via the force-rollout annotation rather than a spec field:
     // spec fields are typically managed by infrastructure-as-code tools
@@ -523,7 +542,7 @@ async fn maybe_trigger_rollout(
         )
         .await?;
     last_triggered.insert(key, Instant::now());
-    Ok(())
+    Ok(true)
 }
 
 /// A minimal client for the GCP REST APIs used here (Pub/Sub and GKE),

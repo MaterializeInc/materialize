@@ -154,6 +154,22 @@ operator:
           clusterLocation: ""
           # -- The node pools to watch. An empty list watches all node pools.
           watchedNodePools: []
+        # Cordon nodes which have Compute Engine host maintenance scheduled
+        # and trigger rollouts of the Materialize instances running on them,
+        # moving their pods before the node goes down. Only matters for
+        # machine types which cannot be live migrated, such as Z3 with more
+        # than 18 TiB of Local SSD. Requires `operator.args.installV1CRD`.
+        # Instances using the `ManuallyPromote` rollout strategy are only
+        # protected if they are promoted before the maintenance starts.
+        hostMaintenanceRolloutTrigger:
+          enabled: false
+          # -- The node pools to watch. An empty list watches all node pools.
+          watchedNodePools: []
+          # -- Ask GKE to start the maintenance of a node as soon as its
+          # Materialize pods have been moved away, instead of leaving it
+          # cordoned until the scheduled time. Nodes are done one at a time.
+          # GKE evicts every other pod on the node when it starts.
+          startMaintenance: false
 
   clusters:
     # -- Configure sizes such that the pod QoS class is not Guaranteed,
