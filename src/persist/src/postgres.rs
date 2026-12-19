@@ -18,7 +18,6 @@ use anyhow::anyhow;
 use async_stream::try_stream;
 use async_trait::async_trait;
 use bytes::Bytes;
-use deadpool_postgres::PoolError;
 use deadpool_postgres::tokio_postgres::Config;
 use deadpool_postgres::tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
 use futures_util::StreamExt;
@@ -26,6 +25,7 @@ use mz_dyncfg::ConfigSet;
 use mz_ore::cast::CastFrom;
 use mz_ore::metrics::MetricsRegistry;
 use mz_ore::url::SensitiveUrl;
+use mz_postgres_client::error::PoolError;
 use mz_postgres_client::metrics::PostgresClientMetrics;
 use mz_postgres_client::{
     Connection, IsolationLevel, PostgresClient, PostgresClientConfig, PostgresClientKnobs,
@@ -289,8 +289,7 @@ impl PostgresConsensus {
     /// Open a Postgres [Consensus] instance with `config`, for the collection
     /// named `shard`.
     pub async fn open(config: PostgresConsensusConfig) -> Result<Self, ExternalError> {
-        // don't need to unredact here because we just want to pull out the username
-        let pg_config: Config = config.url.to_string().parse()?;
+        let pg_config: Config = mz_postgres_client::parse_config(&config.url)?;
         let role = pg_config.get_user().expect("failed to get PostgreSQL user");
         let create_schema = format!(
             "CREATE SCHEMA IF NOT EXISTS consensus AUTHORIZATION {}",

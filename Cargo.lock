@@ -8299,6 +8299,7 @@ dependencies = [
  "anyhow",
  "deadpool",
  "deadpool-postgres",
+ "google-cloud-auth",
  "mz-ore",
  "mz-tls-util",
  "prometheus",
