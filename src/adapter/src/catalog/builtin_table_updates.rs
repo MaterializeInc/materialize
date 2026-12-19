@@ -9,14 +9,10 @@
 
 mod notice;
 
-use ipnet::IpNet;
 use mz_audit_log::VersionedStorageUsage;
 use mz_catalog::builtin::{
-    BuiltinTable, MZ_EGRESS_IPS, MZ_LICENSE_KEYS, MZ_ROLE_AUTH, MZ_SESSIONS,
-    MZ_STORAGE_USAGE_BY_SHARD, MZ_SUBSCRIPTIONS,
+    BuiltinTable, MZ_ROLE_AUTH, MZ_SESSIONS, MZ_STORAGE_USAGE_BY_SHARD, MZ_SUBSCRIPTIONS,
 };
-use mz_catalog::memory::error::Error;
-use mz_license_keys::ValidatedLicenseKey;
 use mz_persist_client::batch::ProtoBatch;
 use mz_repr::role_id::RoleId;
 use mz_repr::{CatalogItemId, Datum, Diff, GlobalId, Row};
@@ -117,43 +113,6 @@ impl CatalogState {
             ),
         ]);
         BuiltinTableUpdate::row(id, row, diff)
-    }
-
-    pub fn pack_egress_ip_update(
-        &self,
-        ip: &IpNet,
-    ) -> Result<BuiltinTableUpdate<&'static BuiltinTable>, Error> {
-        let id = &MZ_EGRESS_IPS;
-        let addr = ip.network();
-        let row = Row::pack_slice(&[
-            Datum::String(&addr.to_string()),
-            Datum::Int32(ip.prefix_len().into()),
-            Datum::String(&format!("{}/{}", addr, ip.prefix_len())),
-        ]);
-        Ok(BuiltinTableUpdate::row(id, row, Diff::ONE))
-    }
-
-    pub fn pack_license_key_update(
-        &self,
-        license_key: &ValidatedLicenseKey,
-    ) -> Result<BuiltinTableUpdate<&'static BuiltinTable>, Error> {
-        let id = &MZ_LICENSE_KEYS;
-        let row = Row::pack_slice(&[
-            Datum::String(&license_key.id),
-            Datum::String(&license_key.organization),
-            Datum::String(&license_key.environment_id),
-            Datum::TimestampTz(
-                mz_ore::now::to_datetime(license_key.expiration * 1000)
-                    .try_into()
-                    .expect("must fit"),
-            ),
-            Datum::TimestampTz(
-                mz_ore::now::to_datetime(license_key.not_before * 1000)
-                    .try_into()
-                    .expect("must fit"),
-            ),
-        ]);
-        Ok(BuiltinTableUpdate::row(id, row, Diff::ONE))
     }
 
     pub fn pack_subscribe_update(
