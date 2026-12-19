@@ -78,55 +78,71 @@ def sanitizer_enabled() -> bool:
     return Sanitizer[os.getenv("CI_SANITIZER", "none")] != Sanitizer.none
 
 
+@dataclass(frozen=True)
+class Override:
+    """A CI value that intentionally differs from the code default.
+
+    Plain strings must match the code default. Use `code_default=None` for
+    parameters retained only for older binaries.
+    """
+
+    value: str
+    code_default: str | None
+
+
 def get_minimal_system_parameters(
     version: MzVersion,
-) -> dict[str, str]:
+) -> dict[str, str | Override]:
     """Settings we need in order to have tests run at all, but otherwise stay
     with the defaults: not changing performance or increasing coverage."""
 
-    config = {
+    config: dict[str, str | Override] = {
         # -----
         # Unsafe functions
-        "unsafe_enable_unsafe_functions": "true",
+        "unsafe_enable_unsafe_functions": Override("true", code_default="off"),
         # -----
         # Others (ordered by name)
-        "allow_real_time_recency": "true",
-        "constraint_based_timestamp_selection": "verify",  # removed from main, keeping it here for old versions
+        "allow_real_time_recency": Override("true", code_default="off"),
+        "constraint_based_timestamp_selection": Override("verify", code_default=None),
         "enable_compute_peek_response_stash": "true",
-        "enable_0dt_deployment_panic_after_timeout": "true",
+        "enable_0dt_deployment_panic_after_timeout": Override(
+            "true", code_default="off"
+        ),
         "enable_0dt_deployment_sources": (
             "true" if version >= MzVersion.parse_mz("v0.132.0-dev") else "false"
         ),
         "enable_alter_swap": "true",
-        "enable_arrangement_dictionary_compression_alpha": "false",
+        "enable_arrangement_dictionary_compression_alpha": Override(
+            "false", code_default="on"
+        ),
         "enable_case_literal_transform": "true",
         "enable_cast_elimination": "true",
         "enable_coalesce_case_transform": "true",
-        "enable_columnation_lgalloc": "false",
+        "enable_columnation_lgalloc": Override("false", code_default="on"),
         "enable_compute_correction_v2": "true",
-        "enable_compute_logical_backpressure": "true",
+        "enable_compute_logical_backpressure": Override("true", code_default="off"),
         "enable_connection_validation_syntax": "true",
         "enable_create_table_from_source": "true",
-        "enable_eager_delta_joins": "true",
-        "enable_envelope_debezium_in_subscribe": "true",
+        "enable_eager_delta_joins": Override("true", code_default="off"),
+        "enable_envelope_debezium_in_subscribe": Override("true", code_default="off"),
         "enable_exclude_constraints_option": "true",
         "enable_expressions_in_limit_syntax": "true",
         "enable_fixed_correlated_cte_lowering": "true",
         "enable_frontend_transaction_completion": "true",
         "enable_introspection_subscribes": "true",
-        "enable_lgalloc": "false",
-        "enable_load_generator_counter": "true",
-        "enable_logical_compaction_window": "true",
-        "enable_postgres_sink": "true",
-        "enable_postgres_source_failover": "true",
-        "enable_mcp_unified": "true",
+        "enable_lgalloc": Override("false", code_default="on"),
+        "enable_load_generator_counter": Override("true", code_default="off"),
+        "enable_logical_compaction_window": Override("true", code_default="off"),
+        "enable_postgres_sink": Override("true", code_default="off"),
+        "enable_postgres_source_failover": Override("true", code_default="off"),
+        "enable_mcp_unified": Override("true", code_default="off"),
         "enable_metric_sink": "true",
         "enable_multi_worker_storage_persist_sink": "true",
         "enable_rbac_checks": "true",
         "enable_reduce_mfp_fusion": "true",
-        "enable_refresh_every_mvs": "true",
+        "enable_refresh_every_mvs": Override("true", code_default="off"),
         "enable_replacement_materialized_views": "true",
-        "enable_cluster_schedule_refresh": "true",
+        "enable_cluster_schedule_refresh": Override("true", code_default="off"),
         # Pinned explicitly so runs against older versions (which predate the
         # flag or defaulted it off) behave like current ones, where it defaults
         # on.
@@ -142,26 +158,36 @@ def get_minimal_system_parameters(
         # Introspection goldens depend on the replica topology, so tests need
         # one consistent value rather than a varying one.
         "enable_unified_cluster": (
-            "true" if version >= MzVersion.parse_mz("v26.43.0-dev") else "false"
+            Override("true", code_default="off")
+            if version >= MzVersion.parse_mz("v26.43.0-dev")
+            else "false"
         ),
         "enable_compute_error_distinct": "true",
         "enable_union_cancellation_after_relation_cse": "true",
         "enable_variadic_left_join_lowering": "true",
-        "enable_worker_core_affinity": "true",
-        "grpc_client_http2_keep_alive_timeout": "5s",
-        "ore_overflowing_behavior": "panic",
-        "unsafe_enable_table_keys": "true",
+        "enable_worker_core_affinity": Override("true", code_default="off"),
+        "grpc_client_http2_keep_alive_timeout": Override("5s", code_default="1 min"),
+        "ore_overflowing_behavior": Override("panic", code_default="soft_panic"),
+        "unsafe_enable_table_keys": Override("true", code_default="off"),
         # Keep the 0dt stability soak out of the critical path for tests. The
         # production default is much higher. Dedicated workflows override this.
-        "with_0dt_caught_up_check_stability_period": "0s",
-        "with_0dt_deployment_max_wait": "1800s",
+        "with_0dt_caught_up_check_stability_period": Override(
+            "0s", code_default="10 min"
+        ),
+        "with_0dt_deployment_max_wait": Override(
+            "18000s" if sanitizer_enabled() else "1800s", code_default="365 d"
+        ),
         # End of list (ordered by name)
     }
 
     if version >= MzVersion.parse_mz("v26.40.0-dev"):
         # Exercise the row-limit check without constraining normal test queries.
-        config["compute_peek_row_iteration_limit"] = "1000000000"
-        config["enable_compute_peek_row_iteration_limit"] = "true"
+        config["compute_peek_row_iteration_limit"] = Override(
+            "1000000000", code_default="1000"
+        )
+        config["enable_compute_peek_row_iteration_limit"] = Override(
+            "true", code_default="off"
+        )
 
         # Exercise the peek offload path in tests. Binaries before v26.44
         # default it off, so this keeps mixed-version runs on the path current
@@ -188,10 +214,9 @@ def get_minimal_system_parameters(
         # below the compiled-in default to keep that wait short in tests. At
         # least one default_timestamp_interval (1s by default). The CDC feature
         # benchmarks measure that delay.
-        config["storage_persist_sink_description_lookahead"] = "2s"
-
-    if sanitizer_enabled():
-        config["with_0dt_deployment_max_wait"] = "18000s"
+        config["storage_persist_sink_description_lookahead"] = Override(
+            "2s", code_default="10 s"
+        )
 
     # Keep older baselines and mixed-version runs on the same read-then-write
     # path as current binaries, where frontend OCC is unconditional.
@@ -245,11 +270,10 @@ def get_minimal_system_parameters(
 @dataclass
 class VariableSystemParameter:
     key: str
-    default: str
+    default: str | Override
     values: list[str]
 
 
-# TODO: The linter should check this too
 def get_variable_system_parameters(
     version: MzVersion,
     force_source_table_syntax: bool,
@@ -267,7 +291,7 @@ def get_variable_system_parameters(
     read_committed_safe = metadata_store in ("postgres-metadata", "alloydb")
     persist_pg_consensus_read_committed = VariableSystemParameter(
         "persist_pg_consensus_read_committed",
-        "true" if read_committed_safe else "false",
+        Override("true", code_default="off") if read_committed_safe else "false",
         ["true", "false"] if read_committed_safe else ["false"],
     )
 
@@ -299,11 +323,17 @@ def get_variable_system_parameters(
         ),
         # 'on' because CI's S3 endpoint is not GCS, so 'gcs' would never use
         # the pool.
-        VariableSystemParameter("persist_blob_http_pool", "on", ["off", "gcs", "on"]),
+        VariableSystemParameter(
+            "persist_blob_http_pool",
+            Override("on", code_default="gcs"),
+            ["off", "gcs", "on"],
+        ),
         # 10ms (vs the 2s production default) makes hedges actually fire in
         # every CI run; 0s makes every blob get hedge under randomized seeds.
         VariableSystemParameter(
-            "persist_blob_hedged_get_delay", "10ms", ["0s", "10ms", "2s"]
+            "persist_blob_hedged_get_delay",
+            Override("10ms", code_default="2 s"),
+            ["0s", "10ms", "2s"],
         ),
         # The production ratio: with the 10ms delay above, a full refill
         # would hedge nearly every get and double CI blob traffic. The 1.0
@@ -330,23 +360,33 @@ def get_variable_system_parameters(
         ),
         VariableSystemParameter(
             "compute_dataflow_max_inflight_bytes",
-            "134217728",
+            Override("134217728", code_default=""),
             ["1048576", "4194304", "16777216", "67108864"],
         ),  # 128 MiB
-        VariableSystemParameter("compute_hydration_concurrency", "2", ["1", "2", "4"]),
         VariableSystemParameter(
-            "compute_replica_expiration_offset", "3d", ["3d", "10d"]
+            "compute_hydration_concurrency",
+            Override("2", code_default="4"),
+            ["1", "2", "4"],
+        ),
+        VariableSystemParameter(
+            "compute_replica_expiration_offset",
+            Override("3d", code_default="0 s"),
+            ["3d", "10d"],
         ),
         VariableSystemParameter(
             "compute_apply_column_demands", "true", ["true", "false"]
         ),
         # On by default so CI exercises the jq function, which is off in
         # production while it earns trust.
-        VariableSystemParameter("enable_jq", "true", ["true", "false"]),
+        VariableSystemParameter(
+            "enable_jq", Override("true", code_default="off"), ["true", "false"]
+        ),
         # On by default so CI exercises the columnar merge batcher, which is
         # off in production while it earns trust.
         VariableSystemParameter(
-            "enable_columnar_merge_batcher", "true", ["true", "false"]
+            "enable_columnar_merge_batcher",
+            Override("true", code_default="off"),
+            ["true", "false"],
         ),
         # Varied rather than defaulted on, unlike the two flags above. This one
         # takes precedence over `enable_columnar_merge_batcher`, so defaulting it
@@ -368,7 +408,7 @@ def get_variable_system_parameters(
             [
                 VariableSystemParameter(
                     "enable_column_paged_batcher_file_extents",
-                    "true",
+                    Override("true", code_default="off"),
                     ["true", "false"],
                 )
             ]
@@ -383,12 +423,14 @@ def get_variable_system_parameters(
         # On by default so CI exercises correction chunks spilling through the
         # buffer pool, which is off in production while it earns trust.
         VariableSystemParameter(
-            "enable_compute_correction_v2_spill", "true", ["true", "false"]
+            "enable_compute_correction_v2_spill",
+            Override("true", code_default="off"),
+            ["true", "false"],
         ),
         VariableSystemParameter(
             "compute_peek_response_stash_threshold_bytes",
             # 1 MiB, an in-between value
-            "1048576",
+            Override("1048576", code_default="10240"),
             # force-enabled, the in-between, and the production value
             ["0", "1048576", "314572800", "67108864"],
         ),
@@ -419,7 +461,7 @@ def get_variable_system_parameters(
         ),
         VariableSystemParameter(
             "enable_compute_sync_mv_sink",
-            "true",
+            Override("true", code_default="off"),
             ["true", "false"],
         ),
         VariableSystemParameter(
@@ -430,7 +472,7 @@ def get_variable_system_parameters(
         ),
         VariableSystemParameter(
             "enable_password_auth",
-            "true",
+            Override("true", code_default="off"),
             ["true", "false"],
         ),
         VariableSystemParameter(
@@ -467,7 +509,9 @@ def get_variable_system_parameters(
         # Low default so CI exercises the periodic recommit, which production
         # only reaches after ten minutes.
         VariableSystemParameter(
-            "kafka_offset_commit_refresh_interval", "10s", ["1s", "10s", "10min"]
+            "kafka_offset_commit_refresh_interval",
+            Override("10s", code_default="10 min"),
+            ["1s", "10s", "10min"],
         ),
         VariableSystemParameter(
             "kafka_sink_emit_sink_id_header", "true", ["true", "false"]
@@ -477,7 +521,9 @@ def get_variable_system_parameters(
         ),
         # Low default so small tables exercise partitioning.
         VariableSystemParameter(
-            "mysql_source_snapshot_partition_min_rows", "2", ["2", "50000"]
+            "mysql_source_snapshot_partition_min_rows",
+            Override("2", code_default="50000"),
+            ["2", "50000"],
         ),
         VariableSystemParameter(
             "persist_batch_delete_enabled", "true", ["true", "false"]
@@ -488,7 +534,9 @@ def get_variable_system_parameters(
             ["0", "1", "512", "1000"],
         ),
         VariableSystemParameter(
-            "persist_batch_max_run_len", "4", ["2", "3", "4", "16"]
+            "persist_batch_max_run_len",
+            Override("4", code_default="18446744073709551615"),
+            ["2", "3", "4", "16"],
         ),
         VariableSystemParameter(
             "persist_catalog_force_compaction_fuel",
@@ -497,12 +545,12 @@ def get_variable_system_parameters(
         ),
         VariableSystemParameter(
             "persist_catalog_force_compaction_wait",
-            "1s",
+            Override("1s", code_default="1 min"),
             ["100ms", "1s", "10s"],
         ),
         VariableSystemParameter(
             "persist_stats_audit_percent",
-            "100",
+            Override("100", code_default="1"),
             [
                 "0",
                 "1",
@@ -522,22 +570,32 @@ def get_variable_system_parameters(
             "",
             ["", "^u1", ".*"],
         ),
-        VariableSystemParameter("persist_shard_info_metric", "true", ["true", "false"]),
         VariableSystemParameter(
-            "persist_gc_remove_finalized_rollups", "true", ["true", "false"]
+            "persist_shard_info_metric",
+            Override("true", code_default="off"),
+            ["true", "false"],
+        ),
+        VariableSystemParameter(
+            "persist_gc_remove_finalized_rollups",
+            Override("true", code_default="off"),
+            ["true", "false"],
         ),
         VariableSystemParameter(
             "persist_encoding_enable_dictionary", "true", ["true", "false"]
         ),
         VariableSystemParameter(
             "persist_fast_path_limit",
-            "1000",
+            Override("1000", code_default="25"),
             ["100", "1000", "10000"],
         ),
         VariableSystemParameter("persist_fast_path_order", "true", ["true", "false"]),
         VariableSystemParameter(
             "persist_gc_use_active_gc",
-            ("true" if version > MzVersion.parse_mz("v0.143.0-dev") else "false"),
+            (
+                Override("true", code_default="off")
+                if version > MzVersion.parse_mz("v0.143.0-dev")
+                else "false"
+            ),
             (
                 ["true", "false"]
                 if version > MzVersion.parse_mz("v0.127.0-dev")
@@ -546,7 +604,7 @@ def get_variable_system_parameters(
         ),
         VariableSystemParameter(
             "persist_gc_min_versions",
-            "16",
+            Override("16", code_default="32"),
             ["16", "256", "1024"],
         ),
         VariableSystemParameter(
@@ -582,13 +640,13 @@ def get_variable_system_parameters(
         # 16 MiB - large enough to avoid a big perf hit, small enough to get more coverage...
         VariableSystemParameter(
             "persist_blob_target_size",
-            "16777216",
+            Override("16777216", code_default="134217728"),
             ["4096", "1048576", "16777216", "134217728"],
         ),
         # 5 times the default part size - 4 is the bare minimum.
         VariableSystemParameter(
             "persist_compaction_memory_bound_bytes",
-            "83886080",
+            Override("83886080", code_default="536870912"),
             ["67108864", "134217728", "536870912", "1073741824"],
         ),
         VariableSystemParameter(
@@ -601,7 +659,9 @@ def get_variable_system_parameters(
             ),
         ),
         VariableSystemParameter(
-            "persist_use_critical_since_catalog", "true", ["true", "false"]
+            "persist_use_critical_since_catalog",
+            Override("true", code_default="off"),
+            ["true", "false"],
         ),
         VariableSystemParameter(
             "persist_use_critical_since_snapshot",
@@ -635,14 +695,18 @@ def get_variable_system_parameters(
             else []
         ),
         VariableSystemParameter(
-            "persist_blob_cache_scale_with_threads", "true", ["true", "false"]
+            "persist_blob_cache_scale_with_threads",
+            Override("true", code_default="off"),
+            ["true", "false"],
         ),
         persist_pg_consensus_read_committed,
         VariableSystemParameter(
             "persist_state_update_lease_timeout", "1s", ["0s", "1s", "10s"]
         ),
         VariableSystemParameter(
-            "arrangement_size_history_collection_interval", "1h", ["1s", "10s", "1h"]
+            "arrangement_size_history_collection_interval",
+            Override("1h", code_default="0 s"),
+            ["1s", "10s", "1h"],
         ),
         VariableSystemParameter(
             "arrangement_size_history_retention_period", "7d", ["1min", "1h", "7d"]
@@ -677,22 +741,22 @@ def get_variable_system_parameters(
         ),
         VariableSystemParameter(
             "statement_logging_default_sample_rate",
-            "1.0",
+            Override("1.0", code_default="0.99"),
             ["0", "0.01", "0.5", "0.99", "1.0"],
         ),
         VariableSystemParameter(
             "statement_logging_max_data_credit",
-            "",
+            Override("", code_default="52428800"),
             ["", "0", "1024", "1048576", "1073741824"],
         ),
         VariableSystemParameter(
             "statement_logging_max_sample_rate",
-            "1.0",
+            Override("1.0", code_default="0.99"),
             ["0", "0.01", "0.5", "0.99", "1.0"],
         ),
         VariableSystemParameter(
             "statement_logging_target_data_rate",
-            "",
+            Override("", code_default="2071"),
             ["", "0", "1", "1000", "2071", "1000000"],
         ),
         VariableSystemParameter(
@@ -702,11 +766,13 @@ def get_variable_system_parameters(
         ),
         VariableSystemParameter(
             "storage_statistics_collection_interval",
-            "1000",
+            Override("1000", code_default="10 s"),
             ["100", "1000", "10000"],
         ),
         VariableSystemParameter(
-            "storage_statistics_interval", "2000", ["100", "1000", "10000"]
+            "storage_statistics_interval",
+            Override("2000", code_default="1 min"),
+            ["100", "1000", "10000"],
         ),
         VariableSystemParameter(
             "storage_use_continual_feedback_upsert", "true", ["true", "false"]
@@ -735,6 +801,18 @@ def get_variable_system_parameters(
     return params
 
 
+def get_ci_system_parameters(
+    version: MzVersion, force_source_table_syntax: bool, metadata_store: str
+) -> dict[str, str | Override]:
+    """Return standard CI defaults with override annotations for linting."""
+    params = get_minimal_system_parameters(version)
+    for param in get_variable_system_parameters(
+        version, force_source_table_syntax, metadata_store
+    ):
+        params[param.key] = param.default
+    return params
+
+
 def get_default_system_parameters(
     version: MzVersion | None = None,
     force_source_table_syntax: bool = False,
@@ -756,32 +834,33 @@ def get_default_system_parameters(
 
         metadata_store = METADATA_STORE
 
-    params = get_minimal_system_parameters(version)
-
     system_param_setting = os.getenv("CI_SYSTEM_PARAMETERS", "")
-    variable_params = get_variable_system_parameters(
-        version, force_source_table_syntax, metadata_store
-    )
-
     if system_param_setting == "":
-        for param in variable_params:
-            params[param.key] = param.default
-    elif system_param_setting == "random":
-        seed = os.getenv("CI_SYSTEM_PARAMETERS_SEED", os.getenv("BUILDKITE_JOB_ID", 1))
-        rng = random.Random(seed)
-        for param in variable_params:
-            params[param.key] = rng.choice(param.values)
-        print(
-            f"System parameters with seed CI_SYSTEM_PARAMETERS_SEED={seed}: {params}",
-            file=sys.stderr,
+        settings = get_ci_system_parameters(
+            version, force_source_table_syntax, metadata_store
         )
-    elif system_param_setting == "minimal":
-        pass
+    elif system_param_setting in ("minimal", "random"):
+        settings = get_minimal_system_parameters(version)
     else:
         raise ValueError(
             f"Unknown value for CI_SYSTEM_PARAMETERS: {system_param_setting}"
         )
 
+    params = {
+        key: value.value if isinstance(value, Override) else value
+        for key, value in settings.items()
+    }
+    if system_param_setting == "random":
+        seed = os.getenv("CI_SYSTEM_PARAMETERS_SEED", os.getenv("BUILDKITE_JOB_ID", 1))
+        rng = random.Random(seed)
+        for param in get_variable_system_parameters(
+            version, force_source_table_syntax, metadata_store
+        ):
+            params[param.key] = rng.choice(param.values)
+        print(
+            f"System parameters with seed CI_SYSTEM_PARAMETERS_SEED={seed}: {params}",
+            file=sys.stderr,
+        )
     return params
 
 
