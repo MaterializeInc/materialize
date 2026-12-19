@@ -465,6 +465,8 @@ pygments==2.21.0
     #   rich
 pyjwt==2.15.1
     # via -r requirements.in
+pymssql==2.3.7
+    # via -r requirements.in
 pymysql==1.2.4
     # via -r requirements.in
 pynacl==1.6.2
