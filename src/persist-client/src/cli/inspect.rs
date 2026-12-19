@@ -11,11 +11,15 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
+use std::marker::PhantomData;
 use std::pin::pin;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
+use arrow::array::{ArrayRef, new_empty_array};
+use arrow::datatypes::DataType;
 use bytes::{BufMut, Bytes};
 use differential_dataflow::lattice::Lattice;
 use differential_dataflow::trace::Description;
@@ -26,7 +30,9 @@ use mz_ore::now::SYSTEM_TIME;
 use mz_ore::url::SensitiveUrl;
 use mz_persist::indexed::encoding::BlobTraceBatchPart;
 use mz_persist::location::VersionedData;
-use mz_persist_types::codec_impls::TodoSchema;
+use mz_persist_types::codec_impls::TodoColumnarDecoder;
+use mz_persist_types::columnar::{ColumnEncoder, Schema};
+use mz_persist_types::stats::NoneStats;
 use mz_persist_types::{Codec, Codec64};
 use mz_proto::RustType;
 use prost::Message;
@@ -997,7 +1003,7 @@ pub(crate) static KVTD_CODECS: Mutex<(String, String, String, String, Option<Cod
 
 impl Codec for K {
     type Storage = ();
-    type Schema = TodoSchema<K>;
+    type Schema = ArrowTypeSchema<K>;
 
     fn codec_name() -> String {
         KVTD_CODECS.lock().expect("lockable").0.clone()
@@ -1009,7 +1015,7 @@ impl Codec for K {
     {
     }
 
-    fn decode(_buf: &[u8], _schema: &TodoSchema<K>) -> Result<Self, String> {
+    fn decode(_buf: &[u8], _schema: &ArrowTypeSchema<K>) -> Result<Self, String> {
         Ok(Self)
     }
 
@@ -1019,13 +1025,13 @@ impl Codec for K {
 
     fn decode_schema(buf: &Bytes) -> Self::Schema {
         assert_eq!(*buf, Bytes::new());
-        TodoSchema::default()
+        ArrowTypeSchema::default()
     }
 }
 
 impl Codec for V {
     type Storage = ();
-    type Schema = TodoSchema<V>;
+    type Schema = ArrowTypeSchema<V>;
 
     fn codec_name() -> String {
         KVTD_CODECS.lock().expect("lockable").1.clone()
@@ -1037,7 +1043,7 @@ impl Codec for V {
     {
     }
 
-    fn decode(_buf: &[u8], _schema: &TodoSchema<V>) -> Result<Self, String> {
+    fn decode(_buf: &[u8], _schema: &ArrowTypeSchema<V>) -> Result<Self, String> {
         Ok(Self)
     }
 
@@ -1047,7 +1053,68 @@ impl Codec for V {
 
     fn decode_schema(buf: &Bytes) -> Self::Schema {
         assert_eq!(*buf, Bytes::new());
-        TodoSchema::default()
+        ArrowTypeSchema::default()
+    }
+}
+
+/// A schema that knows only its column's arrow type. Compacting structured
+/// parts sorts and migrates arrow columns directly and never converts them
+/// to or from `T` values, so decoding errors and encoding values panics.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ArrowTypeSchema<T>(Option<DataType>, PhantomData<T>);
+
+impl<T> ArrowTypeSchema<T> {
+    pub(crate) fn new(data_type: DataType) -> Self {
+        ArrowTypeSchema(Some(data_type), PhantomData)
+    }
+}
+
+// The type is unknown outside compaction, where `data_type` then errs.
+impl<T> Default for ArrowTypeSchema<T> {
+    fn default() -> Self {
+        ArrowTypeSchema(None, PhantomData)
+    }
+}
+
+impl<T: Debug + Send + Sync> Schema<T> for ArrowTypeSchema<T> {
+    type ArrowColumn = ArrayRef;
+    type Statistics = NoneStats;
+    type Decoder = TodoColumnarDecoder<T>;
+    type Encoder = ArrowTypeEncoder<T>;
+
+    fn decoder(&self, _col: Self::ArrowColumn) -> Result<Self::Decoder, anyhow::Error> {
+        bail!("persistcli cannot decode values of a shard's key or value type")
+    }
+
+    fn encoder(&self) -> Result<Self::Encoder, anyhow::Error> {
+        match &self.0 {
+            Some(data_type) => Ok(ArrowTypeEncoder(data_type.clone(), PhantomData)),
+            None => bail!("persistcli does not know the arrow type of this schema"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ArrowTypeEncoder<T>(DataType, PhantomData<T>);
+
+impl<T> ColumnEncoder<T> for ArrowTypeEncoder<T> {
+    type FinishedColumn = ArrayRef;
+
+    fn goodbytes(&self) -> usize {
+        0
+    }
+
+    fn append(&mut self, _val: &T) {
+        unimplemented!("persistcli cannot encode values of a shard's key or value type")
+    }
+
+    fn append_null(&mut self) {
+        unimplemented!("persistcli cannot encode values of a shard's key or value type")
+    }
+
+    // The type of a schema is read off the empty column its encoder finishes into.
+    fn finish(self) -> Self::FinishedColumn {
+        new_empty_array(&self.0)
     }
 }
 
@@ -1231,5 +1298,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[mz_ore::test]
+    fn arrow_type_schema_data_type() {
+        let schema = ArrowTypeSchema::<K>::new(DataType::Utf8);
+        let data_type = mz_persist_types::columnar::data_type::<K>(&schema).unwrap();
+        assert_eq!(data_type, DataType::Utf8);
     }
 }
