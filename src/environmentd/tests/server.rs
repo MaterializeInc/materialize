@@ -6164,6 +6164,22 @@ fn test_mcp_agent_read_data_product_disabled() {
     );
 }
 
+#[mz_ore::test]
+fn test_mcp_agent_discovery_only() {
+    let harness = test_util::TestHarness::default()
+        .with_mcp_routes(true, false)
+        .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
+        .with_system_parameter_default(
+            "enable_mcp_agent_query_tool".to_string(),
+            "false".to_string(),
+        )
+        .with_system_parameter_default(
+            "enable_mcp_agent_read_data_product_tool".to_string(),
+            "false".to_string(),
+        );
+    run_mcp_datadriven("tests/testdata/mcp/agent_discovery_only", harness);
+}
+
 /// Tests the MCP agent endpoint under `restrict_to_user_objects = true`,
 /// the setting clients use to scope sessions down to user objects only.
 /// Covers a small, focused set of cases; broader agent coverage lives in

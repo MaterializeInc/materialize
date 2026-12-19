@@ -1,0 +1,20 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+mcp-agent
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sql_query":"SELECT 1"}}}
+----
+200 OK
+{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Tool not found: query tool is not available. Only get_data_products and get_data_product_details are enabled.","data":{"error_type":"ToolNotFound"}}}
+
+mcp-agent
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_data_product","arguments":{"name":"orders"}}}
+----
+200 OK
+{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Tool not found: read_data_product tool is not available. Only get_data_products and get_data_product_details are enabled.","data":{"error_type":"ToolNotFound"}}}
