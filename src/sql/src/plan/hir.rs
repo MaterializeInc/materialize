@@ -2427,12 +2427,10 @@ impl HirRelationExpr {
         HirRelationExpr::Constant { rows, typ }
     }
 
-    /// A `RowSetFinishing` can only be directly applied to the result of a one-shot select.
-    /// This function is concerned with maintained queries, e.g., an index or materialized view.
-    /// Instead of directly applying the given `RowSetFinishing`, it converts the `RowSetFinishing`
-    /// to a `TopK`, which it then places at the top of `self`. Additionally, it turns the given
-    /// finishing into a trivial finishing.
-    pub fn finish_maintained(
+    /// Converts the given `RowSetFinishing` to a `TopK`, which it places at the top of `self`, and
+    /// turns the given finishing into a trivial finishing. See
+    /// [`QueryLifetime::finishing_as_top_k`] for the queries that need this.
+    pub fn apply_finishing_as_top_k(
         &mut self,
         finishing: &mut RowSetFinishing<HirScalarExpr, HirScalarExpr>,
         group_size_hints: GroupSizeHints,
