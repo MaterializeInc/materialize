@@ -138,10 +138,15 @@ pub fn canonicalize_equivalence_classes(equivalences: &mut Vec<Vec<MirScalarExpr
         }
     }
 
+    // Group by root, not by parent: after `union` joins two roots, the old
+    // root's children still point to it, and it is no longer a root.
+    let keys = uf.keys().cloned().collect::<Vec<_>>();
     let mut eqs: BTreeMap<Rc<MirScalarExpr>, BTreeSet<Rc<MirScalarExpr>>> = BTreeMap::new();
-    for (k, v) in uf {
-        eqs.entry(v).or_default().insert(Rc::clone(&k));
+    for k in keys {
+        let root = Rc::clone(uf.find(&k).expect("every key is in `uf`"));
+        eqs.entry(root).or_default().insert(k);
     }
+    drop(uf);
 
     let classes = eqs.into_values().collect::<Vec<_>>();
     equivalences.resize(classes.len(), Vec::new());
@@ -557,5 +562,22 @@ impl<T: Clone + Ord> UnionFind<T> for BTreeMap<T, T> {
                 self.insert(y.clone(), x.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[mz_ore::test]
+    fn canonicalize_equivalence_classes_merges_overlapping_classes() {
+        let col = MirScalarExpr::column;
+        let mut equivalences = vec![
+            vec![col(0), col(1)],
+            vec![col(2), col(3)],
+            vec![col(1), col(3)],
+        ];
+        canonicalize_equivalence_classes(&mut equivalences);
+        assert_eq!(equivalences, vec![vec![col(0), col(1), col(2), col(3)]]);
     }
 }
