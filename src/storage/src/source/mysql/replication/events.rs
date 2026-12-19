@@ -32,6 +32,95 @@ use super::context::ReplContext;
 
 const DIALECT: MySqlDialect = MySqlDialect {};
 
+/// A statement from a `QueryEvent`, reduced to what `handle_query_event` acts on.
+#[derive(Debug, PartialEq, Eq)]
+enum QueryStatement {
+    /// `ALTER TABLE <tbl>` or `RENAME TABLE <tbl>`. A `RENAME TABLE` of several tables
+    /// yields the first table only.
+    AlterOrRenameTable(MySqlTableName),
+    /// `DROP TABLE [IF EXISTS] <tbl>, <tbl>`.
+    DropTable(Vec<MySqlTableName>),
+    /// `TRUNCATE [TABLE] <tbl>`.
+    TruncateTable(MySqlTableName),
+    /// `COMMIT`, which ends a transaction on a storage engine that is not XA capable.
+    Commit,
+    /// `CREATE TABLE`. `ctas` is set for `CREATE TABLE ... SELECT`, whose row events
+    /// follow in the same transaction.
+    CreateTable {
+        ctas: bool,
+    },
+    Other,
+}
+
+impl QueryStatement {
+    /// Whether the statement is the last event of its transaction.
+    fn completes_transaction(&self) -> bool {
+        match self {
+            QueryStatement::AlterOrRenameTable(_)
+            | QueryStatement::DropTable(_)
+            | QueryStatement::TruncateTable(_)
+            | QueryStatement::Commit => true,
+            QueryStatement::CreateTable { ctas } => !ctas,
+            QueryStatement::Other => false,
+        }
+    }
+}
+
+/// Identifies the statement in the query text of a `QueryEvent`. Unqualified table names
+/// resolve to `current_schema`.
+fn parse_query(query: &str, current_schema: &str) -> Result<QueryStatement, TransientError> {
+    let mut query_iter = query.split_ascii_whitespace();
+    let first = query_iter.next();
+    let second = query_iter.next();
+    let mut next_table = || {
+        let name = query_iter.next().ok_or_else(|| {
+            TransientError::Generic(anyhow::anyhow!("Invalid DDL query: {}", query))
+        })?;
+        table_ident(name, current_schema)
+    };
+    Ok(
+        match (
+            first.map(str::to_ascii_lowercase).as_deref(),
+            second.map(str::to_ascii_lowercase).as_deref(),
+        ) {
+            (Some("alter") | Some("rename"), Some("table")) => {
+                QueryStatement::AlterOrRenameTable(next_table()?)
+            }
+            (Some("drop"), Some("table")) => {
+                QueryStatement::DropTable(drop_table_identifiers(current_schema, query)?)
+            }
+            (Some("truncate"), Some(_)) => {
+                // We need the original un-lowercased version of 'second' since it might be a table ref
+                let second = second.expect("known to be Some");
+                QueryStatement::TruncateTable(if second.eq_ignore_ascii_case("table") {
+                    next_table()?
+                } else {
+                    table_ident(second, current_schema)?
+                })
+            }
+            (Some("commit"), None) => QueryStatement::Commit,
+            (Some("create"), Some("table")) => {
+                // CREATE TABLE ... SELECT will have subsequent `RowEvent`s, to account for this, the statement contains the clause "START TRANSACTION".
+                // https://dev.mysql.com/worklog/task/?id=13355
+                let mut peek_stream = query_iter.peekable();
+                let mut ctas = false;
+                while let Some(token) = peek_stream.next() {
+                    if token.eq_ignore_ascii_case("start")
+                        && peek_stream
+                            .peek()
+                            .is_some_and(|t| t.eq_ignore_ascii_case("transaction"))
+                    {
+                        ctas = true;
+                        break;
+                    }
+                }
+                QueryStatement::CreateTable { ctas }
+            }
+            _ => QueryStatement::Other,
+        },
+    )
+}
+
 /// Returns the MySqlTableName for the given table name referenced in a
 /// SQL statement, using the current schema if the table name is unqualified.
 fn table_ident(name: &str, current_schema: &str) -> Result<MySqlTableName, TransientError> {
@@ -106,27 +195,14 @@ pub(super) async fn handle_query_event(
 
     let query = event.query();
     let current_schema = event.schema();
-    let mut is_complete_event = false;
 
     // MySQL does not permit transactional DDL, so luckily we don't need to
     // worry about tracking BEGIN/COMMIT query events. We only need to look
     // for DDL changes that affect the schema of the tables we care about.
-    let mut query_iter = query.split_ascii_whitespace();
-    let first = query_iter.next();
-    let second = query_iter.next();
-    match (
-        first.map(str::to_ascii_lowercase).as_deref(),
-        second.map(str::to_ascii_lowercase).as_deref(),
-    ) {
-        // Detect `ALTER TABLE <tbl>`, `RENAME TABLE <tbl>` statements
-        (Some("alter") | Some("rename"), Some("table")) => {
-            let table = table_ident(
-                query_iter.next().ok_or_else(|| {
-                    TransientError::Generic(anyhow::anyhow!("Invalid DDL query: {}", query))
-                })?,
-                &current_schema,
-            )?;
-            is_complete_event = true;
+    let statement = parse_query(&query, &current_schema)?;
+    let is_complete_event = statement.completes_transaction();
+    match statement {
+        QueryStatement::AlterOrRenameTable(table) => {
             if ctx.table_info.contains_key(&table) {
                 trace!(%id, "timely-{worker_id} DDL change detected \
                        for {table:?}");
@@ -162,10 +238,7 @@ pub(super) async fn handle_query_event(
                 }
             }
         }
-        // Detect `DROP TABLE [IF EXISTS] <tbl>, <tbl>` statements.
-        (Some("drop"), Some("table")) => {
-            let dropped_tables = drop_table_identifiers(&current_schema, &query)?;
-
+        QueryStatement::DropTable(dropped_tables) => {
             // Sources referencing the dropped table name that were created before the table was dropped. Before is determined
             // by looking at the initial gtid set for the source and ensuring that's before the new gtid.
             let sources_to_drop: BTreeMap<&MySqlTableName, Vec<&SourceOutputInfo>> = dropped_tables
@@ -186,7 +259,6 @@ pub(super) async fn handle_query_event(
                         })
                 })
                 .collect();
-            is_complete_event = true;
             for (table_name, outputs) in sources_to_drop {
                 tracing::info!(%id, "timely-{worker_id} DDL change dropped outputs: {outputs:?}");
                 for output in outputs {
@@ -199,21 +271,7 @@ pub(super) async fn handle_query_event(
                 }
             }
         }
-        // Detect `TRUNCATE [TABLE] <tbl>` statements
-        (Some("truncate"), Some(_)) => {
-            // We need the original un-lowercased version of 'second' since it might be a table ref
-            let second = second.expect("known to be Some");
-            let table = if second.eq_ignore_ascii_case("table") {
-                table_ident(
-                    query_iter.next().ok_or_else(|| {
-                        TransientError::Generic(anyhow::anyhow!("Invalid DDL query: {}", query))
-                    })?,
-                    &current_schema,
-                )?
-            } else {
-                table_ident(second, &current_schema)?
-            };
-            is_complete_event = true;
+        QueryStatement::TruncateTable(table) => {
             if ctx.table_info.contains_key(&table) {
                 trace!(%id, "timely-{worker_id} TRUNCATE detected \
                        for {table:?}");
@@ -234,32 +292,7 @@ pub(super) async fn handle_query_event(
                 }
             }
         }
-        // Detect `COMMIT` statements which signify the end of a transaction on non-XA capable
-        // storage engines
-        (Some("commit"), None) => {
-            is_complete_event = true;
-        }
-        // Detect `CREATE TABLE <tbl>` statements which don't affect existing tables but do
-        // signify a complete event (e.g. for the purposes of advancing the GTID)
-        (Some("create"), Some("table")) => {
-            // CREATE TABLE ... SELECT will have subsequent `RowEvent`s, to account for this, the statement contains the clause "START TRANSACTION".
-            // https://dev.mysql.com/worklog/task/?id=13355
-
-            let mut peek_stream = query_iter.peekable();
-            let mut ctas = false;
-            while let Some(token) = peek_stream.next() {
-                if token.eq_ignore_ascii_case("start")
-                    && peek_stream
-                        .peek()
-                        .is_some_and(|t| t.eq_ignore_ascii_case("transaction"))
-                {
-                    ctas = true;
-                    break;
-                }
-            }
-            is_complete_event = !ctas;
-        }
-        _ => {}
+        QueryStatement::Commit | QueryStatement::CreateTable { .. } | QueryStatement::Other => {}
     }
 
     Ok(is_complete_event)
@@ -475,19 +508,33 @@ mod tests {
         MySqlTableName::new(schema, name)
     }
 
+    #[track_caller]
     fn parse_drop(
         query: &str,
         current_schema: &str,
     ) -> Result<Vec<MySqlTableName>, TransientError> {
-        let mut tokens = query.split_ascii_whitespace();
-        let first = tokens.next();
-        let second = tokens.next();
-        match (
-            first.map(str::to_ascii_lowercase).as_deref(),
-            second.map(str::to_ascii_lowercase).as_deref(),
-        ) {
-            (Some("drop"), Some("table")) => drop_table_identifiers(current_schema, query),
-            _ => Ok(Vec::new()),
+        match parse_query(query, current_schema)? {
+            QueryStatement::DropTable(tables) => Ok(tables),
+            statement => panic!("expected a DROP TABLE statement, got {statement:?}"),
+        }
+    }
+
+    #[mz_ore::test]
+    fn statements_that_complete_the_transaction() {
+        for (query, completes) in [
+            ("ALTER TABLE orders ADD COLUMN c INT", true),
+            ("RENAME TABLE orders TO customers", true),
+            ("DROP TABLE orders", true),
+            ("TRUNCATE TABLE orders", true),
+            ("TRUNCATE orders", true),
+            ("COMMIT", true),
+            ("CREATE TABLE orders (c INT)", true),
+            ("CREATE TABLE orders (c INT) START TRANSACTION", false),
+            ("BEGIN", false),
+            ("CREATE INDEX i ON orders (c)", false),
+        ] {
+            let statement = parse_query(query, "shop").unwrap();
+            assert_eq!(statement.completes_transaction(), completes, "{query}");
         }
     }
 
@@ -615,8 +662,8 @@ mod tests {
     #[mz_ore::test]
     fn drop_temporary_table_is_not_detected() {
         assert_eq!(
-            parse_drop("DROP TEMPORARY TABLE orders", "shop").unwrap(),
-            Vec::<MySqlTableName>::new(),
+            parse_query("DROP TEMPORARY TABLE orders", "shop").unwrap(),
+            QueryStatement::Other,
         );
     }
 
