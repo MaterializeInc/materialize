@@ -826,3 +826,27 @@ CommandComplete {"tag":"ROLLBACK"}
 ReadyForQuery {"status":"I"}
 CommandComplete {"tag":"DROP TABLE"}
 ReadyForQuery {"status":"I"}
+
+# After a write, BEGIN READ ONLY must make COPY FROM STDIN fail instead of panicking.
+send
+Query {"query": "BEGIN; INSERT INTO t VALUES (3); BEGIN READ ONLY"}
+Query {"query": "COPY t FROM STDIN"}
+CopyData "4\n"
+CopyDone
+Query {"query": "ROLLBACK"}
+----
+
+until err_field_typs=CM ignore=NoticeResponse
+ReadyForQuery
+ReadyForQuery
+ReadyForQuery
+----
+CommandComplete {"tag":"BEGIN"}
+CommandComplete {"tag":"INSERT 0 1"}
+CommandComplete {"tag":"BEGIN"}
+ReadyForQuery {"status":"T"}
+CopyIn {"format":"text","column_formats":["text"]}
+ErrorResponse {"fields":[{"typ":"C","value":"25006"},{"typ":"M","value":"transaction in read-only mode"}]}
+ReadyForQuery {"status":"E"}
+CommandComplete {"tag":"ROLLBACK"}
+ReadyForQuery {"status":"I"}
