@@ -511,6 +511,8 @@ def _monitor(
     read_memory: MemoryReader,
     previous: SlowCounts,
 ) -> None:
+    [(interval,)] = conn.execute("SHOW wallclock_lag_recording_interval")
+    print(f"Recording wallclock lag every {interval}")
     replicas = {
         f"cluster-{cluster}-replica-{replica}": name
         for cluster, replica, name in conn.execute("""
@@ -580,6 +582,9 @@ def prepare_catalog(
         c, workload, path, factor_initial_data, verbose=False, external=external
     )
     with catalog_connection(c) as conn:
+        # The catalog server indexes a day of lag history (SQL-649). At this
+        # scale, one sample per minute fills the RSS budget during replay.
+        conn.execute("ALTER SYSTEM SET wallclock_lag_recording_interval = '15min'")
         seeded = seed_catalog(
             conn,
             scale,

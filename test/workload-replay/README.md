@@ -257,6 +257,12 @@ The workflow samples resident memory for environmentd and each of
 hour of warmup and compares median usage in the second and last hours. It
 fails if growth exceeds both 256 MiB and 20% of the baseline.
 
+Only the large upgrade workflow sets `wallclock_lag_recording_interval` to
+15 minutes. The catalog server indexes 24 hours of lag history, so at the
+default one-minute interval the index keeps growing throughout replay
+([SQL-649](https://linear.app/materializeinc/issue/SQL-649)). The workflow
+still samples RSS every minute and uses the same limits for all four processes.
+
 The local Docker workflow `large-upgrade` runs matching captures sequentially. For a smoke test,
 choose one small capture with views, queries and ongoing ingestion.
 `--scale` controls the generated catalog and cluster and replica targets.
