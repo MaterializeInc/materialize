@@ -382,7 +382,7 @@ fabric==3.2.3
     # via azure-cli
 humanfriendly==10.1
     # via azure-cli-core
-idna==3.21
+idna==3.22
     # via requests
 invoke==2.2.1
     # via
@@ -547,7 +547,7 @@ python-dateutil==4.0.0
     # via azure-storage-common
 pywin32==312 ; sys_platform == 'win32'
     # via portalocker
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via
     #   knack
     #   pycomposefile
@@ -634,7 +634,7 @@ typing-extensions==4.16.0
     #   azure-synapse-artifacts
 tzdata==2026.6
     # via python-dateutil
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   azure-cli
     #   requests
