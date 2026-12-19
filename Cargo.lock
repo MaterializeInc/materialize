@@ -54,9 +54,9 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.8.15"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
+checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
@@ -741,9 +741,9 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.19.0"
+version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
+checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
 dependencies = [
  "aws-lc-sys",
  "untrusted 0.7.1",
@@ -752,14 +752,13 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-sys"
-version = "0.47.0"
+version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
+checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
 dependencies = [
  "cc",
  "cmake",
  "dunce",
- "fs_extra",
  "pkg-config",
 ]
 
@@ -1072,7 +1071,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "pin-project-lite",
  "rustls",
  "rustls-native-certs",
@@ -1806,9 +1805,9 @@ dependencies = [
 
 [[package]]
 name = "bytesize"
-version = "2.7.0"
+version = "2.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7354288c522e7e980fafd2075d63d1285794c3a6a16cdd492f189ea406e5f18b"
+checksum = "91f31660ea130ce1816a0025f078cc9805aa40e6d4bf9e6f464effaea7c4c6fc"
 
 [[package]]
 name = "bzip2"
@@ -1865,9 +1864,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.12.0"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
+checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -1909,9 +1908,9 @@ dependencies = [
 
 [[package]]
 name = "chrono"
-version = "0.4.45"
+version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "js-sys",
@@ -2241,7 +2240,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dec64a10a1f3012c9950a1759c99e09444a61087441a9b1ced0039c21365f859"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.2.17",
  "proptest",
  "serde_core",
 ]
@@ -2677,7 +2676,7 @@ checksum = "bbc2ac76997619d2d888b58ad79488f1c835de41ca4dd3dd7082acf4ecb0a50f"
 dependencies = [
  "cc",
  "codespan-reporting",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "proc-macro2",
  "quote",
  "scratch",
@@ -2692,7 +2691,7 @@ checksum = "54a486ed16a3f2a053fe7f5b98db4c1a59846a23e8cb9e49f9d1bd48830d51a2"
 dependencies = [
  "clap",
  "codespan-reporting",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -2710,7 +2709,7 @@ version = "1.0.205"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "423e795284a7f7b3f843c956a5322c4bc497b60c2dd1a6339da10313cb18d575"
 dependencies = [
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -3482,7 +3481,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3518,7 +3517,7 @@ dependencies = [
  "launchdarkly-sdk-transport",
  "log",
  "pin-project",
- "rand 0.10.4",
+ "rand 0.10.5",
  "tokio",
 ]
 
@@ -3621,9 +3620,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.17"
+version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
+checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "findshlibs"
@@ -3649,7 +3648,7 @@ dependencies = [
  "futures",
  "hex",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-build-tools",
  "mz-ore",
  "mz-pgrepr",
@@ -3790,12 +3789,6 @@ dependencies = [
  "autocfg",
  "tokio",
 ]
-
-[[package]]
-name = "fs_extra"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "funty"
@@ -4087,9 +4080,9 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-gax"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc64ee071c0d22cb68662b454f1bea5424506cafeaddc51260fbc585bac1d29d"
+checksum = "d302c5034590de1a471bc2b62983e58086321805eec9a11298206d73c66cecc2"
 dependencies = [
  "bytes",
  "futures",
@@ -4097,7 +4090,7 @@ dependencies = [
  "google-cloud-wkt",
  "http 1.6.0",
  "pin-project",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4265,9 +4258,9 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-wkt"
-version = "1.11.0"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75d00ec306dbc2cf7adf222409ec22515c39308124e3d357ecb163ffa61172ba"
+checksum = "c37348f4c007108d36b3829e46d0fe167285bb92f59bb124fb66b22b8586f3bb"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4335,7 +4328,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "http 1.6.0",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "slab",
  "tokio",
  "tokio-util",
@@ -4499,7 +4492,7 @@ dependencies = [
  "idna",
  "ipnet",
  "jni",
- "rand 0.10.4",
+ "rand 0.10.5",
  "thiserror 2.0.21",
  "tinyvec",
  "tokio",
@@ -4519,7 +4512,7 @@ dependencies = [
  "jni",
  "once_cell",
  "prefix-trie",
- "rand 0.10.4",
+ "rand 0.10.5",
  "ring",
  "thiserror 2.0.21",
  "tinyvec",
@@ -4544,7 +4537,7 @@ dependencies = [
  "ndk-context",
  "once_cell",
  "parking_lot 0.12.5",
- "rand 0.10.4",
+ "rand 0.10.5",
  "resolv-conf",
  "smallvec",
  "system-configuration",
@@ -4956,9 +4949,9 @@ dependencies = [
 
 [[package]]
 name = "imbl"
-version = "7.0.2"
+version = "7.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec"
+checksum = "0f57620c9602ad7ade7ff5ab28d93b44d1de60fa7950e5f361ddeb2993af109e"
 dependencies = [
  "archery",
  "equivalent",
@@ -5008,9 +5001,9 @@ dependencies = [
 
 [[package]]
 name = "indexmap"
-version = "2.14.2"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
@@ -5108,7 +5101,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5162,9 +5155,9 @@ dependencies = [
 
 [[package]]
 name = "itertools"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
 dependencies = [
  "either",
 ]
@@ -5196,7 +5189,7 @@ dependencies = [
  "bytes",
  "foldhash 0.1.5",
  "hifijson",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "jaq-core",
  "jaq-std",
  "num-bigint",
@@ -5224,14 +5217,13 @@ dependencies = [
 
 [[package]]
 name = "jemalloc_pprof"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bb2dfa20a68824f4c8c1aa271617d0ee0d9b707a866d56b7d7ee39c60c235a8"
+checksum = "7cfefd21150b486b7d0784dcf6154dca2b0d08346d1f061186e929d0cebe61e2"
 dependencies = [
  "anyhow",
  "libc",
  "mappings",
- "once_cell",
  "pprof_util",
  "tempfile",
  "tikv-jemalloc-ctl",
@@ -5442,7 +5434,7 @@ dependencies = [
  "kube",
  "kube-runtime",
  "prometheus",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5469,7 +5461,7 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ee7893dab2e44ae5f9d0173f26ff4aa327c10b01b06a72b52dd9405b628640d"
 dependencies = [
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
 ]
 
 [[package]]
@@ -5506,7 +5498,7 @@ dependencies = [
  "jsonpath-rust",
  "k8s-openapi",
  "kube-core",
- "pem 4.0.0",
+ "pem 4.0.1",
  "percent-encoding",
  "rustls",
  "rustls-platform-verifier",
@@ -5827,12 +5819,13 @@ dependencies = [
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.40.0"
+version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
+checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
 dependencies = [
  "cc",
  "pkg-config",
+ "sqlite-wasm-rs",
  "vcpkg",
 ]
 
@@ -6012,13 +6005,12 @@ checksum = "3e2e65a1a2e43cfcb47a895c4c8b10d1f4a61097f9f254f183aee60cad9c651d"
 
 [[package]]
 name = "mappings"
-version = "0.7.2"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bab1e61a4b76757edb59cd81fcaa7f3ba9018d43b527d9abfad877b4c6c60f2"
+checksum = "9850d2b5ae85a2a967a3cc2d4ffce25e72735c37d2d960f46c0c5c72d2303d51"
 dependencies = [
  "anyhow",
  "libc",
- "once_cell",
  "pprof_util",
  "tracing",
 ]
@@ -6056,9 +6048,9 @@ checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
 
 [[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "memmap2"
@@ -6191,7 +6183,7 @@ dependencies = [
  "lru 0.18.5",
  "mysql_common",
  "percent-encoding",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rustls",
  "serde",
  "socket2",
@@ -6256,7 +6248,7 @@ dependencies = [
  "mz-sql-parser",
  "open",
  "openssl-probe",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest 0.13.5",
  "rpassword",
  "security-framework",
@@ -6303,7 +6295,7 @@ dependencies = [
  "humantime",
  "imbl",
  "ipnet",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "launchdarkly-sdk-transport",
  "launchdarkly-server-sdk",
  "maplit",
@@ -6356,7 +6348,7 @@ dependencies = [
  "proptest",
  "prost",
  "qcell",
- "rand 0.10.4",
+ "rand 0.10.5",
  "semver",
  "serde",
  "serde_json",
@@ -6426,7 +6418,7 @@ dependencies = [
  "chrono",
  "dec",
  "half",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-ore",
  "mz-repr",
  "num-traits",
@@ -6454,7 +6446,7 @@ version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-ore",
  "proptest",
  "proptest-derive",
@@ -6495,9 +6487,9 @@ dependencies = [
  "chrono",
  "crc32fast",
  "flate2",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-ore",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "serde",
  "serde_json",
@@ -6658,7 +6650,7 @@ dependencies = [
  "hex",
  "insta",
  "ipnet",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-adapter-types",
  "mz-audit-log",
  "mz-auth",
@@ -6690,7 +6682,7 @@ dependencies = [
  "prometheus",
  "proptest",
  "proptest-derive",
- "rand 0.10.4",
+ "rand 0.10.5",
  "semver",
  "serde",
  "serde_json",
@@ -6818,13 +6810,13 @@ dependencies = [
  "futures",
  "hex",
  "humantime",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "k8s-openapi",
  "kube",
  "mz-ore",
  "mz-repr",
  "mz-server-core",
- "rand 0.10.4",
+ "rand 0.10.5",
  "schemars 1.2.3",
  "semver",
  "serde",
@@ -6846,7 +6838,7 @@ dependencies = [
  "mz-cluster-client",
  "mz-ore",
  "mz-service",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "timely",
  "tokio",
@@ -6971,7 +6963,7 @@ dependencies = [
  "differential-dogs3",
  "fail",
  "futures",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "lgalloc",
  "mz-alloc-default",
  "mz-bench-util",
@@ -7003,7 +6995,7 @@ dependencies = [
  "prometheus",
  "proptest",
  "prost",
- "rand 0.10.4",
+ "rand 0.10.5",
  "scopeguard",
  "serde",
  "smallvec",
@@ -7061,7 +7053,7 @@ dependencies = [
  "columnar",
  "differential-dataflow",
  "fail",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-dyncfg",
  "mz-expr",
  "mz-ore",
@@ -7165,7 +7157,7 @@ dependencies = [
  "dirs",
  "futures",
  "hex",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "junit-report",
  "mz-aws-util",
  "mz-build-info",
@@ -7305,7 +7297,7 @@ dependencies = [
  "include_dir",
  "insta",
  "ipnet",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "jsonwebtoken",
  "maplit",
  "mime",
@@ -7372,7 +7364,7 @@ dependencies = [
  "predicates 3.1.4",
  "prometheus",
  "proptest",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rdkafka",
  "rdkafka-sys",
  "regex",
@@ -7428,7 +7420,7 @@ dependencies = [
  "enum-iterator",
  "hmac 0.13.0",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "jaq-core",
  "jaq-json",
  "jaq-std",
@@ -7460,7 +7452,7 @@ dependencies = [
  "proptest-derive",
  "prost",
  "prost-build",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "regex-syntax",
  "seahash",
@@ -7563,7 +7555,7 @@ dependencies = [
  "jsonwebtoken",
  "mz-frontegg-auth",
  "mz-ore",
- "pem 4.0.0",
+ "pem 4.0.1",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -7606,7 +7598,7 @@ dependencies = [
  "chrono",
  "clap",
  "differential-dataflow",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "maplit",
  "mz-alloc-default",
  "mz-avro",
@@ -7644,7 +7636,7 @@ dependencies = [
  "clap",
  "crossbeam",
  "fancy-regex",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-avro",
  "mz-build-tools",
  "mz-ccsr",
@@ -7653,7 +7645,7 @@ dependencies = [
  "num_cpus",
  "openssl",
  "prost-build",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rdkafka",
  "serde",
  "serde_json",
@@ -7675,7 +7667,7 @@ dependencies = [
  "jsonwebtoken",
  "mz-aws-util",
  "mz-ore",
- "pem 4.0.0",
+ "pem 4.0.1",
  "serde",
  "serde_json",
  "tokio",
@@ -7705,7 +7697,7 @@ name = "mz-metabase-smoketest"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-metabase",
  "mz-ore",
  "tokio",
@@ -7754,7 +7746,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "fancy-regex",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "maplit",
  "mysql_async",
  "mz-aws-util",
@@ -7857,7 +7849,7 @@ dependencies = [
  "chrono",
  "futures",
  "hex",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "maplit",
  "mz-orchestrator",
  "mz-ore",
@@ -7928,7 +7920,7 @@ dependencies = [
  "mz-prof-http",
  "mz-server-core",
  "prometheus",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest 0.13.5",
  "rustls",
  "semver",
@@ -7969,7 +7961,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "ipnet",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "lgalloc",
  "libc",
  "lz4_flex 0.14.2",
@@ -7989,7 +7981,7 @@ dependencies = [
  "prometheus",
  "proptest",
  "proptest-derive",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rustls",
  "scopeguard",
  "sentry",
@@ -8054,7 +8046,7 @@ dependencies = [
  "futures-util",
  "google-cloud-gax",
  "google-cloud-storage",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-aws-util",
  "mz-build-tools",
  "mz-dyncfg",
@@ -8069,7 +8061,7 @@ dependencies = [
  "proptest-derive",
  "prost",
  "prost-build",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -8106,7 +8098,7 @@ dependencies = [
  "futures-util",
  "hex",
  "humantime",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-alloc-default",
  "mz-aws-util",
  "mz-build-info",
@@ -8125,7 +8117,7 @@ dependencies = [
  "proptest-derive",
  "prost",
  "prost-build",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "semver",
  "serde",
@@ -8160,7 +8152,7 @@ dependencies = [
  "bytes",
  "chrono",
  "hex",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-build-tools",
  "mz-ore",
  "mz-proto",
@@ -8181,7 +8173,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "csv-core",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-ore",
  "mz-pgrepr",
  "mz-repr",
@@ -8197,7 +8189,7 @@ dependencies = [
  "bytes",
  "chrono",
  "dec",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-ore",
  "mz-pgrepr-consts",
  "mz-repr",
@@ -8234,7 +8226,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "chrono-tz",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-ore",
  "mz-ore-build",
  "phf 0.14.0",
@@ -8255,7 +8247,7 @@ dependencies = [
  "csv-core",
  "enum-kinds",
  "futures",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "jsonwebtoken",
  "memchr",
  "mz-adapter",
@@ -8447,7 +8439,7 @@ dependencies = [
  "differential-dataflow",
  "enum-kinds",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-alloc-default",
  "mz-bench-util",
  "mz-build-tools",
@@ -8466,7 +8458,7 @@ dependencies = [
  "proptest-derive",
  "prost",
  "prost-build",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "regex-syntax",
  "serde",
@@ -8492,7 +8484,7 @@ dependencies = [
  "anyhow",
  "bincode",
  "derivative",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-ore",
  "mz-rocksdb-types",
  "num_cpus",
@@ -8622,13 +8614,13 @@ dependencies = [
  "anyhow",
  "bincode",
  "futures",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-build-info",
  "mz-ore",
  "os_info",
  "pin-project",
  "prometheus",
- "rand 0.10.4",
+ "rand 0.10.5",
  "semver",
  "serde",
  "sysinfo",
@@ -8663,7 +8655,7 @@ dependencies = [
  "humantime",
  "imbl",
  "ipnet",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "maplit",
  "mz-adapter-types",
  "mz-arrow-util",
@@ -8751,7 +8743,7 @@ dependencies = [
  "bytesize",
  "datadriven",
  "enum-kinds",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-ore",
  "mz-ore-build",
  "mz-sql-lexer",
@@ -8769,7 +8761,7 @@ name = "mz-sql-pretty"
 version = "0.0.0"
 dependencies = [
  "datadriven",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-ore",
  "mz-sql-lexer",
  "mz-sql-parser",
@@ -8790,7 +8782,7 @@ dependencies = [
  "derivative",
  "futures",
  "hex",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-build-tools",
  "mz-cloud-resources",
  "mz-ore",
@@ -8828,7 +8820,7 @@ dependencies = [
  "dec",
  "futures",
  "hex",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "junit-report",
  "maplit",
  "md-5",
@@ -8876,11 +8868,11 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-ore",
  "openssh",
  "openssh-mux-client",
- "rand 0.10.4",
+ "rand 0.10.5",
  "scopeguard",
  "serde",
  "serde_json",
@@ -8913,8 +8905,8 @@ dependencies = [
  "futures",
  "humantime",
  "iceberg",
- "indexmap 2.14.2",
- "itertools 0.15.0",
+ "indexmap 2.15.0",
+ "itertools 0.16.0",
  "maplit",
  "mysql_async",
  "mz-arrow-util",
@@ -8986,7 +8978,7 @@ dependencies = [
  "chrono",
  "differential-dataflow",
  "futures",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-aws-glue-schema-registry",
  "mz-build-info",
  "mz-ccsr",
@@ -9025,7 +9017,7 @@ dependencies = [
  "derivative",
  "differential-dataflow",
  "futures",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-build-info",
  "mz-cluster-client",
  "mz-controller-types",
@@ -9071,7 +9063,7 @@ dependencies = [
  "futures",
  "glob",
  "http 1.6.0",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-arrow-util",
  "mz-aws-util",
  "mz-expr",
@@ -9127,7 +9119,7 @@ dependencies = [
  "iceberg-catalog-rest",
  "iceberg-storage-opendal",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mysql_async",
  "mz-alloc-default",
  "mz-aws-glue-schema-registry",
@@ -9161,7 +9153,7 @@ dependencies = [
  "proptest-derive",
  "prost",
  "prost-build",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rdkafka",
  "regex",
  "reqsign-core",
@@ -9198,7 +9190,7 @@ dependencies = [
  "chrono",
  "mz-kafka-util",
  "mz-ore",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rdkafka",
  "tokio",
  "tokio-postgres",
@@ -9226,7 +9218,7 @@ dependencies = [
  "globset",
  "hex",
  "humantime",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "junit-report",
  "maplit",
  "md-5",
@@ -9258,7 +9250,7 @@ dependencies = [
  "prost",
  "prost-build",
  "prost-reflect",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rdkafka",
  "regex",
  "reqwest 0.13.5",
@@ -9266,7 +9258,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "similar 3.2.1",
+ "similar 3.3.0",
  "tempfile",
  "termcolor",
  "time",
@@ -9295,14 +9287,14 @@ dependencies = [
  "criterion",
  "differential-dataflow",
  "futures-util",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "lz4_flex 0.14.2",
  "mz-alloc-default",
  "mz-bench-util",
  "mz-ore",
  "num-traits",
  "proptest",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "smallvec",
  "tempfile",
@@ -9327,7 +9319,7 @@ dependencies = [
  "mz-postgres-client",
  "mz-repr",
  "postgres-protocol",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "tokio",
  "tracing",
@@ -9341,7 +9333,7 @@ dependencies = [
  "anyhow",
  "mz-ore",
  "openssl",
- "pem 4.0.0",
+ "pem 4.0.1",
  "postgres-openssl",
  "rustls",
  "rustls-native-certs",
@@ -9373,7 +9365,7 @@ dependencies = [
  "differential-dataflow",
  "enum-kinds",
  "fail",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-compute-types",
  "mz-expr",
  "mz-expr-parser",
@@ -9396,7 +9388,7 @@ dependencies = [
  "crossbeam-channel",
  "differential-dataflow",
  "futures",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-build-tools",
  "mz-dyncfg",
  "mz-ore",
@@ -9406,7 +9398,7 @@ dependencies = [
  "prometheus",
  "prost",
  "prost-build",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "tempfile",
  "timely",
@@ -9421,7 +9413,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "datadriven",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-ore",
  "mz-ore-build",
  "quote",
@@ -10507,9 +10499,9 @@ dependencies = [
 
 [[package]]
 name = "pem"
-version = "4.0.0"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
+checksum = "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
 dependencies = [
  "base64 0.23.1",
  "serde_core",
@@ -10626,7 +10618,7 @@ checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
 dependencies = [
  "fixedbitset",
  "hashbrown 0.15.5",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
 ]
 
 [[package]]
@@ -10930,7 +10922,7 @@ dependencies = [
  "hmac 0.13.0",
  "md-5",
  "memchr",
- "rand 0.10.4",
+ "rand 0.10.5",
  "sha2 0.11.3",
  "stringprep",
 ]
@@ -11005,13 +10997,13 @@ dependencies = [
 
 [[package]]
 name = "pprof_util"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eea0cc524de808a6d98d192a3d99fe95617031ad4a52ec0a0f987ef4432e8fe1"
+checksum = "993a046bf1185ca9d883de83e61ae91576ffe3ffffe4cce7edc97b73246ead1d"
 dependencies = [
  "anyhow",
  "flate2",
- "num",
+ "num-traits",
  "paste",
  "prost",
 ]
@@ -11187,7 +11179,7 @@ dependencies = [
  "chacha20",
  "core_detect",
  "num-traits",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_xorshift",
  "regex-syntax",
  "unarray",
@@ -11433,7 +11425,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -11457,7 +11449,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11511,9 +11503,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.3",
@@ -11820,7 +11812,7 @@ dependencies = [
  "form_urlencoded",
  "http 1.6.0",
  "log",
- "pem 4.0.0",
+ "pem 4.0.1",
  "percent-encoding",
  "reqsign-core",
  "rsa",
@@ -12019,7 +12011,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc05fbf560421a0357a750cbe78c7ca19d4923918490daabba313d5dbc871e47"
 dependencies = [
- "rand 0.10.4",
+ "rand 0.10.5",
 ]
 
 [[package]]
@@ -12147,9 +12139,9 @@ dependencies = [
 
 [[package]]
 name = "rusqlite"
-version = "0.43.0"
+version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
+checksum = "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9"
 dependencies = [
  "bitflags 2.13.2",
  "fallible-iterator 0.3.0",
@@ -12157,7 +12149,6 @@ dependencies = [
  "hashlink 0.12.2",
  "libsqlite3-sys",
  "smallvec",
- "sqlite-wasm-rs",
 ]
 
 [[package]]
@@ -12220,7 +12211,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12279,7 +12270,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12563,7 +12554,7 @@ version = "0.49.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8367f7f31654b35453e20c8aca06e0ecf5a4d4793e33be139c1581e475a94e6a"
 dependencies = [
- "rand 0.10.4",
+ "rand 0.10.5",
  "sentry-types",
  "serde_json",
  "url",
@@ -12610,7 +12601,7 @@ checksum = "03da7c1f79d001b4f18e277f8207470efb262fb94c761baa195873d2ace8eb8a"
 dependencies = [
  "debugid",
  "hex",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -12633,9 +12624,9 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -12683,7 +12674,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.22.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -12714,18 +12705,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -12750,7 +12741,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash 0.2.0",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "itoa",
  "memchr",
  "serde",
@@ -12832,7 +12823,7 @@ dependencies = [
  "chrono",
  "hex",
  "indexmap 1.9.3",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "jiff",
  "schemars 0.9.0",
  "schemars 1.2.3",
@@ -12987,9 +12978,9 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "similar"
-version = "3.2.1"
+version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
+checksum = "2bfe70f49889649adf3570fc2c89c7c8a858f05539d5b5befe3707c66483f24e"
 dependencies = [
  "bstr",
  "unicode-segmentation",
@@ -13002,7 +12993,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "997e6ca38e97437973fc9f7f50a50d1274cacd874341a4960fea90067291038c"
 dependencies = [
  "console",
- "similar 3.2.1",
+ "similar 3.3.0",
 ]
 
 [[package]]
@@ -13046,9 +13037,9 @@ checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "socket2"
-version = "0.6.5"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -13100,9 +13091,9 @@ dependencies = [
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.6.3"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
+checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
 dependencies = [
  "cc",
  "rsqlite-vfs",
@@ -13424,9 +13415,9 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "tar"
-version = "0.4.46"
+version = "0.4.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
 dependencies = [
  "filetime",
  "libc",
@@ -13443,7 +13434,7 @@ dependencies = [
  "getrandom 0.3.3",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -13569,20 +13560,19 @@ dependencies = [
 
 [[package]]
 name = "tikv-jemalloc-ctl"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a184c43b8ab2f41df2733b55556e3f5f632f4aeaa205b1bb018f574b7f5f142"
+checksum = "f5b50d3cfa5fa92c25ad5eb648d3a05163042e2289c7119b866e729aa3926bc4"
 dependencies = [
  "libc",
- "paste",
  "tikv-jemalloc-sys",
 ]
 
 [[package]]
 name = "tikv-jemalloc-sys"
-version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8"
+version = "0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a2825c78386b4ae0314074867860ba9577875de945f05992c38815cbec327f0"
+checksum = "0252802f9e9ec5523cf1d5c0c961757c30782f53f96f5828c874690ec93f1a05"
 dependencies = [
  "cc",
  "libc",
@@ -13590,9 +13580,9 @@ dependencies = [
 
 [[package]]
 name = "tikv-jemallocator"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "249f09e49ab1609436f34c776e84231bead18d6a955f119f939bdc1d847561bd"
+checksum = "380809168633d1a59f03cb1f0a11bffc0223cfb5ae827cb8f0e8379a62238bb0"
 dependencies = [
  "libc",
  "tikv-jemalloc-sys",
@@ -13873,7 +13863,7 @@ version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "serde_core",
  "serde_spanned",
  "toml_datetime 1.1.3+spec-1.1.0",
@@ -13903,7 +13893,7 @@ version = "0.19.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8123f27e969974a3dfba720fdb560be359f57b44302d280ba72e76a74480e8a"
 dependencies = [
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "toml_datetime 0.6.11",
  "winnow 0.5.40",
 ]
@@ -13914,7 +13904,7 @@ version = "0.25.21+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
 dependencies = [
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "serde_core",
  "serde_spanned",
  "toml_datetime 1.1.3+spec-1.1.0",
@@ -14044,7 +14034,7 @@ checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
 dependencies = [
  "futures-core",
  "futures-util",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "pin-project-lite",
  "slab",
  "sync_wrapper",
@@ -14363,7 +14353,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0061c28f1469e94771bb8aa626ce6b29265c2fb5034115046a170b0cba2e33d2"
 dependencies = [
  "bytes",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "rand 0.9.4",
  "rand_distr",
  "scoped-tls",
@@ -14468,7 +14458,7 @@ dependencies = [
  "dyn-clone",
  "futures",
  "pin-project",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -14697,7 +14687,7 @@ version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8765fe27aeff71012a3f90fa474cf1df863a7d0dd81ed25de4e63fff2544994f"
 dependencies = [
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "serde",
  "serde_json",
  "utoipa-gen",
@@ -14929,9 +14919,9 @@ dependencies = [
 
 [[package]]
 name = "which"
-version = "8.0.6"
+version = "8.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bae2f2b2b816647a1cab1acc91f5bd20812d53cb344382635ec2181940c8034f"
+checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
 dependencies = [
  "libc",
 ]
@@ -14985,7 +14975,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -15383,7 +15373,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "getrandom 0.4.3",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "libc",
  "memchr",
  "nix 0.31.4",

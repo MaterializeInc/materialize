@@ -200,8 +200,8 @@
     {
       // Held back in Cargo.toml
       "matchManagers": ["cargo"],
-      "matchPackageNames": ["tikv-jemalloc-ctl", "tikv-jemallocator"],
-      "allowedVersions": "<0.8"
+      "matchPackageNames": ["google-cloud-storage"],
+      "allowedVersions": "<1.23"
     },
     {
       // Held back in Cargo.toml
