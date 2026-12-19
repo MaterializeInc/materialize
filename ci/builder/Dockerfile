@@ -85,7 +85,7 @@ RUN TRUFFLEHOG_VERSION=${TRUFFLEHOG_AMD64%@*} \
 # Install Python dependencies. These are necessary to run some of our base tooling.
 COPY requirements.txt /workdir/
 # renovate: datasource=github-releases depName=astral-sh/uv
-ARG UV_VERSION=0.13.13
+ARG UV_VERSION=0.13.15
 RUN curl -LsSf https://astral.sh/uv/$UV_VERSION/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_UNMANAGED_INSTALL=1 sh \
     && uv pip install --system --break-system-packages -r /workdir/requirements.txt && rm /workdir/requirements*.txt \
     && rm -rf /root/.cache/uv
@@ -230,7 +230,7 @@ ARG BUF_VERSION=v1.76.0
 # renovate: datasource=github-releases depName=boz/kail
 ARG KAIL_VERSION=v0.17.4
 # renovate: datasource=github-releases depName=parca-dev/parca-debuginfo
-ARG PARCA_DEBUGINFO_VERSION=v0.13.0
+ARG PARCA_DEBUGINFO_VERSION=v0.13.2
 
 RUN curl -fsSL https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.$ARCH_GCC.tar.xz > shellcheck.tar.xz \
     && tar -xJf shellcheck.tar.xz -C /usr/local/bin --strip-components 1 shellcheck-${SHELLCHECK_VERSION}/shellcheck \
@@ -293,7 +293,7 @@ RUN mkdir rust \
     && cargo install --root /usr/local --version "=3.8.0" --locked cargo-deb \
     && cargo install --root /usr/local --version "=0.22.3" --locked cargo-deny \
     && cargo install --root /usr/local --version "=0.1.0" --locked cargo-deplint \
-    && cargo install --root /usr/local --version "=0.9.152" --locked cargo-nextest \
+    && cargo install --root /usr/local --version "=0.9.154" --locked cargo-nextest \
     && cargo install --root /usr/local --version "=0.9.4" --locked cargo-llvm-cov \
     && cargo install --root /usr/local --version "=0.1.61" --locked --features=vendored-openssl cargo-udeps \
     && cargo install --root /usr/local --version "=0.4.0" --locked cargo-binutils \
@@ -356,7 +356,7 @@ RUN arch_gcloud=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm/" -e "s/amd64/x86_64/
 # renovate: datasource=github-release-attachments depName=wjdp/htmltest
 ARG HTMLTEST_AMD64=v0.17.0@775c597ee74899d6002cd2d93076f897f4ba68686bceabe2e5d72e84c57bc0fb
 # renovate: datasource=github-release-attachments depName=gohugoio/hugo
-ARG HUGO_AMD64=v0.172.0@6a59cf999f3494fbe2c642c4463232ca4ca6ed8f9d80b1c0898014a777a56728
+ARG HUGO_AMD64=v0.172.3@ef3410838b4e45d9ed2daeb8d0bfb788c5bd1f8a0ea5d7c83408c711a2447846
 # renovate: datasource=github-release-attachments depName=sass/dart-sass
 ARG DART_SASS_AMD64=1.109.0@0dfa237edc701f59aaaf2799a649ae7cf8f216b05b15fd52dc980fd2ab2910e8
 
@@ -455,9 +455,9 @@ RUN TERRAFORM_DOCS_VERSION=${TERRAFORM_DOCS_AMD64%@*} \
     && rm terraform-docs.tar.gz
 
 # renovate: datasource=github-release-attachments depName=mikefarah/yq
-ARG YQ_AMD64=v4.54.3@129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
+ARG YQ_AMD64=v4.55.1@6e92be74575f4a03255b0aff9f7fcba37071a26c955387d4f62ca21ed4e190e9
 # renovate: datasource=github-release-attachments depName=mikefarah/yq
-ARG YQ_ARM64=v4.54.3@89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
+ARG YQ_ARM64=v4.55.1@69d0349df0e6b6bcedc7261d4672c09169505fbbbce277e4a20dcec8ee7580e9
 
 RUN YQ_VERSION=${YQ_AMD64%@*} \
     && curl -fsSL https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_$ARCH_GO > yq \
