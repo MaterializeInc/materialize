@@ -2010,11 +2010,6 @@ improvements, and bug fixes.
 
 ### Improvements {#v26.23-improvements}
 
-- **New `repeat_row_non_negative` SQL function**: The new
-  `repeat_row_non_negative` table function generates a specified number of rows
-  but errors on negative input rather than silently producing incorrect results,
-  making it safer to use in general-purpose queries than the existing
-  `repeat_row`.
 - **Queries fail gracefully on internal errors**: Certain internal errors that
   previously caused `environmentd` to crash now return a query error instead,
   improving cluster stability.
