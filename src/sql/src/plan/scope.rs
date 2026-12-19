@@ -41,7 +41,7 @@
 //! I've tried to refactor this code several times to no avail. It works better
 //! than you might expect. But you have been warned. Tread carefully!
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
 use std::sync::Arc;
 
@@ -61,9 +61,6 @@ pub struct ScopeItem {
     pub table_name: Option<PartialItemName>,
     /// The name of the column.
     pub column_name: ColumnName,
-    /// The expressions from which this scope item is derived. Used by `GROUP
-    /// BY` and window functions.
-    pub exprs: BTreeSet<Expr<Aug>>,
     /// Whether the column is the return value of a function that produces only
     /// a single column. This accounts for a strange PostgreSQL special case
     /// around whole-row expansion.
@@ -119,6 +116,13 @@ pub struct ScopeUngroupedColumn {
 pub struct Scope {
     /// The items in this scope.
     pub items: Vec<ScopeItem>,
+    /// The expressions from which items in this scope are derived, each with
+    /// the index of the first such item. Used by `GROUP BY` and window
+    /// functions.
+    ///
+    /// NOTE: Removing or reordering `items` directly does not update these
+    /// indexes.
+    exprs: BTreeMap<Expr<Aug>, usize>,
     /// The ungrouped columns in the scope.
     pub ungrouped_columns: Vec<ScopeUngroupedColumn>,
     // Whether this scope starts a new chain of lateral outer scopes.
@@ -148,7 +152,6 @@ impl ScopeItem {
         ScopeItem {
             table_name: None,
             column_name: UNKNOWN_COLUMN_NAME.into(),
-            exprs: BTreeSet::new(),
             from_single_column_function: false,
             allow_unqualified_references: true,
             error_if_referenced: None,
@@ -176,15 +179,6 @@ impl ScopeItem {
         item
     }
 
-    /// Constructs a new scope item with no name from an expression.
-    pub fn from_expr(expr: impl Into<Option<Expr<Aug>>>) -> ScopeItem {
-        let mut item = ScopeItem::empty();
-        if let Some(expr) = expr.into() {
-            item.exprs.insert(expr);
-        }
-        item
-    }
-
     pub fn is_from_table(&self, table_name: &PartialItemName) -> bool {
         match &self.table_name {
             None => false,
@@ -197,9 +191,18 @@ impl Scope {
     pub fn empty() -> Self {
         Scope {
             items: vec![],
+            exprs: BTreeMap::new(),
             ungrouped_columns: vec![],
             lateral_barrier: false,
         }
+    }
+
+    /// Appends an item that is derived from each of `exprs`.
+    pub fn push(&mut self, item: ScopeItem, exprs: impl IntoIterator<Item = Expr<Aug>>) {
+        for expr in exprs {
+            self.exprs.entry(expr).or_insert(self.items.len());
+        }
+        self.items.push(item);
     }
 
     pub fn from_source<I, N>(table_name: Option<PartialItemName>, column_names: I) -> Self
@@ -479,19 +482,9 @@ impl Scope {
             return None;
         }
 
-        self.items
-            .iter()
-            .enumerate()
-            .find(|(_, item)| item.exprs.contains(expr))
-            .map(|(i, item)| {
-                (
-                    ColumnRef {
-                        level: 0,
-                        column: i,
-                    },
-                    item,
-                )
-            })
+        let column = *self.exprs.get(expr)?;
+        let item = self.items.get(column)?;
+        Some((ColumnRef { level: 0, column }, item))
     }
 
     pub fn product(self, right: Self) -> Result<Self, PlanError> {
@@ -506,19 +499,25 @@ impl Scope {
                 }
             }
         }
+        let mut exprs = self.exprs;
+        for (expr, column) in right.exprs {
+            exprs.entry(expr).or_insert(self.items.len() + column);
+        }
         Ok(Scope {
             items: self.items.into_iter().chain(right.items).collect(),
+            exprs,
             ungrouped_columns: vec![],
             lateral_barrier: false,
         })
     }
 
     pub fn project(&self, columns: &[usize]) -> Self {
-        Scope {
-            items: columns.iter().map(|&i| self.items[i].clone()).collect(),
-            ungrouped_columns: vec![],
-            lateral_barrier: false,
+        let mut scope = Scope::empty();
+        for &i in columns {
+            let exprs = self.exprs.iter().filter(|(_, column)| **column == i);
+            scope.push(self.items[i].clone(), exprs.map(|(expr, _)| expr.clone()));
         }
+        scope
     }
 
     pub fn table_names(&self) -> BTreeSet<&PartialItemName> {
