@@ -24,6 +24,7 @@ check_all_files_referenced_in_ci() {
         "misc/monitoring/mzcompose.py"             # Only run manually
         "test/canary-environment/mzcompose.py"     # Only run manually
         "test/console/mzcompose.py"                # Only run manually
+        "test/kafka-sasl-reauth/mzcompose.py"      # Only run manually
         "test/mzcompose_examples/mzcompose.py"     # Example only
         "test/get-cloud-hostname/mzcompose.py"     # Utility, no test
     )
