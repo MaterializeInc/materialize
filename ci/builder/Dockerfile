@@ -399,6 +399,16 @@ RUN curl -fsSL https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/$ARCH_GO/k
     && if [ $ARCH_GO = amd64 ]; then echo '95bd70842bd11a524d24acd5b68726899e3488e153e45e2b4ae846545beda050 /usr/local/bin/kubectl' | sha256sum --check; fi \
     && if [ $ARCH_GO = arm64 ]; then echo '52d3aeefea32fdfa3671ccd636be5da463ddfd0a2fc09d7bcbaedcff4c76cad5 /usr/local/bin/kubectl' | sha256sum --check; fi
 
+# renovate: datasource=github-release-attachments depName=sigstore/cosign
+ARG COSIGN_AMD64=v3.1.6@318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
+# renovate: datasource=github-release-attachments depName=sigstore/cosign
+ARG COSIGN_ARM64=v3.1.6@bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334
+RUN COSIGN_VERSION=${COSIGN_AMD64%@*} \
+    && curl -fsSL https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-$ARCH_GO > /usr/local/bin/cosign \
+    && if [ $ARCH_GO = amd64 ]; then echo "${COSIGN_AMD64#*@} /usr/local/bin/cosign" | sha256sum --check; fi \
+    && if [ $ARCH_GO = arm64 ]; then echo "${COSIGN_ARM64#*@} /usr/local/bin/cosign" | sha256sum --check; fi \
+    && chmod +x /usr/local/bin/cosign
+
 # renovate: datasource=github-releases depName=helm/helm
 ARG HELM_VERSION=v4.0.0
 RUN curl -fsSL https://get.helm.sh/helm-${HELM_VERSION}-linux-$ARCH_GO.tar.gz > helm.tar.gz \

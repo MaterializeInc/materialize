@@ -2128,9 +2128,16 @@ class Repository:
 
 
 def publish_multiarch_images(
-    tag: str, dependency_sets: Iterable[Iterable[ResolvedImage]]
+    tag: str,
+    dependency_sets: Iterable[Iterable[ResolvedImage]],
+    pinned: dict[str, str] | None = None,
 ) -> None:
-    """Publishes a set of docker images under a given tag."""
+    """Publishes a set of docker images under a given tag.
+
+    `pinned` maps an image spec to a `repo@sha256:...` reference to use in
+    its place, on Docker Hub and GHCR alike.
+    """
+    refs: dict[str, str] = pinned or {}
     check_image_publishing()
     always_push_tags = ("latest", "unstable")
     ghcr_token = None if image_suffix() else os.getenv("GITHUB_GHCR_TOKEN")
@@ -2160,7 +2167,7 @@ def publish_multiarch_images(
                             "create",
                             "--amend",
                             name,
-                            *(image.spec() for image in images),
+                            *(refs.get(image.spec(), image.spec()) for image in images),
                         ]
                     ),
                     spawn.runv(["docker", "manifest", "push", name]),
@@ -2180,7 +2187,10 @@ def publish_multiarch_images(
                             "create",
                             "--amend",
                             ghcr_name,
-                            *(f"{GHCR_PREFIX}{image.spec()}" for image in images),
+                            *(
+                                f"{GHCR_PREFIX}{refs.get(image.spec(), image.spec())}"
+                                for image in images
+                            ),
                         ]
                     ),
                     spawn.runv(["docker", "manifest", "push", ghcr_name]),
