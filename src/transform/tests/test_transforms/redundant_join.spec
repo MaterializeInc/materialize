@@ -239,3 +239,126 @@ With Mutually Recursive
             Get l0
 Return
   Get l1
+
+
+## Filters on the redundant input
+## ------------------------------
+
+# Example SQL: select * from x where c0 = any(array[1, 3]);
+# Without the feature flag a filter makes the input not redundant.
+apply pipeline=RedundantJoin
+Join on=(#0 = #2)
+  Get x
+  Distinct project=[#0]
+    Filter (#0 = 1) OR (#0 = 3)
+      Get x
+----
+Join on=(#0 = #2)
+  Get x
+  Distinct project=[#0]
+    Filter ((#0 = 1) OR (#0 = 3))
+      Get x
+
+# A filter that reads only the join key replaces the join.
+apply pipeline=RedundantJoin enable_redundant_join_through_filters=true
+Join on=(#0 = #2)
+  Get x
+  Distinct project=[#0]
+    Filter (#0 = 1) OR (#0 = 3)
+      Get x
+----
+Project (#0..=#2)
+  Map (#0)
+    Filter ((#0 = 1) OR (#0 = 3))
+      CrossJoin
+        Get x
+
+# The filters may sit anywhere below the distinct, and read expressions of the key.
+apply pipeline=RedundantJoin enable_redundant_join_through_filters=true
+Join on=(#0 = #2)
+  Filter (#1 = 7)
+    Get x
+  Distinct project=[#0]
+    Filter (#1 > 5)
+      Map ((#0 + 1))
+        Filter (#0 < 9)
+          Project (#0)
+            Get x
+----
+Project (#0..=#2)
+  Map (#0)
+    Filter (#0 < 9) AND ((#0 + 1) > 5)
+      CrossJoin
+        Filter (#1 = 7)
+          Get x
+
+# The join key is both columns, so the filter may read both.
+apply pipeline=RedundantJoin enable_redundant_join_through_filters=true
+Join on=(#0 = #2 AND #1 = #3)
+  Get x
+  Distinct project=[#0, #1]
+    Filter (#0 > #1)
+      Get x
+----
+Project (#0..=#3)
+  Map (#0, #1)
+    Filter (#0 > #1)
+      CrossJoin
+        Get x
+
+# Not redundant: rows of `x` with equal `#0` can differ in whether they pass a filter on `#1`.
+apply pipeline=RedundantJoin enable_redundant_join_through_filters=true
+Join on=(#0 = #2)
+  Get x
+  Distinct project=[#0]
+    Filter (#1 > 5)
+      Get x
+----
+Join on=(#0 = #2)
+  Get x
+  Distinct project=[#0]
+    Filter (#1 > 5)
+      Get x
+
+# Not redundant: the branches of the union keep different rows.
+apply pipeline=RedundantJoin enable_redundant_join_through_filters=true
+Join on=(#0 = #2)
+  Get x
+  Distinct project=[#0]
+    Union
+      Filter (#0 > 5)
+        Project (#0)
+          Get x
+      Filter (#0 < 2)
+        Project (#0)
+          Get x
+----
+Join on=(#0 = #2)
+  Get x
+  Distinct project=[#0]
+    Union
+      Filter (#0 > 5)
+        Project (#0)
+          Get x
+      Filter (#0 < 2)
+        Project (#0)
+          Get x
+
+# Branches with the same filter keep the same rows.
+apply pipeline=RedundantJoin enable_redundant_join_through_filters=true
+Join on=(#0 = #2)
+  Get x
+  Distinct project=[#0]
+    Union
+      Filter (#0 > 5)
+        Project (#0)
+          Get x
+      Filter (#0 > 5)
+        Project (#0)
+          Get x
+----
+Project (#0..=#2)
+  Map (#0)
+    Filter (#0 > 5)
+      CrossJoin
+        Get x
