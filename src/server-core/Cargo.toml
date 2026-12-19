@@ -13,7 +13,7 @@ workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 clap = { workspace = true, features = ["env"] }
-openssl.workspace = true
+rustls.workspace = true
 schemars.workspace = true
 scopeguard.workspace = true
 serde.workspace = true
@@ -26,10 +26,13 @@ mz-dyncfg = { path = "../dyncfg", default-features = false }
 mz-ore = { path = "../ore", default-features = false, features = ["async", "network", "test"] }
 tokio.workspace = true
 tokio-metrics.workspace = true
+tokio-rustls.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+rcgen.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 
 [features]
 default = []
