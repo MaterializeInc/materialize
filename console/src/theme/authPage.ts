@@ -64,11 +64,14 @@ export const AUTH_COLORS = {
   submitHover: "rgba(255, 255, 255, 0.07)",
   submitPressed: "rgba(255, 255, 255, 0.03)",
   // A wrong field and the message under it: a soft coral, not a full red.
-  error: "oklch(0.76 0.13 25)",
+  // NOTE: hex, because this is also Frontegg's palette error colour and MUI
+  // throws on a palette colour it cannot parse, such as `oklch()`.
+  error: "#F98F87",
+  // The fill of an error note, such as "Incorrect email or password".
+  errorBackground: "#3D0909",
   // A link under the pointer.
   purple100: "oklch(0.87 0.08 300)",
   purple200: "oklch(0.7791 0.1321 299.85)",
-  purple300: "oklch(0.6541 0.2052 293.72)",
   purple400: "oklch(0.5826 0.245663 289.134)",
   purple500: "oklch(0.5098 0.2669 284.47)",
   white: "#FFFFFF",
@@ -85,3 +88,19 @@ export const AUTH_TEXT_RENDERING = {
   textRendering: "auto",
   fontSynthesis: "style",
 } as const;
+
+/** The plain page colour, as a CSS image, under every auth page's drawing. */
+export const AUTH_SURFACE_IMAGE = `linear-gradient(${AUTH_COLORS.surface}, ${AUTH_COLORS.surface})`;
+
+/** A link on the card, at rest and under the pointer. */
+export const AUTH_LINK_STYLE = {
+  base: {
+    color: AUTH_COLORS.purple200,
+    transition: "color 0.15s ease",
+  },
+  hover: {
+    color: AUTH_COLORS.purple100,
+    textDecoration: "underline",
+    textUnderlineOffset: "3px",
+  },
+};

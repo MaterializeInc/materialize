@@ -173,7 +173,7 @@ const useMotion = (animated: boolean): Motion => {
 
 export interface AuthBackdropLayersProps {
   /** Whether the background moves. Only the sign-in page animates. */
-  animated: boolean;
+  animated?: boolean;
 }
 
 /**
@@ -184,7 +184,7 @@ export interface AuthBackdropLayersProps {
  * Loaded lazily by `AuthPageBackdrop`, so the console only builds these images
  * on the auth pages.
  */
-const AuthBackdropLayers = ({ animated }: AuthBackdropLayersProps) => {
+const AuthBackdropLayers = ({ animated = false }: AuthBackdropLayersProps) => {
   const motion = useMotion(animated);
 
   // While the page moves, the still page is kept beside it for a reader who
