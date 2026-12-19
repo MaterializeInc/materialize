@@ -29,7 +29,7 @@
 //! [`mz_repr::Timestamp`] and [`mz_repr::Diff`], respectively.
 //!
 //! [`CorrectionV2`] holds onto a list of `Chain`s containing `Chunk`s of stashed updates. Each
-//! `Chunk` is a columnation region containing a fixed maximum number of updates. All updates in
+//! `Chunk` holds a [`ColumnBody`] of updates, filled to a bounded serialized size. All updates in
 //! a chunk, and all updates in a chain, are ordered by (time, data) and consolidated.
 //!
 //! Chains live in three places:
@@ -219,8 +219,8 @@ type ChunkView<'a, D> =
 
 /// A data structure used to store corrections in the MV sink implementation.
 ///
-/// In contrast to `CorrectionV1`, this implementation stores updates in columnation regions,
-/// allowing their memory to be transparently spilled to disk.
+/// In contrast to `CorrectionV1`, this implementation stores updates in columnar chunks that it
+/// offers to the buffer pool, which can spill them out of memory.
 #[derive(Debug)]
 pub struct CorrectionV2<D: Data> {
     /// Bucketed storage for updates at times at or beyond `boundary`.
@@ -2488,9 +2488,6 @@ mod tests {
     /// desired input runs ahead, batches are written one timestamp at a time, and written updates
     /// come back negated through the persist feedback.
     #[mz_ore::test]
-    // Columnation regions are not Stacked Borrows compliant: later pushes invalidate the
-    // provenance of previously stored items under Miri.
-    #[cfg_attr(miri, ignore)]
     fn equivalence_with_v1() {
         let sink_metrics = sink_metrics();
 
@@ -2673,9 +2670,6 @@ mod tests {
 
     /// A since jump across many distinct buffered timestamps must collapse them onto the since.
     #[mz_ore::test]
-    // Columnation regions are not Stacked Borrows compliant: later pushes invalidate the
-    // provenance of previously stored items under Miri.
-    #[cfg_attr(miri, ignore)]
     fn since_jump() {
         let sink_metrics = sink_metrics();
         let mut v2 = CorrectionV2::<String>::new(
@@ -2857,9 +2851,6 @@ mod tests {
     /// Reads must not observe updates at or beyond their `upper`, even when the `upper` is not
     /// beyond the `since`.
     #[mz_ore::test]
-    // Columnation regions are not Stacked Borrows compliant: later pushes invalidate the
-    // provenance of previously stored items under Miri.
-    #[cfg_attr(miri, ignore)]
     fn upper_not_beyond_since() {
         let sink_metrics = sink_metrics();
         let mut v2 = CorrectionV2::<String>::new(
