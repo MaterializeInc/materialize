@@ -162,9 +162,18 @@ pub(super) async fn handle_query_event(
                 }
             }
         }
-        // Detect `DROP TABLE [IF EXISTS] <tbl>, <tbl>` statements.
-        (Some("drop"), Some("table")) => {
-            let dropped_tables = drop_table_identifiers(&current_schema, &query)?;
+        // Detect `DROP TABLE [IF EXISTS] <tbl>, <tbl>` and
+        // `DROP {DATABASE | SCHEMA} [IF EXISTS] <db>` statements.
+        (Some("drop"), Some(object @ ("table" | "database" | "schema"))) => {
+            let dropped_tables = match object {
+                "table" => drop_table_identifiers(&current_schema, &query)?,
+                // NOTE: The binlog has no `DROP TABLE` for the tables of a dropped database, and
+                // the event of the statement has that database as its schema.
+                _ => {
+                    let tables = ctx.table_info.keys();
+                    tables.filter(|t| t.0 == current_schema).cloned().collect()
+                }
+            };
 
             // Sources referencing the dropped table name that were created before the table was dropped. Before is determined
             // by looking at the initial gtid set for the source and ensuring that's before the new gtid.
