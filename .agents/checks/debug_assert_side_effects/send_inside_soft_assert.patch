@@ -1,0 +1,25 @@
+diff --git a/src/compute/src/compute_state.rs b/src/compute/src/compute_state.rs
+index 9282b71465..1bc256a47a 100644
+--- a/src/compute/src/compute_state.rs
++++ b/src/compute/src/compute_state.rs
+@@ -37,7 +37,7 @@
+ use mz_ore::collections::CollectionExt;
+ use mz_ore::metrics::{MetricsRegistry, UIntGauge};
+ use mz_ore::now::EpochMillis;
+-use mz_ore::soft_panic_or_log;
++use mz_ore::{soft_assert_no_log, soft_panic_or_log};
+ use mz_ore::task::AbortOnDropHandle;
+ use mz_ore::tracing::{OpenTelemetryContext, TracingHandle};
+ use mz_persist_client::Diagnostics;
+@@ -2167,7 +2167,10 @@
+             export = ?self.logging.as_ref().map(|l| l.export_id()),
+             "allowing writes for dataflow",
+         );
+-        let _ = self.read_only_tx.send(false);
++        soft_assert_no_log!(
++            self.read_only_tx.send(false).is_ok(),
++            "read-only receiver dropped before writes were allowed",
++        );
+     }
+ }
+ 

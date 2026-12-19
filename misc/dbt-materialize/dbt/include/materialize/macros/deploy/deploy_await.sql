@@ -15,22 +15,15 @@
 
 {% macro deploy_await(poll_interval=15, lag_threshold='1s') %}
 {#
-  Waits for all objects within the deployment clusters to be fully hydrated,
-  polling the clusters' readiness status at a specified interval.
-
-  Unlike previous versions that polled each cluster independently (issuing
-  one query per cluster per poll iteration), this macro consolidates all
-  cluster checks into a single query to reduce catalog server load.
+  Checks all deployment clusters in one query per poll. A cluster must
+  pass the replica health, hydration, and lag checks to be ready.
 
   ## Arguments
-  - `poll_interval` (integer): The interval, in seconds, between each readiness
-    check.
-  - `lag_threshold` (string): The maximum lag threshold, which determines when
-    all objects in the environment are considered hydrated and it's safe to
-    perform the cutover step.
+  - `poll_interval` (integer): Seconds between checks. Defaults to 15.
+  - `lag_threshold` (string): Maximum allowed lag per cluster. Defaults to '1s'.
 
-  ## Returns None: This macro does not return a value but will halt execution
-     until all deployment clusters' objects are fully hydrated.
+  ## Returns
+  None when all deployment clusters are ready or none are configured.
 #}
 
 {% set target_config = internal_get_deployment_config() %}

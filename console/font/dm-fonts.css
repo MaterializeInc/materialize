@@ -1,0 +1,31 @@
+/* Copyright Materialize, Inc. and contributors. All rights reserved.
+ *
+ * Use of this software is governed by the Business Source License
+ * included in the LICENSE file.
+ *
+ * As of the Change Date specified in that file, in accordance with
+ * the Business Source License, use of this software will be governed
+ * by the Apache License, Version 2.0.
+ */
+
+/* DM Sans and DM Mono, used on the auth pages: the closest open faces to the
+ * commercial ones materialize.com uses. Both are under the SIL Open Font
+ * License, see the LICENSE file beside each. DM Sans keeps its optical size
+ * axis (14 to 40), so the browser draws a heading from the cut made for its
+ * size. Only the Latin characters are included: the font stack falls
+ * back to Inter for anything else. */
+@font-face {
+  font-family: "DM Sans";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("dm-sans/DMSans-Regular.opsz.latin.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "DM Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("dm-mono/DMMono-Regular.latin.woff2") format("woff2");
+}

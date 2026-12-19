@@ -3737,6 +3737,29 @@ mod tests {
     }
 
     #[mz_ore::test]
+    fn test_parse_mcp_request_content_types() {
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let parse = |content_type: &'static str| {
+            let headers = HeaderMap::from_iter([(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(content_type),
+            )]);
+            parse_mcp_request(&headers, body)
+        };
+
+        for mime in ["application/json; charset=utf-8", "application/rpc+json"] {
+            assert!(parse(mime).is_ok(), "expected to accept {mime}");
+        }
+        for mime in ["text/json", "application/xml", "not a mime type"] {
+            assert_eq!(
+                parse(mime).unwrap_err().status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "for {mime}"
+            );
+        }
+    }
+
+    #[mz_ore::test]
     fn test_parse_mcp_request_keeps_other_rejections() {
         for (headers, body, want) in [
             (
@@ -3873,6 +3896,20 @@ mod tests {
         )
         .expect_err("query_system_catalog requires sql_query");
         assert!(err.to_string().contains("sql_query"), "{err}");
+    }
+
+    #[mz_ore::test]
+    fn test_text_response_byte_limit() {
+        for text in ["abc", "aé"] {
+            let McpResult::ToolContent(result) = text_response(text.to_string(), 3).unwrap() else {
+                panic!("Expected ToolContent");
+            };
+            assert_eq!(result.content[0].text, text);
+            assert!(matches!(
+                text_response(text.to_string(), 2),
+                Err(McpRequestError::QueryExecutionFailed(_))
+            ));
+        }
     }
 
     #[mz_ore::test]

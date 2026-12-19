@@ -60,7 +60,7 @@ deepdiff==8.6.2
     # via dbt-common
 freezegun==1.5.5
     # via dbt-tests-adapter
-idna==3.21
+idna==3.22
     # via requests
 importlib-metadata==10.2.0
     # via metricflow
@@ -156,7 +156,7 @@ pytz==2026.6
     # via
     #   dbt-adapters
     #   dbt-core
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via
     #   dbt-core
     #   dbt-tests-adapter
@@ -181,7 +181,7 @@ six==1.17.0
     # via python-dateutil
 snowplow-tracker==1.1.0
     # via dbt-core
-sqlglot==30.39.0
+sqlglot==30.40.0
     # via metricflow
 sqlparse==0.6.1
     # via dbt-core
@@ -203,7 +203,7 @@ typing-extensions==4.16.0
     #   typing-inspection
 typing-inspection==0.4.5
     # via pydantic
-urllib3==2.8.0
+urllib3==2.8.1
     # via requests
 zipp==4.1.2
     # via importlib-metadata

@@ -383,7 +383,9 @@ gcp_auth = { version = "0.12.6", default-features = false, features = ["aws-lc-r
 glob = "0.3.3"
 globset = "0.4.18"
 google-cloud-gax = "1.4.0"
-google-cloud-storage = "1.20.0"
+# Held back: 1.23 requires jiff 1.x and base16ct 1.x. Most other crates still
+# require jiff 0.2 and base16ct 0.2.
+google-cloud-storage = "~1.22.0"
 governor = "0.10.1"
 half = "2"
 headers = "0.4.1"
@@ -411,11 +413,11 @@ indexmap = { version = "2.10.0", default-features = false, features = ["std"] }
 indicatif = "0.18.4"
 insta = { version = "1.47.2", features = ["json", "serde"] }
 ipnet = "2.12.0"
-itertools = "0.15.0"
+itertools = "0.16.0"
 jaq-core = "3.1.1"
 jaq-json = "2.0.3"
 jaq-std = "3.0.3"
-jemalloc_pprof = "0.9.0"
+jemalloc_pprof = "0.10.0"
 jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 junit-report = "0.9.1"
 k8s-controller = "0.17.1"
@@ -434,7 +436,7 @@ libc = "0.2.186"
 lru = "0.19.0"
 lz4_flex = { version = "0.14.0", default-features = false, features = ["frame", "std"] }
 maplit = "1.0.2"
-mappings = "0.7.2"
+mappings = "0.8.0"
 md-5 = "0.11.0"
 memchr = "2.8.3"
 mime = "0.3.16"
@@ -516,7 +518,7 @@ rustls = "0.23.46"
 rustls-native-certs = "0.8.3"
 rustls-platform-verifier = "0.7.0"
 rpassword = "7.5.1"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 schemars = { version = "1.2.1", features = ["uuid1"] }
 scopeguard = "1.2.0"
 seahash = "4.1.0"
@@ -564,10 +566,8 @@ tempfile = "3.27.0"
 termcolor = "1.4.1"
 thiserror = "2.0.18"
 tiberius = { version = "0.12", default-features = false, features = ["chrono", "native-tls", "sql-browser-tokio", "tds73"] }
-# Held back: jemalloc_pprof 0.9.0 requires 0.7. Bump both together once a
-# jemalloc_pprof release on 0.8 is out (polarsignals/rust-jemalloc-pprof#42).
-tikv-jemalloc-ctl = { version = "0.7", features = ["stats", "use_std"] }
-tikv-jemallocator = { version = "0.7", features = ["background_threads", "profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats", "use_std"] }
+tikv-jemallocator = { version = "0.8", features = ["background_threads", "profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
 time = "0.3.17"
 timely = "0.32.0"
 tokio = { version = "1.52.3", features = ["full", "test-util"] }

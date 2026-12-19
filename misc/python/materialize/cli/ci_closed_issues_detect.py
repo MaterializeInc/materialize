@@ -110,7 +110,7 @@ COMMENT_RE = re.compile(r"#|//")
 IGNORE_FILENAME_RE = re.compile(
     r"""
     ( .*\.(svg|png|jpg|jpeg|avif|avro|ico|woff)
-    | doc/developer/design/20230223_stabilize_with_mutually_recursive.md
+    | doc/developer/design/.*
     | \.(agents|claude)/skills/.*
     | misc/python/materialize/cli/ci_closed_issues_detect_test\.py
     | test/sqllogictest/cockroach/.*
@@ -352,6 +352,8 @@ def main() -> int:
 
     issue_refs: list[IssueRef] = []
     for filename in filenames.splitlines():
+        if IGNORE_FILENAME_RE.match(filename):
+            continue
         if issue_match := FILENAME_REFERENCE_RE.search(filename):
             groups = [
                 (key, value) for key, value in issue_match.groupdict().items() if value
@@ -368,11 +370,7 @@ def main() -> int:
                 )
             )
         # Files without any ending can be interesting datadriven test files
-        if (
-            not IGNORE_FILENAME_RE.match(filename)
-            and not os.path.isdir(filename)
-            and not os.path.islink(filename)
-        ):
+        if not os.path.isdir(filename) and not os.path.islink(filename):
             issue_refs.extend(detect_referenced_issues(filename))
 
     issue_refs, ambiguous_refs = filter_ambiguous_issues(issue_refs)

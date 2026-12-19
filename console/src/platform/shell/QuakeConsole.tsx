@@ -12,6 +12,7 @@ import { useAtom } from "jotai";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useMatch } from "react-router-dom";
 
+import { AppErrorBoundary } from "~/components/AppErrorBoundary";
 import { CodeMirrorProvider } from "~/components/CommandBlock";
 import pixelMark from "~/img/materialize-mark-8bit.png";
 import { QUAKE_CONSOLE_Z_INDEX } from "~/layouts/zIndex";
@@ -137,11 +138,13 @@ const QuakeConsole = () => {
           />
           <Flex flex="1" minHeight="0" position="relative">
             {/* Remount when the region changes to clear any local state */}
-            <ShellVirtualizedListProvider key={currentRegionId}>
-              <CodeMirrorProvider>
-                <Shell variant="dropdown" />
-              </CodeMirrorProvider>
-            </ShellVirtualizedListProvider>
+            <AppErrorBoundary key={currentRegionId}>
+              <ShellVirtualizedListProvider>
+                <CodeMirrorProvider>
+                  <Shell variant="dropdown" />
+                </CodeMirrorProvider>
+              </ShellVirtualizedListProvider>
+            </AppErrorBoundary>
           </Flex>
           <Flex
             position="relative"

@@ -32,7 +32,7 @@ junitparser==5.0.3
 jupyterlab==4.6.7
 jupyter-black==0.4.0
 kubernetes==37.0.1
-launchdarkly-api==26.2.0
+launchdarkly-api==27.0.0
 # NOTE matplotlib 3.10.9 is required for Python 3.10 compatibility
 matplotlib==3.10.9; python_version < "3.11"  # renovate: ignore
 matplotlib==3.11.2; python_version >= "3.11"
@@ -89,7 +89,7 @@ confluent-kafka==2.6.1; python_version < "3.13"  # renovate: ignore
 confluent-kafka[schema-registry]==2.16.2; python_version >= "3.13"
 fastavro==1.14.0
 websocket-client==1.9.2
-pyarrow-stubs==20.0.0.20260819
+pyarrow-stubs==26.0.1.20261216
 pyarrow==26.0.1
 minio==7.2.20
 zstandard==0.26.0

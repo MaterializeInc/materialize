@@ -770,6 +770,7 @@ def workflow_large_scale(c: Composition, parser: WorkflowArgumentParser) -> None
             > CREATE SOURCE s1
               FROM POSTGRES CONNECTION pg (PUBLICATION 'mz_source')
             > CREATE TABLE products FROM SOURCE s1 (REFERENCE products);
+            $ set-sql-timeout duration=10m
             > SELECT COUNT(*) FROM products;
             {num_rows}
             """),

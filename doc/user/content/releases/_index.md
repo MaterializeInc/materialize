@@ -20,6 +20,64 @@ Starting with the v26.1.0 release, Materialize releases on a weekly schedule for
 both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for details.
 {{</ note >}}
 
+## v26.55.0
+*Released to Materialize Cloud: 2026-12-17* <br>
+*Released to Materialize Self-Managed: 2026-12-18* <br>
+
+### Up to 4x faster hydration for materialized views that spill to disk {#v26.55-mv-hydration}
+
+<red>*Materialize Cloud only*</red>
+
+![Hydration times for materialized views that do not fit in memory, old versus new: first hydration on an M.1-1.5xlarge cluster drops from 11.6–14.4 minutes to 6.1–7.6 minutes, 35% to 58% less time, and rehydration on an M.1-medium cluster drops from 38.0–52.8 minutes to 13.1–14.6 minutes, 62% to 75% less time](/images/releases/v2655_mv_hydration.png)
+
+Materialize is now better at spilling materialized views to disk. Previously, Materialize relied on the operating system to decide what stayed in memory and what went to disk. Materialize now uses its own buffer pool, the same one [upsert sources use](#v26.48-upsert-hydration), and handles this itself. This means fewer swap stalls for materialized views that spill heavily to disk, so small clusters are more viable than before.
+
+We ran our performance tests on Materialize Cloud, with materialized views over the TPC-H `lineitem` table at scale factor 150, about 900 million rows, that did not fit in their cluster's memory. We measured how long a view took to hydrate when it was created (first hydration) and when its replica restarted (rehydration).
+
+The improvements are most impactful for materialized views that spill heavily to disk. Materialized views that fit in memory hydrate in about the same time as before.
+
+The buffer pool now also adapts its memory budget. It uses memory that the rest of the cluster is not using, and gives it back when the cluster needs it. As a result, clusters with upsert sources may occasionally report higher memory usage than before. In our tests, an upsert source whose data compresses well used 5% to 14% more memory at peak.
+
+This change is rolling out to all Materialize Cloud environments and applies to all existing and new clusters. It will be enabled by default in Materialize Self-Managed in the coming weeks.
+
+### Up to 2x faster cutover during version upgrades {#v26.55-faster-upgrades}
+
+Version upgrades now cut over faster from the old generation to a new generation.
+
+We've done this by removing the need for `environmentd` to read through the catalog's audit log at startup. The impact is strongest in environments that have created, changed, or dropped a large number of objects, because the audit log records each of these changes. In our tests on an environment with 9.7 million audit-log entries, `environmentd` restarted in 41 seconds instead of 92 seconds.
+
+- **Materialize Self-Managed**: You can see the shorter cutover when you follow an upgrade on the [Materialize Upgrade dashboard](#v26.44.1-operational-dashboards).
+- **Materialize Cloud**: Materialize runs version upgrades for you, and the cutover during each scheduled upgrade is now shorter.
+
+The improvements also speed up restarts of `environmentd`, so an environment recovers faster after a node failure or another unplanned restart. On Materialize Cloud, Materialize manages `environmentd` and handles these restarts for you. On Materialize Self-Managed, this means faster disaster recovery.
+
+### Improvements {#v26.55-improvements}
+- **Lower CPU for multi-process clusters**: `clusterd` uses 10-18% less CPU on reduce, top-k, sink, and `COPY FROM` workloads.
+- **Faster queries and inserts**: Joins on `IS NOT DISTINCT FROM` are now planned as equi-joins, and batch `INSERT`s with many parameters use about 5x less CPU.
+- **Faster Iceberg sinks**: Iceberg sinks now write rows in shared batches, about 2x faster in our benchmark.
+- **Kafka sinks stall on an incompatible schema**: A sink whose schema the registry rejects now reports `stalled` and suspends instead of restarting in a loop; drop and recreate it to recover.
+- **Better MCP errors**: MCP tool failures now return the SQL error to the agent, so it can correct its call.
+
+### Guides {#v26.55-guides}
+- [Reference architecture: Query offload](/fundamentals/architecture-patterns/query-offload/)
+- [Reference architecture: Interactive vector search pipelines](/fundamentals/architecture-patterns/search-index/)
+- [Reference architecture: Proactive agents](/fundamentals/architecture-patterns/proactive-agents/)
+- [Reference architecture: Live business objects for context layers](/fundamentals/architecture-patterns/live-business-objects/)
+- [Operating Materialize in production](/production-readiness/operating-materialize/)
+- [Production readiness checklist](/production-readiness/checklist/)
+- [Operating Self-Managed deployments](/production-readiness/self-managed-operations/) (<red>*Materialize Self-Managed only*</red>)
+- [Customer responsibility model](/self-managed-deployments/customer-responsibilities/) (<red>*Materialize Self-Managed only*</red>)
+- [Use AWS Context with the Materialize MCP server](/serve-results/agent-platforms/aws-context/)
+
+### Bug Fixes {#v26.55-bug-fixes}
+- **Security**: Materialize Cloud now rejects credentials whose role lacks database access on every connection path, role passwords are redacted from the activity log, and the MCP read-only query tools reject side-effecting functions.
+- **Wrong results**: Fixed rows silently dropped by `jsonb` filter pushdown and by indexes on casts, and wrong numbers in Parquet exports of overflowing `numeric` values.
+- **`mod` and `pow` in `FROM`**: Fixed these functions reading a same-named column from an outer query; views created before this release keep their previous behavior until you re-create them.
+- **Kafka and other sinks**: Fixed Kafka sinks falling behind when commits were slow, and sinks reverting to an old definition after `ALTER SINK`.
+- **PostgreSQL and SQL Server sources**: Fixed PostgreSQL snapshots restarting from zero on a short upstream idle timeout, and SQL Server snapshots stalling behind open upstream transactions.
+- **Upgrades and operator**: Fixed panics that kept a zero-downtime upgrade from becoming ready, and the operator's `/metrics` endpoint failing to scrape with Prometheus 3.
+- **`SUBSCRIBE` cursors**: Fixed a v26.54.0 regression where `FETCH` from an empty `SUBSCRIBE` cursor held back protocol messages until the first row.
+
 ## v26.54.0
 *Released to Materialize Cloud: 2026-12-10* <br>
 *Released to Materialize Self-Managed: 2026-12-11* <br>

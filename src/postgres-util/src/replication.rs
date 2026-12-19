@@ -214,6 +214,28 @@ pub async fn drop_replication_slots(
     Ok(())
 }
 
+/// Returns the server's current timeline ID. Requires a replication connection.
+pub async fn get_replication_timeline_id(
+    replication_client: &Client,
+) -> Result<u64, PostgresError> {
+    let row = simple_query_opt(replication_client, crate::sql!("IDENTIFY_SYSTEM")).await?;
+    let row = row.ok_or_else(|| {
+        PostgresError::Generic(anyhow::anyhow!(
+            "IDENTIFY_SYSTEM did not return a result row"
+        ))
+    })?;
+    row.get("timeline")
+        .expect("Returns a row with a timeline ID")
+        .parse::<u64>()
+        .map_err(|err| {
+            PostgresError::Generic(anyhow::anyhow!(
+                "Failed to parse timeline ID from IDENTIFY_SYSTEM: {}",
+                err
+            ))
+        })
+}
+
+/// Returns the timeline ID of the last completed checkpoint, which trails a promotion by minutes.
 pub async fn get_timeline_id(client: &Client) -> Result<u64, PostgresError> {
     if let Some(r) = simple_query_opt(
         client,

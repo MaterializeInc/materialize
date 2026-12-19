@@ -214,6 +214,24 @@ def workflow_schema_change_restart(
         )
 
 
+def workflow_tagged_gtids(c: Composition, parser: WorkflowArgumentParser) -> None:
+    """Validates that a source replicates and resumes from tagged GTIDs."""
+
+    mysql_version = get_targeted_mysql_version(parser)
+    # Tagged GTIDs were introduced in MySQL 8.3.
+    if tuple(int(p) for p in mysql_version.split(".")[:2]) < (8, 3):
+        return
+    with c.override(create_mysql(mysql_version), create_mysql_replica(mysql_version)):
+        c.up("materialized", "mysql", "mysql-replica")
+        c.run_testdrive_files(
+            f"--var=mysql-root-password={MySql.DEFAULT_ROOT_PASSWORD}",
+            f"--var=reset-binlog={reset_binlog_stmt(mysql_version)}",
+            f"--var=default-replica-size=scale={Materialized.Size.DEFAULT_SIZE},workers={Materialized.Size.DEFAULT_SIZE}",
+            "tagged-gtids/tagged-gtids.td",
+            "tagged-gtids/lagging-replica.td",
+        )
+
+
 def _make_inserts(*, txns: int, txn_size: int) -> tuple[str, int]:
     sql = "\n".join([f"""
             SET @i:=0;
@@ -363,6 +381,7 @@ def workflow_large_scale(c: Composition, parser: WorkflowArgumentParser) -> None
             > CREATE SOURCE s1
                 FROM MYSQL CONNECTION mysql_conn;
             > CREATE TABLE products FROM SOURCE s1 (REFERENCE public.products);
+            $ set-sql-timeout duration=75m
             > SELECT COUNT(*) FROM products;
             {num_rows}
             """),

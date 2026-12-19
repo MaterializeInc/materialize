@@ -15,6 +15,7 @@
 // We host our own copy of Inter because the fontsource version is very out of date
 import "~/font/Inter.var.woff2";
 import "~/font/inter.css";
+import "~/font/dm-fonts.css";
 import "@fontsource/roboto-mono";
 // Initializes Sentry error reporting and tracing
 import "~/sentry";
@@ -22,10 +23,14 @@ import "~/sentry";
 import React from "react";
 import { createRoot } from "react-dom/client";
 
+import { restoreMicrosoftCodeVerifier } from "~/fronteggSocialLogin";
 import { App } from "~/platform/App";
 
 import { addChunkLoadErrorListener } from "./utils/chunkLoadErrorHandler";
 import { registerTruncationTitles } from "./utils/truncationTitles";
+
+// Before the app renders, so before Frontegg's login box reads it.
+restoreMicrosoftCodeVerifier();
 
 const rootEl = document.createElement("div");
 document.body.appendChild(rootEl);

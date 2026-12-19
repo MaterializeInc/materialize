@@ -20,6 +20,7 @@ import time
 
 import psycopg2
 import pytest
+from dbt.adapters.materialize.impl import MaterializeAdapter
 from dbt.tests.util import run_dbt, run_dbt_and_capture
 from fixtures import (
     test_materialized_view,
@@ -727,6 +728,28 @@ class TestTargetDeploy:
                 r"Deployment by \S+ on \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
                 tagged_schema_comment[0],
             ), f"Missing user or timestamp in {schema_name} comment: {tagged_schema_comment[0]}"
+
+    @pytest.mark.parametrize("sha", ["abc123", "", None])
+    def test_tag_deployed_schemas_commit_sha(self, project, monkeypatch, sha):
+        monkeypatch.setattr(MaterializeAdapter, "get_git_commit_sha", lambda self: sha)
+        project.run_sql("CREATE SCHEMA prod")
+        run_dbt(
+            ["run-operation", "tag_deployed_schemas", "--args", '{"schemas": ["prod"]}']
+        )
+
+        comment = project.run_sql(
+            """
+            SELECT c.comment FROM mz_internal.mz_comments c
+            JOIN mz_schemas s USING (id)
+            WHERE s.name = 'prod'
+            """,
+            fetch="one",
+        )[0]
+        assert "Deployment by" in comment
+        if sha:
+            assert f"Commit SHA: {sha}" in comment
+        else:
+            assert "Commit SHA" not in comment
 
     def test_dbt_deploy_init_tags_schema_with_ci_tag(self, project, monkeypatch):
         monkeypatch.setenv("CI_TAG", "gh_ci_123")

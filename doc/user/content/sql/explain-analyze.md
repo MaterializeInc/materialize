@@ -301,30 +301,30 @@ It is possible to look at overall cluster status, rather than individual indexes
 
 Running `EXPLAIN ANALYZE CLUSTER MEMORY, CPU` will identify which dataflows are using the most resources. Running this statement on a small cluster with 4 workers, we find:
 
-|             object              | global_id |  total_elapsed  | total_memory | total_records |
-|:--------------------------------|----------:|----------------:|-------------:|--------------:|
-| materialize.public.wins_by_item | u8        | 00:00:50.731033 | 42 MB        |        861512 |
-| materialize.public.wins_by_item | u9        | 00:00:00.992696 | 406 kB       |         15950 |
+|             object              | global_id | part  | total_memory | total_records |  total_elapsed  |
+|:--------------------------------|----------:|:------|-------------:|--------------:|----------------:|
+| materialize.public.wins_by_item | u9        | view  | 51 MB        |        832428 | 00:00:04.173801 |
+| materialize.public.wins_by_item | u9        | index | 683 kB       |         15409 | 00:00:00.044049 |
 
-Note that the output is sorted by `total_elapsed`---the output is ordered by whichever property is listed first. Here it _also_ happens to be sorted by `total_memory` and `total_records`: the dataflows processing the most data took the most time. On a cluster with dozens of indexes and materialized views, `EXPLAIN ANALYZE CLUSTER` reveals which dataflows are consuming the most resources.
+Note that the output is sorted by `total_memory`---the output is ordered by whichever property is listed first. Here it _also_ happens to be sorted by `total_records` and `total_elapsed`: the dataflows processing the most data took the most time. On a cluster with dozens of indexes and materialized views, `EXPLAIN ANALYZE CLUSTER` reveals which dataflows are consuming the most resources.
 
 We can quickly find skewed dataflows on a cluster by running `EXPLAIN ANALYZE CLUSTER MEMORY WITH SKEW`; here is an example on a small cluster with 4 workers:
 
-| object                          | global_id | worker_id | max_operator_memory_ratio | worker_memory | avg_memory | total_memory | max_operator_records_ratio | worker_records | avg_records | total_records |
-|:--------------------------------|----------:|----------:|--------------------------:|--------------:|-----------:|-------------:|---------------------------:|---------------:|------------:|--------------:|
-| materialize.public.wins_by_item | u9        | 2         |                      1.63 | 164 kB        | 101 kB     | 404 kB       |                       1.62 |           6411 |      3968.5 |         15874 |
-| materialize.public.wins_by_item | u9        | 1         |                      1.58 | 159 kB        | 101 kB     | 404 kB       |                       1.58 |           6286 |      3968.5 |         15874 |
-| materialize.public.wins_by_item | u8        | 1         |                      1.06 | 10 MB         | 10 MB      | 41 MB        |                          1 |         213718 |    214325.5 |        857302 |
-| materialize.public.wins_by_item | u8        | 0         |                      1.01 | 10 MB         | 10 MB      | 41 MB        |                          1 |         215075 |    214325.5 |        857302 |
-| materialize.public.wins_by_item | u8        | 3         |                      1.01 | 10 MB         | 10 MB      | 41 MB        |                          1 |         214020 |    214325.5 |        857302 |
-| materialize.public.wins_by_item | u8        | 2         |                         1 | 10 MB         | 10 MB      | 41 MB        |                          1 |         214489 |    214325.5 |        857302 |
-| materialize.public.wins_by_item | u9        | 0         |                      0.79 | 80 kB         | 101 kB     | 404 kB       |                        0.8 |           3177 |      3968.5 |         15874 |
-| materialize.public.wins_by_item | u9        | 3         |                         0 | 272 bytes     | 101 kB     | 404 kB       |                            |                |      3968.5 |         15874 |
+| object                          | global_id | part  | worker_id | max_operator_memory_ratio | worker_memory | avg_memory | total_memory | max_operator_records_ratio | worker_records | avg_records | total_records |
+|:--------------------------------|----------:|:------|----------:|--------------------------:|--------------:|-----------:|-------------:|---------------------------:|---------------:|------------:|--------------:|
+| materialize.public.wins_by_item | u9        | index | 2         |                       1.6 | 273 kB        | 171 kB     | 683 kB       |                        1.6 |           6155 |     3852.25 |         15409 |
+| materialize.public.wins_by_item | u9        | index | 3         |                      1.58 | 270 kB        | 171 kB     | 683 kB       |                       1.58 |           6070 |     3852.25 |         15409 |
+| materialize.public.wins_by_item | u9        | view  | 2         |                      1.02 | 13 MB         | 13 MB      | 51 MB        |                       1.02 |         206236 |      208108 |        832432 |
+| materialize.public.wins_by_item | u9        | view  | 1         |                      1.01 | 13 MB         | 13 MB      | 51 MB        |                       1.01 |         209243 |      208108 |        832432 |
+| materialize.public.wins_by_item | u9        | view  | 0         |                      1.01 | 13 MB         | 13 MB      | 51 MB        |                       1.01 |         209140 |      208108 |        832432 |
+| materialize.public.wins_by_item | u9        | view  | 3         |                         1 | 13 MB         | 13 MB      | 51 MB        |                          1 |         207813 |      208108 |        832432 |
+| materialize.public.wins_by_item | u9        | index | 1         |                      0.82 | 140 kB        | 171 kB     | 683 kB       |                       0.83 |           3184 |     3852.25 |         15409 |
+| materialize.public.wins_by_item | u9        | index | 0         |                           |               | 171 kB     | 683 kB       |                            |                |     3852.25 |         15409 |
 
-The `u9` and `u8` dataflows make up the `wins_by_item` dataflow (where `u8` does the work and `u9` arranges it).
-Both dataflows run on all four workers.
+Each row describes one part of the `wins_by_item` dataflow, whose global ID is `u9`. The `view` part covers the work of computing the view, `winning_bids`. The `index` part covers the work of arranging the view's output into the index. A dataflow has a `view` part only when it builds the view. If the view already has an index, a second index on it has only an `index` part.
+Both parts run on all four workers.
 We report the `max_operator_memory_ratio` for each worker on each dataflow: what is the ratio of that dataflow's memory usage to the average memory usage across all workers?
-Note that the output results are sorted by `max_operator_memory_ratio`, making it easy to spot skew. Here, workers 1 and 2 hold most of the records; worker 0 has half as many, and worker 3 has none at all.
+Note that the output results are sorted by `max_operator_memory_ratio`, making it easy to spot skew. Here, the `index` part is skewed: workers 2 and 3 hold most of its records, worker 1 has about half as many, and worker 0 has none at all. The `view` part is evenly spread.
 
 ### `EXPLAIN ANALYZE ... AS SQL`
 
