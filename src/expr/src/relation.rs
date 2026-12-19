@@ -2638,31 +2638,26 @@ impl AggregateExpr {
             }
 
             // JsonbAgg takes _anything_ as input, but must output a Jsonb array.
-            AggregateFunc::JsonbAgg { .. } => MirScalarExpr::call_variadic(
-                JsonbBuildArray,
-                vec![
-                    self.expr
-                        .clone()
-                        .call_unary(UnaryFunc::RecordGet(scalar_func::RecordGet(0))),
-                ],
-            ),
+            AggregateFunc::JsonbAgg { .. } => {
+                self.on_unique_skip_null(input_type, Datum::empty_list(), |p| {
+                    MirScalarExpr::call_variadic(JsonbBuildArray, vec![p])
+                })
+            }
 
             // JsonbAgg takes _anything_ as input, but must output a Jsonb object.
             AggregateFunc::JsonbObjectAgg { .. } => {
-                let record = self
-                    .expr
-                    .clone()
-                    .call_unary(UnaryFunc::RecordGet(scalar_func::RecordGet(0)));
-                MirScalarExpr::call_variadic(
-                    JsonbBuildObject,
-                    (0..2)
-                        .map(|i| {
-                            record
-                                .clone()
-                                .call_unary(UnaryFunc::RecordGet(scalar_func::RecordGet(i)))
-                        })
-                        .collect(),
-                )
+                self.on_unique_skip_null(input_type, Datum::empty_map(), |record| {
+                    MirScalarExpr::call_variadic(
+                        JsonbBuildObject,
+                        (0..2)
+                            .map(|i| {
+                                record
+                                    .clone()
+                                    .call_unary(UnaryFunc::RecordGet(scalar_func::RecordGet(i)))
+                            })
+                            .collect(),
+                    )
+                })
             }
 
             AggregateFunc::MapAgg { value_type, .. } => {
@@ -3112,6 +3107,36 @@ impl AggregateExpr {
             | AggregateFunc::Any
             | AggregateFunc::All
             | AggregateFunc::Dummy => self.expr.clone(),
+        }
+    }
+
+    /// `on_unique` for an aggregate whose Reduce skips a NULL payload (field 0 of the input):
+    /// `build` of the payload, or the Jsonb `empty` if the payload is NULL.
+    fn on_unique_skip_null(
+        &self,
+        input_type: &[ReprColumnType],
+        empty: Datum,
+        build: impl FnOnce(MirScalarExpr) -> MirScalarExpr,
+    ) -> MirScalarExpr {
+        let empty = MirScalarExpr::literal_ok(empty, ReprScalarType::Jsonb);
+        let mut payload = self
+            .expr
+            .clone()
+            .call_unary(UnaryFunc::RecordGet(scalar_func::RecordGet(0)));
+        // `FILTER` makes the payload `If(cond, value, NULL)`, which reducing exposes. Branching on
+        // `cond` evaluates `value` once, where testing the payload for NULL would evaluate it twice.
+        payload.reduce(input_type);
+        let (cond, payload) = match payload {
+            MirScalarExpr::If { cond, then, els } if els.is_literal_null() => (Some(*cond), *then),
+            payload => (None, payload),
+        };
+        let result = payload
+            .clone()
+            .call_is_null()
+            .if_then_else(empty.clone(), build(payload));
+        match cond {
+            Some(cond) => cond.if_then_else(result, empty),
+            None => result,
         }
     }
 
