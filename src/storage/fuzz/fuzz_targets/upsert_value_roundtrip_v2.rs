@@ -11,19 +11,20 @@
 //!
 //! Where the v1 upsert state machine consolidates with the XOR/checksum
 //! accumulator (see `upsert_consolidate`), the v2 operator
-//! (`upsert_continual_feedback_v2`) stores values in a differential
-//! `ValRowSpine` as packed `Row` bytes. An [`UpsertValue`] is
-//! `Result<Row, Box<UpsertError>>`, so it is folded into a single tagged `Row`
-//! by `upsert_value_to_row` (tag `0` + the row's datums for `Ok`, tag `1` + the
-//! bincode of the error for `Err`) and recovered from a spine cursor's
-//! `DatumSeq` by `datum_seq_to_upsert_value`. A bug in that encode/decode pair
-//! silently corrupts the value a v2 upsert source produces, so the round-trip
-//! must be the identity for any value (the values come from untrusted source
-//! data).
+//! (`upsert_continual_feedback_v2`) stores values as `Row`s in columnar
+//! chunks, in both its source stash and its persist-feedback arrangement. An
+//! [`UpsertValue`] is `Result<Row, Box<UpsertError>>`, so it is folded into a
+//! single tagged `Row` by `upsert_value_to_row` (tag `0` + the row's datums for
+//! `Ok`, tag `1` + the bincode of the error for `Err`) and recovered from the
+//! stored row's datums by `decode_upsert_value`. A bug in that encode/decode
+//! pair silently corrupts the value a v2 upsert source produces, so the
+//! round-trip must be the identity for any value (the values come from
+//! untrusted source data).
 //!
-//! We push the encoded `Row` through a real `DatumContainer` (the same byte
-//! storage the spine uses) and read it back as a `DatumSeq`, exactly as the
-//! operator does, then assert `decode(encode(v)) == v`.
+//! We push the encoded `Row` through a `DatumContainer` and read it back as a
+//! `DatumSeq`, which `datum_seq_to_upsert_value` hands to the decoder the
+//! operator runs, then assert `decode(encode(v)) == v`. The operator's columnar
+//! chunk storage is not on this path.
 //!
 //! Both arms are generated with depth:
 //!
@@ -329,7 +330,7 @@ fn gen_value(u: &mut Unstructured) -> arbitrary::Result<UpsertValue> {
 fn run(u: &mut Unstructured) -> arbitrary::Result<()> {
     let value: UpsertValue = gen_value(u)?;
 
-    // Encode, store in the spine's byte container, read back, decode.
+    // Encode, store in a `DatumContainer`, read back, decode.
     let row = upsert_value_to_row(&value);
     let mut container = DatumContainer::with_capacity(1);
     container.push_into(row);
