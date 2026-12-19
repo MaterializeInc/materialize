@@ -4316,6 +4316,15 @@
       "dyncfg": true
     },
     {
+      "name": "storage_suspend_and_restart_max_delay",
+      "typeName": "duration",
+      "default": "0 s",
+      "description": "Cap that `storage_suspend_and_restart_delay` doubles up to each time a source / sink halts again within this long of its restart. A value at or below that delay disables the backoff, and a value above 10 minutes counts as 10 minutes.",
+      "scope": "replica",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "storage_upsert_max_snapshot_batch_buffering",
       "typeName": "optional unsigned integer",
       "default": "",
