@@ -6177,8 +6177,8 @@ __metadata:
   linkType: hard
 
 "downshift@npm:^9.0.8":
-  version: 9.5.2
-  resolution: "downshift@npm:9.5.2"
+  version: 9.6.0
+  resolution: "downshift@npm:9.6.0"
   dependencies:
     "@babel/runtime": "npm:^7.28.6"
     compute-scroll-into-view: "npm:^3.1.1"
@@ -6187,7 +6187,7 @@ __metadata:
     tslib: "npm:^2.8.1"
   peerDependencies:
     react: ">=16.12.0"
-  checksum: 10c0/cdb94935d52246e1fa6e52ad3f5e358c0189e510ca18765d6f28eabd776e214eeeec5815b2b89aafc9438ff41d995f501d0d7e3bc128b3f00a51b6527e4d0cb9
+  checksum: 10c0/8765e7a3b5f42ab39827fcba7a8ae39af1d8eeceab4dd2a2b4f30786aae4b3159a6ee3307b12002d907de7c722ca7d7c689eb9e13f5f98f6ab0f343754543cc4
   languageName: node
   linkType: hard
 
@@ -9291,8 +9291,8 @@ __metadata:
   linkType: hard
 
 "msw@npm:^3.0.2":
-  version: 3.0.10
-  resolution: "msw@npm:3.0.10"
+  version: 3.0.11
+  resolution: "msw@npm:3.0.11"
   dependencies:
     "@inquirer/confirm": "npm:^6.4.1"
     "@msw/url": "npm:^0.1.3"
@@ -9319,7 +9319,7 @@ __metadata:
       optional: true
   bin:
     msw: cli/index.js
-  checksum: 10c0/cf01685958d34294154f8be9e4e4e708260a87bb50aaec55738a4f79fb1cc6f66a825be0e0bce2d7c70d7efcbe5ee02cc295d8d9adfd8698d314ddd9548bc07d
+  checksum: 10c0/e86cf87ef4370a0beddc9c1e605a09b09e8cf753a5b3c23b90bf39813e53f09e47a855f826d9b3096e347ea2bedf388a5b0ab5c15b185ae13f3249c663a67f99
   languageName: node
   linkType: hard
 
