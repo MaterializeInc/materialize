@@ -101,6 +101,9 @@ username = "<your-username>"
 password = "<your-password>"
 ```
 
+For a self-managed deployment with TLS turned off, add `sslmode = "disable"`.
+For other TLS settings, see [Profiles](/developer-tools/mz-deploy/profiles/#tls).
+
 Tell mz-deploy which profile to use for your checkout:
 
 ```bash
