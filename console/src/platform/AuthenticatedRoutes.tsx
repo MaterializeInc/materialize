@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { useAtom, useAtomValue } from "jotai";
+import { useAtom } from "jotai";
 import React from "react";
 import {
   Navigate,
@@ -62,7 +62,7 @@ import {
   useEnvironmentsWithHealth,
   useRegionSlug,
 } from "~/store/environments";
-import { isCurrentOrganizationBlockedAtom } from "~/store/organization";
+import { useIsCurrentOrganizationBlocked } from "~/store/organization";
 import { assert } from "~/util";
 
 import UsageRoutes from "./billing/UsageRoutes";
@@ -257,9 +257,7 @@ export const AuthenticatedRoutes = () => {
 type RegionParams = "regionSlug";
 
 const RestrictIfBlocked = ({ children }: React.PropsWithChildren) => {
-  const isCurrentOrganizationBlocked = useAtomValue(
-    isCurrentOrganizationBlockedAtom,
-  );
+  const isCurrentOrganizationBlocked = useIsCurrentOrganizationBlocked();
   if (isCurrentOrganizationBlocked) {
     return (
       <BaseLayout>

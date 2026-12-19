@@ -8,7 +8,7 @@
 // by the Apache License, Version 2.0.
 
 import { HStack, Spinner, Text, useTheme, VStack } from "@chakra-ui/react";
-import { useAtom, useAtomValue } from "jotai";
+import { useAtom } from "jotai";
 import React from "react";
 import { Link, Navigate } from "react-router-dom";
 
@@ -27,7 +27,7 @@ import {
   currentRegionIdAtom,
   useEnvironmentsWithHealth,
 } from "~/store/environments";
-import { isCurrentOrganizationBlockedAtom } from "~/store/organization";
+import { useIsCurrentOrganizationBlocked } from "~/store/organization";
 import { MaterializeTheme } from "~/theme";
 
 import ContactSalesCta from "./ContactSalesCta";
@@ -45,7 +45,7 @@ const EnableRegionContent = ({ user }: { user: User }) => {
   const { creatingRegionId, createRegion } = useCreateEnvironment();
   const [currentRegionId] = useAtom(currentRegionIdAtom);
   const [cloudRegions] = useAtom(cloudRegionsSelector);
-  const isOrganizationBlocked = useAtomValue(isCurrentOrganizationBlockedAtom);
+  const isOrganizationBlocked = useIsCurrentOrganizationBlocked();
   const flags = useFlags();
 
   const availableRegions = Array.from(cloudRegions.keys());

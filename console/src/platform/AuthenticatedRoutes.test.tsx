@@ -7,7 +7,8 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { screen } from "@testing-library/react";
+import { act, screen } from "@testing-library/react";
+import { http, HttpResponse } from "msw";
 import React from "react";
 
 import { buildCloudOrganizationsResponse } from "~/api/mocks/cloudGlobalApiHandlers";
@@ -125,6 +126,84 @@ describe("AuthenticatedRoutes", () => {
       ),
     ).toBeVisible();
     expect(screen.queryByText("Usage page")).not.toBeInTheDocument();
+  });
+
+  it("leaves the blocked notice for Enable region once the organization is unblocked", async () => {
+    const organization = {
+      id: "org_id",
+      name: "Test Organization",
+      blocked: true,
+      onboarded: true,
+      trialExpiresAt: null,
+      subscription: { type: "on-demand", marketplace: "direct" },
+    } as const;
+    server.use(buildCloudOrganizationsResponse({ payload: organization }));
+    vi.useFakeTimers({
+      shouldAdvanceTime: true,
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    try {
+      await renderHomeWithPermissions(["materialize.database.access"]);
+      expect(
+        await screen.findByText(
+          "Your Materialize plan has lapsed or is upgrading",
+        ),
+      ).toBeVisible();
+
+      server.use(
+        buildCloudOrganizationsResponse({
+          payload: { ...organization, blocked: false },
+        }),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(5_000));
+
+      expect(
+        await screen.findByText(
+          "Where would you like to run your Materialize environment?",
+        ),
+      ).toBeVisible();
+      expect(
+        screen.queryByText("Your Materialize plan has lapsed or is upgrading"),
+      ).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not poll the organization while it is unblocked", async () => {
+    let organizationRequests = 0;
+    server.use(
+      http.get("*/api/organization", () => {
+        organizationRequests += 1;
+        return HttpResponse.json({
+          id: "org_id",
+          name: "Test Organization",
+          blocked: false,
+          onboarded: true,
+          trialExpiresAt: null,
+          subscription: { type: "on-demand", marketplace: "direct" },
+        });
+      }),
+    );
+    vi.useFakeTimers({
+      shouldAdvanceTime: true,
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    try {
+      await renderHomeWithPermissions(["materialize.database.access"]);
+      expect(
+        await screen.findByText(
+          "Where would you like to run your Materialize environment?",
+        ),
+      ).toBeVisible();
+      const requestsAfterLoad = organizationRequests;
+
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+
+      expect(organizationRequests).toBe(requestsAfterLoad);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders query history in self-managed deployments", async () => {
