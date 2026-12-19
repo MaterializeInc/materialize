@@ -8,6 +8,10 @@
     self  "true" points at this page's Markdown rendition instead of
           static/prompts/agent-setup.md.
 
+  The copy button's click handler lives in partials/head.html. Keep this
+  shortcode to plain HTML without blank lines: inside a tab, its output is
+  rendered as Markdown, and a blank line ends the HTML block.
+
   Usage:
     {{< agent-setup-prompt >}}
     {{< agent-setup-prompt self="true" task="Build X." then="Ask me Y." >}}
@@ -25,38 +29,3 @@
     <pre><code>{{ $p.task }} Fetch <a href="{{ $p.url }}">{{ $p.url }}</a> and follow it.{{ with $p.then }} {{ . }}{{ end }}</code></pre>
   </div>
 </div>
-<script>
-  (function () {
-    const root = document.currentScript.previousElementSibling;
-    const copy = root.querySelector(".agent-prompt__copy");
-    const label = copy.querySelector(".agent-prompt__copy-label");
-
-    const flash = (text, copied) => {
-      copy.classList.toggle("copied", copied);
-      label.textContent = text;
-      setTimeout(() => {
-        copy.classList.remove("copied");
-        label.textContent = "Copy prompt";
-      }, 2500);
-    };
-
-    copy.addEventListener("click", () => {
-      const code = root.querySelector("code");
-      // navigator.clipboard is undefined outside a secure context, and the
-      // write can be refused. Either way, select the prompt to copy by hand.
-      const write = navigator.clipboard
-        ? navigator.clipboard.writeText(code.textContent.trim())
-        : Promise.reject();
-      write.then(
-        () => {
-          flash("Copied", true);
-          window.analytics && window.analytics.track("Agent Prompt Copied");
-        },
-        () => {
-          window.getSelection().selectAllChildren(code);
-          flash("Copy failed, prompt selected", false);
-        },
-      );
-    });
-  })();
-</script>
