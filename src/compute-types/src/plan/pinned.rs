@@ -87,6 +87,16 @@ pub fn from_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Err
     Ok(decoded)
 }
 
+/// Encodes a pin as JSON, at any nesting depth. The inverse of [`from_json`].
+pub fn to_json(pinned: &PinnedDataflow) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut json = serde_json::Serializer::new(&mut bytes);
+    pinned
+        .serialize(serde_stacker::Serializer::new(&mut json))
+        .expect("pinned plans serialize");
+    bytes
+}
+
 /// A pinned LIR plan: the optimizer's decisions for one dataflow.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedDataflow {
