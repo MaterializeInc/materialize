@@ -14,9 +14,6 @@ use differential_dataflow::hashable::Hashable;
 use differential_dataflow::trace::chunk::ChunkBatch;
 use differential_dataflow::{AsCollection, VecCollection};
 use mz_repr::{Datum, Diff, Row};
-// Only the fuzzing-gated `datum_seq_to_upsert_value` takes a `DatumSeq`.
-#[cfg(feature = "fuzzing")]
-use mz_row_spine::DatumSeq;
 use mz_storage_types::errors::{DataflowError, UpsertError};
 use mz_timely_util::builder_async::ButtonHandle;
 use mz_timely_util::columnar::Column;
@@ -90,15 +87,15 @@ pub(super) fn upsert_value_byte_len(value: &UpsertValue) -> usize {
     }
 }
 
-/// Decode an [`UpsertValue`] produced by [`upsert_value_to_row`] back from the
-/// `DatumSeq` view of a stored value.
+/// Decode an [`UpsertValue`] produced by [`upsert_value_to_row`] back from
+/// the encoded `Row`.
 ///
 /// Exists only for the storage fuzz crate, so it is gated behind the `fuzzing`
 /// feature. Not a stable public API.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
-pub fn datum_seq_to_upsert_value(seq: DatumSeq<'_>) -> UpsertValue {
-    decode_upsert_value(seq)
+pub fn row_to_upsert_value(row: &Row) -> UpsertValue {
+    decode_upsert_value(row.iter())
 }
 
 /// Decode an [`UpsertValue`] produced by [`upsert_value_to_row`] from any
@@ -142,7 +139,6 @@ pub(super) fn encode_feedback<'scope, T>(
 where
     T: Timestamp + TotalOrder + Sync,
     T: Refines<mz_repr::Timestamp> + differential_dataflow::lattice::Lattice,
-    T: columnation::Columnation,
     T: columnar::Columnar + Default,
     for<'a> columnar::Ref<'a, T>: Copy + Ord,
 {
