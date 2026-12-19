@@ -31,6 +31,10 @@ import { bucketAggregator, sourceReplicationMessagesAreRows } from "./utils";
 export interface SourceStatisticsProps {
   source: Source;
   timePeriodMinutes: number;
+  /** The current lag, from the latest statistics rather than the graph. */
+  currentOffsetDelta?: number | null;
+  /** The latest refresh of the current statistics failed. */
+  currentLagUnavailable?: boolean;
 }
 
 export type SourceStatisticsGraphDataPoint = {
@@ -53,6 +57,7 @@ export const SourceStatisticsInner = (props: SourceStatisticsProps) => {
     currentStartTime,
     currentEndTime,
     paddedStartTime,
+    snapshotComplete,
   } = useSourceStatistics({
     sourceId: props.source.id,
     timePeriodMinutes: props.timePeriodMinutes,
@@ -149,6 +154,13 @@ export const SourceStatisticsInner = (props: SourceStatisticsProps) => {
     [colors.accent.purple],
   );
 
+  const ingestionLagNote =
+    props.source.status === "paused"
+      ? "Unavailable while paused"
+      : props.currentLagUnavailable
+        ? "Lag unavailable"
+        : "No committed offset yet";
+
   return (
     <VStack alignItems="flex-start" width="100%" spacing="64px" mb="64px">
       {props.source.type !== "webhook" && (
@@ -173,6 +185,15 @@ export const SourceStatisticsInner = (props: SourceStatisticsProps) => {
             }
           }}
           yAxisUnitType={props.source.type === "postgres" ? "bytes" : undefined}
+          currentValue={props.currentOffsetDelta}
+          noDataNote={
+            // No note while loading: no data yet says nothing.
+            props.currentOffsetDelta !== undefined ||
+            snapshotComplete ||
+            props.currentLagUnavailable
+              ? ingestionLagNote
+              : undefined
+          }
         />
       )}
       <SourceStatisticsGraph
