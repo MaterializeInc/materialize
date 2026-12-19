@@ -566,7 +566,7 @@ requests-oauthlib==2.0.0
     # via msrest
 scp==0.13.6
     # via azure-cli
-semver==3.2.1
+semver==3.2.2
     # via azure-cli
 six==1.17.0
     # via
