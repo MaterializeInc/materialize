@@ -732,6 +732,7 @@ impl McpResponse {
 #[serde(untagged)]
 enum McpResult {
     Initialize(InitializeResult),
+    Ping {},
     Discover(DiscoverResult),
     ToolsList(ToolsListResult),
     ToolContent(ToolContentResult),
@@ -760,7 +761,7 @@ impl McpResult {
                 ttl_ms: CACHE_TTL_MS,
                 cache_scope: "private",
             }),
-            McpResult::Initialize(_) | McpResult::ToolContent(_) => None,
+            McpResult::Initialize(_) | McpResult::Ping {} | McpResult::ToolContent(_) => None,
         }
     }
 }
@@ -1457,6 +1458,7 @@ async fn handle_mcp_method(
                 read_data_product_tool_enabled,
             )
         }
+        McpMethod::Ping(_) if !protocol.is_modern() => Ok(McpResult::Ping {}),
         McpMethod::ToolsList(params) => {
             debug!(endpoint = %endpoint_type, "Processing tools/list");
             if protocol.is_modern()
