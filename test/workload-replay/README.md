@@ -234,8 +234,9 @@ alongside periodic view creation, view deletion and cluster renames. Both query
 and ingestion counters must advance every hour. Once replay workers finish,
 the workflow fails if a query that succeeded in the capture failed after
 promotion. It ignores `invalid input syntax for type` and `unknown catalog item`.
-A missing `_dbt_deploy` schema or cluster is tolerated only if it was already
-absent on the previous release. The provisional limits in
+The workflow tolerates a missing `_dbt_deploy` schema or cluster and a
+`SHOW CREATE` lookup of an explicitly named missing schema only when that
+namespace was already absent on the previous release. The provisional limits in
 `misc/python/materialize/workload_replay/qualification.py` cover restart,
 catch-up, promotion, individual DDL statements and coordinator messages.
 For slow DDL the workflow logs average read and write IOPS on the replay client

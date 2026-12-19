@@ -82,15 +82,29 @@ def test_unrelated_kill_error_fails_restart() -> None:
 @pytest.mark.parametrize("kind", ["schema", "cluster"])
 def test_missing_deploy_object_requires_preexisting_absence(kind: str) -> None:
     name = "staging_dbt_deploy"
-    errors = {f"XX000: unknown {kind} '{name}'": "SELECT 1"}
+    errors = [(f"XX000: unknown {kind} '{name}'", "SELECT 1")]
     stats = {"unexpected_errors": errors}
     qualification.check_query_errors(stats, set())
     with pytest.raises(AssertionError, match=f"unknown {kind}"):
         qualification.check_query_errors(stats, {(kind, name)})
 
-    errors[f"XX000: unknown {kind} 'other'"] = "SELECT 2"
+    errors.append((f"XX000: unknown {kind} 'other'", "SELECT 2"))
     with pytest.raises(AssertionError, match="other"):
         qualification.check_query_errors(stats, set())
+
+
+def test_missing_schema_only_exempts_matching_metadata_lookup() -> None:
+    error = "XX000: unknown schema 'transient'"
+    lookup = 'SELECT create_sql AS ddl FROM (SHOW CREATE MATERIALIZED VIEW "db"."transient"."v")'
+    errors = [(error, lookup)]
+    stats = {"unexpected_errors": errors}
+    qualification.check_query_errors(stats, set())
+    with pytest.raises(AssertionError, match="unknown schema"):
+        qualification.check_query_errors(stats, {("schema", "transient")})
+    for sql in (lookup.replace("transient", "other"), "SELECT * FROM transient.v"):
+        mixed = {"unexpected_errors": [*errors, (error, sql)]}
+        with pytest.raises(AssertionError, match="unknown schema"):
+            qualification.check_query_errors(mixed, set())
 
 
 def test_query_errors_use_each_captured_outcome(

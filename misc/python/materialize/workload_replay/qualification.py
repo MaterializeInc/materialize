@@ -460,14 +460,22 @@ def check_query_errors(
     query_stats: dict[str, Any], before: set[tuple[str, str]]
 ) -> None:
     """Fail if a previously successful query encountered an unexpected replay error."""
-    for error, sql in query_stats.get("unexpected_errors", {}).items():
-        # A capture can span a dbt deployment whose temporary namespaces
-        # were already gone when the catalog was captured.
-        missing = re.fullmatch(
-            r"XX000: unknown (schema|cluster) '([^']+_dbt_deploy)'", error
-        )
+    for error, sql in query_stats.get("unexpected_errors", []):
+        # The query log can span temporary namespaces already gone when
+        # the catalog was captured. Never excuse a loss across promotion.
+        missing = re.fullmatch(r"XX000: unknown (schema|cluster) '([^']+)'", error)
         if missing and missing.groups() not in before:
-            continue
+            kind, name = missing.groups()
+            if name.endswith("_dbt_deploy"):
+                continue
+            lookup = re.fullmatch(
+                r'SELECT [\w"]+ AS [\w"]+ FROM \(SHOW CREATE (?:\w+ ){1,2}'
+                r'"[^"]+"\."([^"]+)"\."[^"]+"\);?',
+                sql,
+                re.IGNORECASE,
+            )
+            if kind == "schema" and lookup and lookup[1] == name:
+                continue
         raise AssertionError(
             f"Previously successful query failed after promotion: {error[:500]} ({sql[:200]})"
         )

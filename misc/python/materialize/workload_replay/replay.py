@@ -84,7 +84,8 @@ def _record_query_error(
         and INVALID_INPUT_SYNTAX not in message
         and "unknown catalog item" not in message
     ):
-        stats.setdefault("unexpected_errors", {}).setdefault(message, sql)
+        # A metadata lookup and a regular query can report the same error.
+        stats.setdefault("unexpected_errors", []).append((message, sql))
 
 
 def run_query(
