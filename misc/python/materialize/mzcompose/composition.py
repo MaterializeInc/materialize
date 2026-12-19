@@ -567,6 +567,10 @@ class Composition:
                     )
         assert False, "unreachable"
 
+    def host(self, service: str) -> str:
+        """Return the host paired with the service's published ports."""
+        return "127.0.0.1"
+
     def port(self, service: str, private_port: int | str) -> int:
         """Get the public port for a service's private port.
 
@@ -804,7 +808,7 @@ class Composition:
         if reuse_connection and key in self.conns:
             return self.conns[key]
         conn = psycopg.connect(
-            host="127.0.0.1",
+            host=self.host(service),
             dbname=database,
             user=user,
             password=password,

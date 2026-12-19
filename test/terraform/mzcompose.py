@@ -985,7 +985,7 @@ class AWS(State):
 
         self.kubectl_setup()
 
-    def upgrade(self, tag: str) -> None:
+    def request_upgrade(self, tag: str, *, manual_promotion: bool = False) -> None:
         """Upgrade Materialize to a new version using Terraform.
 
         This matches how customers perform upgrades - by running terraform apply
@@ -1006,8 +1006,14 @@ class AWS(State):
             f"request_rollout={rollout_uuid}",
         ]
 
+        if manual_promotion:
+            vars += ["-var", "manual_promotion=true"]
+
         # Run terraform apply to perform the upgrade
         run_terraform(["apply", "-auto-approve", *vars], cwd=self.path)
+
+    def upgrade(self, tag: str) -> None:
+        self.request_upgrade(tag)
 
         # Wait for the Materialize CR to be updated
         for i in range(60):
@@ -1283,6 +1289,112 @@ def workflow_aws_upgrade(c: Composition, parser: WorkflowArgumentParser) -> None
 
 PATH_AWS_PERSISTENT = MZ_ROOT / "test" / "terraform" / "aws-persistent"
 PREFIX_AWS_PERSISTENT = "aws-persistent"
+
+
+def workflow_aws_workload_replay(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    """Upgrade a temporary deployment with a captured workload and replay for 12 hours.
+
+    For a short run use --smoke --tag with a released version. Use the scratch
+    profile for local runs. The deployment is destroyed on exit by default.
+    """
+    from materialize.mzcompose.services.redpanda import REDPANDA_VERSION
+    from materialize.version_list import get_previous_published_version
+    from materialize.workload_replay import kubernetes
+    from materialize.workload_replay.config import additional_system_parameter_defaults
+    from materialize.workload_replay.util import update_captured_workloads_repo
+
+    add_arguments_temporary_test(parser)
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help="Use a small capture and scaled-down defaults",
+    )
+    parser.add_argument(
+        "--scale", type=float, help="Multiplier for added schemas and clusters"
+    )
+    parser.add_argument("--factor-initial-data", type=float)
+    parser.add_argument("--seed", default="1")
+    parser.add_argument("--runtime", type=int, help="Seconds of replay after promotion")
+    args = parser.parse_args()
+    scale = args.scale if args.scale is not None else (0.003 if args.smoke else 1.0)
+    factor = (
+        args.factor_initial_data
+        if args.factor_initial_data is not None
+        else (0.0001 if args.smoke else 1.0)
+    )
+    runtime = (
+        args.runtime if args.runtime is not None else (180 if args.smoke else 12 * 3600)
+    )
+    if not (0 < scale <= 1 and factor > 0 and runtime > 0):
+        parser.error("Expected 0 < scale <= 1, factor-initial-data > 0 and runtime > 0")
+    if args.test and not args.setup:
+        parser.error("Replay replaces the catalog and requires a fresh deployment")
+
+    aws = AWS(MZ_ROOT / "test" / "terraform" / "aws-upgrade")
+    # Keep state and kubectl cleanup isolated from ordinary upgrade tests.
+    if config := os.getenv("CI_SCRATCH_AWS_CONFIG_FILE"):
+        os.environ["AWS_CONFIG_FILE"] = config
+    os.environ["TF_WORKSPACE"] = "replay"
+    os.environ["KUBECONFIG"] = str(aws.path / ".terraform" / "replay-kubeconfig")
+    job = os.getenv("BUILDKITE_JOB_ID")
+    prefix = f"rp-{job[-8:]}" if job else "replay-qar"
+    os.environ["TF_VAR_name_prefix"] = f"{prefix}-dev"
+    client_tag = subprocess.check_output(
+        [MZ_ROOT / "bin" / "ci-builder", "tag", "min"],
+        text=True,
+        env={**os.environ, "MZ_DEV_CI_BUILDER_ARCH": "aarch64"},
+    ).strip()
+    parameters = {
+        k: v
+        for k, v in additional_system_parameter_defaults.items()
+        if k != "ore_overflowing_behavior"
+    }
+    if args.setup:
+        tag = get_tag(args.tag or os.getenv("BUILDKITE_TAG"))
+        check_deployable(tag)
+        previous_version = get_previous_published_version(
+            MzVersion.parse_mz(tag.split("--")[0]), previous_minor=True
+        )
+        # Both generations must support READ COMMITTED on the metadata database.
+        if previous_version >= MzVersion.parse_mz("v26.33.0"):
+            parameters["persist_pg_consensus_read_committed"] = "true"
+        previous = str(previous_version)
+        if args.test:
+            update_captured_workloads_repo()
+            workload = kubernetes.select_workload(args.smoke)
+
+    os.environ["TF_VAR_replay"] = json.dumps(
+        {
+            "client_image": f"ghcr.io/materializeinc/materialize/ci-builder:{client_tag}",
+            "broker_image": f"redpandadata/redpanda:{REDPANDA_VERSION}",
+            "system_parameters": parameters,
+        }
+    )
+    try:
+        if args.setup:
+            aws.setup(
+                prefix,
+                True,
+                previous,
+                tag,
+                orchestratord_override=args.orchestratord_override,
+            )
+            if args.test:
+                kubernetes.qualify(
+                    workload,
+                    previous,
+                    tag,
+                    lambda version: aws.request_upgrade(version, manual_promotion=True),
+                    scale,
+                    runtime,
+                    factor,
+                    args.seed,
+                )
+    finally:
+        if args.cleanup:
+            aws.destroy()
 
 
 def workflow_aws_persistent_setup(

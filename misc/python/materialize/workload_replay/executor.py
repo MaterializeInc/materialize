@@ -19,7 +19,8 @@ import random
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from typing import Any
 
 from materialize.docker import mz_image
@@ -45,7 +46,7 @@ from materialize.workload_replay.objects import (
     run_create_objects_part_1,
     run_create_objects_part_2,
 )
-from materialize.workload_replay.replay import continuous_queries
+from materialize.workload_replay.replay import INVALID_INPUT_SYNTAX, continuous_queries
 from materialize.workload_replay.stats import (
     compare_table,
     docker_stats,
@@ -60,7 +61,10 @@ def wait_for_freshness(c: Composition) -> None:
     time.sleep(10)
     prev_lagging: set[str] = set()
     while True:
-        lagging: set[str] = {entry[0] for entry in c.sql_query("""
+        lagging: set[str] = {
+            entry[0]
+            for entry in c.sql_query(
+                """
             SELECT o.name
             FROM mz_internal.mz_materialization_lag l
             JOIN mz_objects o ON o.id = l.object_id
@@ -68,7 +72,11 @@ def wait_for_freshness(c: Composition) -> None:
               AND o.id NOT IN (SELECT id FROM mz_sinks)
               AND (l.global_lag IS NULL OR l.global_lag > INTERVAL '10 seconds')
             ORDER BY l.global_lag DESC NULLS FIRST
-            LIMIT 5;""")}
+            LIMIT 5;""",
+                user="mz_system",
+                port=6877,
+            )
+        }
         if lagging:
             if lagging != prev_lagging:
                 print(f"  Lagging: {', '.join(sorted(lagging))}")
@@ -101,7 +109,54 @@ def test(
     When `during_continuous` is set, the continuous phase runs until the
     callback returns instead of for `runtime` seconds.
     """
-    print(f"--- {posixpath.relpath(file, LOCATION)}")
+    stats = prepare_workload(
+        c,
+        workload,
+        file,
+        factor_initial_data,
+        verbose,
+        create_objects,
+        initial_data,
+        early_initial_data,
+    )
+    with continuous_workload(
+        c,
+        workload,
+        factor_ingestions,
+        factor_queries,
+        verbose,
+        run_ingestions,
+        run_queries,
+        max_concurrent_queries,
+    ) as (stop_event, replay_stats):
+        if during_continuous is not None:
+            during_continuous()
+        else:
+            stop_event.wait(timeout=runtime)
+    stats.update(replay_stats)
+    return stats
+
+
+def prepare_workload(
+    c: Composition,
+    workload: dict[str, Any],
+    file: pathlib.Path | None,
+    factor_initial_data: float,
+    verbose: bool,
+    create_objects: bool = True,
+    initial_data: bool = True,
+    early_initial_data: bool = True,
+    external: bool = False,
+) -> dict[str, Any]:
+    """Start the services and hydrate the captured workload."""
+    if file is not None:
+        print(f"--- {posixpath.relpath(file, LOCATION)}")
+    settings = workload.get("settings", {})
+    if settings.get("scale_data", True):
+        factor_initial_data *= settings.get("factor_initial_data_multiplier", 1.0)
+    else:
+        factor_initial_data = 1.0
+    print(f"Initial data factor: {factor_initial_data}")
     services = set()
 
     has_iceberg = False
@@ -131,33 +186,37 @@ def test(
 
     print(f"Required services for connections: {services}")
 
-    c.up(
-        "materialized",
-        *services,
-        Service("testdrive", idle=True),
-        *(
-            [
-                Service("polaris-bootstrap", idle=True),
-                Service("polaris", idle=True),
-            ]
-            if has_iceberg
-            else []
-        ),
-    )
-    print(f"Console available: http://127.0.0.1:{c.port('materialized', 6874)}")
+    if external:
+        unsupported = services - {"postgres", "kafka", "schema-registry"}
+        if unsupported or has_iceberg:
+            raise ValueError(
+                f"Unsupported external replay services: {unsupported}, iceberg={has_iceberg}"
+            )
+    else:
+        c.up(
+            "materialized",
+            *services,
+            Service("testdrive", idle=True),
+            *(
+                [
+                    Service("polaris-bootstrap", idle=True),
+                    Service("polaris", idle=True),
+                ]
+                if has_iceberg
+                else []
+            ),
+        )
+        print(f"Console available: http://127.0.0.1:{c.port('materialized', 6874)}")
 
-    threads = []
     stop_event = threading.Event()
-    query_stats: dict[str, Any] = {"total": 0, "failed": 0, "slow": 0}
-    stats: dict[str, Any] = {
-        "queries": query_stats,
-        "ingestions": {"total": 0, "failed": 0, "slow": 0},
-    }
+    stats: dict[str, Any] = {}
     if create_objects:
         start_time = time.time()
         run_create_objects_part_1(c, services, workload, verbose)
         if not early_initial_data:
-            run_create_objects_part_2(c, services, workload, verbose)
+            stats["create_seconds"] = run_create_objects_part_2(
+                c, services, workload, verbose
+            )
         stats["object_creation"] = time.time() - start_time
     stats["initial_data"] = {"docker": [], "time": 0.0}
     stats_thread = PropagatingThread(
@@ -165,7 +224,8 @@ def test(
         name="docker-stats",
         args=(stats["initial_data"]["docker"], stop_event),
     )
-    stats_thread.start()
+    if not external:
+        stats_thread.start()
     try:
         created_data = False
         if initial_data:
@@ -179,7 +239,9 @@ def test(
             )
             if early_initial_data:
                 obj_start = time.time()
-                run_create_objects_part_2(c, services, workload, verbose)
+                stats["create_seconds"] = run_create_objects_part_2(
+                    c, services, workload, verbose
+                )
                 stats["initial_data"]["sources_created_at"] = time.time()
                 stats["object_creation"] += time.time() - obj_start
             created_data_requiring_mz = create_initial_data_requiring_mz(
@@ -192,14 +254,19 @@ def test(
             stats["initial_data"]["time"] = time.time() - start_time
         elif early_initial_data:
             start_time = time.time()
-            run_create_objects_part_2(c, services, workload, verbose)
+            stats["create_seconds"] = run_create_objects_part_2(
+                c, services, workload, verbose
+            )
             stats["object_creation"] += time.time() - start_time
 
         # Wait for all user objects to hydrate before starting queries.
         print("Waiting for hydration")
         prev_not_hydrated: list[str] = []
         while True:
-            not_hydrated: list[str] = [entry[0] for entry in c.sql_query("""
+            not_hydrated: list[str] = [
+                entry[0]
+                for entry in c.sql_query(
+                    """
                 SELECT DISTINCT name
                     FROM (
                       SELECT o.name
@@ -220,10 +287,20 @@ def test(
                         AND o.name NOT LIKE 'mz_%'
                         AND o.id NOT IN (SELECT id FROM mz_sinks)
                     ) x
-                    ORDER BY 1;""")]
+                    ORDER BY 1;""",
+                    user="mz_system",
+                    port=6877,
+                )
+            ]
             if not_hydrated:
                 if not_hydrated != prev_not_hydrated:
-                    print(f"  Not yet hydrated: {', '.join(not_hydrated)}")
+                    if external:
+                        print(
+                            f"  {len(not_hydrated)} names pending hydration: "
+                            f"{', '.join(not_hydrated[:5])}"
+                        )
+                    else:
+                        print(f"  Not yet hydrated: {', '.join(not_hydrated)}")
                     prev_not_hydrated = not_hydrated
                 time.sleep(1)
             else:
@@ -233,12 +310,35 @@ def test(
         wait_for_freshness(c)
     finally:
         stop_event.set()
-        stats_thread.join()
-        stop_event.clear()
+        if not external:
+            stats_thread.join()
 
     if not created_data:
         del stats["initial_data"]
 
+    return stats
+
+
+@contextmanager
+def continuous_workload(
+    c: Composition,
+    workload: dict[str, Any],
+    factor_ingestions: float = 1,
+    factor_queries: float = 1,
+    verbose: bool = False,
+    run_ingestions: bool = True,
+    run_queries: bool = True,
+    max_concurrent_queries: int = 1000,
+    collect_docker_stats: bool = True,
+) -> Generator[tuple[threading.Event, dict[str, Any]]]:
+    """Replay until the caller exits. Signal early termination on worker failure."""
+    stop_event = threading.Event()
+    threads = []
+    query_stats: dict[str, Any] = {"total": 0, "failed": 0, "slow": 0}
+    stats: dict[str, Any] = {
+        "queries": query_stats,
+        "ingestions": {"total": 0, "failed": 0, "slow": 0},
+    }
     if run_ingestions:
         print("Starting continuous ingestions")
         threads.extend(
@@ -266,7 +366,13 @@ def test(
                 ),
             )
         )
-    if threads:
+    if not threads:
+        print("No continuous ingestions or queries defined, skipping phase")
+        stop_event.set()
+        yield stop_event, stats
+        return
+
+    if collect_docker_stats:
         stats["docker"] = []
         threads.append(
             PropagatingThread(
@@ -275,25 +381,15 @@ def test(
                 args=(stats["docker"], stop_event),
             )
         )
+    for thread in threads:
+        thread.start()
+    try:
+        yield stop_event, stats
+    finally:
+        stop_event.set()
         for thread in threads:
-            thread.start()
-
-        try:
-            if during_continuous is not None:
-                during_continuous()
-            else:
-                stop_event.wait(timeout=runtime)
-        finally:
-            stop_event.set()
-            for thread in threads:
-                thread.join()
-            print_replay_stats(stats)
-    elif during_continuous is not None:
-        during_continuous()
-    else:
-        print("No continuous ingestions or queries defined, skipping phase")
-
-    return stats
+            thread.join()
+        print_replay_stats(stats)
 
 
 def benchmark(
@@ -335,17 +431,6 @@ def benchmark(
         "minio",
         "azurite",
     ]
-
-    # When scale_data is false, use 100% initial data
-    settings = workload.get("settings", {})
-    if not settings.get("scale_data", True):
-        factor_initial_data = 1.0
-    else:
-        # A workload can shrink itself further via
-        # `settings.factor_initial_data_multiplier` — useful when a single
-        # captured workload is dramatically larger than the rest and would
-        # blow past the CI timeout at the global factor.
-        factor_initial_data *= settings.get("factor_initial_data_multiplier", 1.0)
 
     print_workload_stats(file, workload)
 
@@ -423,7 +508,7 @@ def benchmark(
             if error not in stats_old["queries"].get("errors", {})
             # Random data can't satisfy every cast in captured queries.
             # E.g. text "bar" cast to bigint, or "005V" cast to uuid.
-            and "invalid input syntax for type" not in error
+            and INVALID_INPUT_SYNTAX not in error
         ]
         if new_errors:
             raise FailedTestExecutionError(

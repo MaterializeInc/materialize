@@ -46,7 +46,7 @@ additional_system_parameter_defaults = {
     "ore_overflowing_behavior": "ignore",
 }
 
-cluster_replica_sizes = {
+captured_replica_sizes = {
     "bootstrap": {
         "cpu_exclusive": False,
         "cpu_limit": 0.5,
@@ -621,4 +621,4 @@ def _clamp_cluster_replica_sizes(
     return clamped
 
 
-cluster_replica_sizes = _clamp_cluster_replica_sizes(cluster_replica_sizes)
+cluster_replica_sizes = _clamp_cluster_replica_sizes(captured_replica_sizes)

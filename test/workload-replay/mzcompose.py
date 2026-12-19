@@ -53,10 +53,12 @@ from materialize.workload_replay.config import (
     cluster_replica_sizes,
 )
 from materialize.workload_replay.executor import benchmark, test
+from materialize.workload_replay.qualification import qualify
 from materialize.workload_replay.util import (
     get_paths,
     load_workload,
     print_workload_stats,
+    shard_workloads,
     update_captured_workloads_repo,
 )
 
@@ -101,6 +103,7 @@ SERVICES = [
     Polaris(),
     Mz(app_password=""),
     _materialized(),
+    Materialized(name="mz_old", sanity_restart=False, external_metadata_store=True),
     Testdrive(
         seed=1,
         no_reset=True,
@@ -257,22 +260,12 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
         c.rm(*service_names, destroy_volumes=True)
         c.rm_volumes("mzdata", force=True)
 
-        # When scale_data is false, use 100% initial data
-        factor_initial_data = args.factor_initial_data
-        if not settings.get("scale_data", True):
-            factor_initial_data = 1.0
-        else:
-            # A workload can shrink itself further via
-            # `settings.factor_initial_data_multiplier` — useful when a single
-            # captured workload is dramatically larger than the rest and would
-            # blow past the CI timeout at the global factor.
-            factor_initial_data *= settings.get("factor_initial_data_multiplier", 1.0)
         print_workload_stats(file, workload)
         test(
             c,
             workload,
             file,
-            factor_initial_data,
+            args.factor_initial_data,
             args.factor_ingestions,
             args.factor_queries,
             args.runtime,
@@ -361,25 +354,13 @@ def workflow_benchmark(c: Composition, parser: WorkflowArgumentParser) -> None:
     print(f"-- Random seed is {args.seed}")
     update_captured_workloads_repo()
 
-    all_paths = get_paths(args.files)
-    workloads: dict[pathlib.Path, dict] = {}
-    for path in all_paths:
-        workload = load_workload(path)
-        settings = workload.get("settings", {})
-        if not settings.get("scale_data", True) and args.skip_without_data_scale:
-            print(f"-- Skipping {path} (scale_data: false)")
-            continue
-        if settings.get("large", False) and args.skip_large:
-            print(f"-- Skipping {path} (settings.large: true)")
-            continue
-        workloads[path] = workload
-
-    files: list[pathlib.Path] = buildkite.shard_list(
-        list(workloads.keys()),
-        lambda file: str(file),
+    workloads = shard_workloads(
+        args.files,
+        skip_without_data_scale=args.skip_without_data_scale,
+        skip_large=args.skip_large,
     )
     c.test_parts(
-        files,
+        list(workloads),
         lambda file: benchmark(
             c,
             file,
@@ -395,6 +376,39 @@ def workflow_benchmark(c: Composition, parser: WorkflowArgumentParser) -> None:
             args.max_concurrent_queries,
         ),
     )
+
+
+def workflow_large_upgrade(c: Composition, parser: WorkflowArgumentParser) -> None:
+    """Upgrade a large catalog under DDL churn and monitor sustained replay."""
+    parser.add_argument("files", nargs="*", default=["*.yml"])
+    parser.add_argument(
+        "--scale",
+        type=float,
+        default=1,
+        help="multiplier for added schemas and clusters",
+    )
+    parser.add_argument("--factor-initial-data", type=float, default=1)
+    parser.add_argument(
+        "--runtime", type=int, default=12 * 3600, help="seconds of post-upgrade replay"
+    )
+    parser.add_argument("--seed", default="1")
+    args = parser.parse_args()
+    if args.scale <= 0 or args.runtime <= 0 or args.factor_initial_data <= 0:
+        parser.error("scale, runtime and factor-initial-data must be positive")
+    update_captured_workloads_repo()
+    workloads = shard_workloads(args.files, skip_without_data_scale=True)
+    if buildkite.get_parallelism_count() > 1 and len(workloads) != 1:
+        parser.error(
+            "Set large-workload-upgrade parallelism to one job per scalable capture"
+        )
+
+    def run(file: pathlib.Path) -> None:
+        random.seed(args.seed)
+        qualify(
+            c, file, workloads[file], args.scale, args.runtime, args.factor_initial_data
+        )
+
+    c.test_parts(list(workloads), run)
 
 
 def workflow_console_scalability(
@@ -522,14 +536,6 @@ def workflow_console_scalability(
 
     def run(file: pathlib.Path) -> None:
         workload = workloads[file]
-        settings = workload.get("settings", {})
-        # When scale_data is false, use 100% initial data, like
-        # workflow_default.
-        factor_initial_data = args.factor_initial_data
-        if not settings.get("scale_data", True):
-            factor_initial_data = 1.0
-        else:
-            factor_initial_data *= settings.get("factor_initial_data_multiplier", 1.0)
         print_workload_stats(file, workload)
 
         # Reset any state left over from the previous workload.
@@ -638,7 +644,7 @@ def workflow_console_scalability(
                 c,
                 workload,
                 file,
-                factor_initial_data,
+                args.factor_initial_data,
                 args.factor_ingestions,
                 args.factor_queries,
                 0,  # runtime is unused, the suite governs the continuous phase
