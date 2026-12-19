@@ -11,7 +11,7 @@
 FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:c366020d90478ea2a9deee4bc99aac7517a43728d717cf3b5e1c9b61a996b68f AS ca-certs
 
 # TODO: Switch back to released version after https://github.com/Azure/Azurite/pull/2780 is in a release
-FROM node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS azurite-build
+FROM node:26-slim@sha256:733cc443cf6497f7bbaa3e522c0367f36a806b53713eae68cbc28bfbc5e8849b AS azurite-build
 
 # renovate: datasource=github-digest depName=Azure/Azurite currentValue=main
 ARG AZURITE_REVISION=f277e92f12c2ae8c2e8d8a68b71c969cf657e199
@@ -25,7 +25,7 @@ RUN mkdir /azurite \
     && npm pack --ignore-scripts \
     && mv azurite-*.tgz /azurite.tgz
 
-FROM node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818
+FROM node:26-slim@sha256:733cc443cf6497f7bbaa3e522c0367f36a806b53713eae68cbc28bfbc5e8849b
 
 # Fetch apt sources over HTTPS only.
 COPY --from=ca-certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
