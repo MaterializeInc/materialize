@@ -38,6 +38,11 @@ describe("UiPreviewSwitcher", () => {
   beforeEach(() => {
     delete flags[clusterListPreview.ldFlag];
     localStorage.clear();
+    // The preview defaults on, so start from a stored opt-out.
+    localStorage.setItem(
+      uiPreviewOptInStorageKey("clusterListUsageMetrics"),
+      "false",
+    );
   });
 
   it("renders nothing when no preview flag is on", async () => {

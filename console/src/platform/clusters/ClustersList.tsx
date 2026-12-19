@@ -16,7 +16,6 @@ import { AppErrorBoundary } from "~/components/AppErrorBoundary";
 import { CodeBlock } from "~/components/copyableComponents";
 import ErrorBox from "~/components/ErrorBox";
 import { LoadingContainer } from "~/components/LoadingContainer";
-import { UiPreviewToggle } from "~/components/UiPreviewToggle";
 import { useUiPreview } from "~/hooks/useUiPreview";
 import { ClustersIcon } from "~/icons";
 import {
@@ -127,25 +126,19 @@ const ClustersListPage = () => {
     <MainContentContainer>
       <PageHeader>
         <PageHeading>Clusters</PageHeading>
-        <HStack spacing={10}>
-          <UiPreviewToggle
-            previewKey="clusterListUsageMetrics"
-            label="Try the new cluster list experience"
+        <HStack spacing={2}>
+          <FormLabel
+            htmlFor="show-system-objects"
+            variant="inline"
+            textStyle="text-base"
+          >
+            Show system clusters
+          </FormLabel>
+          <Switch
+            id="show-system-objects"
+            isChecked={showSystemObjects}
+            onChange={() => setShowSystemObjects((value: boolean) => !value)}
           />
-          <HStack spacing={2}>
-            <FormLabel
-              htmlFor="show-system-objects"
-              variant="inline"
-              textStyle="text-base"
-            >
-              Show system clusters
-            </FormLabel>
-            <Switch
-              id="show-system-objects"
-              isChecked={showSystemObjects}
-              onChange={() => setShowSystemObjects((value: boolean) => !value)}
-            />
-          </HStack>
         </HStack>
       </PageHeader>
       <AppErrorBoundary message={CLUSTERS_FETCH_ERROR_MESSAGE}>
