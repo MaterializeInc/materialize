@@ -151,7 +151,7 @@ DELETE FROM numbers WHERE number = 2;
   SSL MODE verify_ca,
   DATABASE postgres
   );
-regex:self[- ]signed certificate in certificate chain|invalid peer certificate: UnknownIssuer
+regex:self[- ]signed certificate in certificate chain|invalid peer certificate: UnknownIssuer|sslmode VerifyCa requires sslrootcert
 
 # server: hostssl, client: verify-ca => OK
 > CREATE CONNECTION pgconn TO POSTGRES (
@@ -252,7 +252,7 @@ contains:db error: FATAL: pg_hba.conf rejects connection for host "(HOST)", user
   SSL MODE verify_ca,
   DATABASE postgres
   );
-regex:self[- ]signed certificate in certificate chain|invalid peer certificate: UnknownIssuer
+regex:self[- ]signed certificate in certificate chain|invalid peer certificate: UnknownIssuer|sslmode VerifyCa requires sslrootcert
 
 # server: hostnossl, client: verify-full => ERROR
 ! CREATE CONNECTION pgconn TO POSTGRES (
