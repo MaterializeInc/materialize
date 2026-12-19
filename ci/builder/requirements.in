@@ -89,7 +89,7 @@ confluent-kafka==2.6.1; python_version < "3.13"  # renovate: ignore
 confluent-kafka[schema-registry]==2.16.2; python_version >= "3.13"
 fastavro==1.14.0
 websocket-client==1.9.2
-pyarrow-stubs==20.0.0.20260819
+pyarrow-stubs==26.0.1.20261216
 pyarrow==26.0.1
 minio==7.2.20
 zstandard==0.26.0
