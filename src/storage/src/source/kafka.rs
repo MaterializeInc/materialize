@@ -24,7 +24,8 @@ use itertools::Itertools;
 use maplit::btreemap;
 use mz_dyncfg::{Config, ConfigSet};
 use mz_kafka_util::client::{
-    GetPartitionsError, MzClientContext, PartitionId, TunnelingClientContext, get_partitions,
+    GetPartitionsError, MzClientContext, MzKafkaError, PartitionId, TunnelingClientContext,
+    get_partitions,
 };
 use mz_ore::assert_none;
 use mz_ore::cast::CastFrom;
@@ -804,6 +805,51 @@ fn render_reader<'scope>(
                     }
                 }
 
+                // NOTE: librdkafka retries a fetch whose response exceeds
+                // receive.message.max.bytes indefinitely, and the metadata consumer's small
+                // responses keep the source running. Halt, since the next metadata update would
+                // reset a stalled status to running.
+                if let Some(error) = polled_consumer
+                    .as_ref()
+                    .and_then(|consumer| consumer.context().inner().take_response_too_large())
+                {
+                    consumer_setup.report_health(
+                        StatusNamespace::Kafka,
+                        HealthStatusUpdate::halting(error.to_string(), None),
+                    );
+                    // NOTE: A definite error must still reach the exports while waiting for the
+                    // `SuspendAndRestart`. If the topic is deleted and recreated during the wait,
+                    // the metadata fetcher reports it and the remap operator seals the remap
+                    // shard. The restarted fetcher compares the topic against the committed
+                    // offsets, which has the potential to run with the recreated topic. With
+                    // no error persisted, the source then reports running, and the remap operator
+                    // exits on startup because its shard is sealed.
+                    //
+                    // TODO: This shrinks the window but does not remove it. Persisting a definite
+                    // error and sealing the remap shard are split across two operators, and the
+                    // source pipeline needs to make them sequential.
+                    while let Some(event) = metadata_input.next().await {
+                        let Event::Data(_, updates) = event else {
+                            continue;
+                        };
+                        for (_, update) in updates {
+                            if let MetadataUpdate::DefiniteError(error) = update {
+                                // Replaces the halting status, whose advice no longer applies.
+                                consumer_setup.report_health(
+                                    StatusNamespace::Kafka,
+                                    HealthStatusUpdate::stalled(error.to_string(), None),
+                                );
+                                consumer_setup
+                                    .emit_definite_error(&data_cap, error.error)
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                    std::future::pending::<()>().await;
+                    unreachable!("pending future never returns");
+                }
+
                 reader.update_stats();
 
                 // Take the consumers temporarily to get around borrow checker errors
@@ -1387,6 +1433,9 @@ struct GlueConsumerContext {
     notificator: Arc<Notify>,
     stats_tx: crossbeam_channel::Sender<Jsonb>,
     inner: MzClientContext,
+    errors_tx: crossbeam_channel::Sender<MzKafkaError>,
+    /// The errors librdkafka delivered through [`ClientContext::error`].
+    errors: crossbeam_channel::Receiver<MzKafkaError>,
 }
 
 impl ClientContext for GlueConsumerContext {
@@ -1408,13 +1457,32 @@ impl ClientContext for GlueConsumerContext {
         self.inner.log(level, fac, log_message)
     }
     fn error(&self, error: rdkafka::error::KafkaError, reason: &str) {
-        self.inner.error(error, reason)
+        // NOTE: Errors are collected here and not in `log`. librdkafka calls `log` from its own
+        // threads at any time, including while the reader is not running, which would grow the
+        // channel without bound. It calls `error` only from `Consumer::poll`, so the reader
+        // drains what a poll delivered before it polls again.
+        let recorded = reason
+            .parse()
+            .unwrap_or_else(|()| MzKafkaError::Internal(reason.to_owned()));
+        self.errors_tx
+            .send(recorded)
+            .expect("context owns the receiver");
+        // `inner.error` would parse `reason` again for a receiver that no longer exists.
+        warn!(target: "librdkafka", "error: {}: {}", error, reason);
     }
 }
 
 impl GlueConsumerContext {
     fn activate(&self) {
         self.notificator.notify_one();
+    }
+
+    /// Drains the recorded errors up to the first one reporting a broker response over
+    /// `receive.message.max.bytes`, and returns it.
+    fn take_response_too_large(&self) -> Option<MzKafkaError> {
+        self.errors
+            .try_iter()
+            .find(|error| matches!(error, MzKafkaError::ResponseTooLarge(_)))
     }
 }
 
@@ -1533,6 +1601,7 @@ impl ReaderConsumerSetup {
 
     async fn create(&self) -> Result<Arc<ReaderConsumer>, ContextCreationError> {
         let config_set = self.config.config.config_set();
+        let (errors_tx, errors) = crossbeam_channel::unbounded();
         let consumer: ReaderConsumer = self
             .connection
             .create_with_context(
@@ -1541,6 +1610,8 @@ impl ReaderConsumerSetup {
                     notificator: Arc::clone(&self.notificator),
                     stats_tx: self.stats_tx.clone(),
                     inner: MzClientContext::default(),
+                    errors_tx,
+                    errors,
                 },
                 &btreemap! {
                     // Disable Kafka auto commit. We manually commit offsets
