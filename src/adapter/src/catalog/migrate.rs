@@ -1357,6 +1357,7 @@ fn rewrite_interval_option_floor_1s(
 
 #[cfg(test)]
 mod tests {
+    use itertools::Itertools;
     use mz_sql::session::user::MZ_SYSTEM_ROLE_ID;
 
     use super::*;
@@ -1531,7 +1532,7 @@ mod tests {
                 let ids = tx.allocate_user_item_ids(2).expect("allocates ids");
                 let (unchanged_id, pinned_id) = (ids[0].0, ids[1].0);
                 let items = [("unchanged", &unchanged_sql), ("pinned", &pinned_sql)];
-                for ((id, global_id), (name, sql)) in ids.into_iter().zip(items) {
+                for ((id, global_id), (name, sql)) in ids.into_iter().zip_eq(items) {
                     tx.insert_user_item(
                         id,
                         global_id,
