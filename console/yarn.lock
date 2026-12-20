@@ -1116,81 +1116,81 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@frontegg/js@npm:7.138.0":
-  version: 7.138.0
-  resolution: "@frontegg/js@npm:7.138.0"
+"@frontegg/js@npm:7.140.0":
+  version: 7.140.0
+  resolution: "@frontegg/js@npm:7.140.0"
   dependencies:
     "@babel/runtime": "npm:^7.18.6"
-    "@frontegg/types": "npm:7.138.0"
-  checksum: 10c0/7fb9a091bfe1f01d9cd6ad52f6305dde6e66a435dd3ab119dcfecce9065d7cd07f89bf7b59e5b51405ef0c090ea8c043de3006e58ea4bcb9aff71436600c0d86
+    "@frontegg/types": "npm:7.140.0"
+  checksum: 10c0/62a604dbae37737177b96a56b5c6d7364664cf28ee20df4d10089623567a66396e64875b5b1f09e2add89ccd6fbbae02275193f60448557dfc8ac35727a8c47a
   languageName: node
   linkType: hard
 
-"@frontegg/react-hooks@npm:7.138.0":
-  version: 7.138.0
-  resolution: "@frontegg/react-hooks@npm:7.138.0"
+"@frontegg/react-hooks@npm:7.140.0":
+  version: 7.140.0
+  resolution: "@frontegg/react-hooks@npm:7.140.0"
   dependencies:
     "@babel/runtime": "npm:^7.18.6"
-    "@frontegg/redux-store": "npm:7.138.0"
-    "@frontegg/types": "npm:7.138.0"
+    "@frontegg/redux-store": "npm:7.140.0"
+    "@frontegg/types": "npm:7.140.0"
     "@types/react": "npm:*"
     "@types/react-is": "npm:^17.0.7"
     get-value: "npm:^3.0.1"
     react-is: "npm:^17.0.2"
     use-sync-external-store: "npm:^1.2.2"
-  checksum: 10c0/9d1fbcc96ae075d6d0d1c366376a2a5c5355fc084a012ebd06971e67a0370beb0117a2dcf0ad49c8411ad2ddc22a77c8916e3ca83e97bce5b435a015c8fdb3c7
+  checksum: 10c0/8f4599195aafe2594af4bba9ce821c655eb19f3032c01b2e6c150df7755468659bf815bc8602956439632a170fcdbe865f7b2f49159921b79e21a53370c41781
   languageName: node
   linkType: hard
 
 "@frontegg/react@npm:^7.2.0":
-  version: 7.21.0
-  resolution: "@frontegg/react@npm:7.21.0"
+  version: 7.21.1
+  resolution: "@frontegg/react@npm:7.21.1"
   dependencies:
-    "@frontegg/js": "npm:7.138.0"
-    "@frontegg/react-hooks": "npm:7.138.0"
+    "@frontegg/js": "npm:7.140.0"
+    "@frontegg/react-hooks": "npm:7.140.0"
   peerDependencies:
     react: ">16.9.0"
     react-dom: ">16.9.0"
     react-router-dom: ">5.0.0"
-  checksum: 10c0/61e30764230582aafe5af5fb1b2cba72ec8115e553142f7050cc06c6bbe2f41ad8a40e14b5572bf37f6fda756343af68462cd225f10f00f4aa9d969a60970268
+  checksum: 10c0/9e5c84827d8176dcc3f0762407c8b3bb8d54fa07c991fa088b5b0d7e84543a8c5325ead3e436c2a53138664aaa08a01bea7bf45fd7165ed88c770da332fa060e
   languageName: node
   linkType: hard
 
-"@frontegg/redux-store@npm:7.138.0":
-  version: 7.138.0
-  resolution: "@frontegg/redux-store@npm:7.138.0"
+"@frontegg/redux-store@npm:7.140.0":
+  version: 7.140.0
+  resolution: "@frontegg/redux-store@npm:7.140.0"
   dependencies:
     "@babel/runtime": "npm:^7.18.6"
     "@frontegg/entitlements-javascript-commons": "npm:1.1.2"
-    "@frontegg/rest-api": "npm:7.138.0"
+    "@frontegg/rest-api": "npm:7.140.0"
     fast-deep-equal: "npm:3.1.3"
     get-value: "npm:^3.0.1"
     proxy-compare: "npm:^3.0.0"
     set-value: "npm:^4.1.0"
     uuid: "npm:^10.0.0"
-  checksum: 10c0/b4a3946825b59242ed5953c5dcf243e80d9747fe3a25a7f2df718206354e735240c823274d2f5532dc8f1bd777b20cfea1e6abb54b0412537df668cac48707ce
+  checksum: 10c0/ac4d0f113e09a6c1e461643d97f3276a278ede95c8cbea983c1a63f8d0a3f6f295a2d224a172c790d1d02ac5f8ae217d00142092d060aca91128bacc8ad68fd4
   languageName: node
   linkType: hard
 
-"@frontegg/rest-api@npm:7.138.0":
-  version: 7.138.0
-  resolution: "@frontegg/rest-api@npm:7.138.0"
+"@frontegg/rest-api@npm:7.140.0":
+  version: 7.140.0
+  resolution: "@frontegg/rest-api@npm:7.140.0"
   dependencies:
     "@babel/runtime": "npm:^7.18.6"
     "@frontegg/entitlements-javascript-commons": "npm:1.1.2"
-  checksum: 10c0/82e1193b2bc5253e0573de3ccaba8f4272693e908f14b851ccbe66e42af7446c984cd6c7b7b19b0e690d574fc8208819ad68275d5fa77b7f7f162aae5c747e7a
+  checksum: 10c0/49da73825ef641babd5645116d478024e4f31328f40d8b078117306806784f3f2da2dabf39e258d922ea56647083e66fbe464521c8ea78c474b9616ccf7bc5a1
   languageName: node
   linkType: hard
 
-"@frontegg/types@npm:7.138.0":
-  version: 7.138.0
-  resolution: "@frontegg/types@npm:7.138.0"
+"@frontegg/types@npm:7.140.0":
+  version: 7.140.0
+  resolution: "@frontegg/types@npm:7.140.0"
   dependencies:
     "@babel/runtime": "npm:^7.18.6"
-    "@frontegg/redux-store": "npm:7.138.0"
+    "@frontegg/redux-store": "npm:7.140.0"
     csstype: "npm:^3.0.9"
     deepmerge: "npm:^4.2.2"
-  checksum: 10c0/bbb89cbac82bcfb3e2ed77c31e7f658bbb4c6cbd4609a5bba429e5b1b9e0fbc19cd9111f819d973df4d4e06c586c65311993b6d311d205c8b4172d16f0bb0d4f
+  checksum: 10c0/1f60a3cd41f036fbf706eddfc1025ac29237fb84b9a22c13a7823fba49b29ab646f1aab0f603b742df5a962d60bdbd9f8e8da4d2793df27302ea9523057af6ad
   languageName: node
   linkType: hard
 
