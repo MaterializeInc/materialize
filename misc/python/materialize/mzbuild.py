@@ -60,8 +60,7 @@ class RustIncrementalBuildFailure(Exception):
 
 
 class CargoRegistryFetchFailure(Exception):
-    """A crates.io fetch that failed for transport reasons. Retrying recovers,
-    and the target directories must be kept: nothing in them is corrupted."""
+    """A transient failure fetching a Cargo dependency from a registry or Git."""
 
 
 def raise_if_retryable_build_failure(output: str) -> None:
@@ -74,8 +73,9 @@ def raise_if_retryable_build_failure(output: str) -> None:
         "truncated or malformed archive",
         "signal: 11, SIGSEGV",
     ]
-    registry_fetch_failure_msgs = [
+    fetch_failure_msgs = [
         "unable to update registry",
+        "network failure seems to have happened",
     ]
     # A cached build-script binary poisoned by cargo cache corruption dies
     # with a bare ENOENT before doing any work. Both halves are required,
@@ -92,7 +92,7 @@ def raise_if_retryable_build_failure(output: str) -> None:
         msg in output for msg in incremental_build_failure_msgs
     ):
         raise RustIncrementalBuildFailure()
-    if any(msg in output for msg in registry_fetch_failure_msgs):
+    if any(msg in output for msg in fetch_failure_msgs):
         raise CargoRegistryFetchFailure()
 
 
@@ -112,7 +112,7 @@ def exit_for_retryable_build_failure(
         # Nothing on disk is corrupted, so keep the target directories. Wiping
         # them would turn a network blip into a full rebuild of the workspace,
         # here and in every later job that shares the agent's target directory.
-        print("--- Detected transient cargo registry failure, retrying")
+        print("--- Detected transient Cargo fetch failure, retrying")
     sys.exit(199)
 
 
