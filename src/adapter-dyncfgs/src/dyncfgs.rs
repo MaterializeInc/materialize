@@ -142,6 +142,14 @@ pub const ENABLE_EXPRESSION_CACHE: Config<bool> = Config::new(
     ParameterScope::Environment,
 );
 
+/// Whether opening the catalog plans items in parallel by dependency wave.
+pub const ENABLE_PARALLEL_CATALOG_ITEM_PLANNING: Config<bool> = Config::new(
+    "enable_parallel_catalog_item_planning",
+    false,
+    "Plan catalog items in parallel by dependency wave when opening the catalog at startup.",
+    ParameterScope::Environment,
+);
+
 /// Whether to enable password authentication.
 pub const ENABLE_PASSWORD_AUTH: Config<bool> = Config::new(
     "enable_password_auth",
@@ -570,6 +578,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&ENABLE_INTROSPECTION_SUBSCRIBES)
         .add(&PLAN_INSIGHTS_NOTICE_FAST_PATH_CLUSTERS_OPTIMIZE_DURATION)
         .add(&ENABLE_EXPRESSION_CACHE)
+        .add(&ENABLE_PARALLEL_CATALOG_ITEM_PLANNING)
         .add(&ENABLE_PASSWORD_AUTH)
         .add(&READ_THEN_WRITE_MAX_DEPENDENCIES)
         .add(&OIDC_ISSUER)
