@@ -39,7 +39,7 @@ attrs==26.1.0
     #   confluent-kafka
     #   jsonschema
     #   referencing
-authlib==1.9.11
+authlib==1.9.12
     # via confluent-kafka
 babel==2.19.0
     # via jupyterlab-server
@@ -479,7 +479,7 @@ pytest==9.2.0
     #   pytest-split
 pytest-split==0.11.0
     # via -r requirements.in
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
     # via
     #   arrow
     #   botocore
@@ -577,7 +577,6 @@ shtab==1.14.2
 six==1.17.0
     # via
     #   junit-xml
-    #   python-dateutil
     #   rfc3339-validator
 soupsieve==4.1.5
     # via beautifulsoup4
@@ -667,6 +666,7 @@ tzdata==2026.6
     #   arrow
     #   pandas
     #   psycopg
+    #   python-dateutil
 uri-template==1.3.0
     # via jsonschema
 urllib3==2.8.1
