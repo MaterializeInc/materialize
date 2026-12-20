@@ -224,6 +224,7 @@ class RepositoryDetails:
         sanitizer: Whether to use a sanitizer (address, hwaddress, cfi, thread, leak, memory, none)
         antithesis: Whether to build the Rust binaries for Antithesis.
         cargo_workspace: The `cargo.Workspace` associated with the repository.
+        cargo_builds: The `CargoBuild` actions of all images in the repository.
         image_registry: The Docker image registry to pull images from and push
             images to.
         image_prefix: A prefix to apply to all Docker image names.
@@ -247,6 +248,7 @@ class RepositoryDetails:
         self.sanitizer = sanitizer
         self.antithesis = antithesis
         self.cargo_workspace = cargo.Workspace(root)
+        self.cargo_builds: list[CargoBuild] = []
         self.image_registry = image_registry
         self.image_prefix = image_prefix
         self.image_suffix = image_suffix()
@@ -825,8 +827,9 @@ def report_sccache_stats(env: dict[str, str]) -> None:
         # is "ReadOnly", and one that could not start is `None`.
         mode = stats["effective_cache_mode"]
         counters = stats["stats"]
+        # NOTE: `cache_errors` also counts compiles whose preprocessor fails,
+        # which every cold build has. Failed reads are in `cache_read_errors`.
         errors = {
-            "cache_errors": sum(counters["cache_errors"]["counts"].values()),
             "cache_read_errors": counters["cache_read_errors"],
             "cache_write_errors": counters["cache_write_errors"],
             "cache_timeouts": counters["cache_timeouts"],
@@ -1014,6 +1017,18 @@ class CargoBuild(CargoPreImage):
         for example in examples:
             cargo_build.extend(["--example", example])
             packages.add(rd.cargo_workspace.crate_for_example(example).name)
+        if sccache:
+            # Cargo unifies features over the selected packages. Selecting
+            # those of all images gives shared crates the same features, and
+            # cache keys, whichever images are built.
+            # NOTE: Without sccache this would only add compiles (`mz` alone:
+            # 451 to 735), so there an image's features still depend on which
+            # images are built with it, under the same tag.
+            for build in rd.cargo_builds:
+                for bin in build.bins:
+                    packages.add(rd.cargo_workspace.crate_for_bin(bin).name)
+                for example in build.examples:
+                    packages.add(rd.cargo_workspace.crate_for_example(example).name)
         cargo_build.extend(f"--package={p}" for p in packages)
 
         if rd.profile == Profile.RELEASE:
@@ -1929,6 +1944,13 @@ class Repository:
                 if name in self.compositions:
                     raise ValueError(f"composition {name} exists twice")
                 self.compositions[name] = parent
+
+        self.rd.cargo_builds = [
+            pre_image
+            for image in self.images.values()
+            for pre_image in image.pre_images
+            if isinstance(pre_image, CargoBuild)
+        ]
 
         # Validate dependencies.
         for image in self.images.values():
