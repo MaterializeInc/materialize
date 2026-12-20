@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use base64::prelude::*;
 use maplit::btreeset;
-use mz_adapter_types::dyncfgs::ENABLE_PARALLEL_CATALOG_ITEM_PLANNING;
 use mz_catalog::builtin::{BUILTINS, BuiltinTable};
 use mz_catalog::durable::objects::{SystemObjectDescription, SystemObjectMapping};
 use mz_catalog::durable::{MOCK_AUTHENTICATION_NONCE_KEY, Transaction};
@@ -42,6 +41,7 @@ use tracing::{error, info};
 use uuid::Uuid;
 
 // DO NOT add any more imports from `crate` outside of `crate::catalog`.
+use crate::catalog::apply::OpenItemPlanning;
 use crate::catalog::open::into_consolidatable_updates_startup;
 use crate::catalog::state::{LocalExpressionCache, ParsedItemCache};
 use crate::catalog::{BuiltinTableUpdate, CatalogState, ConnCatalog};
@@ -115,7 +115,8 @@ pub(crate) struct MigrateResult {
     pub(crate) post_item_updates: Vec<(StateUpdateKind, Timestamp, Diff)>,
 }
 
-/// Migrates all user items and loads them into `state`.
+/// Migrates all user items and loads them into `state`, in dependency waves if
+/// `plan_items_in_waves`.
 ///
 /// Returns the builtin updates corresponding to all user items.
 pub(crate) async fn migrate(
@@ -123,6 +124,7 @@ pub(crate) async fn migrate(
     tx: &mut Transaction<'_>,
     local_expr_cache: &mut LocalExpressionCache,
     item_updates: Vec<StateUpdate>,
+    plan_items_in_waves: bool,
     _now: NowFn,
     _boot_ts: Timestamp,
 ) -> Result<MigrateResult, anyhow::Error> {
@@ -133,7 +135,7 @@ pub(crate) async fn migrate(
         catalog_version
     );
 
-    let mut parsed_items = rewrite_ast_items(tx, |tx, id, stmt| {
+    let parsed_items = rewrite_ast_items(tx, |tx, id, stmt| {
         // Add per-item AST migrations below.
         //
         // Each migration should be a function that takes `stmt` (the AST
@@ -195,15 +197,13 @@ pub(crate) async fn migrate(
             .expect("known parameter");
     }
 
-    let plan_items_in_parallel =
-        ENABLE_PARALLEL_CATALOG_ITEM_PLANNING.get(state.system_config().dyncfgs());
+    let mut planning = OpenItemPlanning {
+        parsed_items,
+        in_waves: plan_items_in_waves,
+        ..Default::default()
+    };
     let (mut ast_builtin_table_updates, mut ast_catalog_updates) = state
-        .apply_updates_with_parsed_items(
-            item_updates,
-            local_expr_cache,
-            &mut parsed_items,
-            plan_items_in_parallel,
-        )
+        .apply_updates_for_open(item_updates, local_expr_cache, &mut planning)
         .await;
 
     info!("migrating from catalog version {:?}", catalog_version);

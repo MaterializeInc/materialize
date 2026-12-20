@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use futures::future::{BoxFuture, FutureExt};
 use itertools::{Either, Itertools};
 use mz_adapter_types::bootstrap_builtin_cluster_config::BootstrapBuiltinClusterConfig;
-use mz_adapter_types::dyncfgs::ENABLE_EXPRESSION_CACHE;
+use mz_adapter_types::dyncfgs::{ENABLE_EXPRESSION_CACHE, ENABLE_PARALLEL_CATALOG_ITEM_PLANNING};
 use mz_audit_log::{
     CreateOrDropClusterReplicaReasonV1, EventDetails, EventType, ObjectType, VersionedEvent,
 };
@@ -472,11 +472,14 @@ impl Catalog {
 
         // Migrate item ASTs.
         let (builtin_table_update, _catalog_updates) = if !config.skip_migrations {
+            let plan_items_in_waves =
+                ENABLE_PARALLEL_CATALOG_ITEM_PLANNING.get(state.system_config().dyncfgs());
             let migrate_result = migrate::migrate(
                 &mut state,
                 &mut txn,
                 &mut local_expr_cache,
                 item_updates,
+                plan_items_in_waves,
                 config.now,
                 config.boot_ts,
             )
