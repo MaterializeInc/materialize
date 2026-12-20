@@ -3503,6 +3503,27 @@ mod tests {
     /// hand. Read-then-write validation only reads the item type, `uses()`, and
     /// the optimized expression's temporal-ness, all of which a builtin view
     /// satisfies (user id + non-temporal).
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)]
+    // unsupported operation: can't call foreign function `rust_psm_stack_pointer` (SQL parser stack growth)
+    #[should_panic(expected = "differs from its parsed create_sql")]
+    fn parsed_item_cache_rejects_statement_unlike_create_sql() {
+        let parse = |sql| {
+            mz_sql::parse::parse(sql)
+                .expect("parses")
+                .into_element()
+                .ast
+        };
+        let id = CatalogItemId::User(1);
+        let mut parsed_items = ParsedItemCache::default();
+        parsed_items.insert(
+            id,
+            "CREATE VIEW v AS SELECT 1".into(),
+            parse("CREATE VIEW v AS SELECT 2"),
+        );
+        let _ = parsed_items.take(&id, "CREATE VIEW v AS SELECT 1");
+    }
+
     fn insert_synthetic_view_chain(catalog: &mut Catalog, base: u64, depth: usize) {
         use mz_ore::cast::CastFrom;
         use mz_sql::names::{DependencyIds, ResolvedIds};

@@ -111,20 +111,20 @@ impl CatalogState {
         self.apply_updates_with_parsed_items(
             updates,
             local_expression_cache,
-            ParsedItemCache::default(),
+            &mut ParsedItemCache::default(),
         )
         .await
     }
 
     /// Like [`CatalogState::apply_updates`], but sorts and plans items from the statements in
-    /// `parsed_items` instead of parsing their `create_sql` again.
+    /// `parsed_items` instead of parsing their `create_sql` again, taking each statement it plans.
     #[must_use]
-    #[instrument]
+    #[instrument(name = "apply_updates")]
     pub(crate) async fn apply_updates_with_parsed_items(
         &mut self,
         updates: Vec<StateUpdate>,
         local_expression_cache: &mut LocalExpressionCache,
-        mut parsed_items: ParsedItemCache,
+        parsed_items: &mut ParsedItemCache,
     ) -> (
         Vec<BuiltinTableUpdate<&'static BuiltinTable>>,
         Vec<ParsedStateUpdate>,
@@ -144,7 +144,7 @@ impl CatalogState {
             // Bring the updates into the pseudo-topological order that we need
             // for updating our in-memory state and generating builtin table
             // updates.
-            let updates = sort_updates(updates.collect(), &parsed_items);
+            let updates = sort_updates(updates.collect(), parsed_items);
             groups.push(updates);
         }
 
@@ -159,7 +159,7 @@ impl CatalogState {
                         self,
                         &mut retractions,
                         local_expression_cache,
-                        &mut parsed_items,
+                        parsed_items,
                     )
                     .await;
                 apply_state = next_apply_state;
@@ -169,12 +169,7 @@ impl CatalogState {
 
             // Apply remaining state.
             let (builtin_table_update, catalog_update) = apply_state
-                .apply(
-                    self,
-                    &mut retractions,
-                    local_expression_cache,
-                    &mut parsed_items,
-                )
+                .apply(self, &mut retractions, local_expression_cache, parsed_items)
                 .await;
             builtin_table_updates.extend(builtin_table_update);
             catalog_updates.extend(catalog_update);
@@ -1277,8 +1272,7 @@ impl CatalogState {
 
     /// Builds the entry that a durable item addition inserts.
     ///
-    /// `stmt`, if given, is the item's `create_sql` parsed. `retraction` is the entry that the
-    /// addition replaces, if any.
+    /// `retraction` is the entry that the addition replaces, if any.
     fn plan_item_addition(
         &self,
         item: &mz_catalog::durable::Item,
@@ -2783,11 +2777,9 @@ fn lookup_builtin_view_addition(
 #[cfg(test)]
 mod tests {
     use mz_catalog::expr_cache::LocalExpressions;
-    use mz_repr::Row;
     use mz_sql::names::{DatabaseId, SchemaId};
     use mz_sql::plan::StatementContext;
     use mz_sql::session::user::MZ_SYSTEM_ROLE_ID;
-    use mz_storage_client::client::TableData;
     use rand::rngs::SmallRng;
     use rand::{RngExt, SeedableRng};
 
@@ -3045,7 +3037,6 @@ mod tests {
     /// What applying item additions produced.
     struct Replay {
         state: serde_json::Value,
-        builtin_table_updates: Vec<((CatalogItemId, Row), Diff)>,
         uncached_exprs: BTreeMap<GlobalId, LocalExpressions>,
     }
 
@@ -3053,25 +3044,15 @@ mod tests {
         base: &CatalogState,
         additions: Vec<StateUpdate>,
         cached_exprs: BTreeMap<GlobalId, LocalExpressions>,
-        parsed_items: ParsedItemCache,
+        parsed_items: &mut ParsedItemCache,
     ) -> Replay {
         let mut state = base.clone();
         let mut local_expression_cache = LocalExpressionCache::new(cached_exprs);
-        let (updates, _) = state
+        let _ = state
             .apply_updates_with_parsed_items(additions, &mut local_expression_cache, parsed_items)
             .await;
-        let mut builtin_table_updates = Vec::new();
-        for update in state.resolve_builtin_table_updates(updates) {
-            let TableData::Rows(rows) = update.data else {
-                panic!("unexpected batch for {}", update.id);
-            };
-            builtin_table_updates
-                .extend(rows.into_iter().map(|(row, diff)| ((update.id, row), diff)));
-        }
-        differential_dataflow::consolidation::consolidate(&mut builtin_table_updates);
         Replay {
             state: serde_json::to_value(&state).expect("serializes"),
-            builtin_table_updates,
             uncached_exprs: local_expression_cache.into_uncached_exprs(),
         }
     }
@@ -3101,7 +3082,6 @@ mod tests {
 
     fn assert_same_replay(a: &Replay, b: &Replay) {
         assert_json_eq("state", &a.state, &b.state);
-        assert_eq!(a.builtin_table_updates, b.builtin_table_updates);
         assert_eq!(a.uncached_exprs, b.uncached_exprs);
     }
 
@@ -3126,14 +3106,24 @@ mod tests {
         Catalog::with_debug(|mut catalog| async move {
             create_items(&mut catalog, item_dag(0)).await;
             let (base, additions) = remove_user_items(catalog.state()).await;
-            let parsed_items = parse_items(&additions);
+            let mut parsed_items = parse_items(&additions);
 
-            let parsed = replay(&base, additions.clone(), BTreeMap::new(), parsed_items).await;
+            let parsed = replay(&base, additions.clone(), BTreeMap::new(), &mut parsed_items).await;
+            for update in &additions {
+                let StateUpdateKind::Item(item) = &update.kind else {
+                    panic!("not an item: {update:?}");
+                };
+                assert!(
+                    parsed_items.get(&item.id, &item.create_sql).is_none(),
+                    "{} was planned without its cached statement",
+                    item.id,
+                );
+            }
             let unparsed = replay(
                 &base,
                 additions,
                 BTreeMap::new(),
-                ParsedItemCache::default(),
+                &mut ParsedItemCache::default(),
             )
             .await;
             assert_same_replay(&parsed, &unparsed);

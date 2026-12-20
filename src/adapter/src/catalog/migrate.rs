@@ -91,9 +91,9 @@ where
         f(tx, item.id, &mut stmt)?;
 
         let create_sql = stmt.to_ast_string_stable();
-        // Planning a cached statement stands in for parsing `create_sql`, so cache only
-        // statements that the rewrites left unchanged. A rewritten statement need not print
-        // and parse back to itself.
+        // NOTE: Cache only statements that the rewrites left unchanged. A rewritten statement
+        // need not print and parse back to itself, so planning it could differ from planning
+        // the persisted `create_sql` on the next boot.
         if create_sql == item.create_sql {
             parsed_items.insert(item.id, create_sql, stmt);
         } else {
@@ -130,7 +130,7 @@ pub(crate) async fn migrate(
         catalog_version
     );
 
-    let parsed_items = rewrite_ast_items(tx, |tx, id, stmt| {
+    let mut parsed_items = rewrite_ast_items(tx, |tx, id, stmt| {
         // Add per-item AST migrations below.
         //
         // Each migration should be a function that takes `stmt` (the AST
@@ -193,7 +193,7 @@ pub(crate) async fn migrate(
     }
 
     let (mut ast_builtin_table_updates, mut ast_catalog_updates) = state
-        .apply_updates_with_parsed_items(item_updates, local_expr_cache, parsed_items)
+        .apply_updates_with_parsed_items(item_updates, local_expr_cache, &mut parsed_items)
         .await;
 
     info!("migrating from catalog version {:?}", catalog_version);
@@ -1355,6 +1355,8 @@ fn rewrite_interval_option_floor_1s(
 
 #[cfg(test)]
 mod tests {
+    use mz_sql::session::user::MZ_SYSTEM_ROLE_ID;
+
     use super::*;
     use crate::catalog::Catalog;
 
@@ -1496,6 +1498,81 @@ mod tests {
                 assert!(
                     !unfinalized.contains(&mv_shard),
                     "the materialized view's shard is still in use"
+                );
+            }
+            catalog.expire().await;
+        })
+        .await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // slow
+    async fn rewrite_ast_items_caches_only_unrewritten_items() {
+        let canonical = |sql| {
+            mz_sql::parse::parse(sql)
+                .expect("parses")
+                .into_element()
+                .ast
+                .to_ast_string_stable()
+        };
+        let unchanged_sql =
+            canonical(r#"CREATE VIEW "materialize"."public"."unchanged" AS SELECT 1"#);
+        let pinned_sql = canonical(
+            r#"CREATE VIEW "materialize"."public"."pinned" AS SELECT 1 FROM [s518 AS "mz_catalog"."mz_audit_events" VERSION 0]"#,
+        );
+
+        Catalog::with_debug(|catalog| async move {
+            {
+                let mut storage = catalog.storage().await;
+                let mut tx = storage.transaction().await.expect("transaction");
+                let schema_id = tx.get_schemas().next().expect("a schema exists").id;
+                let ids = tx.allocate_user_item_ids(2).expect("allocates ids");
+                let (unchanged_id, pinned_id) = (ids[0].0, ids[1].0);
+                let items = [("unchanged", &unchanged_sql), ("pinned", &pinned_sql)];
+                for ((id, global_id), (name, sql)) in ids.into_iter().zip(items) {
+                    tx.insert_user_item(
+                        id,
+                        global_id,
+                        schema_id,
+                        name,
+                        sql.clone(),
+                        MZ_SYSTEM_ROLE_ID,
+                        Vec::new(),
+                        &Default::default(),
+                        BTreeMap::new(),
+                        None,
+                    )
+                    .expect("inserts item");
+                }
+
+                let parsed_items = rewrite_ast_items(&mut tx, |_tx, _id, stmt| {
+                    ast_rewrite_strip_builtin_version_pins(stmt)
+                })
+                .expect("rewrites");
+
+                let rewritten_sql = tx
+                    .get_items()
+                    .find(|item| item.id == pinned_id)
+                    .expect("item exists")
+                    .create_sql;
+                assert_ne!(
+                    rewritten_sql, pinned_sql,
+                    "the rewrite must change the item"
+                );
+                assert_eq!(
+                    parsed_items.get(&unchanged_id, &unchanged_sql),
+                    Some(
+                        &mz_sql::parse::parse(&unchanged_sql)
+                            .expect("parses")
+                            .into_element()
+                            .ast
+                    ),
+                    "an unrewritten item must be cached",
+                );
+                assert_eq!(
+                    parsed_items.get(&pinned_id, &rewritten_sql),
+                    None,
+                    "a rewritten item must not be cached",
                 );
             }
             catalog.expire().await;
