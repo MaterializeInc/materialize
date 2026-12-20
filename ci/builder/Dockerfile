@@ -358,7 +358,7 @@ ARG HTMLTEST_AMD64=v0.17.0@775c597ee74899d6002cd2d93076f897f4ba68686bceabe2e5d72
 # renovate: datasource=github-release-attachments depName=gohugoio/hugo
 ARG HUGO_AMD64=v0.172.3@ef3410838b4e45d9ed2daeb8d0bfb788c5bd1f8a0ea5d7c83408c711a2447846
 # renovate: datasource=github-release-attachments depName=sass/dart-sass
-ARG DART_SASS_AMD64=1.109.0@0dfa237edc701f59aaaf2799a649ae7cf8f216b05b15fd52dc980fd2ab2910e8
+ARG DART_SASS_AMD64=2.1.0@cafcf7b4688f452f5ac8ad0252bea53d611f8048eccb9e2c7a46249493192dd0
 
 RUN if [ $ARCH_GCC = x86_64 ]; then \
     HTMLTEST_VERSION=${HTMLTEST_AMD64%@*} \
