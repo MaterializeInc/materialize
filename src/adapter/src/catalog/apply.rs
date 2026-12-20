@@ -3278,11 +3278,7 @@ mod tests {
 
     /// Adds replacements of `rhs` to `additions`. `create_items` cannot create them, because a
     /// debug catalog has no storage collection for the target.
-    async fn add_replacements(
-        catalog: &mut Catalog,
-        additions: &mut Vec<StateUpdate>,
-        names: &[&str],
-    ) {
+    async fn add_replacements(catalog: &Catalog, additions: &mut Vec<StateUpdate>, names: &[&str]) {
         let session = Session::dummy();
         let template = additions
             .iter()
@@ -3549,7 +3545,7 @@ mod tests {
         Catalog::with_debug(|mut catalog| async move {
             create_items(&mut catalog, item_dag(1)).await;
             let (base, mut additions) = remove_user_items(catalog.state()).await;
-            add_replacements(&mut catalog, &mut additions, &["rhs_next"]).await;
+            add_replacements(&catalog, &mut additions, &["rhs_next"]).await;
             // Leave every other expression uncached.
             let cold = replay(
                 &base,
@@ -3665,7 +3661,7 @@ mod tests {
         Catalog::with_debug(|mut catalog| async move {
             create_items(&mut catalog, item_dag(3)).await;
             let (base, mut additions) = remove_user_items(catalog.state()).await;
-            add_replacements(&mut catalog, &mut additions, &["rhs_next", "rhs_other"]).await;
+            add_replacements(&catalog, &mut additions, &["rhs_next", "rhs_other"]).await;
 
             let [sequential, parallel] = panics(&base, additions).await;
             assert!(
