@@ -160,6 +160,12 @@ const authSocialColumnStyle = {
   width: "100%",
 };
 
+// The card's text rules, inside an alert. One class more than those rules, so
+// it outranks them.
+export const AUTH_ALERT_TEXT = ["subtitle2", "body1", "body1Bold"]
+  .map((variant) => `& .MuiAlert-root .MuiTypography-${variant}`)
+  .join(", ");
+
 const buildFronteggTheme: ({
   requiresExternalRegistration,
 }: {
@@ -245,6 +251,14 @@ const buildFronteggTheme: ({
       // device" option, is about 2:1 on this card.
       "& .MuiTypography-body1, & .MuiTypography-body1Bold": {
         color: AUTH_COLORS.textMuted,
+      },
+      // An alert keeps its own text colour. Frontegg's warning and info alerts
+      // are light, as around the MFA recovery code, and the muted text does
+      // not show on them.
+      [AUTH_ALERT_TEXT]: { color: "inherit" },
+      // Frontegg's own text colour on those two is about 2.5:1 and 3.2:1.
+      "& .MuiAlert-standardWarning, & .MuiAlert-standardInfo": {
+        color: AUTH_COLORS.cardTop,
       },
       // A dashed ghost frame around the solid card.
       outline: `1px dashed ${AUTH_COLORS.cardFrame}`,

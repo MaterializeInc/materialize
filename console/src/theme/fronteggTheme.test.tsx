@@ -15,7 +15,7 @@ import React from "react";
 import { REGISTER_URL } from "~/externalUrls";
 import { SIGN_UP_PATH } from "~/fronteggRoutes";
 
-import { getFronteggTheme } from "./fronteggTheme";
+import { AUTH_ALERT_TEXT, getFronteggTheme } from "./fronteggTheme";
 import { lightTheme } from "./index";
 
 type SignupMessage = (props?: { goToSignup?: () => void }) => React.ReactNode;
@@ -85,6 +85,48 @@ describe("getFronteggTheme palette", () => {
     expect(shades.length).toBeGreaterThan(0);
     for (const shade of shades) {
       expect(shade).toMatch(MUI_COLOR);
+    }
+  });
+});
+
+/** The WCAG contrast ratio of two `#RRGGBB` colours. */
+const contrast = (a: string, b: string) => {
+  const luminance = (hex: string) => {
+    const [r, g, blue] = [1, 3, 5]
+      .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * blue;
+  };
+  const [light, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (light + 0.05) / (dark + 0.05);
+};
+
+describe("getFronteggTheme alerts", () => {
+  it("leaves an alert's text in the alert's own colour", () => {
+    const boxStyle = getFronteggTheme({ requiresExternalRegistration: true })
+      .loginBox?.boxStyle as Record<string, unknown>;
+    // Every text variant the card recolours, which would hide it on a light
+    // alert.
+    const recoloured = Object.keys(boxStyle)
+      .filter((selector) => !selector.includes(".MuiAlert-root"))
+      .flatMap((selector) => selector.match(/\.MuiTypography-\w+/g) ?? []);
+
+    expect(recoloured).toContain(".MuiTypography-subtitle2");
+    for (const variant of recoloured) {
+      expect(AUTH_ALERT_TEXT).toContain(`& .MuiAlert-root ${variant}`);
+    }
+    expect(boxStyle[AUTH_ALERT_TEXT]).toEqual({ color: "inherit" });
+  });
+
+  it("sets dark text on the light warning and info alerts", () => {
+    const boxStyle = getFronteggTheme({ requiresExternalRegistration: true })
+      .loginBox?.boxStyle as Record<string, { color: string }>;
+    const { color } =
+      boxStyle["& .MuiAlert-standardWarning, & .MuiAlert-standardInfo"];
+
+    // Frontegg 7.138.0's fills for the two, on its dark theme.
+    for (const fill of ["#F9F4E2", "#E2EEF9"]) {
+      expect(contrast(color, fill)).toBeGreaterThan(4.5);
     }
   });
 });
