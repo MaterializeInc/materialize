@@ -340,6 +340,11 @@ def get_variable_system_parameters(
         VariableSystemParameter(
             "compute_apply_column_demands", "true", ["true", "false"]
         ),
+        # On by default so CI exercises parallel catalog item planning, which
+        # is off in production while it earns trust.
+        VariableSystemParameter(
+            "enable_parallel_catalog_item_planning", "true", ["true", "false"]
+        ),
         # On by default so CI exercises the jq function, which is off in
         # production while it earns trust.
         VariableSystemParameter("enable_jq", "true", ["true", "false"]),
