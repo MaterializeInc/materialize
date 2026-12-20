@@ -1274,6 +1274,10 @@ body.dark .content {
     pre code {
         color: var(--sub);
     }
+
+    pre.mermaid > svg {
+        background-color: var(--white);
+    }
 }
 
 .back-to-top {
