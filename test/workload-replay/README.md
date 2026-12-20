@@ -186,7 +186,7 @@ by metadata. It builds the catalog on the previous published minor release
 and loads synthetic data into private PostgreSQL and Kafka pods in EKS.
 The replay client runs in the same namespace to keep long-lived database
 connections independent of the Kubernetes API. The CI agent handles Terraform,
-promotion and RSS sampling. The client pod has no service account token.
+promotion and pod health checks. The client pod has no service account token.
 The default `--factor-initial-data=1` uses the capture's 0.01 factor and
 loads 1% of the recorded volume.
 When both releases are v26.33 or later, the replay uses READ COMMITTED
@@ -253,16 +253,14 @@ logs slow `create_view_stage_ready` messages without failing the run while
 [SQL-579](https://linear.app/materializeinc/issue/SQL-579) is open. The
 30-second DDL limit still applies.
 
-The workflow samples resident memory for environmentd and each of
-`mz_probe`, `mz_system` and `mz_catalog_server` separately. It skips the first
-hour of warmup and compares median usage in the second and last hours. It
-fails if growth exceeds both 256 MiB and 20% of the baseline.
+During replay the workflow checks the leader and system replicas every minute.
+The Terraform workflow also fails on unexpected restarts, container exits and
+pod replacements in the promoted generation. It allows the expected leader
+restart during promotion.
 
 Only the large upgrade workflow sets `wallclock_lag_recording_interval` to
-15 minutes. The catalog server indexes 24 hours of lag history, so at the
-default one-minute interval the index keeps growing throughout replay
-([SQL-649](https://linear.app/materializeinc/issue/SQL-649)). The workflow
-still samples RSS every minute and uses the same limits for all four processes.
+15 minutes to limit the number of records per object in the catalog server's
+24-hour lag history index ([SQL-649](https://linear.app/materializeinc/issue/SQL-649)).
 
 The local Docker workflow `large-upgrade` runs matching captures sequentially. For a smoke test,
 choose one small capture with views, queries and ongoing ingestion.

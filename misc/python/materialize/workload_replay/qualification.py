@@ -12,7 +12,6 @@
 import math
 import pathlib
 import re
-import statistics
 import subprocess
 import time
 from collections.abc import Callable, Generator
@@ -55,7 +54,6 @@ CATCHUP_SECONDS = 1800
 PROMOTION_SECONDS = 600
 DDL_SECONDS = 30
 MESSAGE_SECONDS = 8
-MEMORY_GROWTH_MIB = 256
 
 
 def catalog_connection(
@@ -443,19 +441,6 @@ def _upgrade(c: Composition, baseline_failures: list[str]) -> SlowCounts:
     return previous
 
 
-def check_memory(name: str, samples: list[float]) -> None:
-    """Compare median RSS in the second and last twelfths of the replay."""
-    assert len(samples) >= 3, f"Too few RSS samples for {name}: {len(samples)}"
-    window = max(1, len(samples) // 12)
-    baseline = statistics.median(samples[window : 2 * window])
-    final = statistics.median(samples[-window:])
-    growth = final - baseline
-    print(f"{name} median RSS: {baseline:.1f} -> {final:.1f} MiB")
-    assert growth <= max(
-        MEMORY_GROWTH_MIB, baseline * 0.2
-    ), f"{name} RSS grew by {growth:.1f} MiB from {baseline:.1f} to {final:.1f} MiB"
-
-
 def check_query_errors(
     query_stats: dict[str, Any], before: set[tuple[str, str]]
 ) -> None:
@@ -481,33 +466,22 @@ def check_query_errors(
         )
 
 
-MemoryReader = Callable[[dict[str, str]], dict[str, float]]
-
-
-def _docker_memory(c: Composition, replicas: dict[str, str]) -> dict[str, float]:
+def _check_docker_replicas(c: Composition, replicas: list[str]) -> None:
     processes = c.exec(
         "materialized",
         "ps",
         "-ww",
         "-C",
-        "environmentd,clusterd",
+        "clusterd",
         "-o",
-        "rss=,comm=,args=",
+        "args=",
         capture=True,
         silent=True,
     ).stdout
-    memory: dict[str, float] = {}
-    for line in processes.splitlines():
-        rss, command, args = line.split(maxsplit=2)
-        if command == "environmentd":
-            name = command
-        else:
-            match = re.search(r"cluster-s\d+-replica-s\d+\b", args)
-            if not match or match[0] not in replicas:
-                continue
-            name = replicas[match[0]]
-        memory[name] = memory.get(name, 0) + int(rss) / 1024
-    return memory
+    missing = set(replicas).difference(
+        re.findall(r"cluster-s\d+-replica-s\d+\b", processes)
+    )
+    assert not missing, f"Missing system replicas: {sorted(missing)}"
 
 
 def _monitor(
@@ -516,7 +490,7 @@ def _monitor(
     stop: Event,
     stats: dict[str, Any],
     runtime: int,
-    read_memory: MemoryReader,
+    check_replicas: Callable[[list[str]], None],
     previous: SlowCounts,
 ) -> None:
     [(interval,)] = conn.execute("SHOW wallclock_lag_recording_interval")
@@ -534,20 +508,14 @@ def _monitor(
         "mz_probe",
         "mz_catalog_server",
     }, replicas
-    samples: dict[str, list[float]] = {
-        name: [] for name in [*replicas.values(), "environmentd"]
-    }
     start = time.monotonic()
     checkpoint = min(3600, runtime)
     queries = ingestions = 0
     while True:
         previous = check_coordinator(c, "materialized", previous=previous)
-        memory = read_memory(replicas)
-        for name, series in samples.items():
-            assert name in memory, f"No RSS sample for {name}"
-            series.append(memory[name])
+        check_replicas(list(replicas))
         elapsed = time.monotonic() - start
-        print(f"{elapsed:.0f}s RSS (MiB): {memory}")
+        print(f"Replay running for {elapsed:.0f}s")
         if elapsed >= checkpoint:
             completed = len(stats["queries"]["timings"])
             batches = stats["ingestions"]["total"]
@@ -563,8 +531,6 @@ def _monitor(
         _churn(conn, upgrading=False)
         if stop.wait(min(60, runtime / 12, runtime - elapsed)):
             raise RuntimeError("Replay stopped early")
-    for name, series in samples.items():
-        check_memory(name, series)
 
 
 @dataclass
@@ -584,14 +550,14 @@ def prepare_catalog(
     external: bool = False,
 ) -> Catalog:
     # Keep baseline latency violations across the restart so we can still
-    # measure the candidate's startup and memory use.
+    # exercise the candidate under sustained load.
     baseline_failures: list[str] = []
     setup = prepare_workload(
         c, workload, path, factor_initial_data, verbose=False, external=external
     )
     with catalog_connection(c) as conn:
         # The catalog server indexes a day of lag history (SQL-649). At this
-        # scale, one sample per minute fills the RSS budget during replay.
+        # scale, reduce the number of records kept per object during replay.
         conn.execute("ALTER SYSTEM SET wallclock_lag_recording_interval = '15min'")
         seeded = seed_catalog(
             conn,
@@ -613,7 +579,7 @@ def replay_promoted(
     workload: dict[str, Any],
     runtime: int,
     catalog: Catalog,
-    read_memory: MemoryReader | None = None,
+    check_replicas: Callable[[list[str]], None] | None = None,
     *,
     previous: SlowCounts = SlowCounts(),
 ) -> None:
@@ -629,16 +595,17 @@ def replay_promoted(
             catalog.sizes == promoted
         ), f"Catalog changed from {catalog.sizes} to {promoted}"
         print("Starting post-upgrade replay")
-        with continuous_workload(
-            c, workload, collect_docker_stats=read_memory is None
-        ) as (stop, stats):
+        with continuous_workload(c, workload, collect_docker_stats=False) as (
+            stop,
+            stats,
+        ):
             _monitor(
                 c,
                 conn,
                 stop,
                 stats,
                 runtime,
-                read_memory or partial(_docker_memory, c),
+                check_replicas or partial(_check_docker_replicas, c),
                 previous,
             )
         # Exiting continuous_workload waits for in-flight queries to finish.

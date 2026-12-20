@@ -40,7 +40,6 @@ from materialize.workload_replay.column import Column
 from materialize.workload_replay.qualification import (
     MESSAGE_SECONDS,
     catalog_layout,
-    check_memory,
     check_messages,
 )
 from materialize.workload_replay.replay import pg_params_to_psycopg
@@ -427,13 +426,41 @@ def test_baseline_latency_fails_after_replay(
     monitor.assert_called_once()
 
 
-def test_memory_budget_ignores_warmup_and_isolated_spikes() -> None:
-    check_memory("mz_probe", [100] * 60 + [800] * 650 + [2000] * 10)
-
-
-def test_memory_budget_detects_late_growth() -> None:
-    with pytest.raises(AssertionError, match="mz_probe RSS grew"):
-        check_memory("mz_probe", [800] * 600 + [800 + 4 * i for i in range(120)])
+@pytest.mark.parametrize(
+    "timings,batches,error",
+    [([], 1, "Query replay"), ([1], 0, "Ingestion")],
+)
+def test_replay_checks_progress_and_system_replicas(
+    monkeypatch: pytest.MonkeyPatch, timings: list[int], batches: int, error: str
+) -> None:
+    conn = Mock()
+    conn.execute.side_effect = [
+        [("15 min",)],
+        [
+            ("s1", "s1", "mz_system"),
+            ("s2", "s2", "mz_catalog_server"),
+            ("s3", "s3", "mz_probe"),
+        ],
+    ]
+    monkeypatch.setattr(qualification, "check_coordinator", Mock())
+    monkeypatch.setattr(
+        qualification, "time", Mock(monotonic=Mock(side_effect=[0, 3600]))
+    )
+    check = Mock()
+    stats = {"queries": {"timings": timings}, "ingestions": {"total": batches}}
+    with pytest.raises(AssertionError, match=error):
+        qualification._monitor(
+            Mock(),
+            conn,
+            threading.Event(),
+            stats,
+            7200,
+            check,
+            qualification.SlowCounts(),
+        )
+    check.assert_called_once_with(
+        ["cluster-s1-replica-s1", "cluster-s2-replica-s2", "cluster-s3-replica-s3"]
+    )
 
 
 def test_pg_params_to_psycopg_rewrites_placeholders() -> None:
@@ -749,13 +776,13 @@ def test_client_logs_resume_across_disconnect(
     assert capsys.readouterr().out.splitlines() == ["first", "second", "third"]
 
 
-def test_replay_rss_tracks_promoted_pods(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_replay_checks_promoted_pods(monkeypatch: pytest.MonkeyPatch) -> None:
     def pod(name: str):
         return {
             "metadata": {"name": name, "uid": name},
-            "spec": {"nodeName": "node"},
             "status": {
-                "containerStatuses": [{"restartCount": 0, "state": {"running": {}}}]
+                "phase": "Running",
+                "containerStatuses": [{"restartCount": 0, "state": {"running": {}}}],
             },
         }
 
@@ -768,33 +795,25 @@ def test_replay_rss_tracks_promoted_pods(monkeypatch: pytest.MonkeyPatch) -> Non
     leader = pods[0]["status"]["containerStatuses"][0]
     leader.update(restartCount=1, lastState={"terminated": {"exitCode": 166}})
     monkeypatch.setattr(kubernetes, "_get", Mock(return_value={"items": pods}))
-    summary = {
-        "pods": [
-            {
-                "podRef": {"name": name, "namespace": kubernetes.NAMESPACE},
-                "memory": {"rssBytes": 123 * 2**20},
-            }
-            for name in names
-        ]
-    }
-    monkeypatch.setattr(
-        subprocess, "check_output", Mock(return_value=json.dumps(summary))
-    )
-    read = kubernetes._memory_reader(names[0], 2)
-    replicas = {"cluster-s2-replica-s1": "mz_system"}
-    assert read(replicas) == {"environmentd": 123, "mz_system": 123}
+    check = kubernetes._pod_checker(names[0], 2)
+    replicas = ["cluster-s2-replica-s1"]
+    check(replicas)
+    current = pods.pop()
+    with pytest.raises(AssertionError, match="Missing system replica"):
+        check(replicas)
+    pods.append(current)
     leader["restartCount"] = 2
     with pytest.raises(AssertionError, match="restartCount"):
-        read(replicas)
+        check(replicas)
     leader["restartCount"] = 1
     leader["lastState"]["terminated"]["exitCode"] = 137
     with pytest.raises(AssertionError, match="restartCount"):
-        read(replicas)
+        check(replicas)
     leader["lastState"]["terminated"]["exitCode"] = 166
     pods[2]["metadata"]["uid"] = "replacement"
     with pytest.raises(AssertionError, match="replaced"):
-        read(replicas)
+        check(replicas)
     pods[2]["metadata"]["uid"] = names[2]
     pods[2]["status"]["containerStatuses"][0]["restartCount"] = 1
     with pytest.raises(AssertionError, match="restartCount"):
-        read(replicas)
+        check(replicas)

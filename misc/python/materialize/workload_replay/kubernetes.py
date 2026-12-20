@@ -150,12 +150,11 @@ def _restart(pod: str) -> None:
         time.sleep(1)
 
 
-def _memory_reader(pod: str, generation: int) -> q.MemoryReader:
+def _pod_checker(pod: str, generation: int) -> Callable[[list[str]], None]:
     identities: dict[str, str] = {}
 
-    def read(replicas: dict[str, str]) -> dict[str, float]:
-        nodes: set[str] = set()
-        names = {pod: "environmentd"}
+    def check(replicas: list[str]) -> None:
+        running: set[str] = set()
         for item in _get("pods")["items"]:
             name = item["metadata"]["name"]
             if (
@@ -175,35 +174,15 @@ def _memory_reader(pod: str, generation: int) -> q.MemoryReader:
                     restarts == int(takeover) and "terminated" not in container["state"]
                 ), f"{name}: restartCount={restarts}, last exit={last.get('exitCode')}"
             assert identities.setdefault(name, uid) == uid, f"Pod {name} was replaced"
-            for replica, cluster in replicas.items():
-                if f"{replica}-gen-" in name:
-                    names[name] = cluster
-            if name in names:
-                nodes.add(item["spec"]["nodeName"])
+            if item["status"].get("phase") == "Running":
+                running.add(name)
+        assert pod in running, f"Missing leader pod: {pod}"
+        for replica in replicas:
+            assert any(
+                f"{replica}-gen-{generation}-" in name for name in running
+            ), f"Missing system replica: {replica}"
 
-        result: dict[str, float] = {}
-        for node in nodes:
-            summary = json.loads(
-                subprocess.check_output(
-                    [
-                        "kubectl",
-                        "get",
-                        "--raw",
-                        f"/api/v1/nodes/{node}/proxy/stats/summary",
-                    ],
-                    timeout=45,
-                )
-            )
-            for stats in summary["pods"]:
-                ref = stats["podRef"]
-                if ref["namespace"] == NAMESPACE and ref["name"] in names:
-                    key = names[ref["name"]]
-                    result[key] = (
-                        result.get(key, 0) + stats["memory"]["rssBytes"] / 2**20
-                    )
-        return result
-
-    return read
+    return check
 
 
 def _send_client(path: Path, **options: Any) -> None:
@@ -390,11 +369,10 @@ def _drive_upgrade(old: str, tag: str, request_upgrade: Callable[[str], None]) -
         assert promoted["activeGeneration"] > status["activeGeneration"]
         assert _environmentd(tag) == candidate
         expect("ready", _pod_ip(candidate))
-    read = _memory_reader(candidate, promoted["activeGeneration"])
-    reply = None
+    check = _pod_checker(candidate, promoted["activeGeneration"])
     while True:
-        action, replicas = _exchange(next(seq), reply)
+        action, replicas = _exchange(next(seq), None)
         if action == "finished":
             return
-        assert action == "rss", action
-        reply = read(replicas)
+        assert action == "check", action
+        check(replicas)

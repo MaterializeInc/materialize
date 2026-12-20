@@ -100,7 +100,7 @@ def run(
             workload,
             runtime,
             catalog,
-            lambda replicas: _request("rss", replicas),
+            lambda replicas: _request("check", replicas),
             previous=previous,
         )
 
