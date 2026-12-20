@@ -337,3 +337,15 @@ mcp-developer
 ----
 200 OK
 {"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: id must be a string or an integer","data":{"error_type":"InvalidRequest"}}}
+
+mcp-developer
+{"jsonrpc":"2.0","id":100,"method":"ping"}
+----
+200 OK
+{"jsonrpc":"2.0","id":100,"result":{}}
+
+mcp-developer
+{"jsonrpc":"2.0","id":"keepalive","method":"ping","params":{"_meta":{"progressToken":0}}}
+----
+200 OK
+{"jsonrpc":"2.0","id":"keepalive","result":{}}
