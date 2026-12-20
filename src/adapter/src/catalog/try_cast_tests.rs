@@ -83,6 +83,7 @@ async fn test_try_cast_wraps_every_stage_of_every_cast() {
             .deserialize_item(
                 gid,
                 "CREATE TYPE materialize.public.rec AS (a pg_catalog.int8, b pg_catalog.text)",
+                None,
                 &BTreeMap::new(),
                 &mut LocalExpressionCache::Closed,
                 None,
