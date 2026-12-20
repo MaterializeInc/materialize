@@ -53,7 +53,7 @@ from materialize.workload_replay.config import (
     cluster_replica_sizes,
 )
 from materialize.workload_replay.executor import benchmark, test
-from materialize.workload_replay.qualification import qualify
+from materialize.workload_replay.qualification import parse_upgrade_args, qualify
 from materialize.workload_replay.util import (
     get_paths,
     load_workload,
@@ -381,20 +381,7 @@ def workflow_benchmark(c: Composition, parser: WorkflowArgumentParser) -> None:
 def workflow_large_upgrade(c: Composition, parser: WorkflowArgumentParser) -> None:
     """Upgrade a large catalog under DDL churn and monitor sustained replay."""
     parser.add_argument("files", nargs="*", default=["*.yml"])
-    parser.add_argument(
-        "--scale",
-        type=float,
-        default=1,
-        help="multiplier for added schemas and clusters",
-    )
-    parser.add_argument("--factor-initial-data", type=float, default=1)
-    parser.add_argument(
-        "--runtime", type=int, default=12 * 3600, help="seconds of post-upgrade replay"
-    )
-    parser.add_argument("--seed", default="1")
-    args = parser.parse_args()
-    if args.scale <= 0 or args.runtime <= 0 or args.factor_initial_data <= 0:
-        parser.error("scale, runtime and factor-initial-data must be positive")
+    args = parse_upgrade_args(parser)
     update_captured_workloads_repo()
     workloads = shard_workloads(args.files, skip_without_data_scale=True)
     if buildkite.get_parallelism_count() > 1 and len(workloads) != 1:

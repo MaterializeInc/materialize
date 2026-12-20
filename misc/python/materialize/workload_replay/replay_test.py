@@ -308,20 +308,26 @@ def test_slow_leader_ddl_keeps_churn_running(monkeypatch: pytest.MonkeyPatch) ->
         qualification._churn(conn, upgrading=False)
 
 
-def test_coordinator_budget_per_message_kind() -> None:
-    def histogram(kind: str, within: int, total: int) -> str:
-        return (
-            f'mz_slow_message_handling_bucket{{message_kind="{kind}",le="{MESSAGE_SECONDS}"}} {within}\n'
-            f'mz_slow_message_handling_bucket{{message_kind="{kind}",le="+Inf"}} {total}\n'
-        )
+def _histogram(kind: str, slow: int, *, catalog: bool = False) -> str:
+    metric = (
+        "mz_catalog_transact_phase_seconds_bucket{phase"
+        if catalog
+        else "mz_slow_message_handling_bucket{message_kind"
+    )
+    return (
+        f'{metric}="{kind}",le="{MESSAGE_SECONDS}"}} 90\n'
+        f'{metric}="{kind}",le="+Inf"}} {90 + slow}\n'
+    )
 
-    fast = histogram("execute", 100000, 100000)
+
+def test_coordinator_budget_per_message_kind() -> None:
+    fast = _histogram("execute", 0)
     check_messages(fast, "leader")
     with pytest.raises(AssertionError, match="follower: 1 caught_up"):
-        check_messages(fast + histogram("caught_up", 9, 10), "follower")
+        check_messages(fast + _histogram("caught_up", 1), "follower")
     failures: list[str] = []
     check_messages(
-        histogram("command-execute", 90, 97) + histogram("other", 0, 1),
+        _histogram("command-execute", 7) + _histogram("other", 1),
         "baseline",
         deferred=failures,
     )
@@ -335,11 +341,8 @@ def test_coordinator_budget_per_message_kind() -> None:
 def _catalog_metrics(
     executions: int, transactions: int, phase: str = "transact"
 ) -> str:
-    return (
-        'mz_slow_message_handling_bucket{message_kind="command-execute",le="8"} 90\n'
-        f'mz_slow_message_handling_bucket{{message_kind="command-execute",le="+Inf"}} {90 + executions}\n'
-        f'mz_catalog_transact_phase_seconds_bucket{{phase="{phase}",le="8"}} 36\n'
-        f'mz_catalog_transact_phase_seconds_bucket{{phase="{phase}",le="+Inf"}} {36 + transactions}\n'
+    return _histogram("command-execute", executions) + _histogram(
+        phase, transactions, catalog=True
     )
 
 
@@ -378,10 +381,7 @@ def test_slow_catalog_execution_requires_recent_transaction(
 def test_slow_view_stage_is_independent_of_catalog_execution(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    view = (
-        'mz_slow_message_handling_bucket{message_kind="create_view_stage_ready",le="8"} 12\n'
-        'mz_slow_message_handling_bucket{message_kind="create_view_stage_ready",le="+Inf"} 13\n'
-    )
+    view = _histogram("create_view_stage_ready", 1)
     combined = check_messages(view + _catalog_metrics(1, 1), "leader")
     output = capsys.readouterr().out
     assert "SQL-579" in output and "SQL-585" in output
@@ -403,12 +403,9 @@ def test_baseline_latency_fails_after_replay(
     )
     monkeypatch.setattr(qualification, "seed_catalog", Mock(return_value=sizes))
     response = MagicMock()
-    response.__enter__.return_value.iter_lines.return_value = [
-        b'mz_slow_message_handling_bucket{message_kind="command-execute",le="8"} 90',
-        b'mz_slow_message_handling_bucket{message_kind="command-execute",le="+Inf"} 97',
-        b'mz_catalog_transact_phase_seconds_bucket{phase="transact",le="8"} 36',
-        b'mz_catalog_transact_phase_seconds_bucket{phase="transact",le="+Inf"} 39',
-    ]
+    response.__enter__.return_value.iter_lines.return_value = (
+        _catalog_metrics(7, 3).encode().splitlines()
+    )
     monkeypatch.setattr(qualification.requests, "get", Mock(return_value=response))
     catalog = qualification.prepare_catalog(c, {}, None, 1, 1)
     assert "3 catalog transact phases" in capsys.readouterr().out
@@ -456,7 +453,6 @@ def test_replay_checks_progress_and_system_replicas(
             stats,
             7200,
             check,
-            qualification.SlowCounts(),
         )
     check.assert_called_once_with(
         ["cluster-s1-replica-s1", "cluster-s2-replica-s2", "cluster-s3-replica-s3"]
@@ -607,18 +603,21 @@ def test_reference_connection_replaces_closed_connection(source_type: str) -> No
 def test_select_scalable_capture_by_metadata(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def capture(clusters: int, **settings: bool):
+    def capture(clusters: int, *, rate: int = 1, **settings: bool):
+        source = {
+            "messages_second": 1,
+            "children": {"table": {"messages_second": rate}},
+        }
         return {
             "settings": settings,
-            "clusters": {
-                n: {"create_sql": "CREATE CLUSTER c SIZE = '25cc'"}
-                for n in range(clusters)
-            },
+            "clusters": dict.fromkeys(range(clusters)),
+            "databases": {"db": {"s": {"sources": {"src": source}}}},
             "queries": [{}],
         }
 
     workloads = {
         "disabled": capture(1, large=True, scale_data=False),
+        "idle": capture(1, large=True, rate=0),
         "small": capture(2),
         "large": capture(3, large=True),
     }
@@ -651,7 +650,9 @@ def test_operator_replica_size(size: str, expected: str) -> None:
     )
 
 
-def test_promotion_ignores_stale_status(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_promotion_retries_reads_and_ignores_stale_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def instance(generation: int):
         return {
             "metadata": {"generation": 4},
@@ -668,9 +669,13 @@ def test_promotion_ignores_stale_status(monkeypatch: pytest.MonkeyPatch) -> None
             },
         }
 
-    monkeypatch.setattr(
-        kubernetes, "_get", Mock(side_effect=[instance(3), instance(4)])
-    )
+    reads = [
+        subprocess.TimeoutExpired("kubectl", 45),
+        json.dumps(instance(3)),
+        json.dumps(instance(4)),
+    ]
+    monkeypatch.setattr(subprocess, "check_output", Mock(side_effect=reads))
+    monkeypatch.setattr("materialize.cloudtest.util.common.sleep", Mock())
     monkeypatch.setattr(kubernetes.time, "sleep", Mock())
     assert kubernetes._wait_for("ReadyToPromote", 15)["requestedRolloutHash"] == "4"
 

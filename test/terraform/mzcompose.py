@@ -1264,32 +1264,11 @@ def workflow_aws_workload_replay(
     from materialize.version_list import get_previous_published_version
     from materialize.workload_replay import kubernetes
     from materialize.workload_replay.config import additional_system_parameter_defaults
+    from materialize.workload_replay.qualification import parse_upgrade_args
     from materialize.workload_replay.util import update_captured_workloads_repo
 
     add_arguments_temporary_test(parser)
-    parser.add_argument(
-        "--smoke",
-        action="store_true",
-        help="Use a small capture and scaled-down defaults",
-    )
-    parser.add_argument(
-        "--scale", type=float, help="Multiplier for added schemas and clusters"
-    )
-    parser.add_argument("--factor-initial-data", type=float)
-    parser.add_argument("--seed", default="1")
-    parser.add_argument("--runtime", type=int, help="Seconds of replay after promotion")
-    args = parser.parse_args()
-    scale = args.scale if args.scale is not None else (0.003 if args.smoke else 1.0)
-    factor = (
-        args.factor_initial_data
-        if args.factor_initial_data is not None
-        else (0.0001 if args.smoke else 1.0)
-    )
-    runtime = (
-        args.runtime if args.runtime is not None else (180 if args.smoke else 12 * 3600)
-    )
-    if not (0 < scale <= 1 and factor > 0 and runtime > 0):
-        parser.error("Expected 0 < scale <= 1, factor-initial-data > 0 and runtime > 0")
+    args = parse_upgrade_args(parser, external=True)
     if args.test and not args.setup:
         parser.error("Replay replaces the catalog and requires a fresh deployment")
 
@@ -1348,9 +1327,9 @@ def workflow_aws_workload_replay(
                     previous,
                     tag,
                     lambda version: aws.request_upgrade(version, manual_promotion=True),
-                    scale,
-                    runtime,
-                    factor,
+                    args.scale,
+                    args.runtime,
+                    args.factor_initial_data,
                     args.seed,
                 )
     finally:

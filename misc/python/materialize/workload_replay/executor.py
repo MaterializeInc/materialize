@@ -209,22 +209,28 @@ def prepare_workload(
         print(f"Console available: http://127.0.0.1:{c.port('materialized', 6874)}")
 
     stop_event = threading.Event()
-    stats: dict[str, Any] = {}
+    stats: dict[str, Any] = {"initial_data": {"docker": [], "time": 0.0}}
+
+    def create_sources() -> None:
+        start = time.time()
+        stats["create_seconds"] = run_create_objects_part_2(
+            c, services, workload, verbose
+        )
+        stats["object_creation"] += time.time() - start
+
     if create_objects:
         start_time = time.time()
         run_create_objects_part_1(c, services, workload, verbose)
-        if not early_initial_data:
-            stats["create_seconds"] = run_create_objects_part_2(
-                c, services, workload, verbose
-            )
         stats["object_creation"] = time.time() - start_time
-    stats["initial_data"] = {"docker": [], "time": 0.0}
-    stats_thread = PropagatingThread(
-        target=docker_stats,
-        name="docker-stats",
-        args=(stats["initial_data"]["docker"], stop_event),
-    )
+        if not early_initial_data:
+            create_sources()
+
     if not external:
+        stats_thread = PropagatingThread(
+            target=docker_stats,
+            name="docker-stats",
+            args=(stats["initial_data"]["docker"], stop_event),
+        )
         stats_thread.start()
     try:
         created_data = False
@@ -237,27 +243,17 @@ def prepare_workload(
                 factor_initial_data,
                 random.Random(random.randrange(SEED_RANGE)),
             )
-            if early_initial_data:
-                obj_start = time.time()
-                stats["create_seconds"] = run_create_objects_part_2(
-                    c, services, workload, verbose
-                )
-                stats["initial_data"]["sources_created_at"] = time.time()
-                stats["object_creation"] += time.time() - obj_start
-            created_data_requiring_mz = create_initial_data_requiring_mz(
+        if create_objects and early_initial_data:
+            create_sources()
+            stats["initial_data"]["sources_created_at"] = time.time()
+        if initial_data:
+            created_data |= create_initial_data_requiring_mz(
                 c,
                 workload,
                 factor_initial_data,
                 random.Random(random.randrange(SEED_RANGE)),
             )
-            created_data = created_data or created_data_requiring_mz
             stats["initial_data"]["time"] = time.time() - start_time
-        elif early_initial_data:
-            start_time = time.time()
-            stats["create_seconds"] = run_create_objects_part_2(
-                c, services, workload, verbose
-            )
-            stats["object_creation"] += time.time() - start_time
 
         # Wait for all user objects to hydrate before starting queries.
         print("Waiting for hydration")
@@ -348,8 +344,8 @@ def continuous_workload(
         )
     if run_queries and workload["queries"]:
         print("Starting continuous queries")
-        stats["queries"]["timings"] = []
-        stats["queries"]["errors"] = defaultdict(list)
+        query_stats["timings"] = []
+        query_stats["errors"] = defaultdict(list)
         threads.append(
             PropagatingThread(
                 target=continuous_queries,
@@ -360,7 +356,7 @@ def continuous_workload(
                     stop_event,
                     factor_queries,
                     verbose,
-                    stats["queries"],
+                    query_stats,
                     random.Random(random.randrange(SEED_RANGE)),
                     max_concurrent_queries,
                 ),

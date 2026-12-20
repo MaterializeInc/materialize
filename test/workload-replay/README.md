@@ -178,103 +178,6 @@ Prints statistics about captured workloads without running them.
 bin/mzcompose --find workload-replay run stats [files]
 ```
 
-#### Large upgrade workflow
-
-Release qualification runs `aws-workload-replay` in the Terraform composition.
-It selects the large, scalable capture from the pinned workload repository
-by metadata. It builds the catalog on the previous published minor release
-and loads synthetic data into private PostgreSQL and Kafka pods in EKS.
-The replay client runs in the same namespace to keep long-lived database
-connections independent of the Kubernetes API. The CI agent handles Terraform,
-promotion and pod health checks. The client pod has no service account token.
-The default `--factor-initial-data=1` uses the capture's 0.01 factor and
-loads 1% of the recorded volume.
-When both releases are v26.33 or later, the replay uses READ COMMITTED
-for PostgreSQL consensus to avoid serialization retries during cutover.
-
-Both generations need to fit the same compute quota. Replicas up to four
-CPUs keep their size. For larger replicas, the workflow requests half the
-captured CPUs, rounded up to an operator size between four and 24 CPUs.
-
-To try a short upgrade, authenticate to the scratch account and install the
-AWS CLI, Terraform, Helm and kubectl. Set `TAG` to a published release.
-
-```bash
-AWS_PROFILE=scratch bin/mzcompose --find terraform run aws-workload-replay --smoke --tag "$TAG"
-```
-
-`--smoke` selects a small capture, reduces the generated catalog and input
-volume and runs three minutes of replay. The workflow uses the `replay`
-Terraform workspace and destroys the deployment on exit. To clean up after
-an interrupted local run, use the same command with `--no-setup --no-test`.
-
-For a faster check of the large capture in release qualification, select
-`large-workload-upgrade` and set
-`CI_EXTRA_ARGS={"large-workload-upgrade":"--scale 0.1 --runtime 600"}`.
-This keeps the captured catalog and initial data, adds 27 schemas and
-replays for ten minutes. Omit the override for the full qualification run.
-
-The workflow adds 27,000 items and 27 million rows, reusing view queries from
-the live catalog. It distributes them across enough clusters to reach at least
-350 user clusters and 260 replicas, and checks both counts before restart.
-Each added cluster has its own schema and reader role with default privileges.
-The workflow starts the generated replicas after creating the objects and
-waits for them to come online before measuring restart time.
-The largest capture brings the total to about 30,500 items, 362 user clusters
-and 272 replicas.
-
-The workflow keeps every captured view and materialized view. For the extra
-views it cycles through definitions that took at most 30 seconds to create
-during setup, so a single expensive definition does not recur across schemas.
-
-The workflow times a restart, then creates and drops empty schemas and renames
-a cluster while the candidate catches up and takes over. It checks the catalog
-counts across promotion. For 12 hours the new leader runs ingestion and queries
-alongside periodic view creation, view deletion and cluster renames. Both query
-and ingestion counters must advance every hour. Once replay workers finish,
-the workflow fails if a query that succeeded in the capture failed after
-promotion. It ignores `invalid input syntax for type` and `unknown catalog item`.
-The workflow tolerates a missing `_dbt_deploy` schema or cluster and a
-`SHOW CREATE` lookup of an explicitly named missing schema only when that
-namespace was already absent on the previous release. The provisional limits in
-`misc/python/materialize/workload_replay/qualification.py` cover restart,
-catch-up, promotion, individual DDL statements and coordinator messages.
-For slow DDL the workflow logs average read and write IOPS on the replay client
-over the statement. Slow DDL and coordinator messages on the previous release
-fail the job after replay so the candidate still gets measured. SQL errors,
-missing metrics and candidate latency violations fail immediately.
-
-Until [SQL-585](https://linear.app/materializeinc/issue/SQL-585) is resolved,
-the workflow logs and ignores a slow `command-execute` only if a catalog
-`transact` phase exceeded eight seconds in the same or immediately preceding
-sampling interval. Each slow transaction can account for one command.
-These histograms cannot identify individual transactions. The workflow also
-logs slow `create_view_stage_ready` messages without failing the run while
-[SQL-579](https://linear.app/materializeinc/issue/SQL-579) is open. The
-30-second DDL limit still applies.
-
-During replay the workflow checks the leader and system replicas every minute.
-The Terraform workflow also fails on unexpected restarts, container exits and
-pod replacements in the promoted generation. It allows the expected leader
-restart during promotion.
-
-Only the large upgrade workflow sets `wallclock_lag_recording_interval` to
-15 minutes to limit the number of records per object in the catalog server's
-24-hour lag history index ([SQL-649](https://linear.app/materializeinc/issue/SQL-649)).
-
-The local Docker workflow `large-upgrade` runs matching captures sequentially. For a smoke test,
-choose one small capture with views, queries and ongoing ingestion.
-`--scale` controls the generated catalog and cluster and replica targets.
-`--factor-initial-data` defaults to 1 locally and controls the captured data.
-`--runtime` sets the post-upgrade duration in seconds.
-The workflow clears the selected Compose project's volumes on startup.
-
-```bash
-bin/mzcompose --project-name replay-smoke --find workload-replay run large-upgrade \
-  --scale 0.01 --factor-initial-data 0.0001 --runtime 120 workload_example.yml
-bin/mzcompose --project-name replay-smoke --find workload-replay down
-```
-
 **Options:**
 | Option | Description | Default |
 |--------|-------------|---------|
@@ -315,6 +218,57 @@ bin/mzcompose --find workload-replay run test
 
 # Stop the running Docker Compose setup
 bin/mzcompose --find workload-replay down
+```
+
+### Large catalog upgrade
+
+The `large-workload-upgrade` release qualification step runs the Terraform
+`aws-workload-replay` workflow. It selects the large scalable capture by
+metadata from the pinned workload repository. A private client pod loads
+synthetic PostgreSQL and Kafka data at the capture's default volume (1% of
+recorded data). SQL sessions survive Kubernetes API disconnects.
+
+On the previous published minor, the workflow adds 27,000 items and 27 million
+rows across schemas with reader roles and default privileges. It keeps all
+captured views and duplicates only those created within 30 seconds. Both
+generations share the compute quota, so larger replicas use half their
+captured CPUs, rounded up to an operator size between four and 24 CPUs.
+
+At full scale the test requires 30,000 user items, 350 clusters and 260 replicas.
+After the generated replicas come online, it times restart, catch-up and
+promotion under concurrent DDL. It compares catalog counts across promotion
+and replays queries, ingestion and DDL for 12 hours. Both query and ingestion
+counts must advance hourly. The test checks leader and system replica health
+every minute and fails on unexpected query errors, pod replacements or restarts.
+
+See [qualification.py](../../misc/python/materialize/workload_replay/qualification.py)
+for timing limits and query error exclusions. Baseline latency violations fail
+the test after replay. The coordinator check logs known slow view stages
+([SQL-579](https://linear.app/materializeinc/issue/SQL-579)) and slow commands
+matched once to a slow catalog transaction in this or the preceding interval
+([SQL-585](https://linear.app/materializeinc/issue/SQL-585)). The 30-second DDL
+limit still applies. Only this test records wallclock lag every 15 minutes
+([SQL-649](https://linear.app/materializeinc/issue/SQL-649)).
+
+For ten minutes of replay with full initial data and 27 added schemas, select
+the step with `CI_EXTRA_ARGS={"large-workload-upgrade":"--scale 0.1 --runtime 600"}`.
+
+For a three-minute smoke test, install the AWS CLI, Terraform, Helm and kubectl,
+authenticate to scratch and set `TAG` to a published release. The workflow
+destroys its `replay` workspace resources on exit. After an interruption,
+repeat the command with `--no-setup --no-test` to clean up.
+
+```bash
+AWS_PROFILE=scratch bin/mzcompose --find terraform run aws-workload-replay --smoke --tag "$TAG"
+```
+
+For local Docker, set `CAPTURE` to a small workload with views, queries and
+ongoing ingestion. Use a separate project because startup clears its volumes.
+
+```bash
+bin/mzcompose --project-name replay-smoke --find workload-replay run large-upgrade \
+  --scale 0.01 --factor-initial-data 0.0001 --runtime 120 "$CAPTURE"
+bin/mzcompose --project-name replay-smoke --find workload-replay down
 ```
 
 ## Replay Execution Phases

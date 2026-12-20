@@ -22,6 +22,7 @@ from threading import Event
 from typing import Any
 
 from materialize import MZ_ROOT
+from materialize.cloudtest.util.common import retry
 from materialize.util import PropagatingThread
 from materialize.workload_replay import qualification as q
 from materialize.workload_replay.config import captured_replica_sizes
@@ -39,7 +40,9 @@ def select_workload(smoke: bool) -> Path:
     for path in get_paths(["*.yml"]):
         workload = load_workload(path)
         settings = workload.get("settings", {})
-        if not settings.get("scale_data", True) or not workload["queries"]:
+        if not settings.get("scale_data", True):
+            continue
+        if not workload["queries"] or not q.has_ingestion(workload):
             continue
         if smoke:
             if selected and len(workload["clusters"]) >= clusters:
@@ -75,8 +78,12 @@ def operator_cluster_sql(sql: str) -> str:
 
 
 def _get(*args: str) -> dict[str, Any]:
-    return json.loads(
-        subprocess.check_output([*KUBECTL, "get", *args, "-o", "json"], timeout=45)
+    command = [*KUBECTL, "get", *args, "-o", "json"]
+    return retry(
+        lambda: json.loads(subprocess.check_output(command, timeout=45)),
+        max_attempts=3,
+        exception_types=[subprocess.SubprocessError],
+        sleep_secs=2,
     )
 
 

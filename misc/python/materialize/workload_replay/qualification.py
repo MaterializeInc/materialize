@@ -9,6 +9,7 @@
 
 """Exercise restart, promotion and sustained replay on a large catalog."""
 
+import argparse
 import math
 import pathlib
 import re
@@ -29,7 +30,7 @@ from prometheus_client.parser import text_string_to_metric_families
 
 from materialize.docker import mz_image
 from materialize.mz_version import MzVersion
-from materialize.mzcompose.composition import Composition
+from materialize.mzcompose.composition import Composition, WorkflowArgumentParser
 from materialize.mzcompose.services.materialized import (
     LEADER_STATUS_HEALTHCHECK,
     DeploymentStatus,
@@ -54,6 +55,36 @@ CATCHUP_SECONDS = 1800
 PROMOTION_SECONDS = 600
 DDL_SECONDS = 30
 MESSAGE_SECONDS = 8
+
+
+def parse_upgrade_args(
+    parser: WorkflowArgumentParser, *, external: bool = False
+) -> argparse.Namespace:
+    if external:
+        parser.add_argument(
+            "--smoke",
+            action="store_true",
+            help="Use a small capture and scaled-down defaults",
+        )
+    parser.add_argument(
+        "--scale", type=float, help="Multiplier for added schemas and clusters"
+    )
+    parser.add_argument("--factor-initial-data", type=float)
+    parser.add_argument("--runtime", type=int, help="Seconds of replay after promotion")
+    parser.add_argument("--seed", default="1")
+    args = parser.parse_args()
+    smoke = external and args.smoke
+    if args.scale is None:
+        args.scale = 0.003 if smoke else 1.0
+    if args.factor_initial_data is None:
+        args.factor_initial_data = 0.0001 if smoke else 1.0
+    if args.runtime is None:
+        args.runtime = 180 if smoke else 12 * 3600
+    if not (args.scale > 0 and args.runtime > 0 and args.factor_initial_data > 0):
+        parser.error("scale, runtime and factor-initial-data must be positive")
+    if external and args.scale > 1:
+        parser.error("The temporary deployment supports at most --scale 1")
+    return args
 
 
 def catalog_connection(
@@ -253,64 +284,55 @@ def check_messages(
     deferred: list[str] | None = None,
 ) -> SlowCounts:
     """Check coordinator latency since the previous scrape of this process."""
-    counts: dict[str, dict[float, float]] = {}
-    phases: dict[str, dict[float, float]] = {}
+    messages: dict[str, dict[float, float]] = {}
+    transact: dict[float, float] = {}
     for family in text_string_to_metric_families(metrics):
         for sample in family.samples:
             if sample.name == "mz_slow_message_handling_bucket":
-                counts.setdefault(sample.labels["message_kind"], {})[
-                    float(sample.labels["le"])
-                ] = sample.value
-            elif sample.name == "mz_catalog_transact_phase_seconds_bucket":
-                phases.setdefault(sample.labels["phase"], {})[
-                    float(sample.labels["le"])
-                ] = sample.value
-    assert counts, f"No coordinator latency histogram for {service}"
-    transactions = executions = view_stages = 0.0
-    for phase, buckets in phases.items():
-        if MESSAGE_SECONDS in buckets and math.inf in buckets:
-            slow = buckets[math.inf] - buckets[MESSAGE_SECONDS]
-            if phase == "transact":
-                transactions = slow
-                slow -= previous.transactions
-            if slow > 0:
-                print(
-                    f"{service}: {slow:g} catalog {phase} phases took over {MESSAGE_SECONDS}s"
-                )
-    pending = transactions - previous.transactions
-    assert pending >= 0, "Catalog latency counters reset"
-    for kind, buckets in counts.items():
-        slow = buckets[math.inf] - buckets[MESSAGE_SECONDS]
-        if kind == "create_view_stage_ready":
-            view_stages = slow
-            slow -= previous.view_stages
-            if slow > 0:
-                print(
-                    f"{service}: ignoring {slow:g} {kind} messages over "
-                    f"{MESSAGE_SECONDS}s (SQL-579)"
-                )
-            continue
-        if kind == "command-execute":
-            executions = slow
-            slow -= previous.executions
-            # TODO: Remove after SQL-585. A scrape can fall between observing
-            # transact and finishing the command. Use the previous interval's
-            # unmatched transactions first and expire any left over.
-            pending -= max(0, slow - previous.pending)
-            if slow > 0 and pending >= 0:
-                print(
-                    f"{service}: ignoring {slow:g} slow {kind} messages matching "
-                    f"catalog transactions over {MESSAGE_SECONDS}s (SQL-585)"
-                )
+                buckets = messages.setdefault(sample.labels["message_kind"], {})
+            elif (
+                sample.name == "mz_catalog_transact_phase_seconds_bucket"
+                and sample.labels["phase"] == "transact"
+            ):
+                buckets = transact
+            else:
                 continue
-        if slow > 0:
+            buckets[float(sample.labels["le"])] = sample.value
+
+    assert messages, f"No coordinator latency histogram for {service}"
+    slow = {kind: b[math.inf] - b[MESSAGE_SECONDS] for kind, b in messages.items()}
+    transactions = transact[math.inf] - transact[MESSAGE_SECONDS] if transact else 0
+    executions = slow.get("command-execute", 0)
+    views = slow.pop("create_view_stage_ready", 0)
+    assert transactions >= previous.transactions, "Catalog latency counters reset"
+    assert executions >= previous.executions, "Coordinator latency counters reset"
+    assert views >= previous.view_stages, "View latency counters reset"
+
+    pending = transactions - previous.transactions
+    if pending:
+        print(
+            f"{service}: {pending:g} catalog transact phases took over {MESSAGE_SECONDS}s"
+        )
+    # TODO: Remove after SQL-585. A scrape can split a transaction from its
+    # command. Spend unmatched transactions from the last interval first.
+    commands = executions - previous.executions
+    pending -= max(0, commands - previous.pending)
+    slow["command-execute"] = commands if pending < 0 else 0
+    if commands and pending >= 0:
+        print(
+            f"{service}: ignoring {commands:g} slow command-execute messages (SQL-585)"
+        )
+    if views > previous.view_stages:
+        print(
+            f"{service}: ignoring {views - previous.view_stages:g} slow create_view_stage_ready messages (SQL-579)"
+        )
+    for kind, count in slow.items():
+        if count:
             _latency_failure(
-                f"{service}: {slow:g} {kind} messages took over {MESSAGE_SECONDS}s",
+                f"{service}: {count:g} {kind} messages took over {MESSAGE_SECONDS}s",
                 deferred,
             )
-    assert executions >= previous.executions, "Coordinator latency counters reset"
-    assert view_stages >= previous.view_stages, "View latency counters reset"
-    return SlowCounts(executions, transactions, max(0, pending), view_stages)
+    return SlowCounts(executions, transactions, max(0, pending), views)
 
 
 def check_coordinator(
@@ -422,7 +444,7 @@ def upgrade_churn(
     assert cycles, "No DDL completed during upgrade"
 
 
-def _upgrade(c: Composition, baseline_failures: list[str]) -> SlowCounts:
+def _upgrade(c: Composition, baseline_failures: list[str]) -> None:
     with upgrade_churn(c, "mz_old", baseline_failures) as promoting:
         with timed("Catch-up", CATCHUP_SECONDS):
             c.up("materialized", wait=False, max_tries=1)
@@ -430,7 +452,7 @@ def _upgrade(c: Composition, baseline_failures: list[str]) -> SlowCounts:
                 DeploymentStatus.READY_TO_PROMOTE, timeout=CATCHUP_SECONDS
             )
         check_coordinator(c, "mz_old", deferred=baseline_failures)
-        previous = check_coordinator(c, "materialized")
+        check_coordinator(c, "materialized")
         with timed("Promotion", PROMOTION_SECONDS):
             promoting.set()
             c.promote_mz(retire_mz_service=None)
@@ -438,7 +460,6 @@ def _upgrade(c: Composition, baseline_failures: list[str]) -> SlowCounts:
                 DeploymentStatus.IS_LEADER, timeout=PROMOTION_SECONDS
             )
     c.kill_fenced_mz("mz_old")
-    return previous
 
 
 def check_query_errors(
@@ -491,7 +512,6 @@ def _monitor(
     stats: dict[str, Any],
     runtime: int,
     check_replicas: Callable[[list[str]], None],
-    previous: SlowCounts,
 ) -> None:
     [(interval,)] = conn.execute("SHOW wallclock_lag_recording_interval")
     print(f"Recording wallclock lag every {interval}")
@@ -510,6 +530,8 @@ def _monitor(
     }, replicas
     start = time.monotonic()
     checkpoint = min(3600, runtime)
+    # Promotion reboots environmentd. Only compare counters from the new process.
+    previous = SlowCounts()
     queries = ingestions = 0
     while True:
         previous = check_coordinator(c, "materialized", previous=previous)
@@ -580,8 +602,6 @@ def replay_promoted(
     runtime: int,
     catalog: Catalog,
     check_replicas: Callable[[list[str]], None] | None = None,
-    *,
-    previous: SlowCounts = SlowCounts(),
 ) -> None:
     with catalog_connection(c) as conn:
         # Fencing can interrupt a churn cycle between any two statements.
@@ -606,7 +626,6 @@ def replay_promoted(
                 stats,
                 runtime,
                 check_replicas or partial(_check_docker_replicas, c),
-                previous,
             )
         # Exiting continuous_workload waits for in-flight queries to finish.
         check_query_errors(stats["queries"], catalog.namespaces)
@@ -614,6 +633,16 @@ def replay_promoted(
         not catalog.baseline_failures
     ), "Previous release exceeded latency budgets:\n" + "\n".join(
         catalog.baseline_failures
+    )
+
+
+def has_ingestion(workload: dict[str, Any]) -> bool:
+    return any(
+        stream.get("messages_second", 0) > 0
+        for schemas in workload["databases"].values()
+        for items in schemas.values()
+        for source in items["sources"].values()
+        for stream in (source.get("children", {}).values() or (source,))
     )
 
 
@@ -627,6 +656,7 @@ def qualify(
 ) -> None:
     print_workload_stats(path, workload)
     assert workload["queries"], "Select a workload with recorded queries"
+    assert has_ingestion(workload), "Select a workload with ongoing ingestion"
     version = get_previous_published_version(
         MzVersion.parse_cargo(), previous_minor=True
     )
@@ -659,5 +689,5 @@ def qualify(
     ):
         with timed("Restart", BOOT_SECONDS):
             c.up("mz_old", max_tries=1)
-        previous = _upgrade(c, catalog.baseline_failures)
-        replay_promoted(c, workload, runtime, catalog, previous=previous)
+        _upgrade(c, catalog.baseline_failures)
+        replay_promoted(c, workload, runtime, catalog)

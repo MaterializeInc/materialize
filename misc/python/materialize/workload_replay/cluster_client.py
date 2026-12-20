@@ -90,7 +90,7 @@ def run(
             q.check_coordinator(
                 leader, "materialized", deferred=catalog.baseline_failures
             )
-            previous = q.check_coordinator(ClusterServices(candidate), "materialized")
+            q.check_coordinator(ClusterServices(candidate), "materialized")
             promoting.set()
             promoted = _request("promote")
     with _connect(promoted) as current:
@@ -101,7 +101,6 @@ def run(
             runtime,
             catalog,
             lambda replicas: _request("check", replicas),
-            previous=previous,
         )
 
 
