@@ -51,11 +51,11 @@ black==26.12.0
     # via
     #   -r requirements.in
     #   jupyter-black
-boto3==1.45.1
+boto3==1.45.2
     # via -r requirements.in
-boto3-stubs==1.44.23
+boto3-stubs==1.45.2
     # via -r requirements.in
-botocore==1.45.1
+botocore==1.45.2
     # via
     #   boto3
     #   ec2instanceconnectcli
@@ -303,21 +303,21 @@ multidict==7.3.0
     # via
     #   aiohttp
     #   yarl
-mypy-boto3-ec2==1.44.23
+mypy-boto3-ec2==1.45.2
     # via boto3-stubs
-mypy-boto3-iam==1.44.20
+mypy-boto3-iam==1.45.0
     # via boto3-stubs
-mypy-boto3-kinesis==1.44.5
+mypy-boto3-kinesis==1.45.0
     # via boto3-stubs
-mypy-boto3-s3==1.44.14
+mypy-boto3-s3==1.45.0
     # via boto3-stubs
-mypy-boto3-s3tables==1.44.21
+mypy-boto3-s3tables==1.45.0
     # via boto3-stubs
-mypy-boto3-sqs==1.44.0
+mypy-boto3-sqs==1.45.0
     # via boto3-stubs
-mypy-boto3-ssm==1.44.8
+mypy-boto3-ssm==1.45.0
     # via boto3-stubs
-mypy-boto3-sts==1.44.20
+mypy-boto3-sts==1.45.0
     # via boto3-stubs
 mypy-extensions==1.2.0
     # via black
@@ -568,7 +568,7 @@ scramp==1.5.0
     # via pg8000
 secretstorage==3.5.0 ; platform_machine != 'ppc64le' and platform_machine != 's390x' and sys_platform == 'linux'
     # via keyring
-semver==3.2.1
+semver==3.2.2
     # via -r requirements.in
 send2trash==2.2.0
     # via jupyter-server
@@ -630,15 +630,15 @@ twine==7.0.0
     # via -r requirements.in
 ty==1.4.0
     # via -r requirements.in
-types-markdown==3.11.4.20261215
+types-markdown==3.11.4.20261216
     # via -r requirements.in
 types-prettytable==3.4.2.6
     # via -r requirements.in
-types-psutil==7.2.2.20261206
+types-psutil==7.2.2.20261216
     # via -r requirements.in
-types-pymysql==1.2.4.20261204
+types-pymysql==1.2.4.20261216
     # via -r requirements.in
-types-pyyaml==6.0.12.20261215
+types-pyyaml==6.0.12.20261216
     # via -r requirements.in
 types-requests==2.33.0.20261030
     # via -r requirements.in
