@@ -91,9 +91,11 @@ where
         f(tx, item.id, &mut stmt)?;
 
         let create_sql = stmt.to_ast_string_stable();
-        // NOTE: Cache only statements that the rewrites left unchanged. A rewritten statement
-        // need not print and parse back to itself, so planning it could differ from planning
-        // the persisted `create_sql` on the next boot.
+        // NOTE: Cache only statements that the rewrites left unchanged, judged by their printed
+        // SQL. A rewritten statement need not print and parse back to itself, so planning it
+        // could differ from planning the persisted `create_sql` on the next boot. A rewrite that
+        // changed the statement but not its printed SQL would still be cached, and only the soft
+        // assert in `ParsedItemCache::take` catches it.
         if create_sql == item.create_sql {
             parsed_items.insert(item.id, create_sql, stmt);
         } else {

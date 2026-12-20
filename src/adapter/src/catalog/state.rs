@@ -426,8 +426,7 @@ impl LocalExpressionCache {
 /// Parsed `create_sql` of items, which catalog open keeps from the migration rewrite pass so that
 /// it does not parse each item again to sort and plan it.
 ///
-/// An entry applies only to an item whose `create_sql` equals the cached string, and its statement
-/// must be what parsing that string returns.
+/// An entry applies only to an item whose `create_sql` equals the cached string.
 #[derive(Debug, Default)]
 pub(crate) struct ParsedItemCache(BTreeMap<CatalogItemId, (String, Statement<Raw>)>);
 
