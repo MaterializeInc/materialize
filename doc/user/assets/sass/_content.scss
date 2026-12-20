@@ -1135,6 +1135,11 @@ div.json_widget {
             font-size: 4vw;
             text-align: center;
             line-height: 350px;
+
+            .dark & {
+                opacity: 1;
+                color: var(--body);
+            }
         }
 
         .error {
@@ -1264,15 +1269,19 @@ body.dark .content {
 
     }
 
-    .warning,
-    .private-preview {
-        .gutter {
-            color: #ff8504;
-        }
+    .warning .gutter,
+    .private-preview .gutter,
+    .private-preview-inline {
+        color: #ff8504;
     }
 
     pre code {
         color: var(--sub);
+    }
+
+    pre.mermaid > svg,
+    img[src$="/indexes/index_not_key_pointer.svg"] {
+        filter: invert(1) hue-rotate(180deg);
     }
 }
 
@@ -1286,6 +1295,10 @@ body.dark {
     .code-tabs .nav-tabs {
         li {
             background: var(--bg-sub);
+
+            &:not(.active) a:hover {
+                color: var(--highlight);
+            }
 
             &.active {
                 background: var(--bg);
