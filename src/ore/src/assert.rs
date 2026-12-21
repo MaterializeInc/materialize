@@ -89,7 +89,8 @@ pub fn soft_assertions_enabled() -> bool {
 
 /// Reports an error message. If the `tracing` feature is enabled, it uses
 /// `tracing::error!` to log the message. Otherwise, it prints the message
-/// to `stderr` using `eprintln!`.
+/// to `stderr` using `eprintln!`. Each call site is also an Antithesis
+/// `unreachable` property.
 ///
 /// Only intended to be used by macros in this module.
 #[doc(hidden)]
@@ -97,7 +98,12 @@ pub fn soft_assertions_enabled() -> bool {
 #[macro_export]
 macro_rules! report_error {
     ($($arg:tt)+) => {{
-        ::tracing::error!($($arg)+);
+        let message = ::std::format!($($arg)+);
+        ::tracing::error!("{message}");
+        $crate::antithesis_unreachable!(
+            ::std::concat!("soft assertion failed at ", ::std::file!(), ":", ::std::line!()),
+            &message
+        );
     }};
 }
 
@@ -107,7 +113,12 @@ macro_rules! report_error {
 #[deprecated(note = "Enable the `tracing` feature to use this macro.")]
 macro_rules! report_error {
     ($($arg:tt)+) => {{
-        eprintln!($($arg)+);
+        let message = ::std::format!($($arg)+);
+        eprintln!("{message}");
+        $crate::antithesis_unreachable!(
+            ::std::concat!("soft assertion failed at ", ::std::file!(), ":", ::std::line!()),
+            &message
+        );
     }};
 }
 

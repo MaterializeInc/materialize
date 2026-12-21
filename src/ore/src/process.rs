@@ -58,7 +58,12 @@ pub const RESTART_IN_PLACE_EXIT_CODE: i32 = 75;
 #[macro_export]
 macro_rules! halt {
     ($($arg:expr),* $(,)?) => {{
-        $crate::__private::tracing::warn!("halting process: {}", format!($($arg),*));
+        let message = format!($($arg),*);
+        $crate::__private::tracing::warn!("halting process: {}", message);
+        $crate::antithesis::report_halt(
+            ::std::concat!(::std::file!(), ":", ::std::line!()),
+            &message,
+        );
         $crate::process::exit_thread_safe($crate::process::HALT_EXIT_CODE);
     }}
 }
@@ -105,8 +110,13 @@ macro_rules! exit {
 /// a restart with a specific cause can be told apart from a routine halt.
 #[cfg_attr(nightly_doc_features, doc(cfg(feature = "tracing")))]
 #[cfg(feature = "tracing")]
+#[track_caller]
 pub fn halt_with_code(exit_code: i32, message: std::fmt::Arguments<'_>) -> ! {
     crate::__private::tracing::warn!("halting process: {message}");
+    crate::antithesis::report_halt(
+        &std::panic::Location::caller().to_string(),
+        &message.to_string(),
+    );
     exit_thread_safe(halt_exit_code(exit_code))
 }
 
