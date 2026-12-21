@@ -842,6 +842,10 @@ fn merge_many<D: Data>(cursors: Vec<Cursor<D>>, depth: u8) -> Chain<D> {
             .iter()
             .map(|&j| reads[j].as_ref().map(ChunkRead::view))
             .collect();
+        let pooled_read: Vec<bool> = first
+            .iter()
+            .map(|&j| matches!(reads[j], Some(ChunkRead::InPlace(_) | ChunkRead::Copied(_))))
+            .collect();
 
         // Keyed by `(time, data)`, the merge order, with the cursor index as a tie breaker.
         let mut heap = BinaryHeap::new();
@@ -867,10 +871,15 @@ fn merge_many<D: Data>(cursors: Vec<Cursor<D>>, depth: u8) -> Chain<D> {
                         let (d, t, _) = cursor.get_with(view);
                         heap.push(Reverse((t, d, i)));
                     }
-                    // A consumed input also ends the round. The round's read keeps its chunk in
-                    // the pool, unevictable, so budget enforcement for the chunks this merge
-                    // writes would evict those instead of making room by freeing the input.
-                    _ => crossed = true,
+                    Some(_) => crossed = true,
+                    // A consumed input whose chunk is pooled also ends the round. The round holds
+                    // that chunk until it ends, unevictable if read in place and freshly touched
+                    // if copied out, so budget enforcement for the chunks this merge writes would
+                    // evict those instead of making room by freeing the input. A consumed input
+                    // with a resident body holds no pool memory, and ending the round for it
+                    // would rebuild the round's state once per input, quadratic in the inputs.
+                    None if pooled_read[i] => crossed = true,
+                    None => {}
                 }
 
                 // Every cursor at the same update contributes to it before it is pushed, so a
@@ -2572,9 +2581,10 @@ mod tests {
             assert_eq!(&d[..8], format!("{i:08}"));
             assert_eq!((t, r), (Timestamp::new(1), Diff::ONE));
         }
+        let stats = pool.stats();
         assert_eq!(
-            pool.stats().evictions_compress,
-            0,
+            (stats.evictions_compress, stats.direct_extent_inserts),
+            (0, 0),
             "a merge whose output fits once its inputs are consumed evicted output",
         );
 
