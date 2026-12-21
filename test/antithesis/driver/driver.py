@@ -560,9 +560,15 @@ def set_minimal_parameters(session: Session) -> None:
     for name, value in get_minimal_system_parameters(version).items():
         try:
             session(f"ALTER SYSTEM SET {name} = '{value}'")
-        except (psycopg.errors.UndefinedObject, psycopg.errors.UndefinedParameter):
-            # The list keeps parameters for the older versions that still have them.
-            log(f"no system parameter {name}")
+        except (
+            psycopg.errors.UndefinedObject,
+            psycopg.errors.UndefinedParameter,
+            psycopg.errors.CantChangeRuntimeParam,
+        ) as e:
+            # The list keeps parameters for the older versions that still have
+            # them, and orchestratord runs environmentd without the unsafe mode
+            # that the `unsafe_` ones need.
+            log(f"leaving {name} at its default: {e}")
 
 
 def setup() -> None:

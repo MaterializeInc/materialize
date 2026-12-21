@@ -43,7 +43,8 @@ acknowledged writes.
 
 Setup gives the environment the system parameters that mzcompose starts every
 environmentd with (`get_minimal_system_parameters`), so that Kubernetes and
-local runs test the same configuration.
+local runs test the same configuration. The exception is the parameters that
+need unsafe mode, which orchestratord does not run environmentd in.
 
 A timeline draws how much DDL and how many pod deletions it gets, including
 none, because a rollout completes only after about two minutes without either.
