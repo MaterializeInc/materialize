@@ -591,7 +591,12 @@ def setup() -> None:
         "ALTER SYSTEM SET with_0dt_deployment_ddl_check_interval = '30s'",
         "ALTER SYSTEM SET with_0dt_caught_up_check_stability_period = '30s'",
         "ALTER SYSTEM SET controller_past_generation_replica_cleanup_retry_interval = '30s'",
-        "GRANT CREATECLUSTER ON SYSTEM TO materialize",
+        # What mzcompose's `--bootstrap-role` gives the role, which RBAC checks
+        # require. orchestratord creates the role at its first login instead.
+        "GRANT ALL PRIVILEGES ON SYSTEM TO materialize",
+        "GRANT ALL PRIVILEGES ON DATABASE materialize TO materialize",
+        "GRANT ALL PRIVILEGES ON SCHEMA materialize.public TO materialize",
+        "GRANT ALL PRIVILEGES ON CLUSTER quickstart TO materialize",
     ]
     user = [
         f"CREATE CLUSTER c (SIZE '{SIZES[0]}', REPLICATION FACTOR 1)",
