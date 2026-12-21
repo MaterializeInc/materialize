@@ -21,8 +21,8 @@
 //!   is freed without I/O.
 //!
 //! Reads of a spilled body are copy-out and scoped to the call that needs
-//! them, the contract that lets the pool evict with no reader accounting
-//! (see [`mz_ore::pool`]).
+//! them, so they never hold a slot the pool wants to evict (see
+//! [`mz_ore::pool`]).
 //!
 //! Spilling happens in [`Chunk::settle`], the trait's designated commit point:
 //! chunks moved to settled output are handed to the pool while the chunk

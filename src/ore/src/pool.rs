@@ -23,11 +23,12 @@
 //! potentially unbounded live backlog. Reads are copy-out
 //! ([`ChunkHandle::read_into`]): a resident slot is copied and an evicted
 //! extent decompressed straight into the caller's buffer, all under the
-//! chunk's state lock, so no reference into pool memory escapes the pool and
-//! a read leaves residency untouched. The backing is the extent store of the
-//! design's Layer 1: a slot in a pool-owned anonymous-memory extent arena
-//! holding the chunk's lz4-compressed bytes, later paged to swap or demoted
-//! to file per the pool's [`ExtentBackend`].
+//! chunk's state lock, and a read leaves residency untouched. The one
+//! reference into pool memory that escapes is a [`SlotRead`], which borrows a
+//! resident slot and is counted so that the slot outlives it. The backing is
+//! the extent store of the design's Layer 1: a slot in a pool-owned
+//! anonymous-memory extent arena holding the chunk's lz4-compressed bytes,
+//! later paged to swap or demoted to file per the pool's [`ExtentBackend`].
 //!
 //! Memory descends a ladder of tiers, each with its own ceiling and each
 //! cheaper to vacate than the one above:
@@ -1642,9 +1643,8 @@ impl PoolInner {
                 let extent = match (state.slot, state.typed.as_deref()) {
                     (Some(slot), _) => {
                         // SAFETY: the slot belongs to this live chunk and the
-                        // state lock is held, so nothing else touches the
-                        // slot while this borrow is live (reads copy out
-                        // under the same lock).
+                        // state lock is held, so nothing writes or releases
+                        // the slot while this borrow is live.
                         let data = unsafe { self.slot_data(meta, slot) };
                         Extent::write(&self.extent_arena, data, meta.codec, Scratch::Shrink)
                     }
@@ -1666,8 +1666,8 @@ impl PoolInner {
             }
             Residency::WriteInFlight | Residency::Evicted | Residency::Oversize => return,
         }
-        // `release_slot`'s precondition holds: the state lock is held and
-        // `!freed` was checked above under it.
+        // `release_slot`'s precondition holds: the state lock is held, and
+        // `!freed` and `readers == 0` were checked above under it.
         self.release_resident(meta, state);
         state.residency = Residency::Evicted;
     }
@@ -1928,7 +1928,9 @@ impl PoolInner {
             }
             SpillKind::Evict => {
                 // `release_slot`'s precondition holds: the state lock is
-                // held and `!freed` was observed under it.
+                // held, `!freed` was observed under it, and `readers` is zero
+                // because `spill_handoff` requires that and `read_in_place`
+                // declines a `WriteInFlight` chunk.
                 self.counters
                     .evictions_compress
                     .fetch_add(1, Ordering::Relaxed);
@@ -1972,8 +1974,9 @@ impl PoolInner {
     /// slot reuse faults no pages and skips the kernel's page zeroing.
     ///
     /// Precondition: the caller holds the chunk's state lock, and no
-    /// reference into the slot exists — copy-out reads borrow the slot only
-    /// under that same lock, and a `WriteInFlight` chunk's unlocked
+    /// reference into the slot exists. That takes `readers == 0`, since a
+    /// [`SlotRead`] borrows the slot without the lock. Copy-out reads borrow
+    /// it only under the lock, and a `WriteInFlight` chunk's unlocked
     /// compression read belongs to the spill thread, which is the only
     /// caller that releases the slot in that state. This is what makes the
     /// `dontneed` below sound, and what makes keeping a warm slot's stale
@@ -4102,7 +4105,7 @@ mod tests {
         assert_eq!(
             handle.residency(),
             Residency::UnbackedResident,
-            "a borrowed slot is neither evicted nor handed off",
+            "a borrowed slot is not evicted",
         );
         assert_eq!(borrowed.words(), &orig[..]);
 
@@ -4114,6 +4117,28 @@ mod tests {
             handle.read_in_place().is_none(),
             "an evicted chunk reads by copy"
         );
+        assert_eq!(read(&handle), orig);
+    }
+
+    #[mz_ore::test]
+    fn a_borrowed_chunk_is_not_handed_to_spill_threads() {
+        let pool = test_pool(256 << 20);
+        pool.enable_spill_without_threads();
+        let orig = payload(SMALL, 92);
+        let handle = insert(&pool, &mut orig.clone());
+        let borrowed = handle
+            .read_in_place()
+            .expect("a resident chunk reads in place");
+        pool.evict(&handle);
+        assert_eq!(handle.residency(), Residency::UnbackedResident);
+        assert_eq!(pool.stats().spill_scheduled, 0);
+        assert_eq!(borrowed.words(), &orig[..]);
+
+        drop(borrowed);
+        pool.evict(&handle);
+        assert_eq!(handle.residency(), Residency::WriteInFlight);
+        assert!(pool.spill_step());
+        assert_eq!(handle.residency(), Residency::Evicted);
         assert_eq!(read(&handle), orig);
     }
 
@@ -4162,6 +4187,9 @@ mod tests {
         assert_eq!(queued(), N - 1, "a chunk with a live read stays parked");
         drop(second);
         assert_eq!(queued(), N);
+
+        drop(handles[0].read_in_place());
+        assert_eq!(queued(), N, "a read of a queued chunk adds no second entry");
 
         pool.0.enforce_budget();
         assert!(

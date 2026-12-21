@@ -3110,8 +3110,9 @@ mod tests {
         });
     }
 
-    /// Merges read pooled chunks in place. Only the partial chunk `merge_2` hands to
-    /// [`ChainBuilder::push_cursor`] is materialized. Cursors split by [`Cursor::advance_by`]
+    /// Merges read pooled chunks in place. Only the chunks left in one input when the other runs
+    /// out, which `merge_2` hands to [`ChainBuilder::push_cursor`], are materialized. These inputs
+    /// end together, so that is at most one chunk. Cursors split by [`Cursor::advance_by`]
     /// share chunks, which a round must lock once, and the split itself materializes the chunks
     /// it inspects, so that case asserts only that the merge copies nothing more.
     #[mz_ore::test]
@@ -3185,6 +3186,46 @@ mod tests {
                 split_materialized,
                 "merge_many copied its inputs",
             );
+        });
+    }
+
+    /// Splitting a chain with one stale time gives `merge_2` two cursors on the same chunk, whose
+    /// handle it must lock once: locking it twice deadlocks.
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // the pool's mapped regions are unsupported under miri
+    fn merge_2_reads_a_shared_chunk() {
+        let since_ts = Timestamp::from(1_u64);
+        with_spill_pool(|| {
+            let mut builder = ChainBuilder::<i64>::default();
+            for d in 0..100 {
+                builder.push_owned(&(d, Timestamp::from(0_u64), Diff::ONE));
+            }
+            for d in 50..200_000 {
+                builder.push_owned(&(d, since_ts, Diff::ONE));
+            }
+            let chain = builder.finish();
+            assert_all_spilled(&chain);
+
+            let runs = chain
+                .into_cursor()
+                .expect("nonempty chain")
+                .advance_by(since_ts);
+            let [stale, current] = &runs[..] else {
+                panic!("expected two runs, got {}", runs.len());
+            };
+            assert!(
+                Rc::ptr_eq(&stale.chunk_handle(), &current.chunk_handle()),
+                "both runs start on the first chunk",
+            );
+
+            let merged = merge_cursors(runs, 0);
+            let expected: Vec<_> = (0..200_000)
+                .map(|d| {
+                    let diff = if (50..100).contains(&d) { 2 } else { 1 };
+                    (d, since_ts, Diff::from(diff))
+                })
+                .collect();
+            assert_eq!(merged.iter().collect::<Vec<_>>(), expected);
         });
     }
 
