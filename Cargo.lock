@@ -10069,9 +10069,9 @@ dependencies = [
 
 [[package]]
 name = "openssh-mux-client"
-version = "0.17.10"
+version = "0.17.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb9ed3eab318129831c4bafc69e46f5b69e1d3b62ba628a676254ad4dae14f58"
+checksum = "df21c25c5f6a6c11cf6c54723c7b1389bfb4b5b0c17b097da274cade81d4815e"
 dependencies = [
  "cfg-if",
  "non-zero-byte-slice",
@@ -10082,7 +10082,7 @@ dependencies = [
  "ssh_format",
  "tokio",
  "tokio-io-utility",
- "typed-builder 0.24.0",
+ "typed-builder 0.23.2",
 ]
 
 [[package]]
@@ -14373,11 +14373,11 @@ dependencies = [
 
 [[package]]
 name = "typed-builder"
-version = "0.24.0"
+version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "141038ce12f2a949c5272e841828f21de9033ad0016b72c8543c0e0e066a67b8"
+checksum = "31aa81521b70f94402501d848ccc0ecaa8f93c8eb6999eb9747e72287757ffda"
 dependencies = [
- "typed-builder-macro 0.24.0",
+ "typed-builder-macro 0.23.2",
 ]
 
 [[package]]
@@ -14393,13 +14393,13 @@ dependencies = [
 
 [[package]]
 name = "typed-builder-macro"
-version = "0.24.0"
+version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eab989f9f1753d8988eb697cff80ab58dae2d28a0dfd27cfc9b5fbad8023b01"
+checksum = "076a02dc54dd46795c2e9c8282ed40bcfb1e22747e955de9389a1de28190fb26"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]

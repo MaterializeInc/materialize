@@ -454,7 +454,9 @@ num_cpus = "1.17.0"
 num_enum = "0.7.6"
 open = "5.3.5"
 openssh = { version = "0.11.6", default-features = false, features = ["native-mux"] }
-openssh-mux-client = "0.17.9"
+# openssh-mux-client 0.17.10 requires typed-builder 0.24, whose derive emits
+# `type X = !`. That fails to compile with "the `!` type is experimental".
+openssh-mux-client = "=0.17.9"
 openssl = { version = "0.10.80", features = ["vendored"] }
 openssl-probe = "0.2.1"
 openssl-sys = { version = "0.9.108", features = ["vendored"] }
