@@ -374,6 +374,9 @@ fn only_keyword(relkind: Option<char>) -> Sql {
     // A plain `FROM` on an ordinary table also reads the tables that inherit from it, and the
     // replication stream attributes those rows to the children. A partitioned table holds no rows
     // of its own, so it must not get `ONLY`.
+    //
+    // `None` (table missing upstream) doesn't get here: the COPY skips exports that fail
+    // `verify_schema`, and `collect_table_statistics` bails on the missing `pg_class` row first.
     match relkind {
         Some('r') => sql!("ONLY"),
         _ => sql!(""),
