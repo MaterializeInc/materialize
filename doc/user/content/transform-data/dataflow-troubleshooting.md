@@ -35,8 +35,9 @@ joining relations.
 
 ### Translating SQL to dataflows
 
-To make these concepts a bit more tangible, let's look at the example from the
-[getting started guide](/get-started/quickstart/).
+To make these concepts a bit more tangible, let's look at an example that
+uses the [auction load generator](/sql/create-source/load-generator/#auction).
+It counts the bids for each auction item.
 
 ```mzsql
 CREATE SOURCE auction_house
