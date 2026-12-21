@@ -816,6 +816,12 @@ struct ChunkState {
     /// eviction hand-off to spill threads, and slot stealing skip the chunk,
     /// which are the paths that release a live chunk's slot.
     readers: u32,
+    /// Set when budget enforcement dropped the chunk's queue entry because
+    /// `readers` was nonzero. The last [`SlotRead`] to drop clears it and
+    /// queues the chunk again, so a pass never revisits a borrowed chunk:
+    /// revisiting costs every over-budget insert a walk over all borrowed
+    /// chunks, quadratic over a merge that writes while it reads.
+    parked: bool,
     /// The resident body of a chunk inserted by [`Pool::insert_typed`], in
     /// place of a slot. A resident chunk holds at most one of `slot` and
     /// `typed`; eviction drops whichever it holds.
@@ -852,6 +858,7 @@ impl ChunkMeta {
                 freed: false,
                 slot,
                 readers: 0,
+                parked: false,
                 typed: None,
                 extent: None,
                 oversize,
@@ -1588,6 +1595,9 @@ impl PoolInner {
                     // and charged then. Charging it again would end the pass
                     // before it reaches the overage it saw.
                     true
+                } else if state.readers > 0 {
+                    state.parked = true;
+                    false
                 } else if state.touched {
                     state.touched = false;
                     true
@@ -3222,9 +3232,9 @@ impl ChunkHandle {
     /// bounded stretch of work. Its bytes count toward the budget but cannot
     /// be evicted meanwhile.
     ///
-    /// NOTE: a budget pass skips a borrowed chunk, and dropping the borrow
-    /// does not retry it. The overage waits for the next insert or budget
-    /// shrink to enforce again.
+    /// NOTE: a budget pass takes a borrowed chunk off the eviction queue,
+    /// and the last borrow to drop queues it again without enforcing the
+    /// budget. The overage waits for the next insert or budget shrink.
     pub fn read_in_place(&self) -> Option<SlotRead<'_>> {
         let mut state = self.meta.state();
         let slot = Self::readable_in_place(&state)?;
@@ -3275,7 +3285,16 @@ impl SlotRead<'_> {
 
 impl Drop for SlotRead<'_> {
     fn drop(&mut self) {
-        self.handle.meta.state().readers -= 1;
+        let meta = &self.handle.meta;
+        let mut state = meta.state();
+        state.readers -= 1;
+        // Queued under the state lock, the order re-admission also takes.
+        // No queue holder blocks on a state lock, so this cannot deadlock.
+        if state.readers == 0 && std::mem::take(&mut state.parked) {
+            meta.pool
+                .queue(band(meta.depth))
+                .push_back(Arc::downgrade(meta));
+        }
     }
 }
 
@@ -4111,6 +4130,45 @@ mod tests {
         assert_eq!(handle.meta.state().readers, u32::MAX);
         assert_eq!(read(&handle), orig);
         handle.meta.state().readers = 0;
+    }
+
+    #[mz_ore::test]
+    fn a_borrowed_chunk_leaves_the_queue_until_its_last_read_drops() {
+        const N: usize = 8;
+        let pool = test_pool(256 << 20);
+        let handles: Vec<_> = (0..N)
+            .map(|i| insert(&pool, &mut payload(SMALL, 100 + u64::cast_from(i))))
+            .collect();
+        let queued = || pool.0.queue(band(0)).len();
+        assert_eq!(queued(), N);
+
+        let reads: Vec<_> = handles
+            .iter()
+            .map(|h| h.read_in_place().expect("a resident chunk reads in place"))
+            .collect();
+        let second = handles[0]
+            .read_in_place()
+            .expect("a chunk takes a second read");
+        pool.set_budget(0);
+        assert_eq!(
+            queued(),
+            0,
+            "an over-budget pass parks every borrowed chunk"
+        );
+        pool.0.enforce_budget();
+        assert_eq!(queued(), 0, "a later pass finds no borrowed chunk to visit");
+
+        drop(reads);
+        assert_eq!(queued(), N - 1, "a chunk with a live read stays parked");
+        drop(second);
+        assert_eq!(queued(), N);
+
+        pool.0.enforce_budget();
+        assert!(
+            handles.iter().all(|h| h.residency() == Residency::Evicted),
+            "requeued chunks are evictable again",
+        );
+        assert_eq!(queued(), 0);
     }
 
     #[mz_ore::test]
