@@ -194,11 +194,9 @@ const SignOutMenuItem = () => {
         return (
           <>
             <MenuDivider />
-            <MenuItem
-              fontWeight="medium"
-              as={RouterLink}
-              to={AUTH_ROUTES.logoutPath}
-            >
+            {/* A full page load: Frontegg sometimes misses the client-side
+                navigation and leaves the page blank. */}
+            <MenuItem fontWeight="medium" as="a" href={AUTH_ROUTES.logoutPath}>
               Sign out
             </MenuItem>
           </>
