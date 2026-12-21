@@ -542,7 +542,9 @@ INTENTIONAL_LD_OVERRIDES: set[str] = {
     # Production serves the compiled-in default through a build-version rule,
     # while the fallthrough this check compares against keeps the old value for
     # builds that predate the default.
+    "column_paged_batcher_adaptive_budget",
     "column_paged_batcher_budget_fraction",
+    "enable_compute_correction_v2_spill",
     # TODO: triage. These features default *on* in the compiled-in default but
     # production cloud still serves them *off* (or vice versa). Either production
     # LaunchDarkly is stale and should be flipped, or
