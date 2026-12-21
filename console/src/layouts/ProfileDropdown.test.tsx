@@ -20,6 +20,12 @@ vi.mock("~/hooks/useFlags", () => ({
   useFlags: () => mockFlags,
 }));
 
+const endIntercomUserSession = vi.hoisted(() => vi.fn());
+vi.mock("~/hooks/useIntercom", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/hooks/useIntercom")>()),
+  endIntercomUserSession,
+}));
+
 const renderMenuItems = () =>
   renderComponent(
     <Menu isOpen>
@@ -56,7 +62,7 @@ describe("ProfileMenuItems", () => {
 });
 
 describe("ProfileDropdown", () => {
-  it("signs out with a full page load", async () => {
+  it("signs out with a full page load and ends the Messenger session", async () => {
     await renderComponent(<ProfileDropdown isCollapsed={false} />);
     fireEvent.click(await screen.findByRole("button", { name: "Profile" }));
 
@@ -67,5 +73,6 @@ describe("ProfileDropdown", () => {
     const click = createEvent.click(signOut);
     fireEvent(signOut, click);
     expect(click.defaultPrevented).toBe(false);
+    expect(endIntercomUserSession).toHaveBeenCalledTimes(1);
   });
 });

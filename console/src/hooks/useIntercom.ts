@@ -89,6 +89,11 @@ function bootMessenger(jwt: string | null) {
   watchMessengerVisibility();
 }
 
+/** For sign-out, so the next person at the browser doesn't get the session. */
+export function endIntercomUserSession() {
+  if (bootedFor) bootMessenger(null);
+}
+
 export function useIntercomAnonymous() {
   useEffect(() => {
     // Before sign-in, or after sign-out if this page booted it for a user.
@@ -104,14 +109,7 @@ export function useIntercom() {
     if (jwt) bootMessenger(jwt);
   }, [jwt]);
 
-  // Signing out unmounts this, so the next person at the browser doesn't get
-  // the user's Messenger session.
-  useEffect(
-    () => () => {
-      if (bootedFor) bootMessenger(null);
-    },
-    [],
-  );
+  useEffect(() => endIntercomUserSession, []);
 }
 
 /**
