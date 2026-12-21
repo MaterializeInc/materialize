@@ -13,7 +13,7 @@ import React from "react";
 import { Route, Routes, useLocation } from "react-router-dom";
 
 import { UI_PREVIEWS } from "~/config/uiPreviews";
-import { uiPreviewOptInStorageKey } from "~/hooks/useUiPreview";
+import { uiPreviewOptInStorageKey, useUiPreview } from "~/hooks/useUiPreview";
 import { getStore } from "~/jotai";
 import { allClusters } from "~/store/allClusters";
 import { mockSubscribeState } from "~/test/mockSubscribe";
@@ -103,6 +103,12 @@ const LocationSearch = () => (
   <div data-testid="location-search">{useLocation().search}</div>
 );
 
+// Stands in for the profile menu's preview toggle, which lives outside the page.
+const RedesignToggle = () => {
+  const { isEnabled, setOptIn } = useUiPreview("clusterDetailsRedesign");
+  return <button onClick={() => setOptIn(!isEnabled)}>Toggle redesign</button>;
+};
+
 const renderClusterDetail = (initialPath: string) =>
   renderComponent(
     <RenderWithPathname>
@@ -112,6 +118,7 @@ const renderClusterDetail = (initialPath: string) =>
         </Route>
       </Routes>
       <LocationSearch />
+      <RedesignToggle />
     </RenderWithPathname>,
     { initialRouterEntries: [initialPath] },
   );
@@ -375,6 +382,17 @@ describe("ClusterDetail redesign preview", () => {
       expect(await screen.findByText("Sinks component")).toBeVisible();
     });
 
+    it("keeps a classic tab URL's filters through the redirect", async () => {
+      await renderClusterDetail(
+        "/u1/default/indexes?namespace=db.public&indexName=orders",
+      );
+
+      await expectPathname("/u1/default/objects/indexes");
+      expect(screen.getByTestId("location-search").textContent).toBe(
+        "?namespace=db.public&indexName=orders",
+      );
+    });
+
     it("redirects an unknown object type to the first type", async () => {
       await renderClusterDetail("/u1/default/objects/tables");
 
@@ -398,14 +416,12 @@ describe("ClusterDetail redesign preview", () => {
       ).toBeVisible();
     });
 
-    it("switches back to the classic page", async () => {
+    it("switches back to the classic page when the user opts out", async () => {
       const user = userEvent.setup();
       await renderClusterDetail("/u1/default");
 
       await user.click(
-        await screen.findByRole("button", {
-          name: /Show classic cluster details page/,
-        }),
+        await screen.findByRole("button", { name: "Toggle redesign" }),
       );
 
       expect(
@@ -415,37 +431,26 @@ describe("ClusterDetail redesign preview", () => {
         screen.queryByRole("heading", { level: 1, name: "default" }),
       ).not.toBeInTheDocument();
     });
-
-    it("keeps keyboard focus on the preview pill when it switches pages", async () => {
-      const user = userEvent.setup();
-      await renderClusterDetail("/u1/default");
-
-      (
-        await screen.findByRole("button", {
-          name: /Show classic cluster details page/,
-        })
-      ).focus();
-      await user.keyboard("{Enter}");
-
-      expect(
-        await screen.findByRole("button", {
-          name: /Show the new cluster details page/,
-        }),
-      ).toHaveFocus();
-    });
   });
 
-  describe("when not opted in", () => {
-    it("offers the preview on the classic page when the flag is on", async () => {
-      flags[redesignFlag] = true;
-      await renderClusterDetail("/u1/default");
+  it("shows the redesigned page by default when the flag is on", async () => {
+    flags[redesignFlag] = true;
+    await renderClusterDetail("/u1/default");
 
-      expect(
-        await screen.findByRole("button", {
-          name: /Show the new cluster details page/,
-        }),
-      ).toBeVisible();
-      expect(screen.getByRole("link", { name: "Overview" })).toBeVisible();
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "default" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /classic cluster details page/ }),
+    ).not.toBeInTheDocument();
+  });
+
+  describe("when opted out", () => {
+    beforeEach(() => {
+      localStorage.setItem(
+        uiPreviewOptInStorageKey("clusterDetailsRedesign"),
+        "false",
+      );
     });
 
     it("opens the matching redesigned tab when opting in from a classic tab URL", async () => {
@@ -454,9 +459,7 @@ describe("ClusterDetail redesign preview", () => {
       await renderClusterDetail("/u1/default/indexes");
 
       await user.click(
-        await screen.findByRole("button", {
-          name: /Show the new cluster details page/,
-        }),
+        await screen.findByRole("button", { name: "Toggle redesign" }),
       );
 
       await expectPathname("/u1/default/objects/indexes");
@@ -489,6 +492,17 @@ describe("ClusterDetail redesign preview", () => {
 
       await expectPathname("/u1/default/sinks");
       expect(await screen.findByText("Sinks component")).toBeVisible();
+    });
+
+    it("keeps a redesigned Objects URL's filters through the redirect", async () => {
+      await renderClusterDetail(
+        "/u1/default/objects/indexes?namespace=db.public&indexName=orders",
+      );
+
+      await expectPathname("/u1/default/indexes");
+      expect(screen.getByTestId("location-search").textContent).toBe(
+        "?namespace=db.public&indexName=orders",
+      );
     });
 
     it("sends a redesigned Hydration URL to the classic overview", async () => {

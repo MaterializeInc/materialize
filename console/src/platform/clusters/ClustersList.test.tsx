@@ -33,8 +33,8 @@ import {
 import ClustersListPage from "./ClustersList";
 import { clusterQueryKeys, ReplicaHydrationCounts } from "./queries";
 
-// The per-replica table is a UI preview: its flag must be on AND the user
-// opted in (seeded into localStorage below). The global useFlags mock in
+// The per-replica table is a UI preview: its flag must be on and the user
+// not opted out (seeded into localStorage below). The global useFlags mock in
 // vitest.setup.ts returns no flags at all, so without this override the list
 // renders the one-row-per-cluster table and none of these tests reach the code.
 vi.mock("~/hooks/useFlags", () => ({
@@ -65,6 +65,8 @@ vi.mock("~/api/materialize/cluster/useLatestOfflineReplica", async () => {
 beforeEach(() => {
   offlineReplicas.clear();
   replicaHydration.clear();
+  utilizationQueryState.hasData = true;
+  utilizationQueryState.isError = false;
   localStorage.setItem(
     uiPreviewOptInStorageKey("clusterListUsageMetrics"),
     "true",
@@ -78,6 +80,8 @@ beforeEach(() => {
 // here and the table reads it back through the mocked hook.
 const replicaUtilization = new Map<string, ReplicaUtilization>();
 const replicaHydration = new Map<string, ReplicaHydrationCounts>();
+/** What the utilization query reports beyond its readings. */
+const utilizationQueryState = { hasData: true, isError: false };
 
 /** Role names by id. A cluster owned by any other id has no known owner. */
 const OWNER_NAMES = new Map([
@@ -91,7 +95,10 @@ vi.mock("./queries", async () => {
   return {
     ...actual,
     useOwners: () => ({ isOwner: () => true, ownerName }),
-    useReplicaUtilization: () => ({ data: replicaUtilization }),
+    useReplicaUtilization: () => ({
+      data: utilizationQueryState.hasData ? replicaUtilization : undefined,
+      isError: utilizationQueryState.isError,
+    }),
     useReplicaHydration: () => ({ data: replicaHydration }),
   };
 });
@@ -423,9 +430,10 @@ const chipLabels = () =>
     .map((button) => button.getAttribute("aria-label")?.replace("Remove ", ""));
 
 describe("ClustersList preview gating", () => {
-  it("renders the classic table when the flag is on but the user hasn't opted in", async () => {
-    localStorage.removeItem(
+  it("renders the classic table when the flag is on but the user has opted out", async () => {
+    localStorage.setItem(
       uiPreviewOptInStorageKey("clusterListUsageMetrics"),
+      "false",
     );
     await renderClustersList([buildCluster()]);
 
@@ -458,8 +466,9 @@ describe("ClustersList cluster sizes for the alter menu", () => {
 
   it("shows the classic table's rows while the sizes load", async () => {
     holdClusterSizes();
-    localStorage.removeItem(
+    localStorage.setItem(
       uiPreviewOptInStorageKey("clusterListUsageMetrics"),
+      "false",
     );
     await renderClustersList([buildCluster()]);
 
@@ -1202,19 +1211,8 @@ describe("ClustersList keyboard navigation", () => {
     const user = userEvent.setup();
     await renderClustersList([singleReplicaCluster()]);
 
-    // The header's preview pill (showing the way back, since these tests opt
-    // in) and its collapse button, the system-objects switch, and the table's
-    // toolbar precede the rows in document order.
-    await user.tab();
-    expect(
-      screen.getByRole("button", { name: /Switch to classic UI/ }),
-    ).toHaveFocus();
-
-    await user.tab();
-    expect(
-      screen.getByRole("button", { name: "Collapse preview" }),
-    ).toHaveFocus();
-
+    // The system-objects switch and the table's toolbar precede the rows in
+    // document order.
     await user.tab();
     expect(screen.getByLabelText("Show system clusters")).toHaveFocus();
 
@@ -1603,6 +1601,67 @@ describe("ClustersList CPU filter", () => {
 
     // Both constraints hold: only compute's busy replica clears each.
     expect(rowOrder()).toEqual(["busy"]);
+  });
+});
+
+describe("ClustersList when the utilization query has no readings", () => {
+  const METRICS_WARNING = /couldn't load the latest replica metrics/;
+
+  /** `renderClustersList` waits for the table, which these states replace. */
+  const renderFilteredByCpu = (clusters: Cluster[]) => {
+    getStore().set(allClusters, mockSubscribeState({ data: clusters }));
+    return renderComponent(
+      <RenderWithPathname>
+        <ClustersListPage />
+      </RenderWithPathname>,
+      { initialRouterEntries: ["/?cpu=80"] },
+    );
+  };
+
+  it("lists every replica and warns when the query fails", async () => {
+    const clusters = [buildCluster()];
+    utilizationQueryState.hasData = false;
+    utilizationQueryState.isError = true;
+    await renderClustersList(clusters);
+
+    expect(rowOrder()).toEqual(["r1", "r2"]);
+    expect(screen.getByText(METRICS_WARNING)).toBeVisible();
+  });
+
+  it("does not claim no replica matches a bookmarked CPU filter when the query fails", async () => {
+    const clusters = [buildCluster()];
+    utilizationQueryState.hasData = false;
+    utilizationQueryState.isError = true;
+    await renderFilteredByCpu(clusters);
+
+    expect(
+      await screen.findByText("Replica metrics are unavailable"),
+    ).toBeVisible();
+    expect(screen.getByText(METRICS_WARNING)).toBeVisible();
+    expect(
+      screen.queryByText("No replicas match the current search and filters"),
+    ).not.toBeInTheDocument();
+    expect(chipLabels()).toContain("CPU ≥ 80%");
+  });
+
+  it("waits for the readings a bookmarked CPU filter needs", async () => {
+    const clusters = [buildCluster()];
+    utilizationQueryState.hasData = false;
+    await renderFilteredByCpu(clusters);
+
+    expect(await screen.findByTestId("loading-spinner")).toBeVisible();
+    expect(
+      screen.queryByText("No replicas match the current search and filters"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("warns that readings kept from before a failed refresh may be out of date", async () => {
+    const clusters = [buildCluster()];
+    utilizationQueryState.isError = true;
+    await renderClustersList(clusters);
+
+    expect(rowOrder()).toEqual(["r1", "r2"]);
+    expect(screen.getByText(METRICS_WARNING)).toBeVisible();
   });
 });
 
