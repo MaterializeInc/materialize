@@ -274,7 +274,8 @@ pub const COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET: Config<bool> = Config::new(
     "column_paged_batcher_adaptive_budget",
     true,
     "Let the buffer pool's budget grow into the heap's headroom, with the configured budget and \
-     RSS target as floors. Applies only to replicas under a cgroup memory limit.",
+     RSS target as floors. Applies only to replicas under a cgroup memory limit, which it takes \
+     to be the replica's own.",
     ParameterScope::Replica,
 );
 
@@ -370,13 +371,14 @@ pub const CORRECTION_V2_CHUNK_SIZE: Config<usize> = Config::new(
 /// A gate of its own, so enabling the arrange or upsert spill flags does not
 /// move the MV sinks' memory behavior. Turning it on also installs the pool,
 /// budgeted by [`COLUMN_PAGED_BATCHER_BUDGET_FRACTION`]. Takes effect for
-/// chunks minted after the next configuration tick. Ignored on replicas that
-/// cannot swap.
+/// chunks minted after the next configuration tick. Ignored on replicas known
+/// to have no swap, unless the pool stores its extents in files.
 pub const ENABLE_CORRECTION_V2_SPILL: Config<bool> = Config::new(
     "enable_compute_correction_v2_spill",
     true,
     "Allow the MV sink correction V2 buffer's chunk bodies to spill to the process buffer pool \
-     under memory pressure. Applies only to replicas that can swap.",
+     under memory pressure. Has no effect on replicas known to have no swap, unless the pool \
+     stores its extents in files.",
     ParameterScope::Replica,
 );
 

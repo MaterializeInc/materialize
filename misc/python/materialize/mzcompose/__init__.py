@@ -389,7 +389,7 @@ def get_variable_system_parameters(
                     "column_paged_batcher_adaptive_budget", "true", ["true", "false"]
                 )
             ]
-            if version >= MzVersion.parse_mz("v26.54.0-dev")
+            if version >= MzVersion.parse_mz("v26.55.0-dev")
             else []
         ),
         VariableSystemParameter(

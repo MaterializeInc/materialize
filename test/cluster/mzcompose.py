@@ -2948,9 +2948,13 @@ def workflow_test_pool_file_backend(c: Composition) -> None:
     Test that a replica with a scratch directory runs the buffer pool on the
     file store. A store that fails to open falls back to swap without failing
     any query, so only the backend metrics show it.
+
+    The replica runs with `--no-swap`, as the Kubernetes orchestrator starts
+    every replica that has a scratch directory. Correction spill is then the
+    only gate that installs the pool.
     """
 
-    with c.override(Clusterd(name="clusterd1", workers=1)):
+    with c.override(Clusterd(name="clusterd1", workers=1, options=["--no-swap"])):
         c.up("materialized", "clusterd1")
 
         c.sql(

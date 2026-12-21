@@ -462,6 +462,7 @@ impl ComputeState {
         // set is the full dyncfg aggregate, which is what makes the storage
         // flags readable here.
         {
+            use mz_ore::pool::BackendKind;
             use mz_storage_types::dyncfgs::{ENABLE_UPSERT_PAGED_SPILL, ENABLE_UPSERT_V2};
             use mz_timely_util::pool_config::{
                 AdaptiveBudget, ExtentBackend, PoolPagerConfig, apply_pool_config,
@@ -472,11 +473,21 @@ impl ComputeState {
             let storage_spill = ENABLE_UPSERT_PAGED_SPILL.get(config)
                 && ENABLE_UPSERT_V2.get(config)
                 && self.context.swap_available;
-            // Without swap the kernel cannot reclaim the anonymous pages the
-            // swap backend pages out, so evicted correction chunks would stay
-            // resident and the spill would cost compression and copies for no
-            // memory.
-            let sink_spill = ENABLE_CORRECTION_V2_SPILL.get(config) && self.context.swap_available;
+            let file_dir = scratch
+                .as_ref()
+                .filter(|_| ENABLE_COLUMN_PAGED_BATCHER_FILE_EXTENTS.get(config));
+            // Extents need somewhere to go. On the swap backend of a replica
+            // that cannot swap they stay in memory, where eviction saves only
+            // what lz4 does, and correction spill has not been measured that
+            // way. The installed pool's backend is authoritative, since it is
+            // fixed for the process and a file store that fails to open falls
+            // back to swap.
+            let file_backed = match global_pool_peek() {
+                Some(pool) => pool.backend_kind() != BackendKind::Swap,
+                None => file_dir.is_some(),
+            };
+            let can_swap = self.context.swap_available && !mz_ore::memory::cgroup_forbids_swap();
+            let sink_spill = ENABLE_CORRECTION_V2_SPILL.get(config) && (can_swap || file_backed);
             // Storage's config application sets the storage chunk gate.
             mz_timely_util::columnar::chunk::set_compute_spill_enabled(compute_spill);
             mz_timely_util::columnar::chunk::set_sink_spill_enabled(sink_spill);
@@ -510,6 +521,11 @@ impl ComputeState {
                 // heap it reads is this process's alone. Without a cgroup limit
                 // RAM is the host's, so it would grow into memory that other
                 // processes on the host use.
+                //
+                // NOTE: A cgroup shared with other processes has the same
+                // problem and is not detected here. The `materialized` image
+                // runs every replica in one container, so its entrypoint turns
+                // the flag off.
                 let cgroup_limited = mz_ore::memory::cgroup_memory_limit_bytes().is_some();
                 let adaptive_enabled = COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET.get(config);
                 if adaptive_enabled && !cgroup_limited {
@@ -529,14 +545,12 @@ impl ComputeState {
                 // the volume's free space, so it assumes no other writer fills
                 // the volume. lgalloc uses the same directory, but is not
                 // enabled alongside the store.
-                let backend = match &scratch {
-                    Some(scratch) if ENABLE_COLUMN_PAGED_BATCHER_FILE_EXTENTS.get(config) => {
-                        ExtentBackend::File {
-                            dir: scratch.join("pool"),
-                            capacity_bytes: None,
-                        }
-                    }
-                    _ => ExtentBackend::Swap,
+                let backend = match file_dir {
+                    Some(scratch) => ExtentBackend::File {
+                        dir: scratch.join("pool"),
+                        capacity_bytes: None,
+                    },
+                    None => ExtentBackend::Swap,
                 };
                 let applied = apply_pool_config(
                     PoolPagerConfig {
@@ -555,6 +569,7 @@ impl ComputeState {
                     info!(
                         compute_spill,
                         storage_spill,
+                        sink_spill,
                         fraction,
                         ram,
                         budget_bytes = total,
