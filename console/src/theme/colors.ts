@@ -258,24 +258,6 @@ const colors = {
   },
 };
 
-const gradients = {
-  primary: {
-    gradient: [
-      `radial-gradient(
-        88.57% 72.27% at 6.45% 137.95%,
-        #9B34CB 0%,
-        #9b34cb00 100%
-      )`,
-      `radial-gradient(
-        81.76% 69.63% at 75.55% 107.58%,
-        ${colors.purple[500]} 0%,
-        #4334cb00 100%
-      )`,
-    ],
-    fallback: colors.indigo[900],
-  },
-};
-
 const shadows = {
   light: {
     level1: `
@@ -326,4 +308,4 @@ const shadows = {
 
 export default colors;
 
-export { gradients, shadows };
+export { shadows };

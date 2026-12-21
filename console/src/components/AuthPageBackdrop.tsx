@@ -37,15 +37,8 @@ const AuthBackdropLayers = React.lazy<
  * plain colour Frontegg draws, see `fronteggAuthPageBackground` in
  * `~/theme/fronteggTheme`.
  */
-export interface AuthPageBackdropProps {
-  /** Whether the background moves. Only the sign-in page animates. */
-  animated?: boolean;
-}
-
-export const AuthPageBackdrop = ({
-  animated = false,
-}: AuthPageBackdropProps) => (
+export const AuthPageBackdrop = (props: AuthBackdropLayersProps) => (
   <React.Suspense fallback={null}>
-    <AuthBackdropLayers animated={animated} />
+    <AuthBackdropLayers {...props} />
   </React.Suspense>
 );

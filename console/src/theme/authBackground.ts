@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { AUTH_COLORS } from "~/theme/authPage";
+import { AUTH_COLORS, AUTH_SURFACE_IMAGE } from "~/theme/authPage";
 
 /**
  * The background of the auth pages: a dark page with a soft light from the
@@ -60,6 +60,10 @@ export type AuthMotionPiece = {
 };
 
 const SURFACE = AUTH_COLORS.surface;
+// A glow along a line, as gradient stops from its trailing end to its leading
+// end: clear at both ends, and brightest at `peak`.
+const glowStops = (colour: string, peak: string) =>
+  `<stop stop-color="${colour}" stop-opacity="0"/><stop offset="${peak}" stop-color="${colour}"/><stop offset="1" stop-color="${colour}" stop-opacity="0"/>`;
 const svgBackground = (svg: string) =>
   `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
 
@@ -95,18 +99,24 @@ const GLOBE_DEPTH_SHOWN = 1200;
 // edge either side of the box, lower than the top as the edge curves away.
 // So the globe is raised by that much: its edge meets the line of "or use
 // your work email" right where it goes behind the box, 234px either side of
-// the middle. The edge's bright hairline is 1.68px inside the circle.
+// the middle. The edge's bright hairline is `HAIRLINE_INSET` inside the circle.
 const AUTH_BOX_HALF_WIDTH_PX = 234;
+const HAIRLINE_INSET = 1.68;
 const globeLift = ({ radius }: GlobeShape) =>
   Math.round(
-    radius - Math.sqrt(radius ** 2 - AUTH_BOX_HALF_WIDTH_PX ** 2) + 1.68,
+    radius -
+      Math.sqrt(radius ** 2 - AUTH_BOX_HALF_WIDTH_PX ** 2) +
+      HAIRLINE_INSET,
   );
+// Where a gradient stop of an edge is: this many pixels outside the circle.
+const edgeStopAt = (radius: number) => (fromEdge: number) =>
+  `${+(radius + fromEdge).toFixed(2)}px`;
 // The lit edge: a soft glow inside the circle, a bright hairline on it, and a
 // fainter glow outside it, each this many pixels from the edge.
 const horizonEdge = (centre: string, shape: GlobeShape) => {
   const { radius } = shape;
-  const at = (fromEdge: number) => `${+(radius + fromEdge).toFixed(2)}px`;
-  return `radial-gradient(circle ${radius}px at ${centre} calc(${DIVIDER_TOP_CSS} + ${radius - globeLift(shape)}px), rgba(20, 14, 48, 0) 0, rgba(20, 14, 48, 0) ${at(-36)}, rgba(170, 140, 255, 0.06) ${at(-7.2)}, rgba(214, 198, 255, 0.26) ${at(-1.68)}, rgba(150, 115, 255, 0.06) ${at(0)}, rgba(150, 115, 255, 0.03) ${at(30)}, transparent ${at(120)})`;
+  const at = edgeStopAt(radius);
+  return `radial-gradient(circle ${radius}px at ${centre} calc(${DIVIDER_TOP_CSS} + ${radius - globeLift(shape)}px), rgba(20, 14, 48, 0) 0, rgba(20, 14, 48, 0) ${at(-36)}, rgba(170, 140, 255, 0.06) ${at(-7.2)}, rgba(214, 198, 255, 0.26) ${at(-HAIRLINE_INSET)}, rgba(150, 115, 255, 0.06) ${at(0)}, rgba(150, 115, 255, 0.03) ${at(30)}, transparent ${at(120)})`;
 };
 
 // What is drawn inside the horizon, so it reads as a globe: a flat fill, a
@@ -119,6 +129,27 @@ const GLOBE_RING_GAP = 16;
 // The radius of a ring, counted in from the lit edge, 0 is the outer one.
 const globeRingRadius = (shape: GlobeShape, ring: number) =>
   shape.radius - GLOBE_RING_INSET - ring * GLOBE_RING_GAP;
+// Every other ring is shifted by half a dot, so the dots do not line up in
+// spokes.
+const globeRingShift = (ring: number) => (ring % 2 ? 0.5 : 0);
+// How many dots a ring runs to one side of the top. It is a whole number of
+// dots, so a dot's place does not depend on where the arc starts, and it
+// stops at the end of the fade or as deep as a tall window shows the globe,
+// whichever comes first.
+const globeDotsToSide = (
+  shape: GlobeShape,
+  ring: number,
+  dotAngle: number,
+  side: { reach: number },
+) => {
+  const radius = globeRingRadius(shape, ring);
+  const shift = globeRingShift(ring);
+  const furthest = Math.min(
+    Math.asin(Math.min(1, side.reach / radius)),
+    Math.acos(Math.max(-1, (shape.radius - GLOBE_DEPTH_SHOWN) / radius)),
+  );
+  return Math.floor(furthest / dotAngle - shift) + shift;
+};
 // How much fainter things get with depth: the rings fade towards the bottom
 // of the page, but not to nothing.
 const globeDepthFade = (shape: GlobeShape, ring: number) =>
@@ -150,6 +181,13 @@ const GLOBE_DOT_STRENGTH = 0.27;
 // Where things go on the globe. Distances across are in pixels from the top
 // of the circle (negative is to the left).
 type GlobeSide = { full: number; reach: number };
+// The rings fade out to both sides: the stops of a gradient that runs from
+// one `reach` to the other.
+const globeSideStops = (left: GlobeSide, right: GlobeSide) => {
+  const stop = (x: number, opacity: number) =>
+    `<stop offset="${((x + left.reach) / (left.reach + right.reach)).toFixed(3)}" stop-color="${GLOBE_DOT_COLOUR}" stop-opacity="${opacity}"/>`;
+  return `${stop(-left.reach, 0)}${stop(-left.full, 1)}${stop(right.full, 1)}${stop(right.reach, 0)}`;
+};
 type GlobeLayout = {
   // The circle, and where it is on the page.
   shape: GlobeShape;
@@ -237,9 +275,6 @@ const buildGlobeSvg = (
   const { left, right, shape } = layout;
   const centreDown = shape.radius;
   const ringRadius = (ring: number) => globeRingRadius(shape, ring);
-  // Every other ring is shifted by half a dot, so the dots do not line up in
-  // spokes.
-  const ringShift = (ring: number) => (ring % 2 ? 0.5 : 0);
   // A point on a circle around the centre of the globe, by its angle from the
   // top. The origin is the point the globe is drawn around.
   const pointAt = (radius: number, angle: number) => [
@@ -261,32 +296,20 @@ const buildGlobeSvg = (
       const from = Math.asin(across / radius);
       const to = from + length / radius;
       const [[x1, y1], [x2, y2]] = [pointAt(radius, from), pointAt(radius, to)];
-      pulseGradients += `<linearGradient id="pulse${i}" gradientUnits="userSpaceOnUse" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}"><stop stop-color="${colour}" stop-opacity="0"/><stop offset=".8" stop-color="${colour}"/><stop offset="1" stop-color="${colour}" stop-opacity="0"/></linearGradient>`;
+      pulseGradients += `<linearGradient id="pulse${i}" gradientUnits="userSpaceOnUse" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}">${glowStops(colour, ".8")}</linearGradient>`;
       pulses += `<path d="M${point(radius, from)}A${radius} ${radius} 0 0 ${length > 0 ? 1 : 0} ${point(radius, to)}" stroke="url(#pulse${i})" opacity="${globeGlowStrength(shape, ring).toFixed(2)}"/>`;
     });
 
     for (let ring = 0; ring < shape.rings; ring++) {
       const radius = ringRadius(ring);
       const dotAngle = GLOBE_DOT_SPACING / radius;
-      const shift = ringShift(ring);
-      // Each ring is an arc drawn as dots. Either side of the top it runs a
-      // whole number of dots, so a dot's place does not depend on where the
-      // arc starts, and it stops at the end of the fade or as deep as a tall
-      // window shows the globe, whichever comes first.
-      const dotsToOneSide = (side: { reach: number }) => {
-        const furthest = Math.min(
-          Math.asin(Math.min(1, side.reach / radius)),
-          Math.acos(Math.max(-1, (centreDown - GLOBE_DEPTH_SHOWN) / radius)),
-        );
-        return Math.floor(furthest / dotAngle - shift) + shift;
-      };
+      // Each ring is an arc drawn as dots.
+      const dotsToOneSide = (side: GlobeSide) =>
+        globeDotsToSide(shape, ring, dotAngle, side);
       rings += `<path d="M${point(radius, -dotsToOneSide(left) * dotAngle)}A${radius} ${radius} 0 0 1 ${point(radius, dotsToOneSide(right) * dotAngle)}" stroke-opacity="${(GLOBE_DOT_STRENGTH * globeDepthFade(shape, ring)).toFixed(2)}"/>`;
     }
   }
 
-  const dotsWidth = left.reach + right.reach;
-  const dotsStop = (x: number, opacity: number) =>
-    `<stop offset="${((x + left.reach) / dotsWidth).toFixed(3)}" stop-color="${GLOBE_DOT_COLOUR}" stop-opacity="${opacity}"/>`;
   const bandFrom = layout.colours[0][1] - GLOBE_BAND_FADE;
   const bandTo = layout.colours[layout.colours.length - 1][1] + GLOBE_BAND_FADE;
   const bandStop = (x: number, colour: string, opacity: number) =>
@@ -300,7 +323,7 @@ const buildGlobeSvg = (
   return [
     `<svg xmlns="http://www.w3.org/2000/svg"><defs>`,
     // The rings fade out to both sides, in pixels from the top of the circle.
-    `<linearGradient id="sides" gradientUnits="userSpaceOnUse" x1="${-left.reach}" x2="${right.reach}" y1="0" y2="0">${dotsStop(-left.reach, 0)}${dotsStop(-left.full, 1)}${dotsStop(right.full, 1)}${dotsStop(right.reach, 0)}</linearGradient>`,
+    `<linearGradient id="sides" gradientUnits="userSpaceOnUse" x1="${-left.reach}" x2="${right.reach}" y1="0" y2="0">${globeSideStops(left, right)}</linearGradient>`,
     `<linearGradient id="band" gradientUnits="userSpaceOnUse" x1="${bandFrom}" x2="${bandTo}" y1="0" y2="0">${bandStop(bandFrom, layout.colours[0][0], 0)}${layout.colours.map(([colour, x]) => bandStop(x, colour, GLOBE_BAND_OPACITY)).join("")}${bandStop(bandTo, layout.colours[layout.colours.length - 1][0], 0)}</linearGradient>`,
     `<radialGradient id="cover" gradientUnits="userSpaceOnUse" cx="0" cy="${centreDown}" r="${shape.radius}">${coverStop(GLOBE_BAND_DEPTH, 1)}${coverStop(GLOBE_BAND_DEPTH * 0.55, 0.82)}${coverStop(GLOBE_BAND_DEPTH * 0.25, 0.5)}${coverStop(GLOBE_BAND_DEPTH * 0.08, 0.2)}${coverStop(0, 0)}</radialGradient>`,
     pulseGradients,
@@ -356,29 +379,16 @@ const globeDots = (centre: string, layout: GlobeLayout): AuthMotionPiece => {
   let rings = "";
   for (let ring = 0; ring < shape.rings; ring++) {
     const radius = globeRingRadius(shape, ring);
-    // Every other ring is shifted by half a dot, as on a still page.
-    const shift = ring % 2 ? 0.5 : 0;
-    // Each ring runs to the end of the fade or as deep as a tall window
-    // shows the globe, and a dot further, for the dot the turn brings in.
+    // Each ring runs as far as on a still page, and a dot further, for the
+    // dot the turn brings in.
     const dotsTo = (side: GlobeSide) =>
-      Math.floor(
-        Math.min(
-          Math.asin(Math.min(1, side.reach / radius)),
-          Math.acos(Math.max(-1, (shape.radius - GLOBE_DEPTH_SHOWN) / radius)),
-        ) /
-          dotAngle -
-          shift,
-      ) +
-      shift +
-      1;
+      globeDotsToSide(shape, ring, dotAngle, side) + 1;
     rings += `<path d="M${point(radius, -dotsTo(left) * dotAngle)}A${radius} ${radius} 0 0 1 ${point(radius, dotsTo(right) * dotAngle)}" stroke-dasharray="0.01 ${(dotAngle * radius - 0.01).toFixed(4)}" stroke-opacity="${(GLOBE_DOT_STRENGTH * globeDepthFade(shape, ring)).toFixed(2)}"/>`;
   }
-  const stop = (x: number, opacity: number) =>
-    `<stop offset="${((x + left.reach) / (left.reach + right.reach)).toFixed(3)}" stop-color="${GLOBE_DOT_COLOUR}" stop-opacity="${opacity}"/>`;
   const svg = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">`,
     // The rings fade out to both sides, as on a still page.
-    `<defs><linearGradient id="sides" gradientUnits="userSpaceOnUse" x1="${GLOBE_TURN.margin}" x2="${width - GLOBE_TURN.margin}" y1="0" y2="0">${stop(-left.reach, 0)}${stop(-left.full, 1)}${stop(right.full, 1)}${stop(right.reach, 0)}</linearGradient></defs>`,
+    `<defs><linearGradient id="sides" gradientUnits="userSpaceOnUse" x1="${GLOBE_TURN.margin}" x2="${width - GLOBE_TURN.margin}" y1="0" y2="0">${globeSideStops(left, right)}</linearGradient></defs>`,
     `<g fill="none" stroke="url(#sides)" stroke-width="${GLOBE_DOT_SIZE}" stroke-linecap="round">${rings}</g>`,
     `</svg>`,
   ].join("");
@@ -550,7 +560,7 @@ const globeFlows = (centre: string, layout: GlobeLayout): AuthMotionPiece[] =>
       shape: layout.shape,
       radius: globeRingRadius(layout.shape, ring),
       margin: 4,
-      stops: `<stop stop-color="${colour}" stop-opacity="0"/><stop offset=".8" stop-color="${colour}"/><stop offset="1" stop-color="${colour}" stop-opacity="0"/>`,
+      stops: glowStops(colour, ".8"),
       // A soft glow, and the line in it.
       strokes: [
         `stroke-width="6" opacity="${(0.2 * globeGlowStrength(layout.shape, ring)).toFixed(2)}"`,
@@ -590,12 +600,12 @@ const globeEdgeLight = (centre: string, shape: GlobeShape): AuthMotionPiece =>
     centre,
     shape,
     // The hairline is this far inside the circle, see `horizonEdge`.
-    radius: shape.radius - 1.68,
+    radius: shape.radius - HAIRLINE_INSET,
     length: EDGE_LIGHT.length,
     margin: 8,
     from: -EDGE_LIGHT.reach,
     to: EDGE_LIGHT.reach,
-    stops: `<stop stop-color="${EDGE_LIGHT.colour}" stop-opacity="0"/><stop offset=".5" stop-color="${EDGE_LIGHT.colour}"/><stop offset="1" stop-color="${EDGE_LIGHT.colour}" stop-opacity="0"/>`,
+    stops: glowStops(EDGE_LIGHT.colour, ".5"),
     // The glow, and the hairline in it.
     strokes: [
       `stroke-width="14" opacity=".12"`,
@@ -616,7 +626,7 @@ const globeEdgeLight = (centre: string, shape: GlobeShape): AuthMotionPiece =>
 const EDGE_PULSE = { above: 130, height: 660, strength: 0.75 };
 const globeEdgePulse = (centre: string, shape: GlobeShape): AuthMotionPiece => {
   const { radius } = shape;
-  const at = (fromEdge: number) => `${+(radius + fromEdge).toFixed(2)}px`;
+  const at = edgeStopAt(radius);
   const top = `calc(${DIVIDER_TOP_CSS} - ${globeLift(shape) + EDGE_PULSE.above}px)`;
   // It brightens quickly and takes the rest of the step to fade.
   const { css, keyframes } = storyAnimation("land", [
@@ -630,7 +640,7 @@ const globeEdgePulse = (centre: string, shape: GlobeShape): AuthMotionPiece => {
       `right:0`,
       `top:${top}`,
       `height:${EDGE_PULSE.height}px`,
-      `background-image:radial-gradient(circle ${radius}px at ${centre} ${radius + EDGE_PULSE.above}px, rgba(170, 140, 255, 0) ${at(-70)}, rgba(170, 140, 255, 0.07) ${at(-12)}, rgba(226, 214, 255, 0.4) ${at(-1.68)}, rgba(150, 115, 255, 0.14) ${at(0)}, rgba(150, 115, 255, 0.05) ${at(36)}, transparent ${at(120)})`,
+      `background-image:radial-gradient(circle ${radius}px at ${centre} ${radius + EDGE_PULSE.above}px, rgba(170, 140, 255, 0) ${at(-70)}, rgba(170, 140, 255, 0.07) ${at(-12)}, rgba(226, 214, 255, 0.4) ${at(-HAIRLINE_INSET)}, rgba(150, 115, 255, 0.14) ${at(0)}, rgba(150, 115, 255, 0.05) ${at(36)}, transparent ${at(120)})`,
       `opacity:0`,
       css,
     ].join(";"),
@@ -653,7 +663,7 @@ const centredPage = (layout: GlobeLayout) => {
       globe,
       horizonEdge("50%", layout.shape),
       FORM_TOP_LIGHT,
-      `linear-gradient(${SURFACE}, ${SURFACE})`,
+      AUTH_SURFACE_IMAGE,
     ].join(", ");
   return {
     still: page(svgBackground(buildGlobeSvg("50%", layout, "all"))),

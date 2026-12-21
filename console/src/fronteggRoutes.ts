@@ -14,6 +14,9 @@ export const AUTH_ROUTES = {
   logoutPath: "/account/logout",
 };
 
+/** Frontegg's own sign-up page, its default path. */
+export const SIGN_UP_PATH = "/account/sign-up";
+
 const AUTH_ROUTES_LIST = Object.values(AUTH_ROUTES);
 export function getIsFronteggRoute(pathname: string) {
   return AUTH_ROUTES_LIST.includes(pathname);
