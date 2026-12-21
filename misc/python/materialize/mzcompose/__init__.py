@@ -380,10 +380,17 @@ def get_variable_system_parameters(
         VariableSystemParameter(
             "enable_columnar_accumulable_diff", "true", ["true", "false"]
         ),
-        # On by default so CI exercises correction chunks spilling through the
-        # buffer pool, which is off in production while it earns trust.
         VariableSystemParameter(
             "enable_compute_correction_v2_spill", "true", ["true", "false"]
+        ),
+        *(
+            [
+                VariableSystemParameter(
+                    "column_paged_batcher_adaptive_budget", "true", ["true", "false"]
+                )
+            ]
+            if version >= MzVersion.parse_mz("v26.54.0-dev")
+            else []
         ),
         VariableSystemParameter(
             "compute_peek_response_stash_threshold_bytes",
@@ -801,7 +808,6 @@ UNINTERESTING_SYSTEM_PARAMETERS = [
     "column_paged_batcher_spill_worker_fraction",
     "column_paged_batcher_eager_backing",
     "column_paged_batcher_pool_rss_target_fraction",
-    "column_paged_batcher_adaptive_budget",
     "column_paged_batcher_adaptive_target_fraction",
     "column_paged_batcher_adaptive_ceiling_fraction",
     "column_paged_batcher_adaptive_shed_window",

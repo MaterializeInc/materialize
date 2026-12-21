@@ -229,7 +229,7 @@
     {
       "name": "column_paged_batcher_adaptive_budget",
       "typeName": "boolean",
-      "default": "off",
+      "default": "on",
       "description": "Let the buffer pool's budget grow into the heap's headroom, with the configured budget and RSS target as floors. Applies only to replicas under a cgroup memory limit.",
       "scope": "replica",
       "userVisible": false,
@@ -970,8 +970,8 @@
     {
       "name": "enable_compute_correction_v2_spill",
       "typeName": "boolean",
-      "default": "off",
-      "description": "Allow the MV sink correction V2 buffer's chunk bodies to spill to the process buffer pool under memory pressure.",
+      "default": "on",
+      "description": "Allow the MV sink correction V2 buffer's chunk bodies to spill to the process buffer pool under memory pressure. Applies only to replicas that can swap.",
       "scope": "replica",
       "userVisible": false,
       "dyncfg": true

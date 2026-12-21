@@ -272,7 +272,7 @@ pub const COLUMN_PAGED_BATCHER_POOL_RSS_TARGET_FRACTION: Config<f64> = Config::n
 /// SF150 TPC-H `lineitem` on M.1-1.5xlarge and M.1-2xlarge.
 pub const COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET: Config<bool> = Config::new(
     "column_paged_batcher_adaptive_budget",
-    false,
+    true,
     "Let the buffer pool's budget grow into the heap's headroom, with the configured budget and \
      RSS target as floors. Applies only to replicas under a cgroup memory limit.",
     ParameterScope::Replica,
@@ -370,12 +370,13 @@ pub const CORRECTION_V2_CHUNK_SIZE: Config<usize> = Config::new(
 /// A gate of its own, so enabling the arrange or upsert spill flags does not
 /// move the MV sinks' memory behavior. Turning it on also installs the pool,
 /// budgeted by [`COLUMN_PAGED_BATCHER_BUDGET_FRACTION`]. Takes effect for
-/// chunks minted after the next configuration tick.
+/// chunks minted after the next configuration tick. Ignored on replicas that
+/// cannot swap.
 pub const ENABLE_CORRECTION_V2_SPILL: Config<bool> = Config::new(
     "enable_compute_correction_v2_spill",
-    false,
+    true,
     "Allow the MV sink correction V2 buffer's chunk bodies to spill to the process buffer pool \
-     under memory pressure.",
+     under memory pressure. Applies only to replicas that can swap.",
     ParameterScope::Replica,
 );
 

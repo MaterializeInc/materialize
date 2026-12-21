@@ -472,7 +472,11 @@ impl ComputeState {
             let storage_spill = ENABLE_UPSERT_PAGED_SPILL.get(config)
                 && ENABLE_UPSERT_V2.get(config)
                 && self.context.swap_available;
-            let sink_spill = ENABLE_CORRECTION_V2_SPILL.get(config);
+            // Without swap the kernel cannot reclaim the anonymous pages the
+            // swap backend pages out, so evicted correction chunks would stay
+            // resident and the spill would cost compression and copies for no
+            // memory.
+            let sink_spill = ENABLE_CORRECTION_V2_SPILL.get(config) && self.context.swap_available;
             // Storage's config application sets the storage chunk gate.
             mz_timely_util::columnar::chunk::set_compute_spill_enabled(compute_spill);
             mz_timely_util::columnar::chunk::set_sink_spill_enabled(sink_spill);
