@@ -41,6 +41,10 @@ acknowledged writes.
 | Persist shard audits | Read-only `persistcli inspect` checks sample live and unmapped shards for missing blobs. A live collection must retain its shard. Each source export with data must hold its remap since below its upper |
 | after faults stop | Every check above passes again, the Postgres source and the Kafka round trip catch up, every replica is online, and the Materialize resource is up to date |
 
+Setup gives the environment the system parameters that mzcompose starts every
+environmentd with (`get_minimal_system_parameters`), so that Kubernetes and
+local runs test the same configuration.
+
 A timeline draws how much DDL and how many pod deletions it gets, including
 none, because a rollout completes only after about two minutes without either.
 A third of the timelines also set three of the system parameters that CI

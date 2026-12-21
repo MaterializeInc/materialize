@@ -69,7 +69,8 @@ def connect(host: str, user: str) -> psycopg.Connection:
 
 def create(host: str, rnd: random.Random) -> Database:
     """Creates the workload's objects. Setup runs before faults start, so a
-    failure is one of starting up and the whole creation is retried."""
+    connection failure is one of starting up and the whole creation is
+    retried. Any other error raises."""
     # The workload's log of every statement, in the driver's working directory.
     # An Executor cannot run a statement before this.
     initialize_logging()
@@ -92,6 +93,8 @@ def create(host: str, rnd: random.Random) -> Database:
                 database.create(Executor(rnd, conn.cursor(), None, database), None)
             return database
         except (QueryError, *FAULTS) as e:
+            if isinstance(e, QueryError) and not isinstance(e.__context__, FAULTS):
+                raise
             error = e.msg if isinstance(e, QueryError) else repr(e)
             print(f"driver: waiting for the parallel workload's objects: {error}")
             time.sleep(2)

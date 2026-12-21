@@ -29,6 +29,9 @@ from antithesis.lifecycle import setup_complete
 from antithesis.random import AntithesisRandom
 from persist_audit import audit, sample
 
+from materialize.mz_version import MzVersion
+from materialize.mzcompose import get_minimal_system_parameters
+
 KUBERNETES = "KUBERNETES_SERVICE_HOST" in os.environ
 NAMESPACE = "materialize-environment"
 ENVIRONMENT = "antithesis"
@@ -550,6 +553,18 @@ def create_environment() -> str:
     return retry("the first generation", host)
 
 
+def set_minimal_parameters(session: Session) -> None:
+    """Sets the system parameters that mzcompose starts every environmentd
+    with. Setup sets the driver's own after these, so that they win."""
+    version = MzVersion.parse_mz(session("SELECT mz_version()")[0][0].split()[0])
+    for name, value in get_minimal_system_parameters(version).items():
+        try:
+            session(f"ALTER SYSTEM SET {name} = '{value}'")
+        except (psycopg.errors.UndefinedObject, psycopg.errors.UndefinedParameter):
+            # The list keeps parameters for the older versions that still have them.
+            log(f"no system parameter {name}")
+
+
 def setup() -> None:
     pg = urlparse(PG_URL)
     upstream = [
@@ -604,11 +619,13 @@ def setup() -> None:
         " KEY FORMAT JSON VALUE FORMAT JSON ENVELOPE UPSERT",
     ]
     w = Worker(0)
+    mz_system = mz_session("mz_system", "")
+    retry("the minimal system parameters", lambda: set_minimal_parameters(mz_system))
     for session, statements in (
         (w.pg, upstream),
         # Under orchestratord the role `materialize` exists once it logged in.
         (mz_session(options=""), ["SELECT 1"]),
-        (mz_session("mz_system", ""), system),
+        (mz_system, system),
         (mz_session(options=""), user),
     ):
         for statement in statements:
