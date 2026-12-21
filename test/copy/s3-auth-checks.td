@@ -91,4 +91,4 @@ contains:AccessDenied
     AWS CONNECTION = broken_aws_conn,
     FORMAT = 'csv'
   );
-contains: dispatch failure: other: an error occurred while loading credentials
+contains: an error occurred while loading credentials

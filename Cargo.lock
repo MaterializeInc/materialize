@@ -698,9 +698,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "aws-config"
-version = "1.13.4"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc9f8505240e2371ce912cb5b0c5f99754f32ba7187b77c6c6ba74b56f97f4fa"
+checksum = "9df454a9e18966698c6ec1900d4aba3aa43541c32f11ee88869f292b2b24218d"
 dependencies = [
  "aws-credential-types",
  "aws-runtime",
@@ -718,7 +718,7 @@ dependencies = [
  "bytes",
  "fastrand",
  "hex",
- "http 1.6.0",
+ "http",
  "sha1 0.10.7",
  "time",
  "tokio",
@@ -729,9 +729,9 @@ dependencies = [
 
 [[package]]
 name = "aws-credential-types"
-version = "1.3.1"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "576e8da35751dc85409ec1cd15999f692c277a1fbe9336780fe6f15e49dd637d"
+checksum = "60b269bb580b71471e58925320df40a5d1ab49d2f07ba4dd48ba003c0843de1e"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api",
@@ -764,9 +764,9 @@ dependencies = [
 
 [[package]]
 name = "aws-runtime"
-version = "1.10.4"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de8930c11353c72ae54aa24dc94d692df74d59814839cbaf8069d63dbcb4c519"
+checksum = "730a879a9973a41ab3800ac7a163740dd8be0d67b4406e063b33b166a3a2d203"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -780,20 +780,21 @@ dependencies = [
  "bytes",
  "bytes-utils",
  "fastrand",
- "http 1.6.0",
+ "http",
  "http-body",
  "percent-encoding",
  "pin-project-lite",
  "regex-lite",
+ "tokio",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "aws-sdk-glue"
-version = "1.191.0"
+version = "1.195.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7446279dc8e37bc91a86113e8755b39a3995bdaec5b60638e11e81ed8326c715"
+checksum = "387c91805326f9b6fe9614605f34bebab2c172a556da16c7c88e3fc1d61b393b"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -814,9 +815,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-kms"
-version = "1.134.0"
+version = "1.137.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5715759a5e5c323213f1889dc7f7e4347d6aca039146260d7376a05e1f1811fb"
+checksum = "16e101694d94c30d74974de7f2a1e3776cd06355f7f12007234a2809bae8d250"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -837,9 +838,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-s3"
-version = "1.163.0"
+version = "1.166.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9765cbe48081570df401ebc65cae8a9e32912fac5f4cf3c6bdb2547b8ecb62c"
+checksum = "925a9726e5fe902890ff1932e68528a178cea0076bd8a87c68208682c3ffc057"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -861,7 +862,7 @@ dependencies = [
  "fastrand",
  "hex",
  "hmac 0.13.0",
- "http 1.6.0",
+ "http",
  "http-body",
  "lru 0.18.5",
  "percent-encoding",
@@ -873,9 +874,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-secretsmanager"
-version = "1.130.0"
+version = "1.133.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c853bdc5488c19fbb6ee9de8c22d203b9deb9fdd6f36b6759c3e79aae151a43"
+checksum = "2b32b4792f73fc433e1b363fc447bd4030464fbef4123ee82c449f5c20c913da"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -896,9 +897,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-sso"
-version = "1.123.0"
+version = "1.126.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "079bf718682e4f41ccb38b3a7e0817bfea9f290cb3d7d9aa780c633fc984d53d"
+checksum = "82671b3f4e9108a4528ff2d5ef8d4f035335866ca4c80788b683591840bbc0ba"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -912,18 +913,16 @@ dependencies = [
  "aws-smithy-schema",
  "aws-smithy-types",
  "aws-types",
- "bytes",
  "fastrand",
- "http 1.6.0",
  "regex-lite",
  "tracing",
 ]
 
 [[package]]
 name = "aws-sdk-ssooidc"
-version = "1.125.0"
+version = "1.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74311f2de3e5f8559a419eb82edc4f533a3d81a94e170f78cc471f5059fbb286"
+checksum = "a09803cdc7ba08fedfa215e77a6e70a0366ad43727c757c199cb5f8a08126385"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -944,9 +943,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-sts"
-version = "1.130.0"
+version = "1.134.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a08c6cd0304172f42fcfd618a606f26fd00bd6cab248bc22a492f6c821b31dd1"
+checksum = "7dd4e2ecf80cca5a6d51ce42e870c8d4ae81e9d4c3b0f9c96ec57b3e051c1e42"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -963,16 +962,16 @@ dependencies = [
  "aws-smithy-xml",
  "aws-types",
  "fastrand",
- "http 1.6.0",
+ "http",
  "regex-lite",
  "tracing",
 ]
 
 [[package]]
 name = "aws-sigv4"
-version = "1.6.6"
+version = "1.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c5aa04c533733a77879294f1854c27b3715cc50ea71756d1f6a958702b1a9fb"
+checksum = "cc0965153de30a2a1e07b331cc1b2007cb420dafbdf94ce92dd2faf9d18e8e5b"
 dependencies = [
  "aws-credential-types",
  "aws-smithy-eventstream",
@@ -983,7 +982,7 @@ dependencies = [
  "form_urlencoded",
  "hex",
  "hmac 0.13.0",
- "http 1.6.0",
+ "http",
  "percent-encoding",
  "sha2 0.11.3",
  "time",
@@ -1003,16 +1002,16 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-checksums"
-version = "0.65.1"
+version = "0.65.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab2f2d12a431aab3703d55277278bad45f02208569b11506220b95fdc1ef0507"
+checksum = "849385d8585731398fd5098a6fce07b0b22a6c82659ba6ba125ed85d93d508e1"
 dependencies = [
  "aws-smithy-http",
  "aws-smithy-types",
  "bytes",
  "crc-fast",
  "hex",
- "http 1.6.0",
+ "http",
  "http-body",
  "http-body-util",
  "md-5",
@@ -1046,7 +1045,7 @@ dependencies = [
  "bytes-utils",
  "futures-core",
  "futures-util",
- "http 1.6.0",
+ "http",
  "http-body",
  "http-body-util",
  "percent-encoding",
@@ -1056,9 +1055,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-http-client"
-version = "1.5.3"
+version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "203e36a754ced29dab0d710dab8c4fecf181d78f229e90fa6e75c6406ecb55a3"
+checksum = "3a7b46c5fa96f88f139d254e2a9f9c5c335761964b62a5c05fc6b004fc333632"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-protocol-test",
@@ -1066,7 +1065,7 @@ dependencies = [
  "aws-smithy-types",
  "bytes",
  "h2",
- "http 1.6.0",
+ "http",
  "http-body",
  "hyper",
  "hyper-rustls",
@@ -1086,9 +1085,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-json"
-version = "0.65.1"
+version = "0.65.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b45f9fc77ffe92c92c341165a01a565bd30c39ecf5aa8c0719b41719009604f9"
+checksum = "caaaa5586fea705e8a3991d099a1af2c460bae77421f56c8c3416361de8de983"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-schema",
@@ -1104,7 +1103,7 @@ dependencies = [
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
- "http 1.6.0",
+ "http",
 ]
 
 [[package]]
@@ -1129,7 +1128,7 @@ dependencies = [
  "base64-simd",
  "cbor-diag",
  "ciborium",
- "http 0.2.12",
+ "http",
  "pretty_assertions",
  "regex-lite",
  "roxmltree",
@@ -1139,9 +1138,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-query"
-version = "0.64.0"
+version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "165f6265342a313ad6f7a1ac17a0cdba30c522039d3f41d8d6871ce8a2b34ecd"
+checksum = "7c072afe2ac571725f9b43506c5ffbb80af420568f19d886af626b5532c860bb"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-schema",
@@ -1152,9 +1151,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime"
-version = "1.16.4"
+version = "1.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ed38b842f93dd8220cc8816750c72ce914b22c6eb3df02beb9632333ccb366d"
+checksum = "9a0aa448e497e9ca19e484e9625861669e3ab69b783d74e6899948f8cecf3936"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-http",
@@ -1164,7 +1163,7 @@ dependencies = [
  "aws-smithy-types",
  "bytes",
  "fastrand",
- "http 1.6.0",
+ "http",
  "http-body",
  "http-body-util",
  "pin-project-lite",
@@ -1174,15 +1173,15 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime-api"
-version = "1.22.1"
+version = "1.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20b0ce5fd8f8ec576f6737cf9a3a02172fddad2b90b8874577a4647fab11425c"
+checksum = "621798e52e307bd2496e53042ef6958fa58889dccb4486288159b1d0fa85e8e8"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api-macros",
  "aws-smithy-types",
  "bytes",
- "http 1.6.0",
+ "http",
  "pin-project-lite",
  "tokio",
  "tracing",
@@ -1202,28 +1201,29 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-schema"
-version = "1.2.0"
+version = "1.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7ef30d39e131651359b60a1c560de9a9502a4c3754172ab2d6e8734fe21bcba"
+checksum = "fa04e2ad7d65d4237a6d9e72f8339d0c175b9ddb26231947baf732ce4b4c1cb2"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
- "http 1.6.0",
+ "http",
 ]
 
 [[package]]
 name = "aws-smithy-types"
-version = "1.9.5"
+version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2085f9721fb3755821f8db7611a67ed15f4d6fdba6785b4db8ed7cd18eebee0f"
+checksum = "f4f15a68c087d4e2337db70fe46101cf578ed2e61944cbd76d51d90ef5ede759"
 dependencies = [
  "base64-simd",
  "bytes",
  "bytes-utils",
  "futures-core",
- "http 1.6.0",
+ "http",
  "http-body",
  "http-body-util",
+ "indexmap 2.15.0",
  "itoa",
  "pin-project-lite",
  "ryu",
@@ -1235,9 +1235,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-xml"
-version = "0.64.1"
+version = "0.64.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "590fdc1a70546b2f7f2061c42eaf173fb6f26d935330d069edc04dbd8f01d924"
+checksum = "a97153c9ebe40f020074311af7e71dbab8e80a0450630e3f4bdaa7d5af76eb99"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-schema",
@@ -1247,9 +1247,9 @@ dependencies = [
 
 [[package]]
 name = "aws-types"
-version = "1.7.0"
+version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ba0d970d3947bb064d2ae1d823efa186c1dbde88f88afa8f6549946e5d8deee"
+checksum = "2dfcdb13a8067e5df12559411770b3bda63b202525cd265bdcf5d13ede2ce0a4"
 dependencies = [
  "aws-credential-types",
  "aws-smithy-async",
@@ -1271,7 +1271,7 @@ dependencies = [
  "bytes",
  "form_urlencoded",
  "futures-util",
- "http 1.6.0",
+ "http",
  "http-body",
  "http-body-util",
  "hyper",
@@ -1304,7 +1304,7 @@ checksum = "08c78f31d7b1291f7ee735c1c6780ccde7785daae9a9206026862dab7d8792d1"
 dependencies = [
  "bytes",
  "futures-core",
- "http 1.6.0",
+ "http",
  "http-body",
  "http-body-util",
  "mime",
@@ -1327,7 +1327,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "headers",
- "http 1.6.0",
+ "http",
  "http-body",
  "http-body-util",
  "mime",
@@ -1347,7 +1347,7 @@ dependencies = [
  "bytes",
  "either",
  "fs-err",
- "http 1.6.0",
+ "http",
  "http-body",
  "hyper",
  "hyper-util",
@@ -2615,9 +2615,9 @@ dependencies = [
 
 [[package]]
 name = "ctor"
-version = "1.0.14"
+version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea691ed9f36489d087419b8b2ba3ef27d89621380b4178c73e2445a379e4e0f4"
+checksum = "634fddd2efdd9320b175eef51a91fa8c787e76f8f848024daf372cf4fd286392"
 dependencies = [
  "link-section",
  "linktime-proc-macro",
@@ -3481,7 +3481,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3513,7 +3513,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures",
- "http 1.6.0",
+ "http",
  "launchdarkly-sdk-transport",
  "log",
  "pin-project",
@@ -3901,7 +3901,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
- "http 1.6.0",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-rustls",
@@ -4063,7 +4063,7 @@ dependencies = [
  "google-cloud-gax",
  "hex",
  "hmac 0.13.0",
- "http 1.6.0",
+ "http",
  "jiff",
  "reqwest 0.13.5",
  "rustc_version",
@@ -4088,7 +4088,7 @@ dependencies = [
  "futures",
  "google-cloud-rpc",
  "google-cloud-wkt",
- "http 1.6.0",
+ "http",
  "pin-project",
  "rand 0.10.5",
  "serde",
@@ -4112,7 +4112,7 @@ dependencies = [
  "google-cloud-rpc",
  "google-cloud-wkt",
  "h2",
- "http 1.6.0",
+ "http",
  "http-body",
  "http-body-util",
  "hyper",
@@ -4224,7 +4224,7 @@ dependencies = [
  "google-cloud-type",
  "google-cloud-wkt",
  "hex",
- "http 1.6.0",
+ "http",
  "http-body",
  "jiff",
  "md5",
@@ -4327,7 +4327,7 @@ dependencies = [
  "fnv",
  "futures-core",
  "futures-sink",
- "http 1.6.0",
+ "http",
  "indexmap 2.15.0",
  "slab",
  "tokio",
@@ -4428,7 +4428,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "headers-core",
- "http 1.6.0",
+ "http",
  "httpdate",
  "mime",
  "sha1 0.10.7",
@@ -4440,7 +4440,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54b4a22553d4242c49fddb9ba998a99962b5cc6f22cb5a3482bec22522403ce4"
 dependencies = [
- "http 1.6.0",
+ "http",
 ]
 
 [[package]]
@@ -4583,17 +4583,6 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "0.2.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "601cbb57e577e2f5ef5be8e7b83f0f63994f25aa94d673e54a92d5c516d101f1"
-dependencies = [
- "bytes",
- "fnv",
- "itoa",
-]
-
-[[package]]
-name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
@@ -4609,7 +4598,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca2a8f2913ee65f60facd6a5905613afaa448497a0230cc41ce022d93290bc2c"
 dependencies = [
  "bytes",
- "http 1.6.0",
+ "http",
 ]
 
 [[package]]
@@ -4620,7 +4609,7 @@ checksum = "23169fe34a5fbcdd3f3862e78fb9b6fccd5f02a6dc6f732547005d45631ce71c"
 dependencies = [
  "bytes",
  "futures-core",
- "http 1.6.0",
+ "http",
  "http-body",
  "pin-project-lite",
 ]
@@ -4663,7 +4652,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "h2",
- "http 1.6.0",
+ "http",
  "http-body",
  "httparse",
  "httpdate",
@@ -4683,7 +4672,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "headers",
- "http 1.6.0",
+ "http",
  "hyper",
  "hyper-util",
  "pin-project-lite",
@@ -4697,7 +4686,7 @@ version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1497639e638d4dac1830bfd057fa8187844d3c7ecaa9a022b6e348fb9d349981"
 dependencies = [
- "http 1.6.0",
+ "http",
  "hyper",
  "hyper-util",
  "linked_hash_set",
@@ -4716,7 +4705,7 @@ version = "0.27.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c0534eaceb2efbacd90cfc1e9263d6b58a94340cafa4f0c3f093181ff5826a1"
 dependencies = [
- "http 1.6.0",
+ "http",
  "hyper",
  "hyper-util",
  "log",
@@ -4766,7 +4755,7 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-util",
- "http 1.6.0",
+ "http",
  "http-body",
  "httparse",
  "hyper",
@@ -4871,7 +4860,7 @@ source = "git+https://github.com/MaterializeInc/iceberg-rust.git?rev=9e252ad09e2
 dependencies = [
  "async-trait",
  "chrono",
- "http 1.6.0",
+ "http",
  "iceberg",
  "itertools 0.13.0",
  "reqwest 0.12.28",
@@ -5101,7 +5090,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5487,7 +5476,7 @@ dependencies = [
  "bytes",
  "either",
  "futures",
- "http 1.6.0",
+ "http",
  "http-body",
  "http-body-util",
  "hyper",
@@ -5522,7 +5511,7 @@ checksum = "b5e9a9aa533b2f4106ac1ac45e168bb452325eb9e918d57335444f60bef34ffc"
 dependencies = [
  "derive_more",
  "form_urlencoded",
- "http 1.6.0",
+ "http",
  "jiff",
  "json-patch",
  "k8s-openapi",
@@ -5582,7 +5571,7 @@ checksum = "c75505eff600d45e0237df9891c2b43f02da429e8f52e32e5a281576b2104607"
 dependencies = [
  "bytes",
  "futures",
- "http 1.6.0",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-http-proxy",
@@ -5607,7 +5596,7 @@ dependencies = [
  "data-encoding",
  "eventsource-client",
  "futures",
- "http 1.6.0",
+ "http",
  "launchdarkly-sdk-transport",
  "launchdarkly-server-sdk-evaluation",
  "log",
@@ -5852,9 +5841,9 @@ dependencies = [
 
 [[package]]
 name = "link-section"
-version = "0.19.4"
+version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
+checksum = "91d3c7928816ab9ebef4682f0ade7e64c74f0ecd50428cef4eeaa5aa62155307"
 
 [[package]]
 name = "linked-hash-map"
@@ -6264,7 +6253,7 @@ dependencies = [
  "time",
  "tokio",
  "toml",
- "toml_edit 0.25.21+spec-1.1.0",
+ "toml_edit 0.25.22+spec-1.1.0",
  "url",
  "uuid",
 ]
@@ -6291,7 +6280,7 @@ dependencies = [
  "futures",
  "governor",
  "hex",
- "http 1.6.0",
+ "http",
  "humantime",
  "imbl",
  "ipnet",
@@ -7287,7 +7276,7 @@ dependencies = [
  "flate2",
  "futures",
  "headers",
- "http 1.6.0",
+ "http",
  "http-body-util",
  "humantime",
  "hyper",
@@ -7574,7 +7563,7 @@ dependencies = [
  "axum",
  "axum-extra",
  "headers",
- "http 1.6.0",
+ "http",
  "include_dir",
  "mime",
  "mz-ore",
@@ -7874,7 +7863,7 @@ dependencies = [
  "clap",
  "derivative",
  "futures-core",
- "http 1.6.0",
+ "http",
  "humantime",
  "mz-build-info",
  "mz-orchestrator",
@@ -7902,7 +7891,7 @@ dependencies = [
  "futures",
  "gcp_auth",
  "hex",
- "http 1.6.0",
+ "http",
  "humantime",
  "k8s-controller",
  "k8s-openapi",
@@ -7957,7 +7946,7 @@ dependencies = [
  "either",
  "futures",
  "hibitset",
- "http 1.6.0",
+ "http",
  "hyper-rustls",
  "hyper-util",
  "ipnet",
@@ -8362,7 +8351,7 @@ dependencies = [
  "bytesize",
  "cfg-if",
  "headers",
- "http 1.6.0",
+ "http",
  "include_dir",
  "jemalloc_pprof",
  "mappings",
@@ -8395,7 +8384,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "globset",
- "http 1.6.0",
+ "http",
  "mz-build-tools",
  "mz-ore",
  "num",
@@ -9062,7 +9051,7 @@ dependencies = [
  "differential-dataflow",
  "futures",
  "glob",
- "http 1.6.0",
+ "http",
  "itertools 0.16.0",
  "mz-arrow-util",
  "mz-aws-util",
@@ -9114,7 +9103,7 @@ dependencies = [
  "differential-dataflow",
  "gcp_auth",
  "hex",
- "http 1.6.0",
+ "http",
  "iceberg",
  "iceberg-catalog-rest",
  "iceberg-storage-opendal",
@@ -9939,7 +9928,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "futures",
- "http 1.6.0",
+ "http",
  "jiff",
  "log",
  "md-5",
@@ -9962,7 +9951,7 @@ checksum = "401999057db611e592f883fcf2cbd6754ff37af587deaadd07b8c1398b2b6b06"
 dependencies = [
  "bytes",
  "futures",
- "http 1.6.0",
+ "http",
  "http-body",
  "opendal-core",
  "reqwest 0.13.5",
@@ -9998,7 +9987,7 @@ dependencies = [
  "asyncband 0.6.7",
  "base64 0.23.1",
  "bytes",
- "http 1.6.0",
+ "http",
  "log",
  "opendal-core",
  "opendal-service-azure-common",
@@ -10016,7 +10005,7 @@ version = "0.59.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6348e3c0d7ff77a9b05c5b7f3d744ed395c2b2511812d3b37a934218002248f8"
 dependencies = [
- "http 1.6.0",
+ "http",
  "opendal-core",
 ]
 
@@ -10028,7 +10017,7 @@ checksum = "1ccbf8450652bfe7b3ae69b7decce090c95c120ad565048f9a5a77dac2917a19"
 dependencies = [
  "async-trait",
  "bytes",
- "http 1.6.0",
+ "http",
  "log",
  "opendal-core",
  "percent-encoding",
@@ -10051,7 +10040,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "crc-fast",
- "http 1.6.0",
+ "http",
  "log",
  "md-5",
  "opendal-core",
@@ -10181,7 +10170,7 @@ checksum = "302249bd8ee804789faaa7b5b2cbf79bc61cb864714079c644e3828af5b7e811"
 dependencies = [
  "async-trait",
  "bytes",
- "http 1.6.0",
+ "http",
  "opentelemetry",
  "reqwest 0.13.5",
 ]
@@ -10192,7 +10181,7 @@ version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0756af24841e367128ef31c831999937b8b5c5197d47914590d8f4e2e88c2e1a"
 dependencies = [
- "http 1.6.0",
+ "http",
  "httpdate",
  "opentelemetry",
  "opentelemetry-http",
@@ -11142,7 +11131,7 @@ version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "toml_edit 0.25.21+spec-1.1.0",
+ "toml_edit 0.25.22+spec-1.1.0",
 ]
 
 [[package]]
@@ -11449,7 +11438,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11772,7 +11761,7 @@ dependencies = [
  "bytes",
  "form_urlencoded",
  "hex",
- "http 1.6.0",
+ "http",
  "log",
  "percent-encoding",
  "quick-xml",
@@ -11791,7 +11780,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff250f0fd0b913fbd565e405acc553da0f13bde30bfb5403178c9d0313cdc15f"
 dependencies = [
  "bytes",
- "http 1.6.0",
+ "http",
  "log",
  "quick-xml",
  "reqsign-aws-core",
@@ -11810,7 +11799,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "form_urlencoded",
- "http 1.6.0",
+ "http",
  "log",
  "pem 4.0.1",
  "percent-encoding",
@@ -11833,7 +11822,7 @@ dependencies = [
  "bytes",
  "hex",
  "hmac 0.13.0",
- "http 1.6.0",
+ "http",
  "jiff",
  "log",
  "percent-encoding",
@@ -11864,7 +11853,7 @@ checksum = "272a5813571885c1455ffe106f0c768577e6ce69313446d4476e8d41dcf6ac5a"
 dependencies = [
  "bytes",
  "form_urlencoded",
- "http 1.6.0",
+ "http",
  "log",
  "percent-encoding",
  "reqsign-aws-v4",
@@ -11886,7 +11875,7 @@ dependencies = [
  "encoding_rs",
  "futures-core",
  "h2",
- "http 1.6.0",
+ "http",
  "http-body",
  "http-body-util",
  "hyper",
@@ -11930,7 +11919,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "h2",
- "http 1.6.0",
+ "http",
  "http-body",
  "http-body-util",
  "hyper",
@@ -11971,7 +11960,7 @@ checksum = "07bc3f1384cffa4f274dad2d4ddd73aed32fed8f786d96c6be8aa4e5fd3c3b58"
 dependencies = [
  "anyhow",
  "async-trait",
- "http 1.6.0",
+ "http",
  "reqwest 0.13.5",
  "serde",
  "thiserror 2.0.21",
@@ -11988,7 +11977,7 @@ dependencies = [
  "async-trait",
  "futures",
  "getrandom 0.2.16",
- "http 1.6.0",
+ "http",
  "hyper",
  "reqwest 0.13.5",
  "reqwest-middleware",
@@ -12211,7 +12200,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -12270,7 +12259,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -13434,7 +13423,7 @@ dependencies = [
  "getrandom 0.3.3",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -13900,9 +13889,9 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.25.21+spec-1.1.0"
+version = "0.25.22+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
+checksum = "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79"
 dependencies = [
  "indexmap 2.15.0",
  "serde_core",
@@ -13940,7 +13929,7 @@ dependencies = [
  "bytes",
  "flate2",
  "h2",
- "http 1.6.0",
+ "http",
  "http-body",
  "http-body-util",
  "hyper",
@@ -14054,7 +14043,7 @@ dependencies = [
  "axum-core",
  "cookie",
  "futures-util",
- "http 1.6.0",
+ "http",
  "parking_lot 0.12.5",
  "pin-project-lite",
  "tower-layer",
@@ -14070,7 +14059,7 @@ dependencies = [
  "bitflags 2.13.2",
  "bytes",
  "futures-util",
- "http 1.6.0",
+ "http",
  "http-body",
  "pin-project-lite",
  "tower 0.5.3",
@@ -14090,7 +14079,7 @@ dependencies = [
  "bitflags 2.13.2",
  "bytes",
  "futures-core",
- "http 1.6.0",
+ "http",
  "http-body",
  "http-body-util",
  "mime",
@@ -14157,7 +14146,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "518dca34b74a17cadfcee06e616a09d2bd0c3984eff1769e1e76d58df978fc78"
 dependencies = [
  "async-trait",
- "http 1.6.0",
+ "http",
  "time",
  "tokio",
  "tower-cookies",
@@ -14178,7 +14167,7 @@ dependencies = [
  "axum-core",
  "base64 0.22.1",
  "futures",
- "http 1.6.0",
+ "http",
  "parking_lot 0.12.5",
  "rand 0.9.4",
  "serde",
@@ -14338,7 +14327,7 @@ checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
 dependencies = [
  "bytes",
  "data-encoding",
- "http 1.6.0",
+ "http",
  "httparse",
  "log",
  "rand 0.9.4",
@@ -14639,7 +14628,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841583fc36089d7d59419568ae157f43a5a03a2e5a81ba87c77d1596ef46e922"
 dependencies = [
  "base64 0.23.1",
- "http 1.6.0",
+ "http",
  "httparse",
  "log",
 ]
@@ -14731,9 +14720,9 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version-compare"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03c2856837ef78f57382f06b2b8563a2f512f7185d732608fd9176cb3b8edf0e"
+checksum = "0d4a1f349e2ec5ca1ec3dcaa1baae4dac542a45b9d7ea1778f88ab1ed96e48c9"
 
 [[package]]
 name = "version_check"
@@ -14975,7 +14964,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -15291,9 +15280,9 @@ dependencies = [
 
 [[package]]
 name = "x509-cert"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9f58ad685a2945c7c063f5d69b5c27105d75bb85c740380d8fc64e79a098417"
+checksum = "f475459b263c01a885f4bae7ebff1d4a936bc24a82e0e96188e4c4c70b92704d"
 dependencies = [
  "const-oid 0.10.2",
  "der 0.8.3",
@@ -15365,9 +15354,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.9.0"
+version = "9.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+checksum = "9fffaf455379727f22cc7e9c3cbb53957829e61d7d92d8462d626e7f9114d304"
 dependencies = [
  "constant_time_eq",
  "crc32fast",

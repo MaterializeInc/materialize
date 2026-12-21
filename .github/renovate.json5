@@ -210,6 +210,12 @@
       "allowedVersions": "<0.7"
     },
     {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["openssh-mux-client"],
+      "allowedVersions": "<0.17.10"
+    },
+    {
       "matchManagers": ["cargo"],
       "matchPackageNames": ["tungstenite"],
       "allowedVersions": "<0.30"
