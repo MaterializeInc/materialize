@@ -43,7 +43,7 @@ _STABLE_BUILTINS: dict[str, MzVersion | None] = {
     "mz_clusters": MzVersion.parse_mz("v26.30.0"),
     "mz_columns": MzVersion.parse_mz("v26.49.0"),
     "mz_default_privileges": MzVersion.parse_mz("v26.30.0"),
-    "mz_egress_ips": None,
+    "mz_egress_ips": MzVersion.parse_mz("v26.55.0"),
     "mz_functions": MzVersion.parse_mz("v26.55.0"),
     "mz_iceberg_sinks": MzVersion.parse_mz("v26.38.0"),
     "mz_index_columns": MzVersion.parse_mz("v26.49.0"),

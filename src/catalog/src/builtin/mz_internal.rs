@@ -34,7 +34,7 @@ use mz_storage_client::healthcheck::{
 };
 use mz_storage_client::statistics::{MZ_SINK_STATISTICS_RAW_DESC, MZ_SOURCE_STATISTICS_RAW_DESC};
 
-use crate::durable::WEBHOOK_HOST_NAME_KEY;
+use crate::durable::{LICENSE_KEYS_KEY, WEBHOOK_HOST_NAME_KEY};
 use crate::memory::objects::DataSourceDesc;
 
 use super::builtin::gid_mapping_object_type;
@@ -4390,10 +4390,10 @@ UNION ALL SELECT id, 'FOR', to_jsonb({default_window_millis}::int8) FROM introsp
     },
 );
 
-pub static MZ_LICENSE_KEYS: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_LICENSE_KEYS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_license_keys",
     schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::TABLE_MZ_LICENSE_KEYS_OID,
+    oid: oid::VIEW_MZ_LICENSE_KEYS_OID,
     desc: RelationDesc::builder()
         .with_column("id", SqlScalarType::String.nullable(false))
         .with_column("organization", SqlScalarType::String.nullable(false))
@@ -4426,7 +4426,31 @@ pub static MZ_LICENSE_KEYS: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTab
             "The start of the validity period for this license key.",
         ),
     ]),
-    is_retained_metrics_object: false,
+    // A writable boot records the license key in this setting, as a JSON
+    // array that is empty without a license key. The view has the shape of
+    // `MZ_EGRESS_IPS`.
+    //
+    // `expiration` and `not_before` are stored in seconds since the Unix
+    // epoch.
+    sql: Box::leak(
+        format!(
+            "
+SELECT
+    COALESCE(license_key->>'id', '') AS id,
+    COALESCE(license_key->>'organization', '') AS organization,
+    COALESCE(license_key->>'environment_id', '') AS environment_id,
+    to_timestamp(COALESCE((license_key->>'expiration')::float8, 0::float8)) AS expiration,
+    to_timestamp(COALESCE((license_key->>'not_before')::float8, 0::float8)) AS not_before
+FROM
+    (
+        SELECT (data->'value'->>'value')::jsonb AS license_keys
+        FROM mz_internal.mz_catalog_state
+        WHERE kind = 'Setting' AND data->'key'->>'name' = '{LICENSE_KEYS_KEY}'
+    ) AS setting,
+    jsonb_array_elements(setting.license_keys) AS license_key"
+        )
+        .into_boxed_str(),
+    ),
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "license_key",
