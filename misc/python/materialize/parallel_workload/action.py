@@ -113,6 +113,7 @@ from materialize.parallel_workload.settings import (
     COCKROACH_SCENARIOS,
     Complexity,
     Scenario,
+    Upstream,
 )
 from materialize.sqlsmith import known_errors
 
@@ -243,6 +244,9 @@ class Action:
     rng: random.Random
     composition: Composition | None
     stmt_id: int
+    # The worker skips the action, as it does an inapplicable one, in a run
+    # whose Database lacks one of these.
+    upstreams: frozenset[Upstream] = frozenset()
 
     def __init__(self, rng: random.Random, composition: Composition | None):
         self.rng = rng
@@ -1006,6 +1010,8 @@ class SQLsmithAction(Action):
 
 
 class CopyToS3Action(Action):
+    upstreams = frozenset({Upstream.S3})
+
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         result = super().errors_to_ignore(exe)
         result.extend(
@@ -1067,6 +1073,8 @@ class CopyToS3Action(Action):
 
 
 class CopyFromS3Action(Action):
+    upstreams = frozenset({Upstream.S3})
+
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         result = super().errors_to_ignore(exe)
         result.extend(
@@ -1703,8 +1711,10 @@ class CommentAction(Action):
             candidates.append(("CLUSTER", str(cluster)))
         for role in roles:
             candidates.append(("ROLE", str(role)))
-        candidates.append(("SECRET", "materialize.public.pgpass"))
-        candidates.append(("CONNECTION", "materialize.public.kafka_conn"))
+        if Upstream.Postgres in exe.db.upstreams:
+            candidates.append(("SECRET", "materialize.public.pgpass"))
+        if Upstream.Kafka in exe.db.upstreams:
+            candidates.append(("CONNECTION", "materialize.public.kafka_conn"))
         if not candidates:
             return False
         kind, name = self.rng.choice(candidates)
@@ -1941,6 +1951,8 @@ class RenameViewAction(Action):
 
 
 class RenameIcebergSinkAction(Action):
+    upstreams = frozenset({Upstream.Iceberg})
+
     def applicable(self, exe: Executor) -> bool:
         return exe.db.scenario == Scenario.Rename
 
@@ -1974,6 +1986,8 @@ class RenameIcebergSinkAction(Action):
 
 
 class RenameKafkaSinkAction(Action):
+    upstreams = frozenset({Upstream.Kafka})
+
     def applicable(self, exe: Executor) -> bool:
         return exe.db.scenario == Scenario.Rename
 
@@ -2391,6 +2405,8 @@ class SealedCollectionCheckAction(Action):
 
 
 class AlterIcebergSinkFromAction(Action):
+    upstreams = frozenset({Upstream.Iceberg})
+
     def applicable(self, exe: Executor) -> bool:
         # Does not work reliably with kills, see database-issues#8421
         return exe.db.scenario not in (Scenario.Kill, Scenario.ZeroDowntimeDeploy)
@@ -2449,6 +2465,8 @@ class AlterIcebergSinkFromAction(Action):
 
 
 class AlterKafkaSinkFromAction(Action):
+    upstreams = frozenset({Upstream.Kafka})
+
     def applicable(self, exe: Executor) -> bool:
         # Does not work reliably with kills, see database-issues#8421
         return exe.db.scenario not in (Scenario.Kill, Scenario.ZeroDowntimeDeploy)
@@ -4467,9 +4485,13 @@ class AlterOwnerAction(Action):
             candidates.append(("DATABASE", str(db)))
         for cluster in clusters:
             candidates.append(("CLUSTER", str(cluster)))
-        candidates.append(("SECRET", "materialize.public.pgpass"))
-        for conn in AlterConnectionAction.SET_CLAUSES:
-            candidates.append(("CONNECTION", f"materialize.public.{conn}"))
+        if Upstream.Postgres in exe.db.upstreams:
+            candidates.append(("SECRET", "materialize.public.pgpass"))
+        for conn, (upstream, _) in AlterConnectionAction.SET_CLAUSES.items():
+            if upstream in exe.db.upstreams:
+                candidates.append(("CONNECTION", f"materialize.public.{conn}"))
+        if not candidates:
+            return False
         kind, name = self.rng.choice(candidates)
         with role.lock:
             if role not in exe.db.roles:
@@ -4556,12 +4578,21 @@ class BroadPrivilegesAction(Action):
             role = self.rng.choice(exe.db.roles)
             targets: list[tuple[str, list[str]]] = [
                 ("SYSTEM", ["CREATEDB", "CREATECLUSTER", "CREATEROLE", "ALL"]),
-                ("SECRET materialize.public.pgpass", ["USAGE", "ALL"]),
-                (
-                    f"CONNECTION materialize.public.{self.rng.choice(list(AlterConnectionAction.SET_CLAUSES))}",
-                    ["USAGE", "ALL"],
-                ),
             ]
+            if Upstream.Postgres in exe.db.upstreams:
+                targets.append(("SECRET materialize.public.pgpass", ["USAGE", "ALL"]))
+            connections = [
+                conn
+                for conn, (upstream, _) in AlterConnectionAction.SET_CLAUSES.items()
+                if upstream in exe.db.upstreams
+            ]
+            if connections:
+                targets.append(
+                    (
+                        f"CONNECTION materialize.public.{self.rng.choice(connections)}",
+                        ["USAGE", "ALL"],
+                    )
+                )
             if exe.db.schemas:
                 targets.append(
                     (
@@ -4668,10 +4699,10 @@ class ShowAction(Action):
                 indexes = list(exe.db.indexes)
                 clusters = list(exe.db.clusters)
 
-            candidates: list[tuple[str, str]] = [
-                ("CONNECTION", "materialize.public.kafka_conn"),
-                ("CONNECTION", "materialize.public.csr_conn"),
-            ]
+            candidates: list[tuple[str, str]] = []
+            if Upstream.Kafka in exe.db.upstreams:
+                candidates.append(("CONNECTION", "materialize.public.kafka_conn"))
+                candidates.append(("CONNECTION", "materialize.public.csr_conn"))
             for table in tables:
                 candidates.append(("TABLE", str(table)))
             for view in views:
@@ -4711,6 +4742,8 @@ class ShowAction(Action):
                 # clusters.
                 if cluster.managed:
                     candidates.append(("CLUSTER", str(cluster)))
+            if not candidates:
+                return False
             kind, name = self.rng.choice(candidates)
             # SHOW REDACTED CREATE CLUSTER is not supported
             redacted = (
@@ -4808,14 +4841,14 @@ SECRET_ROTATION_VALIDATION_ERRORS = [
 
 class ValidateConnectionAction(Action):
     # aws_conn is excluded, MinIO's STS support for validation is unclear.
-    CONNECTIONS = [
-        "kafka_conn",
-        "csr_conn",
-        "postgres_conn",
-        "mysql_conn",
-        "sql_server_conn",
-        "polaris_conn",
-    ]
+    CONNECTIONS = {
+        "kafka_conn": Upstream.Kafka,
+        "csr_conn": Upstream.Kafka,
+        "postgres_conn": Upstream.Postgres,
+        "mysql_conn": Upstream.MySql,
+        "sql_server_conn": Upstream.SqlServer,
+        "polaris_conn": Upstream.Iceberg,
+    }
 
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return (
@@ -4824,8 +4857,13 @@ class ValidateConnectionAction(Action):
             + super().errors_to_ignore(exe)
         )
 
+    def applicable(self, exe: Executor) -> bool:
+        return not exe.db.upstreams.isdisjoint(self.CONNECTIONS.values())
+
     def run(self, exe: Executor) -> bool:
-        name = self.rng.choice(self.CONNECTIONS)
+        name = self.rng.choice(
+            [n for n, up in self.CONNECTIONS.items() if up in exe.db.upstreams]
+        )
         exe.execute(f"VALIDATE CONNECTION materialize.public.{name}", http=Http.NO)
         return True
 
@@ -4836,11 +4874,11 @@ class AlterConnectionAction(Action):
     # breaking them. Sources skip an unchanged connection.
     # NOTE: BROKER takes no `=` (it is parsed specially), HOST/URL do.
     SET_CLAUSES = {
-        "kafka_conn": "BROKER 'kafka:9092'",
-        "csr_conn": "URL = 'http://schema-registry:8081'",
-        "postgres_conn": "HOST = 'postgres'",
-        "mysql_conn": "HOST = 'mysql'",
-        "sql_server_conn": "HOST = 'sql-server'",
+        "kafka_conn": (Upstream.Kafka, "BROKER 'kafka:9092'"),
+        "csr_conn": (Upstream.Kafka, "URL = 'http://schema-registry:8081'"),
+        "postgres_conn": (Upstream.Postgres, "HOST = 'postgres'"),
+        "mysql_conn": (Upstream.MySql, "HOST = 'mysql'"),
+        "sql_server_conn": (Upstream.SqlServer, "HOST = 'sql-server'"),
     }
 
     def errors_to_ignore(self, exe: Executor) -> list[str]:
@@ -4855,9 +4893,13 @@ class AlterConnectionAction(Action):
             + super().errors_to_ignore(exe)
         )
 
+    def applicable(self, exe: Executor) -> bool:
+        return any(up in exe.db.upstreams for up, _ in self.SET_CLAUSES.values())
+
     def run(self, exe: Executor) -> bool:
-        name = self.rng.choice(list(self.SET_CLAUSES.keys()))
-        set_clause = self.SET_CLAUSES[name]
+        name, (_, set_clause) = self.rng.choice(
+            [c for c in self.SET_CLAUSES.items() if c[1][0] in exe.db.upstreams]
+        )
         query = f"ALTER CONNECTION materialize.public.{name} SET ({set_clause})"
         if self.rng.choice([True, False]):
             validate = self.rng.choice(["true", "false"])
@@ -4867,17 +4909,22 @@ class AlterConnectionAction(Action):
 
 
 class AlterSecretAction(Action):
+    SECRETS = [
+        (Upstream.Postgres, "pgpass", "postgres"),
+        (Upstream.MySql, "mypass", MySql.DEFAULT_ROOT_PASSWORD),
+        (Upstream.SqlServer, "sql_server_pass", SqlServer.DEFAULT_SA_PASSWORD),
+        (Upstream.S3, "minio", "minioadmin"),
+    ]
+
+    def applicable(self, exe: Executor) -> bool:
+        return any(up in exe.db.upstreams for up, _, _ in self.SECRETS)
+
     def run(self, exe: Executor) -> bool:
         # Rotate to the same value, exercising the rotation path (including
         # dependent connections picking up the new secret version) without
         # breaking the credentials.
-        name, value = self.rng.choice(
-            [
-                ("pgpass", "postgres"),
-                ("mypass", MySql.DEFAULT_ROOT_PASSWORD),
-                ("sql_server_pass", SqlServer.DEFAULT_SA_PASSWORD),
-                ("minio", "minioadmin"),
-            ]
+        _, name, value = self.rng.choice(
+            [s for s in self.SECRETS if s[0] in exe.db.upstreams]
         )
         exe.execute(
             f"ALTER SECRET materialize.public.{name} AS '{value}'", http=Http.RANDOM
@@ -5434,6 +5481,8 @@ class DropMultiLoadGeneratorSourceAction(Action):
 
 
 class CreateKafkaSourceAction(Action):
+    upstreams = frozenset({Upstream.Kafka})
+
     def run(self, exe: Executor) -> bool:
         with exe.db.lock:
             if len(exe.db.kafka_sources) >= MAX_KAFKA_SOURCES:
@@ -5475,6 +5524,8 @@ class CreateKafkaSourceAction(Action):
 
 
 class DropKafkaSourceAction(Action):
+    upstreams = frozenset({Upstream.Kafka})
+
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
             "still depended upon by",
@@ -5505,6 +5556,8 @@ class DropKafkaSourceAction(Action):
 
 
 class CreateMySqlSourceAction(Action):
+    upstreams = frozenset({Upstream.MySql})
+
     def applicable(self, exe: Executor) -> bool:
         # See database-issues#6881, not expected to work
         return exe.db.scenario != Scenario.BackupRestore
@@ -5562,6 +5615,8 @@ class CreateMySqlSourceAction(Action):
 
 
 class DropMySqlSourceAction(Action):
+    upstreams = frozenset({Upstream.MySql})
+
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
             "still depended upon by",
@@ -5605,6 +5660,8 @@ class DropMySqlSourceAction(Action):
 
 
 class CreatePostgresSourceAction(Action):
+    upstreams = frozenset({Upstream.Postgres})
+
     def applicable(self, exe: Executor) -> bool:
         # See database-issues#6881, not expected to work
         return exe.db.scenario != Scenario.BackupRestore
@@ -5664,6 +5721,8 @@ class CreatePostgresSourceAction(Action):
 
 
 class DropPostgresSourceAction(Action):
+    upstreams = frozenset({Upstream.Postgres})
+
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
             "still depended upon by",
@@ -5711,6 +5770,8 @@ class DropPostgresSourceAction(Action):
 
 
 class CreateSqlServerSourceAction(Action):
+    upstreams = frozenset({Upstream.SqlServer})
+
     def applicable(self, exe: Executor) -> bool:
         # See database-issues#6881, not expected to work
         return exe.db.scenario != Scenario.BackupRestore
@@ -5770,6 +5831,8 @@ class CreateSqlServerSourceAction(Action):
 
 
 class DropSqlServerSourceAction(Action):
+    upstreams = frozenset({Upstream.SqlServer})
+
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
             "still depended upon by",
@@ -5812,6 +5875,8 @@ class DropSqlServerSourceAction(Action):
 
 
 class CreateIcebergSinkAction(Action):
+    upstreams = frozenset({Upstream.Iceberg})
+
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
             "BYTES format with non-encodable type",
@@ -5852,6 +5917,8 @@ class CreateIcebergSinkAction(Action):
 
 
 class DropIcebergSinkAction(Action):
+    upstreams = frozenset({Upstream.Iceberg})
+
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
             "still depended upon by",
@@ -5881,6 +5948,8 @@ class DropIcebergSinkAction(Action):
 
 
 class CreateKafkaSinkAction(Action):
+    upstreams = frozenset({Upstream.Kafka})
+
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
             "BYTES format with non-encodable type",
@@ -5920,6 +5989,8 @@ class CreateKafkaSinkAction(Action):
 
 
 class DropKafkaSinkAction(Action):
+    upstreams = frozenset({Upstream.Kafka})
+
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
             "still depended upon by",

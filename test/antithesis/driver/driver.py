@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlparse
 
+import parallel_workload
 import psycopg
 from antithesis.assertions import always, reachable, unreachable
 from antithesis.lifecycle import setup_complete
@@ -640,6 +641,7 @@ def persist_backends() -> tuple[str, str]:
 def recover(workers: list[threading.Thread], backends: tuple[str, str]) -> None:
     """Stops the faults and asserts that everything recovers."""
     quiesced.set()
+    parallel_workload.stop()
     log("stopping faults")
     if "ANTITHESIS_STOP_FAULTS" in os.environ:
         subprocess.run([os.environ["ANTITHESIS_STOP_FAULTS"], "86400"], check=False)
@@ -771,6 +773,7 @@ def main() -> None:
     if KUBERNETES:
         mz_host = create_environment()
     setup()
+    database = parallel_workload.create(mz_host, rnd)
     if KUBERNETES:
         # A rollout takes a minute to get here, longer than most timelines
         # last, so every timeline starts with a generation ready to promote.
@@ -826,6 +829,9 @@ def main() -> None:
     ]
     for worker in workers:
         worker.start()
+    # The parallel workload's DDL counts as churn, which holds rollouts back.
+    if churn or not KUBERNETES:
+        workers += parallel_workload.start(database)
 
     # Under Antithesis the moment at which faults stop is drawn, so that a run
     # recovers from many different states. A local run stops after DURATION.

@@ -34,6 +34,7 @@ acknowledged writes.
 | `pg_write`, `pg_read` | Upstream transactions move an amount between two tables of a Postgres source, and their sum in Materialize never changes |
 | `kafka_read` | A Kafka sink of the materialized view, read back through a Kafka source, never shows a state ahead of the view |
 | `ddl`, `ddl_read` | Views, indexes and tables are created and dropped and the cluster is resized while everything else runs. A view created this way equals its query |
+| Parallel workload | In timelines with churn, five more threads run the random DDL, DML and reads of `materialize.parallel_workload` on databases, roles and clusters of their own, limited to the actions that need no system besides Materialize. A statement fails only with an error that the workload's own races or a fault explain, and the workload raises no exception of its own |
 | `kill`, `kill_after_ddl` | Deletes environmentd, clusterd and orchestratord pods, also a fraction of a second after a DDL statement was sent |
 | `roll` | Requests 0dt rollouts to a new generation, promotes the manual ones, and deletes pods in their phases. The active generation never decreases, and an up-to-date resource runs its spec |
 | `write_to_candidate` | A generation that orchestratord has not told to promote acknowledges no write sent straight to its pod |

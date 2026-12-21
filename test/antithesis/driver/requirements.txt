@@ -2,11 +2,91 @@
 #    uv pip compile --universal --python-version=3.12 --exclude-newer=P3D requirements.in --output-file=requirements.txt
 antithesis==0.4.1
     # via -r requirements.in
+anyio==4.16.0 ; sys_platform != 'emscripten'
+    # via httpx2
+asn1crypto==1.5.1
+    # via scramp
+attrs==26.1.0
+    # via confluent-kafka
+authlib==1.9.12
+    # via confluent-kafka
+cachetools==8.0.5
+    # via confluent-kafka
+certifi==2026.11.20
+    # via
+    #   confluent-kafka
+    #   requests
+cffi==2.1.1 ; platform_python_implementation != 'PyPy'
+    # via cryptography
+charset-normalizer==3.5.3
+    # via requests
+colored==2.3.2
+    # via -r requirements.in
+confluent-kafka==2.16.2
+    # via -r requirements.in
+cryptography==51.0.1
+    # via
+    #   authlib
+    #   joserfc
+fastavro==1.14.0
+    # via -r requirements.in
+h11==0.16.0 ; sys_platform != 'emscripten'
+    # via httpcore2
+httpcore2==2.18.1 ; sys_platform != 'emscripten'
+    # via httpx2
+httpx2==2.18.1
+    # via confluent-kafka
+httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
+    # via httpx2
+idna==3.22
+    # via
+    #   anyio
+    #   httpx2
+    #   requests
+joserfc==1.8.0
+    # via authlib
+pg8000==1.31.8
+    # via -r requirements.in
 psycopg==3.3.10
     # via -r requirements.in
 psycopg-binary==3.3.10 ; implementation_name != 'pypy'
     # via psycopg
-typing-extensions==4.16.0 ; python_full_version < '3.13'
-    # via psycopg
-tzdata==2026.6 ; sys_platform == 'win32'
-    # via psycopg
+pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
+    # via cffi
+pymysql==1.2.4
+    # via -r requirements.in
+python-dateutil==4.0.0
+    # via pg8000
+pyyaml==6.0.5
+    # via -r requirements.in
+requests==2.34.2
+    # via -r requirements.in
+scramp==1.5.0
+    # via pg8000
+semver==3.2.2
+    # via -r requirements.in
+sqlparse==0.6.1
+    # via -r requirements.in
+toml==0.10.2
+    # via -r requirements.in
+truststore==0.10.5 ; sys_platform != 'emscripten'
+    # via
+    #   httpcore2
+    #   httpx2
+typing-extensions==4.16.0 ; (python_full_version < '3.15' and sys_platform != 'emscripten') or (python_full_version < '3.13' and sys_platform == 'emscripten')
+    # via
+    #   anyio
+    #   httpx2
+    #   psycopg
+tzdata==2026.6
+    # via
+    #   psycopg
+    #   python-dateutil
+urllib3==2.8.1
+    # via requests
+websocket-client==1.9.2
+    # via -r requirements.in
+xxhash==4.1.0
+    # via -r requirements.in
+zstandard==0.26.0
+    # via -r requirements.in
