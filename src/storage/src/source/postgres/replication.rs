@@ -251,6 +251,7 @@ pub(crate) fn render<'scope>(
         .flat_map(|(_, outputs)| outputs.values().map(|o| o.resume_upper.clone()))
         .collect::<Vec<_>>();
     metrics.tables.set(u64::cast_from(output_uppers.len()));
+    let slot_must_exist = super::slot_must_exist(&table_info);
     // Same values as output_uppers above (output_uppers is derived from source_resume_uppers), but it contains an additional
     // entry for the top-level source when legacy syntax is used.
     let resume_lsns: BTreeMap<GlobalId, MzOffset> = config
@@ -308,15 +309,41 @@ pub(crate) fn render<'scope>(
                 // Wait for the slot to be created
             }
 
-            // The slot is always created by the snapshot operator. If the slot doesn't exist,
-            // when this check runs, this operator will return an error.
+            // The snapshot operator creates the slot unless an export resumes from it. A slot
+            // missing otherwise was dropped since, and a restart recreates it.
             let slot_metadata = super::fetch_slot_metadata(
                 &*metadata_client,
                 slot,
                 mz_storage_types::dyncfgs::PG_FETCH_SLOT_RESUME_LSN_INTERVAL
                     .get(config.config.config_set()),
             )
-            .await?;
+            .await;
+            let slot_metadata = match slot_metadata {
+                Ok(slot_metadata) => slot_metadata,
+                Err(TransientError::MissingReplicationSlot) if slot_must_exist => {
+                    let err = DefiniteError::ReplicationSlotMissing(slot.clone());
+                    for outputs in table_info.values() {
+                        for output_index in outputs.keys() {
+                            // We pick `u64::MAX` as the LSN which will (in practice) never conflict
+                            // any previously revealed portions of the TVC.
+                            let update = (
+                                Err(DataflowError::from(err.clone())),
+                                MzOffset::from(u64::MAX),
+                                Diff::ONE,
+                            );
+                            data_outputs
+                                .give(*output_index, &data_cap_sets[*output_index][0], update)
+                                .await;
+                        }
+                    }
+                    definite_error_handle.give(
+                        &definite_error_cap_set[0],
+                        ReplicationError::Definite(Rc::new(err)),
+                    );
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
 
             // We're the only application that should be using this replication
             // slot. The only way that there can be another connection using
