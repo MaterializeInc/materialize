@@ -3900,10 +3900,13 @@ def workflow_test_metrics_retention_across_restart(c: Composition) -> None:
 
     # Generally, metrics tables are indexed in `mz_catalog_server` and
     # not indexed in the `quickstart` cluster, so we can use that to
-    # collect the `since` frontiers we want.
+    # collect the `since` frontiers we want. Catalog queries are routed to
+    # `mz_catalog_server` regardless of the session's cluster, so the table
+    # query turns that routing off.
     def collect_sinces() -> tuple[int, int]:
         with c.sql_cursor() as cur:
             cur.execute("SET cluster = default;")
+            cur.execute("SET auto_route_catalog_queries = false;")
             cur.execute(
                 "EXPLAIN TIMESTAMP FOR SELECT * FROM mz_internal.mz_object_arrangement_size_history;"
             )
