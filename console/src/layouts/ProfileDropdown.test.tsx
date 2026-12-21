@@ -8,16 +8,22 @@
 // by the Apache License, Version 2.0.
 
 import { Menu, MenuList } from "@chakra-ui/react";
-import { screen } from "@testing-library/react";
+import { createEvent, fireEvent, screen } from "@testing-library/react";
 import React from "react";
 
 import { renderComponent } from "~/test/utils";
 
-import { ProfileMenuItems } from "./ProfileDropdown";
+import ProfileDropdown, { ProfileMenuItems } from "./ProfileDropdown";
 
 const mockFlags = vi.hoisted((): Record<string, boolean> => ({}));
 vi.mock("~/hooks/useFlags", () => ({
   useFlags: () => mockFlags,
+}));
+
+const endIntercomUserSession = vi.hoisted(() => vi.fn());
+vi.mock("~/hooks/useIntercom", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/hooks/useIntercom")>()),
+  endIntercomUserSession,
 }));
 
 const renderMenuItems = () =>
@@ -52,5 +58,21 @@ describe("ProfileMenuItems", () => {
     expect(
       screen.queryByRole("menuitem", { name: "Bring Your Own Cloud" }),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("ProfileDropdown", () => {
+  it("signs out with a full page load and ends the Messenger session", async () => {
+    await renderComponent(<ProfileDropdown isCollapsed={false} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Profile" }));
+
+    const signOut = await screen.findByRole("menuitem", { name: "Sign out" });
+    expect(signOut).toHaveAttribute("href", "/account/logout");
+
+    // A router link would prevent the browser's own navigation.
+    const click = createEvent.click(signOut);
+    fireEvent(signOut, click);
+    expect(click.defaultPrevented).toBe(false);
+    expect(endIntercomUserSession).toHaveBeenCalledTimes(1);
   });
 });
