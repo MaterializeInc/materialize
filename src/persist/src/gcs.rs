@@ -11,7 +11,6 @@
 
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,6 +37,7 @@ use crate::cfg::BlobKnobs;
 use crate::gcs::multipart::{GcsXmlClient, PartNumber};
 use crate::location::{Blob, BlobMetadata, Determinate, ExternalError};
 use crate::metrics::S3BlobMetrics;
+use crate::multipart::part_ranges;
 
 mod multipart;
 
@@ -64,12 +64,9 @@ const GET_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 pub const MULTIPART_THRESHOLD: usize = 32 * 1024 * 1024;
 
 /// The default size of every part but the last in a multipart upload, unless the blob
-/// needs larger parts to stay within [MAX_PARTS]. Matches [crate::s3::S3Blob],
-/// and is above GCS's 5 MiB minimum.
+/// needs larger parts to stay within [crate::multipart::MAX_PARTS]. Matches
+/// [crate::s3::S3Blob], and is above GCS's 5 MiB minimum.
 pub(crate) const MULTIPART_PART_SIZE: usize = 8 * 1024 * 1024;
-
-/// The most parts GCS allows in one multipart upload.
-const MAX_PARTS: usize = 10_000;
 
 /// Configuration for opening a [GcsBlob]
 #[derive(Clone, Debug)]
@@ -461,6 +458,7 @@ impl GcsBlob {
         // Spawning spreads the parts' checksums and TLS over several threads.
         let parts =
             part_ranges(value.len(), self.multipart_part_size).map(|(part_number, range)| {
+                let part_number = PartNumber(part_number);
                 self.metrics.set_multi_part.inc();
                 let client = self.xml_client.clone();
                 let path = path.clone();
@@ -655,19 +653,6 @@ impl Blob for GcsBlob {
     }
 }
 
-/// Splits `len` bytes into the numbered byte ranges of a multipart upload's
-/// parts.
-fn part_ranges(len: usize, part_size: usize) -> impl Iterator<Item = (PartNumber, Range<usize>)> {
-    let part_size = part_size.max(len.div_ceil(MAX_PARTS));
-    (0..len)
-        .step_by(part_size)
-        .enumerate()
-        .map(move |(i, start)| {
-            let part_number = PartNumber(u16::try_from(i + 1).expect("at most MAX_PARTS parts"));
-            (part_number, start..len.min(start + part_size))
-        })
-}
-
 fn is_not_found(e: &google_cloud_storage::Error) -> bool {
     e.status().is_some_and(|s| s.code == Code::NotFound) || e.http_status_code() == Some(404)
 }
@@ -766,32 +751,6 @@ mod tests {
         );
         blob.delete("k").await?;
         Ok(())
-    }
-
-    #[mz_ore::test]
-    fn gcs_part_ranges() {
-        let size = MULTIPART_PART_SIZE;
-        let parts = |len| {
-            part_ranges(len, size)
-                .map(|(n, range)| (n.0, range))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(parts(0), vec![]);
-        assert_eq!(parts(1), vec![(1, 0..1)]);
-        assert_eq!(parts(size), vec![(1, 0..size)]);
-        assert_eq!(
-            parts(2 * size + 1),
-            vec![
-                (1, 0..size),
-                (2, size..2 * size),
-                (3, 2 * size..2 * size + 1)
-            ]
-        );
-        // Past `MAX_PARTS` full parts, parts grow to stay within the limit.
-        let len = MAX_PARTS * size + 1;
-        let ranges = parts(len);
-        assert_eq!(ranges.len(), MAX_PARTS);
-        assert_eq!(ranges.last().map(|(_, r)| r.end), Some(len));
     }
 
     /// `blob_impl_test` accepts a backend that cannot restore, but `GcsBlob`
