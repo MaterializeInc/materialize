@@ -668,6 +668,11 @@ def workflow_cdc(c: Composition, parser: WorkflowArgumentParser) -> None:
     if pg_version is not None:
         # Vanilla Postgres images don't have SSL configured, skip SSL tests
         matching_files = [f for f in matching_files if not f.startswith("pg-cdc-ssl")]
+        if int(pg_version.split(".")[0]) < 15:
+            # Publication column lists were added in Postgres 15.
+            matching_files = [
+                f for f in matching_files if f != "publication-column-list.td"
+            ]
 
     sharded_files: list[str] = buildkite.shard_list(
         sorted(matching_files), lambda file: file

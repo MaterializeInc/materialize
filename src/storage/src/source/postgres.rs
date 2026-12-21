@@ -91,6 +91,7 @@ use std::time::Duration;
 use itertools::Itertools as _;
 use mz_expr::EvalError;
 use mz_ore::error::ErrorExt;
+use mz_ore::str::StrExt;
 use mz_postgres_util::desc::PostgresTableDesc;
 use mz_postgres_util::schema_change::SchemaChangeError;
 use mz_postgres_util::{
@@ -273,10 +274,11 @@ impl SourceRender for PostgresSourceConnection {
 struct SourceOutputInfo {
     /// The expected upstream schema of this output.
     desc: PostgresTableDesc,
-    /// A projection of the upstream columns into the columns expected by this output. This field
-    /// is recalculated every time we observe an upstream schema change. On dataflow initialization
+    /// A projection of the upstream columns into the columns expected by this output, or the
+    /// names of the expected columns that the upstream does not replicate. This field is
+    /// recalculated every time we observe an upstream schema change. On dataflow initialization
     /// this field is None since we haven't yet observed any schemas.
-    projection: Option<Vec<usize>>,
+    projection: Option<Result<Vec<usize>, Vec<String>>>,
     casts: Vec<(CastType, StorageScalarExpr)>,
     resume_upper: Antichain<MzOffset>,
     export_id: GlobalId,
@@ -399,12 +401,50 @@ pub enum DefiniteError {
     CastError(#[source] EvalError),
     #[error("unexpected binary data in replication stream")]
     UnexpectedBinaryData,
+    #[error("{}", columns_not_replicated(.namespace, .name, .columns))]
+    ColumnsNotReplicated {
+        namespace: String,
+        name: String,
+        columns: Vec<String>,
+    },
+}
+
+fn columns_not_replicated(namespace: &str, name: &str, columns: &[String]) -> String {
+    let (noun, verb) = match columns {
+        [_] => ("column", "is"),
+        _ => ("columns", "are"),
+    };
+    let columns = columns.iter().map(|column| column.quoted()).join(", ");
+    format!(
+        "{noun} {columns} of table {namespace}.{name} {verb} missing from the replication stream"
+    )
 }
 
 impl DefiniteError {
     fn hint(&self) -> Option<String> {
         match self {
             DefiniteError::IncompatibleSchema(err) => err.hint(),
+            DefiniteError::ColumnsNotReplicated {
+                namespace,
+                name,
+                columns,
+            } => {
+                let schema = Sql::ident(namespace);
+                let table = Sql::ident(name);
+                let columns = columns.iter().map(|column| Sql::ident(column)).join(", ");
+                Some(format!(
+                    "Either a publication column list leaves out columns that the table \
+                     ingests, or a column was renamed upstream and back again while the source \
+                     was behind. If the publication has a column list for the upstream table, \
+                     remove it or add the missing columns to it. Then recreate the table in a \
+                     new versioned schema, with the options of the original table, and swap \
+                     your views to the new table:\n  CREATE SCHEMA v2;\n  CREATE TABLE \
+                     v2.{table}\n  FROM SOURCE <source> (REFERENCE {schema}.{table});\nTo keep \
+                     a column list that leaves columns out, add WITH (EXCLUDE COLUMNS \
+                     ({columns})) to the statement, and list there too any columns that the \
+                     original table excludes."
+                ))
+            }
             _ => None,
         }
     }
@@ -434,6 +474,7 @@ impl From<DefiniteError> for DataflowError {
                 DefiniteError::InvalidUTF8(_) => SourceErrorDetails::Other(m),
                 DefiniteError::CastError(_) => SourceErrorDetails::Other(m),
                 DefiniteError::UnexpectedBinaryData => SourceErrorDetails::Other(m),
+                DefiniteError::ColumnsNotReplicated { .. } => SourceErrorDetails::Other(m),
             },
         }))
     }
