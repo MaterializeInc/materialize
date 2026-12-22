@@ -220,6 +220,36 @@ might have less capacity than usual.
 For which tables can be split across workers, see [Snapshot
 parallelism](/fundamentals/concepts/snapshotting/#parallelism).
 
+#### Go directly to a size you have tested
+
+Resizing the source cluster or running out of memory restarts the snapshot from
+the beginning. Increasing the size one step at a time can therefore take longer
+than the snapshot itself.
+
+Start with a size that you have [tested](#test-your-recovery-plan). If you
+haven't tested one, choose a size with substantially more memory than you expect
+to need, within the limits of your upstream database. Scale back down after the
+snapshot commits and the source catches up.
+
+If you manage cluster sizes with Terraform or another tool, make the change there
+too, or pause automated applies. Otherwise, an unrelated apply can revert the
+size and restart the snapshot.
+
+#### Check that the snapshot is progressing
+
+A source can report `running` while its snapshot repeatedly fails and restarts.
+During recovery, watch for:
+
+- **Replica restarts** with the reason `oom-killed` in
+  [`mz_internal.mz_cluster_replica_status_history`](/sql/system-catalog/mz_internal/#mz_cluster_replica_status_history).
+
+- **Snapshot progress that resets or stops increasing.** See [Monitoring the
+  snapshotting
+  progress](/ingest-data/monitoring-data-ingestion/#monitoring-the-snapshotting-progress).
+
+If the replica runs out of memory, don't wait for another attempt. Move to a size
+with substantially more memory.
+
 #### Scale the clusters for dependent objects
 
 After you recreate the objects that depend on the source, they must hydrate. To
