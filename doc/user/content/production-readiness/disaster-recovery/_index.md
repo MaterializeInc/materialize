@@ -14,9 +14,7 @@ aliases:
 ---
 
 The following outlines various disaster recovery (DR) strategies for
-Materialize. The strategies apply to both Materialize Cloud and self-managed
-deployments. What differs is who recovers the platform underneath. See [Platform
-recovery by deployment](#platform-recovery-by-deployment).
+Materialize. 
 
 ## Level 1: Basic configuration (Intra-Region Recovery)
 
