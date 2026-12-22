@@ -6,6 +6,9 @@
   quote when dbt-adapters 1.24.6 or later is installed. The quote was escaped
   twice, so creating the deployment cluster failed with `unknown query policy`.
 
+* Close connections that fail the Materialize version check so a retry cannot
+  reuse a rejected connection.
+
 ## 1.9.14 - 2026-11-17
 
 * Fix installing with pip 26.3 or later, which failed with `Distributions
