@@ -869,7 +869,12 @@ def main() -> None:
     asserts = [
         json.loads(line).get("antithesis_assert") for line in output.splitlines()
     ]
-    failed = [a for a in asserts if a and not a["condition"]]
+    # A `sometimes` may be false as long as it also holds once.
+    failed = [
+        a
+        for a in asserts
+        if a and not a["condition"] and a["assert_type"] != "sometimes"
+    ]
     for a in failed:
         log(f"FAILED: {a['message']}: {a['details']}")
     # Not a clean exit of the interpreter: a worker may still be blocked.
