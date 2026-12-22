@@ -29,7 +29,7 @@
     (3, '"123"'),
     (4, '{"k": "v"}');
 
-# The encoding is chosen from the release the sink was created on, which only
+# The encoding is chosen from the sink's creation version, which only
 # Materialize may record.
 ! CREATE SINK jsonb_sink_versioned
     FROM jsonb_rows
@@ -39,7 +39,7 @@
     )
     KEY (id) NOT ENFORCED
     MODE UPSERT
-    WITH (COMMIT INTERVAL '1s', CREATION VERSION 2600100);
+    WITH (COMMIT INTERVAL '1s', CREATION VERSION 1);
 contains:CREATE SINK...WITH (CREATION VERSION..) is not allowed
 
 > CREATE SINK jsonb_sink

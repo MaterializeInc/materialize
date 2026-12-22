@@ -9142,6 +9142,7 @@ dependencies = [
  "mz-storage-types",
  "mz-timely-util",
  "mz-tracing",
+ "num_enum 0.7.6",
  "proptest",
  "proptest-derive",
  "prost",

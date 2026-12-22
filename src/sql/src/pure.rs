@@ -56,6 +56,7 @@ use mz_storage_types::configuration::StorageConfiguration;
 use mz_storage_types::connections::Connection;
 use mz_storage_types::connections::inline::IntoInlineConnection;
 use mz_storage_types::errors::ContextCreationError;
+use mz_storage_types::sinks::SinkCreationVersion;
 use mz_storage_types::sources::load_generator::LoadGeneratorOutput;
 use mz_storage_types::sources::mysql::MySqlSourceDetails;
 use mz_storage_types::sources::postgres::PostgresSourcePublicationDetails;
@@ -529,11 +530,11 @@ async fn purify_create_sink(
 
     // NOTE: This must only happen in purification, which runs once when the
     // sink is created. Planning also runs on every catalog load, where
-    // stamping would give sinks that predate the option the current version.
+    // stamping would move existing sinks to the latest creation version.
     with_options.push(CreateSinkOption {
         name: CreateSinkOptionName::CreationVersion,
         value: Some(WithOptionValue::Value(Value::Number(
-            catalog.config().build_info.version_num().to_string(),
+            i32::from(SinkCreationVersion::LATEST).to_string(),
         ))),
     });
 

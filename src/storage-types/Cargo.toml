@@ -57,6 +57,7 @@ mz-sql-parser = { path = "../sql-parser" }
 mz-sql-server-util = { path = "../sql-server-util" }
 mz-timely-util = { path = "../timely-util" }
 mz-tracing = { path = "../tracing" }
+num_enum.workspace = true
 proptest = { workspace = true, optional = true }
 proptest-derive = { workspace = true, optional = true }
 prost.workspace = true

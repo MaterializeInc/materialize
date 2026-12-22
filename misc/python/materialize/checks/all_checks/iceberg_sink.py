@@ -714,7 +714,7 @@ class AlterIcebergSinkOrder(Check):
 class IcebergSinkJsonbStringEncoding(Check):
     """A sink keeps the jsonb string encoding it was created with (SS-611).
 
-    Sinks created before v26.56 wrote a jsonb string scalar as its bare
+    Sinks created before v26.57 wrote a jsonb string scalar as its bare
     contents. Later sinks write JSON text. An existing sink must not switch on
     upgrade. Its equality deletes (the upsert sink is keyed on the jsonb
     column) and its append-mode retractions are matched by value against rows
@@ -766,7 +766,7 @@ class IcebergSinkJsonbStringEncoding(Check):
         ]
 
     def validate(self) -> Testdrive:
-        q = "" if self.base_version < MzVersion.parse_mz("v26.56.0-dev") else '"'
+        q = "" if self.base_version < MzVersion.parse_mz("v26.57.0-dev") else '"'
         rows = f"""3 {{"k":"v"}}
                 4 {q}d{q}
                 5 {q}e{q}

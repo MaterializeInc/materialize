@@ -3620,7 +3620,9 @@ fn plan_sink(
     } = with_options.try_into()?;
 
     let creation_version = creation_version
-        .map(SinkCreationVersion::new)
+        .map(SinkCreationVersion::try_from)
+        .transpose()
+        .map_err(|e| internal_err!("invalid sink CREATION VERSION: {e}"))?
         .unwrap_or_default();
 
     let connection_builder = match connection {
