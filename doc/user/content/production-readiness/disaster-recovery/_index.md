@@ -14,7 +14,7 @@ aliases:
 ---
 
 The following outlines various disaster recovery (DR) strategies for
-Materialize. 
+Materialize.
 
 ## Level 1: Basic configuration (Intra-Region Recovery)
 
