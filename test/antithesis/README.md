@@ -48,7 +48,10 @@ Kubernetes and local runs test the same configuration.
 A timeline draws how much DDL and how many pod deletions it gets, including
 none, because a rollout completes only after about two minutes without either.
 A third of the timelines also set three of the system parameters that CI
-varies (`get_variable_system_parameters`) to other values.
+varies (`get_variable_system_parameters`) to other values. Each timeline draws
+`persist_reader_lease_duration`, one in five below the 300 seconds for which a
+resumed ingestion holds its remap shard, so that leases expire within a
+timeline.
 
 Two known bugs are left out until they are fixed. For a moment after `CREATE
 TABLE ... FROM SOURCE`, the new table is ahead of the source's other tables.
