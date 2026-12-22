@@ -1,0 +1,44 @@
+columns:
+  - column: "Failure Type"
+  - column: "RPO"
+  - column: "RTO"
+rows:
+  - Failure Type: "**Node or node pool failure**"
+    RPO: |
+      0
+    RTO: |
+      Same as [`environmentd`](#environmentd) and [cluster](#clusters) machine
+      failure, as long as Kubernetes has capacity to schedule the replacement
+      pods.
+
+  - Failure Type: "**Metadata database outage**"
+    RPO: |
+      0, if the database recovers without losing committed writes.
+    RTO: |
+      Time for the database to recover or fail over. Materialize can't make
+      progress until then.
+
+  - Failure Type: "**Object storage outage**"
+    RPO: |
+      0, if the bucket recovers without losing data.
+    RTO: |
+      Time for object storage to recover.
+
+  - Failure Type: "**Loss or corruption of the metadata database**"
+    RPO: |
+      Time since the restore point. Depends on whether you use point-in-time
+      recovery or periodic backups.
+    RTO: |
+      Time to [restore the metadata database and
+      blobs](/self-managed-deployments/backup-and-restore/#restore-procedure) +
+      rehydration time + time to recreate and snapshot any sources that can't
+      resume.
+
+  - Failure Type: "**Loss of the region or the storage bucket**"
+    RPO: |
+      Depends on whether you replicate the bucket and the database backups to
+      another region.
+    RTO: |
+      Time to fail over to a [duplicate
+      environment](/production-readiness/disaster-recovery/#level-3-a-duplicate-materialize-environment-inter-region-resilience),
+      or to rebuild the deployment.

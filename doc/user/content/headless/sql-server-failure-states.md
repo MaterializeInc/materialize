@@ -66,7 +66,7 @@ CREATE TABLE table_1 FROM SOURCE mz_source (REFERENCE dbo.table_1);
 ```
 
 To plan for a faster recovery, see [Recover from a definite source
-error](/materialize-cloud/disaster-recovery/#recover-from-a-definite-source-error).
+error](/production-readiness/disaster-recovery/#recover-from-a-definite-source-error).
 
 #### Point-in-time restore
 
