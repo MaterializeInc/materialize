@@ -316,12 +316,7 @@ catalog.
 
 When provisioning replicas,
 
-- For clusters sized **under `3200cc`**, Materialize guarantees that all
-  provisioned replicas in a cluster are spread across the underlying cloud
-  provider's availability zones.
-
-- For clusters sized at **`3200cc` and above**, even distribution of replicas
-  across availability zones **cannot** be guaranteed.
+{{% include-headless "/headless/multi-replica-az" %}}
 
 
 ## Required privileges

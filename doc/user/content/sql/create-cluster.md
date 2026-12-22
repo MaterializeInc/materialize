@@ -274,7 +274,7 @@ Cluster `c` will have consumed 0.4 credits in total:
 
 Clusters have several known limitations:
 
-* When a cluster using legacy cc size of `3200cc` or larger uses multiple
+* When a cluster using a legacy cc size larger than `3200cc` uses multiple
   replicas, those replicas are not guaranteed to be spread evenly across the
   underlying cloud provider's availability zones.
 

@@ -1,29 +1,32 @@
 ---
-title: "Disaster recovery (Cloud)"
-description: "Learn about various disaster recovery (DR) strategies for Materialize."
+title: "Disaster recovery"
+description: "Choose a disaster recovery (DR) strategy for Materialize, recover faster, and test your plan, on Materialize Cloud or self-managed deployments."
 disable_list: true
 menu:
   main:
     name: "Disaster recovery"
-    parent: "materialize-cloud"
-    weight: 20
+    parent: "production-readiness"
+    weight: 40
     identifier: "disaster-recovery"
 aliases:
   - /manage/disaster-recovery/
+  - /materialize-cloud/disaster-recovery/
 ---
 
 The following outlines various disaster recovery (DR) strategies for
-Materialize.
+Materialize. The strategies apply to both Materialize Cloud and self-managed
+deployments. What differs is who recovers the platform underneath. See [Platform
+recovery by deployment](#platform-recovery-by-deployment).
 
 ## Level 1: Basic configuration (Intra-Region Recovery)
 
-Because Materialize is deterministic and its infrastructure runs on a container
-scheduler (AWS EKS), basic Materialize configuration provides intra-region
-disaster recovery **as long as**:
+Because Materialize is deterministic and its infrastructure runs on Kubernetes,
+basic Materialize configuration provides intra-region disaster recovery **as long
+as**:
 
 - Materialize can spin up a new pod somewhere in the region, and
 
-- S3 is available.
+- Object storage and the metadata database are available.
 
 In such cases, your mean time to recovery is the **same as your compute
 cluster's rehydration time**.
@@ -44,9 +47,25 @@ two-tier architecture](/clusters/operational-guidelines/).
 {{</ note >}}
 
 Materialize supports multi-replica clusters, allowing for distribution across
-Availability Zones (AZs):
+Availability Zones (AZs).
+
+On **Materialize Cloud**:
 
 {{% include-headless "/headless/multi-replica-az" %}}
+
+On **self-managed deployments**, Materialize spreads a cluster's replicas across
+the availability zones where suitable nodes are available, if:
+
+- The operator's `operator.cloudProvider.type` Helm value is `aws`, `gcp`,
+  `azure`, or `generic`. The Materialize Terraform modules set this for you. If
+  you install with Helm directly, set it yourself, because the default, `local`,
+  turns off zone spreading.
+
+- Your node pools span at least two zones, and the nodes have the
+  `topology.kubernetes.io/zone` label.
+
+- The cluster size runs a single process per replica. In the default sizes, this
+  is every size up to and including `3200cc`.
 
 Multi-replica **compute clusters** and multi-replica **serving clusters**
 (excluding sink clusters) with replicas distributed across AZs provide DR
@@ -284,7 +303,53 @@ recreate:
 1. Record the source cluster size, the burst size, and the manual recovery size
    in your runbook.
 
+## Platform recovery by deployment
+
+The strategies above recover your clusters and sources. The platform underneath
+includes Kubernetes, the metadata database, and object storage. Who recovers it
+depends on your deployment.
+
+### Materialize Cloud
+
+Materialize operates and recovers the platform, and backs up core system state
+and ingested data. You are responsible for your upstream systems, for redundant
+network paths to Materialize, and for choosing a strategy that meets your
+recovery objectives. See the [customer responsibility
+model](/materialize-cloud/customer-responsibilities/).
+
+### Self-managed deployments
+
+You operate and recover the platform. In addition to choosing a strategy:
+
+- **Back up Materialize's state.** Back up the metadata database, and turn on
+  object versioning for the storage bucket before Materialize first starts. See
+  [Backup and restore](/self-managed-deployments/backup-and-restore/).
+
+- **Define recovery sizes ahead of time.** If you use [custom cluster
+  sizes](/self-managed-deployments/appendix/appendix-cluster-sizes/#custom-cluster-sizes),
+  you are responsible for testing that each one has enough CPU, memory, and swap
+  for both hydration and steady state. Adding a size means changing your Helm
+  configuration and rolling out your instance, so don't leave it for an incident.
+
+- **Reserve capacity for recovery.** Burst replicas and larger sizes need nodes to
+  run on. Confirm that your node pools, autoscaler limits, and cloud provider
+  quotas can fit your recovery sizes alongside your running replicas, and that
+  Kubernetes can schedule them.
+
+- **Plan for the loss of a region.** A [duplicate
+  environment](#level-3-a-duplicate-materialize-environment-inter-region-resilience)
+  needs its own Kubernetes cluster, metadata database, and storage bucket in the
+  second region.
+
+- **Practice the full recovery.** Restore a backup and recover your largest
+  clusters in a staging environment, so that your team has done it before an
+  incident.
+
+See the [customer responsibility
+model](/self-managed-deployments/customer-responsibilities/) and [Operating
+self-managed deployments](/production-readiness/self-managed-operations/).
+
 ## See also
 
-- [Materialize DR
-  characteristics](/materialize-cloud/disaster-recovery/recovery-characteristics)
+- [Recovery characteristics (RPO and
+  RTO)](/production-readiness/disaster-recovery/recovery-characteristics/)

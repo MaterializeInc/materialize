@@ -10,7 +10,7 @@ rows:
       Time to recreate the source and snapshot + time to recreate the dependent objects and rehydrate.
 
       To reduce this time, see [Recover from a definite source
-      error](/materialize-cloud/disaster-recovery/#recover-from-a-definite-source-error).
+      error](/production-readiness/disaster-recovery/#recover-from-a-definite-source-error).
 
   - Failure Type: "**Definite error that affects individual tables**"
     RPO: |

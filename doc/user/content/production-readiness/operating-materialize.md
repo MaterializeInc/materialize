@@ -299,9 +299,9 @@ often see little or no impact.
 - **Include Materialize in your disaster recovery plan.** Decide how your
   applications behave during an extended outage, and how you would re-ingest
   from your source data backups (section 5) if you had to recreate an
-  environment. For what recovery looks like per deployment, see
-  [disaster recovery on Cloud](/materialize-cloud/disaster-recovery/) and
-  [backup and restore for self-managed](/self-managed-deployments/backup-and-restore/).
+  environment. See [Disaster recovery](/production-readiness/disaster-recovery/),
+  which covers strategies for every deployment and what differs between Cloud and
+  self-managed.
 
 ## 8. Be ready to escalate
 

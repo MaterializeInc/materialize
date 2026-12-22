@@ -65,7 +65,7 @@ SELECT status, error FROM mz_internal.mz_source_statuses WHERE name = 'mz_source
 
 To size your clusters for a faster recovery without overloading the upstream
 database, see [Recover from a definite source
-error](/materialize-cloud/disaster-recovery/#recover-from-a-definite-source-error).
+error](/production-readiness/disaster-recovery/#recover-from-a-definite-source-error).
 
 #### Binlog files removed before the resume point
 

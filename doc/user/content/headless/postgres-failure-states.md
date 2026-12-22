@@ -78,7 +78,7 @@ you run it, and re-create them once the new source has finished snapshotting.
 
 To size your clusters for a faster recovery without overloading the upstream
 database, see [Recover from a definite source
-error](/materialize-cloud/disaster-recovery/#recover-from-a-definite-source-error).
+error](/production-readiness/disaster-recovery/#recover-from-a-definite-source-error).
 
 #### Point-in-time restore
 
