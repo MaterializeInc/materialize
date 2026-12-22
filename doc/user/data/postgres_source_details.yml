@@ -130,14 +130,18 @@
   content: |
     When using [PostgreSQL table inheritance](https://www.postgresql.org/docs/current/tutorial-inheritance.html),
     PostgreSQL serves data from `SELECT`s as if the inheriting tables' data is
-    also present in the inherited table. However, both PostgreSQL's logical
-    replication and `COPY` only present data written to the tables themselves,
-    i.e. the inheriting data is _not_ treated as part of the inherited table.
+    also present in the inherited table. However, PostgreSQL's logical
+    replication only presents data written to the tables themselves, i.e. the
+    inheriting data is _not_ treated as part of the inherited table.
 
-    PostgreSQL sources use logical replication and `COPY` to ingest table data,
-    so inheriting tables' data will only be ingested as part of the inheriting
-    table, i.e. in Materialize, the data will not be returned when serving
-    `SELECT`s from the inherited table.
+    Materialize ingests only the rows stored in each table itself. Rows in an
+    inheriting (child) table are ingested only as part of that child table, so
+    in Materialize they are not returned by a `SELECT` from the inherited
+    (parent) table.
+
+    This applies to tables created with `INHERITS`. Declaratively partitioned
+    tables (`PARTITION BY`) behave differently; see [Ingest from partitioned
+    tables](/ingest-data/postgres/partitioned-tables/).
 
 - name: postgres-inherited-tables-action-legacy
   content: |
