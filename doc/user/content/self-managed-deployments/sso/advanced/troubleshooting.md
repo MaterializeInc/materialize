@@ -48,7 +48,7 @@ the `ory-stack` module, and set it back afterwards.
 | Terraform apply fails on the Polis Helm release with `failed to create patch: The order in patch list ... doesn't match $setElementOrder list` | The live Polis Deployment has a duplicated environment variable (older module versions set `OPENID_REDIRECT_EXACT_MATCH` twice), which Kubernetes can't patch once the list changes | Delete the Deployment (`kubectl -n ory delete deployment polis`) and re-run `terraform apply`, which recreates it; Polis's data lives in its database, so nothing is lost |
 | First login fails with `no matching authentication claim found in the JWT` | Hydra issued a token without identity claims. Common causes: a `kratos_helm_values` override dropped the module's `oidc`/`saml` registration `session` hooks, or the identity has no email in `metadata_public` because the user hasn't signed in through the IdP since an upgrade | If you override `kratos_helm_values`, keep the registration `after` hooks for `oidc` and `saml`. Otherwise have the user sign in again through the IdP, which writes the email and groups |
 | Sign-in ends on an error page: `This email domain may not sign in through this identity provider` | The user's email domain isn't in the provider's `allowed_email_domains` | Add the domain to `allowed_email_domains` on that provider and re-apply. Domains match exactly, so list subdomains separately |
-| Sign-in ends on an error page: `The identity provider did not mark this email address as verified` | The OIDC provider doesn't send `email_verified: true`. Microsoft Entra ID doesn't send it by default | Set `require_email_verified = false` on that provider and rely on `allowed_email_domains` |
+| Sign-in ends on an error page: `The identity provider did not mark this email address as verified` | The OIDC provider doesn't send `email_verified: true`. Microsoft Entra ID doesn't send it by default. Okta sends `false` for users whose email isn't verified in Okta | Verify the user's email in the IdP, or set `require_email_verified = false` on that provider and rely on `allowed_email_domains` |
 | Sign-in ends on an error page: `The identity provider did not send a valid email address` | The IdP doesn't send an `email` claim, or it isn't a valid address | Add `email` to the provider's `scope`, or for SAML, check the `email` attribute statement |
 | Signed-in users must sign in again after about a week, even while active | Expected. The token hook refuses refresh tokens once the user hasn't signed in through the IdP for the max auth age (7 days by default), so groups removed at the IdP don't live on | Change `selfservice_ui_token_hook_max_auth_age_seconds` on the `ory-stack` module if needed |
 | `"Couldn't fetch XML data"` when registering a Polis SAML connection | The IdP's metadata URL is gated by API auth | Post `rawMetadata=<XML>` to Polis instead of `metadataUrl=...` |
@@ -129,7 +129,9 @@ https://<your-kratos-hostname>/self-service/methods/oidc/callback/<id>
 ```
 
 where `<id>` is the entry in `upstream_identity_providers`. Trailing slashes
-matter. Update the redirect URI in the IdP to match.
+matter. Update the redirect URI in the IdP to match. If Hydra and Kratos share
+one hostname (`single_domain_fqdn`), the path starts with `/kratos`:
+`https://<your-ory-hostname>/kratos/self-service/methods/oidc/callback/<id>`.
 
 If the redirect URI is correct, check the `oidc_audience` system
 parameter on the Materialize side. It must include the OAuth2 client_id
