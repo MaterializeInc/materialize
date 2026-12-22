@@ -11,6 +11,9 @@
 # all pods sum to less than 1 CPU and their memory requests to less than 10 GiB.
 
 operator:
+  args:
+    # The chart defaults to turning network policies off, mzcompose does not.
+    enableDatabaseNetworkPolicies: true
   clusters:
     # With swap, clusterd pods select nodes labeled `materialize.cloud/swap`.
     swap_enabled: false
