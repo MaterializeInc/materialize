@@ -71,6 +71,18 @@ Factor)
 
 {{</ annotation >}}
 
+## Source errors
+
+Some upstream changes cause a [definite
+error](/serve-results/source-stalls/#stalls-and-errors), which requires you to
+recreate the affected source or tables.
+
+{{< yaml-table data="disaster_recovery/source" >}}
+<span class="caption">
+RPO (Recovery Point Objective) • RTO (Recovery Time Objective) • RF (Replication
+Factor)
+</span>
+
 ## Materialize data corruption/operations error
 
 {{< yaml-table data="disaster_recovery/mz_operations" >}}

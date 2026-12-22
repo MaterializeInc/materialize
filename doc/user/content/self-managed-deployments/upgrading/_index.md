@@ -10,7 +10,21 @@ menu:
     identifier: "upgrading"
 ---
 
-Materialize releases new Self-Managed versions per the schedule outlined in [Release schedule](/releases/schedule/#self-managed-release-schedule).
+## Stay on a recent release
+
+Materialize generally releases a new Self-Managed version every week, with bug
+fixes, performance improvements, and new features. On Self-Managed, those fixes
+reach you only when you upgrade, so an older version can leave you exposed to
+problems that have already been solved.
+
+Upgrade on a regular cadence instead of waiting until you need a specific fix.
+Frequent upgrades keep each change small, and mean you're less likely to need an
+upgrade in the middle of an incident.
+
+You don't have to take every release. Choose a cadence your team can sustain, and
+test each version in a staging environment first. To plan your upgrades, see the
+[release schedule](/releases/schedule/#self-managed-release-schedule) and the
+[release notes](/releases/).
 
 ## General rules for upgrading
 

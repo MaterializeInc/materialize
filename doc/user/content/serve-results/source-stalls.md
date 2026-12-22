@@ -55,7 +55,9 @@ write frontier. While a source ingests, both frontiers keep advancing.
 - **After a definite error**, the error is written into the collection, and the
   collection closes. Every read of it at or after the error's timestamp
   returns the error, at every isolation level. None of the patterns in this
-  guide apply. Recreate the affected objects instead.
+  guide apply. Recreate the affected objects instead. To shorten the recovery,
+  see [Recover from a definite source
+  error](/materialize-cloud/disaster-recovery/#recover-from-a-definite-source-error).
 
 The rest of this guide is about stalls.
 
