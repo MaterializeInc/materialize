@@ -65,6 +65,9 @@ CREATE SOURCE mz_source
 CREATE TABLE table_1 FROM SOURCE mz_source (REFERENCE dbo.table_1);
 ```
 
+To plan for a faster recovery, see [Recover from a definite source
+error](/materialize-cloud/disaster-recovery/#recover-from-a-definite-source-error).
+
 #### Point-in-time restore
 
 Restoring the source database from a backup — including restoring to a different

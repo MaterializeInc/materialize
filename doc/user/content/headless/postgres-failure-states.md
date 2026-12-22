@@ -76,6 +76,10 @@ views, materialized views, indexes, and sinks. Capture their definitions before
 you run it, and re-create them once the new source has finished snapshotting.
 {{< /warning >}}
 
+To size your clusters for a faster recovery without overloading the upstream
+database, see [Recover from a definite source
+error](/materialize-cloud/disaster-recovery/#recover-from-a-definite-source-error).
+
 #### Point-in-time restore
 
 Restoring the source database from a backup, including restoring to a different

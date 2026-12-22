@@ -21,7 +21,8 @@ rows:
       Additionally, there may be some time to catch up with changes that may
       have occurred during the downtime.
 
-      To reduce rehydration time, scale up the cluster.
+      To reduce rehydration time, [scale up the
+      cluster](/materialize-cloud/disaster-recovery/#recover-from-a-replica-machine-or-az-failure).
     RTO (RF2 - multiple AZs): |
       Can be:
 
@@ -51,7 +52,8 @@ rows:
       Additionally, there may be some time to catch up with changes that may
       have occurred during the downtime.
 
-      To reduce rehydration time, you can scale up the cluster.
+      To reduce rehydration time, you can [scale up the
+      cluster](/materialize-cloud/disaster-recovery/#recover-from-a-replica-machine-or-az-failure).
 
       During downtime, single AZ PrivateLinks are impacted.
     RTO (RF2 - multiple AZs): |

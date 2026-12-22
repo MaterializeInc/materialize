@@ -1,0 +1,19 @@
+columns:
+  - column: "Failure Type"
+  - column: "RPO"
+  - column: "RTO (RF1/RF2)"
+rows:
+  - Failure Type: "**Definite error that affects an entire source**"
+    RPO: |
+      Same as upstream source system. Source will need to be recreated in Materialize.
+    "RTO (RF1/RF2)": |
+      Time to recreate the source and snapshot + time to recreate the dependent objects and rehydrate.
+
+      To reduce this time, see [Recover from a definite source
+      error](/materialize-cloud/disaster-recovery/#recover-from-a-definite-source-error).
+
+  - Failure Type: "**Definite error that affects individual tables**"
+    RPO: |
+      Same as upstream source system. Affected tables will need to be recreated in Materialize.
+    "RTO (RF1/RF2)": |
+      Time to recreate the affected tables and snapshot + time to recreate their dependent objects and rehydrate.
