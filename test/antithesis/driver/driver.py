@@ -18,6 +18,7 @@ import time
 import traceback
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlparse
@@ -80,6 +81,8 @@ serial = 0
 acted: str | None = None
 """The rollout during whose promotion the driver already acted."""
 last_kill = 0.0
+source_cluster = ""
+"""The id of cluster `s`, which runs every ingestion."""
 kill_gap = float("inf")
 """Seconds between two pod deletions by the driver, drawn per timeline."""
 
@@ -140,6 +143,37 @@ def mz_session(
         dbname="materialize",
         options=options,
     )
+
+
+@dataclass
+class EndingTable:
+    """A table of the source `pg_ends`. Its upstream table is its own, so that
+    a statement whose outcome stayed unknown concerns no other table."""
+
+    name: str
+    created: bool = False
+    snapshotted: bool = False
+    rows: dict[int, int | None] = field(default_factory=dict)
+    """The rows sent, with the WAL position after each acknowledged one."""
+    end: str | None = None
+    """How the upstream table ends, from right before that is sent."""
+    ended: int | None = None
+    """The WAL position after the end, if it was acknowledged."""
+    late: int = 0
+    failed: bool = False
+    """Whether a read reported the end."""
+
+
+endings = 0
+ending: list[EndingTable] = []
+"""The tables that no worker is at work on."""
+
+
+def next_ending() -> EndingTable:
+    global endings
+    with lock:
+        endings += 1
+        return EndingTable(f"pg_end{endings}")
 
 
 class Worker:
@@ -236,6 +270,7 @@ def delete_pod(app: str, note: str = "", gap: float | None = None) -> None:
     selector = {
         "environmentd": "materialize.cloud/app=environmentd",
         "clusterd": "cluster.environmentd.materialize.cloud/cluster-id",
+        "ingestion": f"cluster.environmentd.materialize.cloud/cluster-id={source_cluster}",
         "orchestratord": "app.kubernetes.io/name=materialize-operator",
     }[app]
     pods = kubectl("get", "pods", "-n", namespace, "-l", selector, "-o", "name").split()
@@ -417,6 +452,128 @@ def pg_read(w: Worker) -> None:
     )
 
 
+def create_end_table(name: str) -> str:
+    # The k8s harness runs Postgres 13, whose publications cannot cover a schema.
+    return (
+        f"CREATE TABLE ends.{name} (id bigint PRIMARY KEY);"
+        f" ALTER TABLE ends.{name} REPLICA IDENTITY FULL;"
+        f" ALTER PUBLICATION ends ADD TABLE ends.{name}"
+    )
+
+
+def pg_end(w: Worker) -> None:
+    """One step in the life of a Postgres source table: it is created, its
+    upstream table gets rows and is then truncated, or dropped and created
+    again, and at last the source table is dropped."""
+    with lock:
+        if not ending:
+            return
+        table = ending.pop(rnd.randrange(len(ending)))
+    try:
+        table = pg_end_step(w, table)
+    finally:
+        with lock:
+            ending.append(table)
+
+
+def pg_end_step(w: Worker, t: EndingTable) -> EndingTable:
+    if not t.created:
+        if w.pg(f"SELECT to_regclass('ends.{t.name}')")[0][0] is None:
+            w.pg(create_end_table(t.name))
+        w.mz(
+            f"CREATE TABLE IF NOT EXISTS {t.name} FROM SOURCE pg_ends"
+            f" (REFERENCE ends.{t.name})"
+        )
+        t.created = True
+    elif t.end is None and (not t.snapshotted or rnd.random() < 0.8):
+        row = len(t.rows)
+        t.rows[row] = None
+        w.pg(f"INSERT INTO ends.{t.name} VALUES ({row})")
+        t.rows[row] = wal_position(w)
+    elif t.end is None:
+        end_upstream(w, t)
+    elif t.ended is None or (t.failed and rnd.random() < 0.3):
+        # Without an acknowledgement the end may still happen at any time, so
+        # nothing more can be expected of the table.
+        w.mz(f"DROP TABLE IF EXISTS {t.name}")
+        w.pg(f"DROP TABLE IF EXISTS ends.{t.name}")
+        return next_ending()
+    elif rnd.random() < 0.5:
+        # No read may show a row from after the end. These have negative ids.
+        t.late += 1
+        w.pg(f"INSERT INTO ends.{t.name} VALUES ({-t.late})")
+    read_ending(w, t)
+    return t
+
+
+def end_upstream(w: Worker, t: EndingTable) -> None:
+    """Truncates or drops the upstream table, often with a pod deletion right
+    before or after, so that a restarted ingestion replays changes from before
+    the end while the upstream is already past it."""
+    t.end = rnd.choice(["truncated", "dropped"])
+    if KUBERNETES and kill_gap < float("inf") and rnd.random() < 0.75:
+        app = rnd.choice(["ingestion", "ingestion", "environmentd"])
+        if rnd.random() < 0.5:
+            delete_pod(app, f"before {t.name} is {t.end}", 0)
+        else:
+            delay = rnd.choice([0, 0.1, 0.5, 1, 2])
+            note = f"{delay} s after {t.name} began to be {t.end}"
+            threading.Timer(delay, delete_pod, [app, note, 0]).start()
+    if t.end == "truncated":
+        w.pg(f"TRUNCATE ends.{t.name}")
+    else:
+        w.pg(f"DROP TABLE ends.{t.name}; {create_end_table(t.name)}")
+    t.ended = wal_position(w)
+
+
+def read_ending(w: Worker, t: EndingTable) -> set[int] | None:
+    """Reads the table together with its source's progress and returns the rows,
+    or nothing if the table has failed.
+
+    A drop is left out of what the source's LSN promises: the source notices it
+    only when it next validates the schemas, at a later LSN. Rows beyond the LSN
+    are allowed, because a new table is ahead of its source for a moment."""
+    w.mz("BEGIN")
+    lsn = int(w.mz("SELECT lsn FROM pg_ends")[0][0])
+    d: dict[str, Any] = {"table": t.name, "lsn": lsn, "end": t.end, "ended": t.ended}
+    try:
+        shown = {row[0] for row in w.mz(f"SELECT id FROM {t.name}")}
+    except psycopg.Error as e:
+        if "source must be dropped and recreated" not in str(e):
+            raise
+        always(
+            t.end is not None,
+            "a Postgres source table fails only once its upstream table was truncated or dropped",
+            {**d, "error": str(e)},
+        )
+        if t.ended is not None:
+            reachable(
+                "a Postgres source table failed after its upstream table ended", d
+            )
+        t.failed = True
+        return None
+    w.mz("COMMIT")
+    t.snapshotted = True
+    always(
+        not t.failed,
+        "a Postgres source table that failed never becomes readable again",
+        {**d, "shown": len(shown)},
+    )
+    missing = [
+        row
+        for row, after in t.rows.items()
+        if after is not None and after < lsn and row not in shown
+    ]
+    unsent = [row for row in shown if row not in t.rows]
+    truncated = t.end == "truncated" and t.ended is not None and t.ended < lsn
+    always(
+        not missing and not unsent and not truncated,
+        "a readable Postgres source table shows every upstream change below its source's LSN",
+        {**d, "missing": missing[:10], "unsent": unsent[:10]},
+    )
+    return shown
+
+
 def kafka_read(w: Worker) -> None:
     """The ledger only grows, so a state that the sink wrote never exceeds the
     view's later state. The source assigns its own timestamps to what the sink
@@ -569,7 +726,7 @@ DATA: dict[Rule, int] = {
 # TODO: add a second table for an upstream table to the running Postgres source
 # and compare the two, once such a table is no longer read ahead of the
 # source's other tables for a moment after its CREATE.
-CHURN: dict[Rule, int] = {ddl: 2, ddl_read: 1}
+CHURN: dict[Rule, int] = {ddl: 2, ddl_read: 1, pg_end: 3}
 
 
 def work(n: int, weights: dict[Rule, int]) -> None:
@@ -657,6 +814,9 @@ def setup() -> None:
         "CREATE TABLE upstream.seq (n bigint NOT NULL)",
         "INSERT INTO upstream.seq VALUES (0)",
         "CREATE PUBLICATION antithesis FOR TABLE upstream.a, upstream.b, upstream.ledger",
+        "CREATE SCHEMA ends",
+        "CREATE TABLE ends.anchor (id bigint PRIMARY KEY)",
+        "CREATE PUBLICATION ends FOR TABLE ends.anchor",
     ]
     system = [
         # All replicas share the one node.
@@ -698,6 +858,7 @@ def setup() -> None:
         "CREATE TABLE pg_a FROM SOURCE pg_src (REFERENCE upstream.a)",
         "CREATE TABLE pg_b FROM SOURCE pg_src (REFERENCE upstream.b)",
         "CREATE TABLE pg_ledger FROM SOURCE pg_src (REFERENCE upstream.ledger)",
+        "CREATE SOURCE pg_ends IN CLUSTER s FROM POSTGRES CONNECTION pg (PUBLICATION 'ends')",
         f"CREATE CONNECTION kafka TO KAFKA (BROKER '{KAFKA}', SECURITY PROTOCOL PLAINTEXT)",
         "CREATE SINK sums_sink IN CLUSTER s FROM sums INTO KAFKA CONNECTION kafka"
         " (TOPIC 'sums') KEY (k) NOT ENFORCED FORMAT JSON ENVELOPE UPSERT",
@@ -763,6 +924,24 @@ def recover(workers: list[threading.Thread], backends: tuple[str, str]) -> None:
             upstream = w.pg(f"SELECT * FROM upstream.{table}")
             if sorted(upstream) != sorted(w.mz(f"SELECT * FROM pg_{table}")):
                 return f"pg_{table} differs from the upstream"
+
+    def ended_tables() -> Any:
+        w = Worker(WORKERS)
+        # The error of a dropped table gets a timestamp once the upstream
+        # writes past it.
+        w.pg("SELECT pg_logical_emit_message(true, 'antithesis', '')")
+        with lock:
+            tables = [t for t in ending if t.created]
+        behind = []
+        for t in tables:
+            if t.end is None:
+                upstream = {row[0] for row in w.pg(f"SELECT id FROM ends.{t.name}")}
+                if read_ending(w, t) != upstream:
+                    behind.append(t.name)
+            elif t.ended is not None and not t.failed:
+                if read_ending(w, t) is not None:
+                    behind.append(t.name)
+        return behind and f"not caught up: {behind}"
 
     def kafka() -> Any:
         # Equality after a write of its own shows that the sink delivers again.
@@ -844,13 +1023,18 @@ def recover(workers: list[threading.Thread], backends: tuple[str, str]) -> None:
 
         return wait
 
-    def assert_data(t: Any, p: Any, k: Any, r: Any) -> None:
+    def assert_data(t: Any, p: Any, e: Any, k: Any, r: Any) -> None:
         always(not t, "every check passes again after faults stop", t)
         always(not p, "the Postgres source catches up after faults stop", p)
+        always(
+            not e,
+            "every Postgres source table catches up or reports its end after faults stop",
+            e,
+        )
         always(not k, "the Kafka sink read back equals its view after faults stop", k)
         always(not r, "every replica is online after faults stop", r)
 
-    data: list[Check] = [tables, pg_source, kafka, replicas]
+    data: list[Check] = [tables, pg_source, ended_tables, kafka, replicas]
     wait_data, wait_applied = start([*data, persist]), start([applied])
     # A rollout in progress takes minutes, so the others are asserted first.
     *results, shards_problem = wait_data()
@@ -871,7 +1055,7 @@ def recover(workers: list[threading.Thread], backends: tuple[str, str]) -> None:
 
 
 def main() -> None:
-    global mz_host, kill_gap
+    global mz_host, kill_gap, source_cluster
     if KUBERNETES:
         mz_host = create_environment()
     setup()
@@ -882,6 +1066,8 @@ def main() -> None:
         request_rollout("ManuallyPromote")
         while phase(resource()) != "ReadyToPromote":
             time.sleep(2)
+    source_cluster = mz_session()("SELECT id FROM mz_clusters WHERE name = 's'")[0][0]
+    ending.extend(next_ending() for _ in range(2))
     backends = persist_backends()
     setup_complete({"host": mz_host})
     # The pod's readiness probe. Antithesis also starts the test once every
