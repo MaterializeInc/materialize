@@ -24,7 +24,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse
 
 import parallel_workload
 import psycopg
-from antithesis.assertions import always, reachable, unreachable
+from antithesis.assertions import always, reachable, sometimes, unreachable
 from antithesis.lifecycle import setup_complete
 from antithesis.random import AntithesisRandom
 from persist_audit import audit, sample
@@ -49,7 +49,6 @@ PARAMETERS: dict[str, list[str]] = json.loads(
 WORKERS = 6
 KEYS = 4
 PG_ROWS = 8
-PG_TOTAL = 2 * PG_ROWS * 100
 RECOVERY_SECONDS = 15 * 60
 """How long the system may take to recover once faults stop."""
 
@@ -69,6 +68,12 @@ written: dict[int, tuple[int, int, int]] = {}
 acked: set[int] = set()
 sent = [0] * KEYS
 counted = [0] * KEYS
+next_txn = 0
+pg_txns: dict[int, tuple[int, int | None]] = {}
+"""The WAL positions around each upstream transaction that `pg_write` sent: the
+insert position before it, and the one after it if it was acknowledged."""
+mapped: list[tuple[int, int]] = []
+"""The (timestamp, LSN) pairs at which `pg_read` read the Postgres source."""
 generation = 0
 rollout: str | None = None
 serial = 0
@@ -326,21 +331,90 @@ def read_counter(w: Worker) -> None:
     always(bounded, "a counter stays within the increments acknowledged and sent", d)
 
 
+def wal_position(w: Worker) -> int:
+    hi, lo = w.pg("SELECT pg_current_wal_insert_lsn()::text")[0][0].split("/")
+    return int(hi, 16) << 32 | int(lo, 16)
+
+
 def pg_write(w: Worker) -> None:
-    """Moves an amount between two upstream tables. One statement, because a
-    transaction that a lost connection leaves open upstream would block every
-    later snapshot of the source."""
+    """Moves an amount between two upstream tables and appends the move to the
+    ledger. One statement, because a transaction that a lost connection leaves
+    open upstream would block every later snapshot of the source. Each
+    statement updates the one row of `upstream.seq`, which is outside the
+    publication. Its lock orders the statements, so `seq` numbers the ledger in
+    commit order without gaps."""
+    global next_txn
     amount, a, b = rnd.randint(1, 10), rnd.randrange(PG_ROWS), rnd.randrange(PG_ROWS)
+    with lock:
+        txn = next_txn
+        next_txn += 1
+    before = wal_position(w)
+    with lock:
+        pg_txns[txn] = (before, None)
     w.pg(
-        f"WITH x AS (UPDATE upstream.a SET v = v - {amount} WHERE id = {a})"
-        f" UPDATE upstream.b SET v = v + {amount} WHERE id = {b}"
+        "WITH s AS (UPDATE upstream.seq SET n = n + 1 RETURNING n),"
+        f" x AS (UPDATE upstream.a SET v = v - {amount} WHERE id = {a}),"
+        f" y AS (UPDATE upstream.b SET v = v + {amount} WHERE id = {b})"
+        f" INSERT INTO upstream.ledger SELECT {txn}, n, {a}, {b}, {amount} FROM s"
     )
+    after = wal_position(w)
+    with lock:
+        pg_txns[txn] = (before, after)
 
 
 def pg_read(w: Worker) -> None:
-    total = w.mz("SELECT (SELECT sum(v) FROM pg_a) + (SELECT sum(v) FROM pg_b)")[0][0]
-    d = {"total": total, "expected": PG_TOTAL}
-    always(total == PG_TOTAL, "a Postgres source shows whole upstream transactions", d)
+    """Reads the source's progress, its ledger and its tables at one timestamp,
+    and checks them against each other and against the WAL positions that
+    `pg_write` saw. The progress is the LSN below which the source has
+    ingested every upstream transaction."""
+    w.mz("BEGIN")
+    lsn = int(w.mz("SELECT lsn FROM pg_src")[0][0])
+    ts = int(w.mz("SELECT mz_now()::text")[0][0])
+    ledger = w.mz("SELECT txn, seq, a, b, amount FROM pg_ledger")
+    tables = {t: dict(w.mz(f"SELECT id, v FROM pg_{t}")) for t in "ab"}
+    w.mz("COMMIT")
+    # A transaction is in `pg_txns` before it can commit, so after the read.
+    with lock:
+        txns = dict(pg_txns)
+        regressed = [(t, l) for t, l in mapped if (t - ts) * (l - lsn) < 0]
+        mapped.append((ts, lsn))
+    d: dict[str, Any] = {"timestamp": ts, "lsn": lsn}
+
+    always(
+        not regressed,
+        "the LSN to which a Postgres source ingested never decreases",
+        {**d, "regressed": regressed[:10]},
+    )
+    seqs = sorted(row[1] for row in ledger)
+    unsent = [row[0] for row in ledger if row[0] not in txns]
+    always(
+        seqs == list(range(1, len(seqs) + 1)) and not unsent,
+        "a Postgres source shows a prefix of the upstream commit order",
+        {**d, "seqs": seqs[-20:], "unsent": unsent[:10]},
+    )
+    expected = {t: dict.fromkeys(range(PG_ROWS), 100) for t in "ab"}
+    for _, _, a, b, amount in ledger:
+        expected["a"][a] -= amount
+        expected["b"][b] += amount
+    always(
+        tables == expected,
+        "a Postgres source's tables equal the upstream transactions it shows",
+        {**d, "tables": tables, "expected": expected},
+    )
+    shown = {row[0] for row in ledger}
+    below = [t for t, (_, after) in txns.items() if after is not None and after < lsn]
+    missing = [t for t in below if t not in shown]
+    early = [t for t in shown if t in txns and txns[t][0] > lsn]
+    always(
+        not missing and not early,
+        "a Postgres source shows every upstream transaction committed below its LSN and none begun above it",
+        {**d, "missing": missing[:10], "early": early[:10]},
+    )
+    sometimes(
+        len(below) > 0,
+        "a Postgres source read found an acknowledged transaction below its LSN",
+        {**d, "below": len(below)},
+    )
 
 
 def kafka_read(w: Worker) -> None:
@@ -577,7 +651,12 @@ def setup() -> None:
         "ALTER TABLE upstream.b REPLICA IDENTITY FULL",
         f"INSERT INTO upstream.a SELECT generate_series(1, {PG_ROWS}) - 1, 100",
         f"INSERT INTO upstream.b SELECT generate_series(1, {PG_ROWS}) - 1, 100",
-        "CREATE PUBLICATION antithesis FOR TABLE upstream.a, upstream.b",
+        "CREATE TABLE upstream.ledger (txn bigint PRIMARY KEY, seq bigint NOT NULL,"
+        " a int NOT NULL, b int NOT NULL, amount int NOT NULL)",
+        "ALTER TABLE upstream.ledger REPLICA IDENTITY FULL",
+        "CREATE TABLE upstream.seq (n bigint NOT NULL)",
+        "INSERT INTO upstream.seq VALUES (0)",
+        "CREATE PUBLICATION antithesis FOR TABLE upstream.a, upstream.b, upstream.ledger",
     ]
     system = [
         # All replicas share the one node.
@@ -618,6 +697,7 @@ def setup() -> None:
         "CREATE SOURCE pg_src IN CLUSTER s FROM POSTGRES CONNECTION pg (PUBLICATION 'antithesis')",
         "CREATE TABLE pg_a FROM SOURCE pg_src (REFERENCE upstream.a)",
         "CREATE TABLE pg_b FROM SOURCE pg_src (REFERENCE upstream.b)",
+        "CREATE TABLE pg_ledger FROM SOURCE pg_src (REFERENCE upstream.ledger)",
         f"CREATE CONNECTION kafka TO KAFKA (BROKER '{KAFKA}', SECURITY PROTOCOL PLAINTEXT)",
         "CREATE SINK sums_sink IN CLUSTER s FROM sums INTO KAFKA CONNECTION kafka"
         " (TOPIC 'sums') KEY (k) NOT ENFORCED FORMAT JSON ENVELOPE UPSERT",
@@ -679,9 +759,9 @@ def recover(workers: list[threading.Thread], backends: tuple[str, str]) -> None:
 
     def pg_source() -> Any:
         w = Worker(WORKERS)
-        for table in "ab":
-            upstream = w.pg(f"SELECT id, v FROM upstream.{table}")
-            if sorted(upstream) != sorted(w.mz(f"SELECT id, v FROM pg_{table}")):
+        for table in ("a", "b", "ledger"):
+            upstream = w.pg(f"SELECT * FROM upstream.{table}")
+            if sorted(upstream) != sorted(w.mz(f"SELECT * FROM pg_{table}")):
                 return f"pg_{table} differs from the upstream"
 
     def kafka() -> Any:
