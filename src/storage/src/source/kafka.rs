@@ -1663,12 +1663,16 @@ impl ReaderConsumerSetup {
                     source_id = config.id.to_string(),
                     worker_id = config.worker_id,
                     num_workers = config.worker_count,
-                    "Failed to fetch watermarks for topic {topic}: {e}"
+                    "Failed to fetch watermarks for topic {topic}: {}",
+                    e.display_with_causes()
                 );
                 self.report_health(
                     StatusNamespace::Kafka,
                     HealthStatusUpdate::stalled(
-                        format!("Failed to fetch watermarks for topic {topic}: {e}"),
+                        format!(
+                            "Failed to fetch watermarks for topic {topic}: {}",
+                            e.display_with_causes()
+                        ),
                         None,
                     ),
                 );

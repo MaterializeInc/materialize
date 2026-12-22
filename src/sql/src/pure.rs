@@ -3021,7 +3021,7 @@ async fn get_schema_with_strategy(
                 Err(GetBySubjectError::SubjectNotFound)
                 | Err(GetBySubjectError::VersionNotFound(_)) => Ok(None),
                 Err(e) => Err(PlanError::FetchingCsrSchemaFailed {
-                    schema_lookup: format!("subject {}", subject.quoted()),
+                    schema_lookup: format!("id {id}"),
                     cause: Arc::new(e),
                 }),
             }
