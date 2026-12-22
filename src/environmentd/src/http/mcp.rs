@@ -2278,6 +2278,7 @@ async fn read_data_product(
 
     // Parse and safely quote the name for SQL interpolation.
     let safe_name = safe_data_product_name(name)?;
+    Placement::cluster_or_default(cluster_override).validate()?;
 
     // Existence check and cluster routing. `mz_mcp_data_products.cluster` is
     // non-null only when the role has USAGE on that cluster, so any value here
