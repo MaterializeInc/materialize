@@ -90,11 +90,13 @@ struct Model {
     outside: BTreeSet<u8>,
 }
 
-/// What an open returns, by id and record seed.
+/// A [`Lookup`], with a record given by its version and seed.
 #[derive(Debug, PartialEq, Eq)]
-struct Opened {
-    records: BTreeMap<u64, (u64, u8)>,
-    lost: BTreeSet<u64>,
+enum Taken {
+    Recorded(u64, u8),
+    NewerOnly,
+    Lost,
+    Unrecorded,
 }
 
 impl Model {
@@ -114,17 +116,29 @@ impl Model {
         newest
     }
 
-    fn opened(&self, lir_version: u64, pinnable: &BTreeSet<u64>, watermark: Option<u64>) -> Opened {
-        let records = self.newest(lir_version, pinnable);
-        let lost = match watermark {
-            Some(watermark) => pinnable
-                .iter()
-                .filter(|id| **id >= watermark && !self.pins.keys().any(|(i, _)| i == *id))
-                .copied()
-                .collect(),
-            None => BTreeSet::new(),
-        };
-        Opened { records, lost }
+    /// What taking each pinnable id from an open returns.
+    fn taken(
+        &self,
+        lir_version: u64,
+        pinnable: &BTreeSet<u64>,
+        watermark: Option<u64>,
+    ) -> BTreeMap<u64, Taken> {
+        let newest = self.newest(lir_version, pinnable);
+        pinnable
+            .iter()
+            .map(|id| {
+                let taken = if let Some((version, seed)) = newest.get(id) {
+                    Taken::Recorded(*version, *seed)
+                } else if self.pins.keys().any(|(i, v)| i == id && *v > lir_version) {
+                    Taken::NewerOnly
+                } else if watermark.is_some_and(|watermark| *id >= watermark) {
+                    Taken::Lost
+                } else {
+                    Taken::Unrecorded
+                };
+                (*id, taken)
+            })
+            .collect()
     }
 
     fn open(&mut self, epoch: i64, lir_version: u64, pinnable: &BTreeSet<u64>) {
@@ -229,7 +243,7 @@ impl Harness {
                 watermark,
             } => {
                 self.settle().await;
-                let expected = self.model.opened(*lir_version, pinnable, *watermark);
+                let expected = self.model.taken(*lir_version, pinnable, *watermark);
                 let access = if *read_only {
                     Access::ReadOnly
                 } else {
@@ -247,40 +261,38 @@ impl Harness {
                 let config = PinnedPlanStoreConfig {
                     persist: self.persist.clone(),
                     shard_id: self.shard_id,
-                    pinnable_ids: pinnable.iter().map(|id| GlobalId::User(*id)).collect(),
+                    item_ids: pinnable.iter().map(|id| GlobalId::User(*id)).collect(),
                     access,
                     watermark: watermark.map(GlobalId::User),
                     dyncfgs,
                     metrics: PinnedPlanStoreMetrics::register(&MetricsRegistry::new()),
                 };
-                let (handle, opened) = PinnedPlanStoreHandle::spawn_at(config, *lir_version).await;
+                let (handle, mut opened) =
+                    PinnedPlanStoreHandle::spawn_at(config, *lir_version).await;
                 if !*read_only {
                     self.model.open(*epoch, *lir_version, pinnable);
                 }
-                assert!(opened.unreadable.is_empty(), "{op:?}: {opened:?}");
-                let actual = Opened {
-                    records: opened
-                        .records
-                        .iter()
-                        .map(|(id, (version, actual))| {
-                            let GlobalId::User(id) = id else {
-                                panic!("{op:?}: unexpected id {id}")
-                            };
-                            let seed = (0..=u8::MAX)
-                                .find(|seed| record(*seed) == *actual)
-                                .expect("records come from seeds");
-                            (*id, (*version, seed))
-                        })
-                        .collect(),
-                    lost: opened
-                        .lost
-                        .iter()
-                        .map(|id| match id {
-                            GlobalId::User(id) => *id,
-                            id => panic!("{op:?}: unexpected id {id}"),
-                        })
-                        .collect(),
-                };
+                let actual: BTreeMap<_, _> = pinnable
+                    .iter()
+                    .map(|id| {
+                        let taken = match opened.take(GlobalId::User(*id)) {
+                            Lookup::Recorded {
+                                lir_version,
+                                record: actual,
+                            } => {
+                                let seed = (0..=u8::MAX)
+                                    .find(|seed| record(*seed) == actual)
+                                    .expect("records come from seeds");
+                                Taken::Recorded(lir_version, seed)
+                            }
+                            Lookup::NewerOnly => Taken::NewerOnly,
+                            Lookup::Lost => Taken::Lost,
+                            Lookup::Unrecorded => Taken::Unrecorded,
+                            Lookup::Unreadable(e) => panic!("{op:?}: u{id} unreadable: {e}"),
+                        };
+                        (*id, taken)
+                    })
+                    .collect();
                 assert_eq!(actual, expected, "{op:?}");
                 self.slots[*slot] = Some(Slot {
                     handle,

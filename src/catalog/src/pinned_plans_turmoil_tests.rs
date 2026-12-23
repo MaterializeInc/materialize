@@ -69,14 +69,14 @@ async fn persist(location: PersistLocation) -> PersistClient {
 fn config(
     persist: PersistClient,
     shard_id: ShardId,
-    pinnable_ids: impl IntoIterator<Item = u64>,
+    item_ids: impl IntoIterator<Item = u64>,
     access: Access,
     metrics: PinnedPlanStoreMetrics,
 ) -> PinnedPlanStoreConfig {
     PinnedPlanStoreConfig {
         persist,
         shard_id,
-        pinnable_ids: pinnable_ids.into_iter().map(GlobalId::User).collect(),
+        item_ids: item_ids.into_iter().map(GlobalId::User).collect(),
         access,
         watermark: None,
         dyncfgs: dyncfgs(Duration::from_secs(30)),
@@ -116,6 +116,13 @@ fn step_until<T>(sim: &mut turmoil::Sim, shared: &Shared<T>) -> T {
     shared.borrow_mut().take().expect("filled")
 }
 
+/// Takes each of `ids` and returns those with records.
+fn recorded_ids(opened: &mut OpenedPins, ids: impl IntoIterator<Item = u64>) -> BTreeSet<u64> {
+    ids.into_iter()
+        .filter(|id| matches!(opened.take(GlobalId::User(*id)), Lookup::Recorded { .. }))
+        .collect()
+}
+
 /// Opens the store read-only on a fresh host and returns the ids with records.
 fn records(
     sim: &mut turmoil::Sim,
@@ -131,13 +138,9 @@ fn records(
             let (location, result, ids) = (location.clone(), Rc::clone(&result), ids.clone());
             async move {
                 let persist = persist(location).await;
-                let config = config(persist, shard_id, ids, Access::ReadOnly, metrics());
-                let (_, opened) = PinnedPlanStoreHandle::spawn(config).await;
-                let ids = opened.records.keys().map(|id| match id {
-                    GlobalId::User(id) => *id,
-                    id => panic!("unexpected id {id}"),
-                });
-                result.borrow_mut().replace(ids.collect());
+                let config = config(persist, shard_id, ids.clone(), Access::ReadOnly, metrics());
+                let (_, mut opened) = PinnedPlanStoreHandle::spawn(config).await;
+                result.borrow_mut().replace(recorded_ids(&mut opened, ids));
                 Ok(())
             }
         }
@@ -193,12 +196,8 @@ fn a_fenced_leaders_writes_precede_the_fence_or_never_land() {
                     tokio::time::sleep(delay).await;
                     let persist = persist(location).await;
                     let config = config(persist, shard_id, 0..IDS, writable(2), metrics());
-                    let (_, pins) = PinnedPlanStoreHandle::spawn(config).await;
-                    let ids = pins.records.keys().map(|id| match id {
-                        GlobalId::User(id) => *id,
-                        id => panic!("unexpected id {id}"),
-                    });
-                    opened.borrow_mut().replace(ids.collect());
+                    let (_, mut pins) = PinnedPlanStoreHandle::spawn(config).await;
+                    opened.borrow_mut().replace(recorded_ids(&mut pins, 0..IDS));
                     Ok(())
                 }
             }
@@ -388,7 +387,7 @@ fn a_write_stuck_in_persist_shows_on_the_gauge_and_lands_after_repair() {
 
 /// The leader crashes at a seed-chosen point while writing a record at the
 /// watermark. The next leader's open finds the record or reports it lost,
-/// never neither nor both, and never an unreadable record (property 5).
+/// and nothing else (property 5).
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 fn a_crash_mid_write_leaves_the_record_or_reports_it_lost() {
@@ -447,15 +446,13 @@ fn a_crash_mid_write_leaves_the_record_or_reports_it_lost() {
                 }
             }
         });
-        let opened = step_until(&mut sim, &next);
+        let mut opened = step_until(&mut sim, &next);
         let id = GlobalId::User(0);
-        assert!(opened.unreadable.is_empty(), "seed {seed}: {opened:?}");
-        let present = opened.records.contains_key(&id);
-        let lost = opened.lost.contains(&id);
-        assert!(
-            present != lost,
-            "seed {seed}: the record is present or reported lost, not {opened:?}"
-        );
+        let present = match opened.take(id) {
+            Lookup::Recorded { .. } => true,
+            Lookup::Lost => false,
+            lookup => panic!("seed {seed}: the record is present or lost, not {lookup:?}"),
+        };
         *outcomes.entry((crashed, present)).or_insert(0) += 1;
     }
     for (crashed, present) in [(true, false), (true, true), (false, true)] {

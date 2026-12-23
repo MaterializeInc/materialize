@@ -59,10 +59,13 @@ item with no pin. We do not prevent that, we detect it:
   re-enabled.
 - A write is lost to a crash between commit and write, to a dropped batch, or
   to the fence.
-- At boot, an item at or above the watermark with no record is a lost write
-  and increments `mz_pinned_plan_lost_writes_total` (separate from
-  `mz_pinned_plan_fallbacks_total`). An item below the watermark predates
-  pinning and is pinned as usual.
+- At boot, the coordinator takes each index and materialized view from the
+  opened store as it plans it. A take at or above the watermark that finds
+  no record is a lost write and increments `mz_pinned_plan_lost_writes_total`
+  (separate from `mz_pinned_plan_fallbacks_total`). One below the watermark
+  predates pinning and is pinned as usual. Lost writes are found where the
+  coordinator already enumerates exactly the pinnable items, so nothing else
+  has to classify catalog items.
 
 Moving the write before the commit was considered. It needs a persist write on
 the DDL critical path and pinning against the transaction's catalog state
@@ -118,7 +121,8 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
 - New store in `mz-catalog`, modeled on `src/catalog/src/expr_cache.rs`:
   `DurableCache` over a new shard, key `(GlobalId, LIR_VERSION)`, value
   `Pinned(bytes)` or `Unpinnable(reason)`, plus the fence entry. The open
-  takes the watermark as an input.
+  takes every catalog item's `GlobalId`s, used only to remove dropped items'
+  records, and the watermark. `OpenedPins::take` returns a `Lookup` per id.
 - Shard id and watermark settings in `durable.rs`. The shard id is allocated
   in `initialize.rs`, with a migration that allocates it for existing
   environments. The watermark has accessors only.
@@ -129,9 +133,12 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
 
 ### `use-catalog-store-instead-of-files` (SQL-719)
 
-- Open the store at bootstrap behind a handle, like `ExpressionCacheHandle`,
-  passing the catalog epoch for a writable process and registering the
-  store's metrics.
+- Spawn the open where catalog open reads the expression cache dyncfg, after
+  system config is applied and before items are, so the scan and decode
+  overlap applying items. Await it right before `bootstrap_dataflow_plans`,
+  the first global optimization. Log how long the open took and how long
+  bootstrap waited for it. Pass the catalog epoch for a writable process
+  and register the store's metrics. Drop `OpenedPins` after bootstrap.
 - Do not await store writes on the DDL path.
 - Back `pinned_or_fresh_plan` and `drop_pinned_plan` with it, record
   `Unpinnable` outcomes, and delete the file backend and
@@ -140,7 +147,7 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
   and use the `mz-feature-flags` skill.
 - Read the enable dyncfg once at boot. When enabled, set
   `pinned_plan_watermark` in the boot transaction if unset, pass it to the
-  open, and count `OpenedPins::lost` in the lost-write counter. When
+  open, and count `Lookup::Lost` in the lost-write counter. When
   disabled, clear it and do not open the store.
 - Open the store after `durable_migrate`, which allocates its shard for
   existing environments.

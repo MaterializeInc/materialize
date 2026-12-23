@@ -22,7 +22,7 @@
 //! Records are written after the catalog transaction that creates their item
 //! commits, so a crash in between leaves the item without a record. The
 //! watermark, the first user `GlobalId` allocated while pinning was enabled,
-//! lets [`OpenedPins::lost`] tell such a lost write from an item created before
+//! lets [`OpenedPins::take`] tell such a lost write from an item created before
 //! pinning. That is why an item that cannot be pinned still gets a record,
 //! [`PinRecord::Unpinnable`]. The watermark is a catalog setting, not an entry
 //! in this shard, so a boot with pinning disabled clears it in the catalog
@@ -51,7 +51,7 @@
 //!    successful append was made against. A read-only open returns some
 //!    earlier state and writes nothing.
 //! 3. *An open removes only stale entries:* unparsable ones, records under ids
-//!    outside `pinnable_ids`, and records superseded by a newer version not
+//!    outside `item_ids`, and records superseded by a newer version not
 //!    after the open's own. It never removes an id's newest record at or below
 //!    its version, nor any record at a newer version.
 //! 4. *A batch has the effect of its operations applied in order.*
@@ -62,7 +62,8 @@
 //!    removal followed by a record must still delete the newer versions, which
 //!    is why `PinChange` keeps `clear`. Retrying a batch recomputes its
 //!    deletions, so a retry is idempotent.
-//! 5. *A missing record at or above the watermark means a lost write.* User
+//! 5. *Taking an id at or above the watermark that has no record finds a lost
+//!    write.* User
 //!    `GlobalId`s are allocated in increasing order, so an item created before
 //!    pinning was enabled is below the watermark. A crash before the write, a
 //!    write dropped after its retries, and a fenced write all leave the same
@@ -77,12 +78,13 @@
 //!    applied in order, so the oldest pending write's age, which the metrics
 //!    expose, also grows while a persist call hangs.
 //!
-//! These rely on the caller to pass every pinnable id when opening (3); to
-//! record every index and materialized view created while pinning is enabled,
-//! commit the watermark to the catalog before writing the first such record,
-//! clear it whenever a boot has pinning disabled, and pass the committed
-//! watermark when opening (5); and to pass its current catalog epoch when
-//! writable (1).
+//! These rely on the caller to pass every catalog item's ids when opening (3);
+//! to record every index and materialized view created while pinning is
+//! enabled, commit the watermark to the catalog before writing the first such
+//! record, clear it whenever a boot has pinning disabled, pass the committed
+//! watermark when opening, and take every index and materialized view at boot,
+//! since a lost write is found only by taking its id (5); and to pass its
+//! current catalog epoch when writable (1).
 //!
 //! `pinned_plans_model_tests.rs` checks 1, 3, 4, and 5's computation against
 //! a model of the shard's contents, and `pinned_plans_turmoil_tests.rs` checks
@@ -254,14 +256,13 @@ pub enum Access {
 pub struct PinnedPlanStoreConfig {
     pub persist: PersistClient,
     pub shard_id: ShardId,
-    /// The ids that may have records: each index's `GlobalId` and each
-    /// materialized view's write `GlobalId`. A writable open removes the
-    /// records of any id left out.
-    pub pinnable_ids: BTreeSet<GlobalId>,
+    /// Every `GlobalId` of every catalog item. A writable open removes the
+    /// records of any id left out, which are those of dropped items.
+    pub item_ids: BTreeSet<GlobalId>,
     pub access: Access,
     /// The `pinned_plan_watermark` catalog setting: the first user `GlobalId`
-    /// allocated while pinning was enabled, or `None` if it is not. Ids at or
-    /// above it with no record are [`OpenedPins::lost`].
+    /// allocated while pinning was enabled, or `None` if it is not. See
+    /// [`Lookup::Lost`].
     pub watermark: Option<GlobalId>,
     /// Holds [`PINNED_PLAN_WRITE_RETRY_MAX_DURATION`], read at each write.
     pub dyncfgs: ConfigSet,
@@ -304,24 +305,59 @@ impl PinnedPlanStoreMetrics {
     }
 }
 
-/// The store's contents at open, restricted to `pinnable_ids`.
+/// What the store holds for one id, see [`OpenedPins::take`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    /// The record at the newest LIR version not after this release's.
+    Recorded { lir_version: u64, record: PinRecord },
+    /// The record at the newest LIR version not after this release's could
+    /// not be decoded.
+    Unreadable(String),
+    /// Only a newer release wrote a record. Not a lost write.
+    NewerOnly,
+    /// No record, at or above the watermark: the item committed but its record
+    /// never landed. See the module docs, property 5.
+    Lost,
+    /// No record, and the item predates the watermark or there is none.
+    Unrecorded,
+}
+
+/// The store's contents at open, restricted to `item_ids`.
 #[derive(Debug, Default)]
 pub struct OpenedPins {
-    /// For each id with a readable record, the record at the newest LIR version
-    /// not after this release's, and that version.
-    pub records: BTreeMap<GlobalId, (u64, PinRecord)>,
-    /// Ids whose newest record could not be decoded, and why.
-    pub unreadable: BTreeMap<GlobalId, String>,
-    /// User ids at or above the watermark with no record at any LIR version.
-    /// Their item committed but its record never landed. See the module docs,
-    /// property 5.
-    pub lost: BTreeSet<GlobalId>,
+    newest: BTreeMap<GlobalId, (u64, Result<PinRecord, String>)>,
+    newer: BTreeSet<GlobalId>,
+    watermark: Option<GlobalId>,
+    taken: BTreeSet<GlobalId>,
+}
+
+impl OpenedPins {
+    /// Removes and returns what the store holds for `id`.
+    ///
+    /// Taking an id twice reports a bug and returns [`Lookup::Unrecorded`],
+    /// since the second take cannot tell a lost write from the first take.
+    pub fn take(&mut self, id: GlobalId) -> Lookup {
+        if !self.taken.insert(id) {
+            soft_panic_or_log!("pinned plan record for {id} taken twice");
+            return Lookup::Unrecorded;
+        }
+        match self.newest.remove(&id) {
+            Some((lir_version, Ok(record))) => Lookup::Recorded {
+                lir_version,
+                record,
+            },
+            Some((_, Err(e))) => Lookup::Unreadable(e),
+            None if self.newer.contains(&id) => Lookup::NewerOnly,
+            None if self.watermark.is_some_and(|watermark| id >= watermark) => Lookup::Lost,
+            None => Lookup::Unrecorded,
+        }
+    }
 }
 
 /// One reading of the store's entries, see [`PinnedPlanStore::scan`].
 #[derive(Debug, Default)]
 struct Scan {
-    /// The newest record not after the store's LIR version for each pinnable
+    /// The newest record not after the store's LIR version for each live
     /// id, with that version.
     newest: BTreeMap<GlobalId, (u64, Bytes)>,
     /// Ids with a record at a version after the store's. Unreadable here, but
@@ -358,7 +394,7 @@ impl PinnedPlanStore {
     /// Opens the store at `lir_version`, the running release's LIR version
     /// outside of tests.
     ///
-    /// Records under an id not in `pinnable_ids` are stale, as are records
+    /// Records under an id not in `item_ids` are stale, as are records
     /// superseded by one at a newer version not after `lir_version`. Records
     /// at versions after `lir_version` were written by a newer release and
     /// are kept but not returned. A writable open fences and removes stale
@@ -367,7 +403,7 @@ impl PinnedPlanStore {
         PinnedPlanStoreConfig {
             persist,
             shard_id,
-            pinnable_ids,
+            item_ids,
             access,
             watermark,
             dyncfgs,
@@ -389,13 +425,13 @@ impl PinnedPlanStore {
             reported_unparsable_fence: AtomicBool::new(false),
         };
 
-        let mut scan = store.scan(&pinnable_ids);
+        let mut scan = store.scan(&item_ids);
         if let Some(epoch) = epoch {
             // Each attempt rescans, so on success the returned contents are
             // exactly those the fence was written against.
             let outcome = store
                 .write(|store| {
-                    scan = store.scan(&pinnable_ids);
+                    scan = store.scan(&item_ids);
                     let fence = (Key::Fence.encode(), Some(Bytes::from(epoch.to_string())));
                     let stale = scan.stale.iter().map(|key| (key.clone(), None));
                     std::iter::once(fence).chain(stale).collect()
@@ -414,32 +450,25 @@ impl PinnedPlanStore {
             }
         }
 
-        let lost = match watermark {
-            Some(watermark @ GlobalId::User(_)) => pinnable_ids
-                .iter()
-                .filter(|id| {
-                    id.is_user()
-                        && **id >= watermark
-                        && !scan.newest.contains_key(id)
-                        && !scan.newer.contains(id)
-                })
-                .copied()
-                .collect(),
+        // `take` compares user ids against the watermark, and a system id
+        // compares below every user id.
+        let watermark = match watermark {
+            Some(watermark @ GlobalId::User(_)) => Some(watermark),
             Some(watermark) => {
                 soft_panic_or_log!("pinned plan watermark {watermark} is not a user id");
-                BTreeSet::new()
+                None
             }
-            None => BTreeSet::new(),
+            None => None,
         };
         let undecoded = std::mem::take(&mut scan.newest);
-        let (records, unreadable) = decode_in_parallel(undecoded).await;
+        let newest = decode_in_parallel(undecoded).await;
 
         info!(
             lir_version,
             read_only = epoch.is_none(),
-            records = records.len(),
-            unreadable = unreadable.len(),
-            lost = lost.len(),
+            records = newest.len(),
+            unreadable = newest.values().filter(|(_, r)| r.is_err()).count(),
+            newer_only = scan.newer.len(),
             ?watermark,
             stale_unparsable = scan.unparsable,
             stale_dropped_item = scan.dropped_item,
@@ -447,9 +476,10 @@ impl PinnedPlanStore {
             "opened the pinned plan store"
         );
         let opened = OpenedPins {
-            records,
-            unreadable,
-            lost,
+            newest,
+            newer: scan.newer,
+            watermark,
+            taken: BTreeSet::new(),
         };
         (store, opened)
     }
@@ -461,10 +491,10 @@ impl PinnedPlanStore {
     /// | pin record                                       | disposition |
     /// | :---                                             |:---|
     /// | at a version after the store's                   | kept, not returned, listed in `newer` |
-    /// | under an id not in `pinnable_ids`                | stale |
+    /// | under an id not in `item_ids`                    | stale |
     /// | its id's newest at or before the store's version | returned |
     /// | otherwise                                        | stale, superseded |
-    fn scan(&self, pinnable_ids: &BTreeSet<GlobalId>) -> Scan {
+    fn scan(&self, item_ids: &BTreeSet<GlobalId>) -> Scan {
         let mut scan = Scan::default();
         for (key, val) in self.durable_cache.entries_local() {
             match Key::decode(key) {
@@ -478,7 +508,7 @@ impl PinnedPlanStore {
                 Some(Key::Pin { id, lir_version }) if lir_version > self.lir_version => {
                     scan.newer.insert(id);
                 }
-                Some(Key::Pin { id, .. }) if !pinnable_ids.contains(&id) => {
+                Some(Key::Pin { id, .. }) if !item_ids.contains(&id) => {
                     scan.dropped_item += 1;
                     scan.stale.push(key.clone());
                 }
@@ -602,10 +632,7 @@ impl PinnedPlanStore {
 /// available core.
 async fn decode_in_parallel(
     undecoded: BTreeMap<GlobalId, (u64, Bytes)>,
-) -> (
-    BTreeMap<GlobalId, (u64, PinRecord)>,
-    BTreeMap<GlobalId, String>,
-) {
+) -> BTreeMap<GlobalId, (u64, Result<PinRecord, String>)> {
     let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let chunk_size = undecoded
         .len()
@@ -626,22 +653,16 @@ async fn decode_in_parallel(
         ));
     }
 
-    let mut records = BTreeMap::new();
-    let mut unreadable = BTreeMap::new();
+    let mut decoded = BTreeMap::new();
     for chunk in futures::future::join_all(chunks).await {
-        for (id, lir_version, decoded) in chunk {
-            match decoded {
-                Ok(record) => {
-                    records.insert(id, (lir_version, record));
-                }
-                Err(e) => {
-                    warn!("pinned plan for {id} at LIR version {lir_version}: {e}");
-                    unreadable.insert(id, e);
-                }
+        for (id, lir_version, record) in chunk {
+            if let Err(e) = &record {
+                warn!("pinned plan for {id} at LIR version {lir_version}: {e}");
             }
+            decoded.insert(id, (lir_version, record));
         }
     }
-    (records, unreadable)
+    decoded
 }
 
 struct Operation {
@@ -864,13 +885,13 @@ mod tests {
     fn config(
         persist: &PersistClient,
         shard_id: ShardId,
-        pinnable_ids: impl IntoIterator<Item = u64>,
+        item_ids: impl IntoIterator<Item = u64>,
         access: Access,
     ) -> PinnedPlanStoreConfig {
         PinnedPlanStoreConfig {
             persist: persist.clone(),
             shard_id,
-            pinnable_ids: pinnable_ids.into_iter().map(GlobalId::User).collect(),
+            item_ids: item_ids.into_iter().map(GlobalId::User).collect(),
             access,
             watermark: None,
             dyncfgs: dyncfgs(Duration::from_secs(30)),
@@ -899,12 +920,35 @@ mod tests {
         raw.entries_local().map(|(key, _)| key.clone()).collect()
     }
 
-    fn versions(opened: &OpenedPins) -> BTreeMap<GlobalId, u64> {
+    /// The readable records, without taking them.
+    fn records(opened: &OpenedPins) -> BTreeMap<GlobalId, (u64, PinRecord)> {
         opened
-            .records
+            .newest
             .iter()
-            .map(|(id, (version, _))| (*id, *version))
+            .filter_map(|(id, (version, record))| {
+                Some((*id, (*version, record.as_ref().ok()?.clone())))
+            })
             .collect()
+    }
+
+    fn versions(opened: &OpenedPins) -> BTreeMap<GlobalId, u64> {
+        records(opened)
+            .into_iter()
+            .map(|(id, (version, _))| (id, version))
+            .collect()
+    }
+
+    fn take(opened: &mut OpenedPins, ids: impl IntoIterator<Item = u64>) -> BTreeMap<u64, Lookup> {
+        ids.into_iter()
+            .map(|id| (id, opened.take(GlobalId::User(id))))
+            .collect()
+    }
+
+    fn recorded(record: PinRecord) -> Lookup {
+        Lookup::Recorded {
+            lir_version: LIR_VERSION,
+            record,
+        }
     }
 
     #[mz_ore::test]
@@ -944,7 +988,7 @@ mod tests {
 
         let (handle, opened) =
             PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1))).await;
-        assert!(opened.records.is_empty());
+        assert!(records(&opened).is_empty());
         handle
             .update(
                 vec![
@@ -956,16 +1000,11 @@ mod tests {
             .await;
 
         let config = with_watermark(config(&persist, shard_id, [1, 2], epoch(1)), 1);
-        let (_, opened) = PinnedPlanStoreHandle::spawn(config).await;
+        let (_, mut opened) = PinnedPlanStoreHandle::spawn(config).await;
         assert_eq!(
-            opened.records,
-            BTreeMap::from([
-                (GlobalId::User(1), (LIR_VERSION, pin(1))),
-                (GlobalId::User(2), (LIR_VERSION, unpinnable)),
-            ])
+            take(&mut opened, [1, 2]),
+            BTreeMap::from([(1, recorded(pin(1))), (2, recorded(unpinnable))])
         );
-        assert!(opened.unreadable.is_empty());
-        assert!(opened.lost.is_empty());
     }
 
     #[mz_ore::test(tokio::test)]
@@ -981,10 +1020,14 @@ mod tests {
             .await;
 
         let config = with_watermark(config(&persist, shard_id, [4, 5, 6], epoch(1)), 5);
-        let (_, opened) = PinnedPlanStoreHandle::spawn(config).await;
+        let (_, mut opened) = PinnedPlanStoreHandle::spawn(config).await;
         assert_eq!(
-            opened.lost,
-            BTreeSet::from([GlobalId::User(5)]),
+            take(&mut opened, [4, 5, 6]),
+            BTreeMap::from([
+                (4, Lookup::Unrecorded),
+                (5, Lookup::Lost),
+                (6, recorded(pin(6))),
+            ]),
             "u4 predates the watermark and u6 has a record"
         );
     }
@@ -998,10 +1041,10 @@ mod tests {
         write_raw(&persist, shard_id, &[("pin/u1/2", &newer[..])]).await;
 
         let config = with_watermark(config(&persist, shard_id, [1], epoch(1)), 1);
-        let (_, opened) = PinnedPlanStoreHandle::spawn_at(config, 1).await;
-        assert!(opened.records.is_empty());
-        assert!(
-            opened.lost.is_empty(),
+        let (_, mut opened) = PinnedPlanStoreHandle::spawn_at(config, 1).await;
+        assert_eq!(
+            opened.take(GlobalId::User(1)),
+            Lookup::NewerOnly,
             "u1's only record is at a version after the store's"
         );
     }
@@ -1011,9 +1054,23 @@ mod tests {
     async fn nothing_is_lost_without_a_watermark() {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
-        let (_, opened) =
+        let (_, mut opened) =
             PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], epoch(1))).await;
-        assert!(opened.lost.is_empty());
+        assert_eq!(
+            take(&mut opened, [1, 2]),
+            BTreeMap::from([(1, Lookup::Unrecorded), (2, Lookup::Unrecorded)])
+        );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: returning ready events from epoll_wait is not yet implemented
+    #[should_panic(expected = "taken twice")]
+    async fn taking_an_id_twice_is_a_bug() {
+        let persist = PersistClient::new_for_tests().await;
+        let (_, mut opened) =
+            PinnedPlanStoreHandle::spawn(config(&persist, ShardId::new(), [1], epoch(1))).await;
+        opened.take(GlobalId::User(1));
+        opened.take(GlobalId::User(1));
     }
 
     #[mz_ore::test(tokio::test)]
@@ -1165,7 +1222,7 @@ mod tests {
         let (_, opened) =
             PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], Access::ReadOnly))
                 .await;
-        assert_eq!(opened.records[&GlobalId::User(2)], (LIR_VERSION, pin(2)));
+        assert_eq!(records(&opened)[&GlobalId::User(2)], (LIR_VERSION, pin(2)));
 
         // An open with an older epoch neither fences nor removes anything.
         let stale_config = config(&persist, shard_id, [2], epoch(1));
@@ -1235,7 +1292,7 @@ mod tests {
             PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], Access::ReadOnly))
                 .await;
         assert_eq!(
-            opened.records,
+            records(&opened),
             BTreeMap::from([(
                 GlobalId::User(2),
                 (LIR_VERSION, PinRecord::Unpinnable("later".into()))
@@ -1313,13 +1370,11 @@ mod tests {
         )
         .await;
 
-        let (_, opened) =
+        let (_, mut opened) =
             PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2, 3], epoch(1))).await;
-        assert!(opened.records.is_empty());
-        assert_eq!(
-            opened.unreadable.keys().copied().collect::<Vec<_>>(),
-            [GlobalId::User(1), GlobalId::User(2), GlobalId::User(3)],
-        );
+        for (id, lookup) in take(&mut opened, [1, 2, 3]) {
+            assert!(matches!(lookup, Lookup::Unreadable(_)), "u{id}: {lookup:?}");
+        }
         assert!(
             !raw_keys(&persist, shard_id)
                 .await
@@ -1351,6 +1406,6 @@ mod tests {
         let expected: BTreeMap<_, _> = ids
             .map(|id| (GlobalId::User(id), (LIR_VERSION, pin(id))))
             .collect();
-        assert_eq!(opened.records, expected);
+        assert_eq!(records(&opened), expected);
     }
 }
