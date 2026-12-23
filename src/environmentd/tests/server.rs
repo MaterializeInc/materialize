@@ -9203,8 +9203,27 @@ fn pinned(record: &Option<Result<PinRecord, String>>) -> bool {
     matches!(record, Some(Ok(PinRecord::Pinned(_))))
 }
 
-/// Indexes and materialized views run their pinned plans after a restart, even when the optimizer would now plan them
-/// differently. Here the difference is an index on `t1` created after the
+#[allow(clippy::disallowed_methods)]
+fn item_global_id(client: &mut postgres::Client, schema: &str, name: &str) -> String {
+    client
+        .query_one(
+            "SELECT g.global_id
+             FROM mz_internal.mz_object_global_ids g
+             JOIN mz_objects o ON g.id = o.id
+             JOIN mz_schemas s ON o.schema_id = s.id
+             WHERE s.name = $1 AND o.name = $2",
+            &[&schema, &name],
+        )
+        .unwrap()
+        .get(0)
+}
+
+fn pin_counter(server: &test_util::TestServerWithRuntime, name: &str) -> u64 {
+    test_util::get_counter_value(server.metrics_registry(), name, &[])
+}
+
+/// Indexes and materialized views run their pinned plans after a restart,
+/// even when the optimizer would now plan them differently. Here the difference is an index on `t1` created after the
 /// items, which replanning at boot picks up.
 ///
 /// Within one build, items are only replanned at boot when the optimizer
@@ -9223,29 +9242,11 @@ fn test_pinned_plans() {
         .data_directory(data_dir.path())
         .with_pinned_plan_instantiation();
     let join = "SELECT t1.a FROM t1 JOIN t2 ON t1.a = t2.a";
-    let global_id = |client: &mut postgres::Client, name: &str| -> String {
-        client
-            .query_one(
-                "SELECT g.global_id
-                 FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
-                 WHERE o.name = $1",
-                &[&name],
-            )
-            .unwrap()
-            .get(0)
-    };
     let explain = |client: &mut postgres::Client, item: &str| -> String {
         client
             .query_one(&format!("EXPLAIN PHYSICAL PLAN FOR {item}"), &[])
             .unwrap()
             .get(0)
-    };
-    let fallbacks = |server: &test_util::TestServerWithRuntime| {
-        test_util::get_counter_value(
-            server.metrics_registry(),
-            "mz_pinned_plan_fallbacks_total",
-            &[],
-        )
     };
 
     let (mv, idx, control) = {
@@ -9276,10 +9277,10 @@ fn test_pinned_plans() {
         ] {
             client.batch_execute(statement).unwrap();
         }
-        let mv = global_id(&mut client, "mv");
-        let idx = global_id(&mut client, "idx");
-        let control = global_id(&mut client, "control");
-        let deep_idx = global_id(&mut client, "deep_idx");
+        let mv = item_global_id(&mut client, "public", "mv");
+        let idx = item_global_id(&mut client, "public", "idx");
+        let control = item_global_id(&mut client, "public", "control");
+        let deep_idx = item_global_id(&mut client, "public", "deep_idx");
         for id in [&mv, &idx, &control, &deep_idx] {
             await_pin_record(&server, id, pinned);
         }
@@ -9290,7 +9291,7 @@ fn test_pinned_plans() {
             ("builtin_relation_mv", "builtin relation"),
             ("unstable_mv", "unstable builtin"),
         ] {
-            let id = global_id(&mut client, name);
+            let id = item_global_id(&mut client, "public", name);
             await_pin_record(
                 &server,
                 &id,
@@ -9310,12 +9311,12 @@ fn test_pinned_plans() {
             ),
         ] {
             client.batch_execute(create).unwrap();
-            let id = global_id(&mut client, name);
+            let id = item_global_id(&mut client, "public", name);
             await_pin_record(&server, &id, pinned);
             client.batch_execute(drop).unwrap();
             await_pin_record(&server, &id, Option::is_none);
         }
-        assert_eq!(fallbacks(&server), 0);
+        assert_eq!(pin_counter(&server, "mz_pinned_plan_fallbacks_total"), 0);
         let (persist, shard_id) = server.pinned_plan_shard();
         server.runtime().block_on(pin_testing::corrupt(
             &persist,
@@ -9334,8 +9335,12 @@ fn test_pinned_plans() {
         plan.contains("t1_a"),
         "the restart replanned the control, which now uses the newer index:\n{plan}"
     );
-    assert_eq!(fallbacks(&server), 1, "only the control fell back");
-    let t1_a = global_id(&mut client, "t1_a");
+    assert_eq!(
+        pin_counter(&server, "mz_pinned_plan_fallbacks_total"),
+        1,
+        "only the control fell back"
+    );
+    let t1_a = item_global_id(&mut client, "public", "t1_a");
     let Some(Ok(PinRecord::Pinned(repinned))) = await_pin_record(&server, &control, pinned) else {
         unreachable!("awaited a pin");
     };
@@ -9356,7 +9361,10 @@ fn test_pinned_plans() {
     // The catalog's plans above could disagree with what compute runs, so
     // check the dependencies compute reports too. A replanned item would
     // depend on `t1_a`, as the control does.
-    let tables = BTreeSet::from([global_id(&mut client, "t1"), global_id(&mut client, "t2")]);
+    let tables = BTreeSet::from([
+        item_global_id(&mut client, "public", "t1"),
+        item_global_id(&mut client, "public", "t2"),
+    ]);
     let mut compute_dependencies = |id: &str| -> BTreeSet<String> {
         Retry::default()
             .retry(|_state| {
@@ -9614,25 +9622,6 @@ fn test_pinned_plans_survive_apply_replacement() {
         [(1, 2), (2, 3)],
         "the pinned index serves the replacement's output, including on new input"
     );
-}
-
-#[allow(clippy::disallowed_methods)]
-fn item_global_id(client: &mut postgres::Client, schema: &str, name: &str) -> String {
-    client
-        .query_one(
-            "SELECT g.global_id
-             FROM mz_internal.mz_object_global_ids g
-             JOIN mz_objects o ON g.id = o.id
-             JOIN mz_schemas s ON o.schema_id = s.id
-             WHERE s.name = $1 AND o.name = $2",
-            &[&schema, &name],
-        )
-        .unwrap()
-        .get(0)
-}
-
-fn pin_counter(server: &test_util::TestServerWithRuntime, name: &str) -> u64 {
-    test_util::get_counter_value(server.metrics_registry(), name, &[])
 }
 
 /// Every ALTER that applies to an index or materialized view, or to what it
