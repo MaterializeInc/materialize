@@ -10,8 +10,9 @@
 //! Pinned plans, stored durably by [`mz_catalog::pinned_plans`].
 //!
 //! Each index and materialized view dataflow is pinned when it is created and
-//! when boot finds it without a usable record. At boot, the coordinator runs
-//! the stored plan in place of the freshly optimized one.
+//! when boot finds it without a usable record. When
+//! [`crate::Config::instantiate_pinned_plans`] is set, the coordinator runs
+//! the stored plan at boot in place of the freshly optimized one.
 //!
 //! Only the LIR plan is substituted. The optimized MIR plan and the dataflow
 //! metainfo, including optimizer notices and index usage, still describe the
@@ -35,13 +36,19 @@ pub(crate) struct PinnedPlans {
     /// The store's contents at open. `None` once bootstrap has planned every
     /// item, so the decoded plans are not held for the process's lifetime.
     opened: Option<OpenedPins>,
+    instantiate: bool,
 }
 
 impl PinnedPlans {
-    pub(crate) fn new(handle: PinnedPlanStoreHandle, opened: OpenedPins) -> Self {
+    pub(crate) fn new(
+        handle: PinnedPlanStoreHandle,
+        opened: OpenedPins,
+        instantiate: bool,
+    ) -> Self {
         PinnedPlans {
             handle,
             opened: Some(opened),
+            instantiate,
         }
     }
 
@@ -51,9 +58,8 @@ impl PinnedPlans {
 }
 
 impl Coordinator {
-    /// Returns the plan stored for `id` in place of `plan`, or `plan` itself
-    /// when nothing usable is stored. Returns `plan` as it is when pinning is
-    /// disabled.
+    /// Returns the plan stored for `id` in place of `plan` when instantiation
+    /// is on and a usable plan is stored, and `plan` itself otherwise.
     ///
     /// `id` must name a catalog item already, since pinning and instantiation
     /// both look it up.
@@ -72,6 +78,7 @@ impl Coordinator {
         let Some(pinned_plans) = &mut self.pinned_plans else {
             return plan;
         };
+        let instantiate = pinned_plans.instantiate;
         let lookup = match &mut pinned_plans.opened {
             Some(opened) => opened.take(id),
             // Items created after boot are new, so the store has nothing for
@@ -84,6 +91,10 @@ impl Coordinator {
         };
 
         match lookup {
+            Lookup::Recorded {
+                record: PinRecord::Pinned(_),
+                ..
+            } if !instantiate => return plan,
             Lookup::Recorded {
                 record: PinRecord::Pinned(pinned),
                 ..

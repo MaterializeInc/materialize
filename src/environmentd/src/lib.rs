@@ -234,6 +234,8 @@ pub struct Config {
     pub force_builtin_schema_migration: Option<String>,
     /// See [`BootstrapArgs::force_catalog_migration`].
     pub force_catalog_migration: bool,
+    /// See [`mz_adapter::Config::instantiate_pinned_plans`].
+    pub instantiate_pinned_plans: bool,
 }
 
 /// Configuration for the Catalog.
@@ -842,6 +844,7 @@ impl Listeners {
             license_key: config.license_key,
             external_login_password_mz_system: config.external_login_password_mz_system,
             force_builtin_schema_migration: config.force_builtin_schema_migration,
+            instantiate_pinned_plans: config.instantiate_pinned_plans,
         })
         .instrument(info_span!("adapter::serve"))
         .await?;

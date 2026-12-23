@@ -1592,7 +1592,7 @@
       "name": "enable_pinned_plans",
       "typeName": "boolean",
       "default": "on",
-      "description": "Store the plans of indexes and materialized views durably, and run the stored plan at boot. Read at startup, so changing it takes effect on the next restart.",
+      "description": "Store the plans of indexes and materialized views durably. Read at startup, so changing it takes effect on the next restart.",
       "scope": "environment",
       "userVisible": false,
       "dyncfg": true
