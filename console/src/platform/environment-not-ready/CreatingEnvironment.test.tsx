@@ -75,6 +75,13 @@ const activeStage = () =>
     .find((item) => item.getAttribute("aria-current") === "step");
 
 /**
+ * The drawing beside the card. It is rendered at two sizes and the window's
+ * width shows one of them, so this takes whichever comes first.
+ */
+const diagram = (name: RegExp) =>
+  screen.getAllByRole("img", { name, hidden: true })[0];
+
+/**
  * What the prompt's dialog says. It opens the dialog, reads it and closes it
  * again, because the page behind an open dialog is hidden from queries.
  */
@@ -210,6 +217,107 @@ describe("CreatingEnvironment, choosing how to start", () => {
     expect(
       await screen.findByText("Start with the SQL Shell quickstart."),
     ).toBeVisible();
+  });
+
+  it("draws the example of what is being built, or a general one", async () => {
+    const user = userEvent.setup();
+    await renderPage(creatingEnvironment);
+    await screen.findByText("Creating your environment.");
+
+    expect(
+      diagram(/A database, an event stream and a webhook feed one view/),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Gaming" }));
+    expect(
+      diagram(
+        /players, matches and purchases feed one view, player_leaderboard/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      diagram(
+        /player support agent queries the view over MCP.*live leaderboard receives updates over SUBSCRIBE/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Your agent prompt now uses simulated gaming data."),
+    ).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Something else" }));
+    expect(
+      diagram(/A database, an event stream and a webhook feed one view/),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Replay example" })).toBeNull();
+  });
+
+  it("replays just the selected example and replaces it when the workload changes", async () => {
+    const user = userEvent.setup();
+    await renderPage(creatingEnvironment);
+    const commerce = await screen.findByRole("button", { name: "E-commerce" });
+    await user.click(commerce);
+    const inventory = /New order \(orders\).*12 in stock to 11 in stock/;
+    const original = diagram(inventory);
+    // The numbers are made up, and the label over them says so.
+    expect(screen.getByText("Simulated example · E-commerce")).toBeVisible();
+    expect(screen.queryByText("What you can build")).toBeNull();
+    expect(within(original).getAllByText("11 in stock")).toHaveLength(3);
+    const replay = screen.getByRole("button", { name: "Replay example" });
+    await user.click(replay);
+    expect(diagram(inventory)).not.toBe(original);
+    expect(replay).toHaveFocus();
+    expect(commerce).toHaveAttribute("aria-pressed", "true");
+
+    await user.click(
+      screen.getByRole("button", { name: "Travel and logistics" }),
+    );
+    const flight = diagram(/Gate change \(gate_events\).*Gate B4 to Gate C7/);
+    expect(screen.queryByText("11 in stock")).toBeNull();
+    await pollReturns(healthyEnvironment);
+    expect(diagram(/Gate change/)).toBe(flight);
+  });
+
+  it("switches the preview heading for each workload and restores it on deselection", async () => {
+    const user = userEvent.setup();
+    await renderPage(creatingEnvironment);
+    const generic = "Many sources. One live view.";
+    expect(await screen.findByRole("heading", { name: generic })).toBeVisible();
+    for (const [workload, heading] of [
+      ["Travel and logistics", "A live departures board."],
+      ["Gaming", "A live player leaderboard."],
+      ["Finance", "A live portfolio view."],
+      ["E-commerce", "Live inventory for your store."],
+      ["Manufacturing", "Machine health at a glance."],
+      ["Something else", generic],
+    ]) {
+      const chip = screen.getByRole("button", { name: workload });
+      await user.click(chip);
+      expect(screen.getByRole("heading", { name: heading })).toBeVisible();
+      await user.click(chip);
+      expect(screen.getByRole("heading", { name: generic })).toBeVisible();
+    }
+  });
+
+  it("keeps the selected example and prompt open when setup completes", async () => {
+    const user = userEvent.setup();
+    await renderPage(creatingEnvironment);
+    await user.click(await screen.findByRole("button", { name: "Gaming" }));
+    await user.click(screen.getByRole("button", { name: "Show prompt" }));
+    const dialog = await screen.findByRole("dialog", { name: "Agent prompt" });
+    expect(dialog).toHaveTextContent("gaming.player_leaderboard");
+
+    await pollReturns(healthyEnvironment);
+    // The page behind the open dialog is hidden from queries by role.
+    expect(
+      await screen.findByRole("link", { name: /Open console/, hidden: true }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", {
+        name: "A live player leaderboard.",
+        hidden: true,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Agent prompt" })).toBe(dialog);
+    expect(dialog).toHaveTextContent("gaming.player_leaderboard");
   });
 
   it("shapes the agent prompt by what is being built, or not at all", async () => {

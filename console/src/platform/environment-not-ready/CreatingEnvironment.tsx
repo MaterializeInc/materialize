@@ -51,6 +51,7 @@ import {
   PHONE,
   STACKED,
 } from "./waitingScreenStyles";
+import { WhatYouWillBuild } from "./WhatYouWillBuild";
 import { getWorkload, WorkloadKey, WORKLOADS } from "./workloads";
 
 const READY_TITLE = "Environment ready · Materialize Console";
@@ -1052,6 +1053,7 @@ const CreatingEnvironmentPage = ({ user }: { user: User }) => {
             />
             <FooterLinks />
           </Box>
+          <WhatYouWillBuild workload={workload} />
         </Flex>
       </Flex>
     </Flex>
