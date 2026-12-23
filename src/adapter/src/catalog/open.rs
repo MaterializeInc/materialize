@@ -123,9 +123,7 @@ pub struct OpenCatalogResult {
     pub cached_global_exprs: BTreeMap<GlobalId, GlobalExpressions>,
     /// The local expressions that were NOT cached in the expression cache.
     pub uncached_local_exprs: BTreeMap<GlobalId, LocalExpressions>,
-    /// The pinned plan store's open, if pinning is enabled. Awaited before
-    /// the first global optimization at bootstrap, so it overlaps applying
-    /// catalog items and the rest of bootstrap up to then.
+    /// The pinned plan store's open, if pinning is enabled.
     pub pinned_plans: Option<OpeningPins>,
 }
 
@@ -222,9 +220,10 @@ impl Catalog {
         let mut txn = storage.transaction().await?;
 
         // Taken before migrations, so the pinned plan store removes only the
-        // records of items that are durably dropped. The boot transaction
-        // commits after the store's open, and a migration's drop that never
-        // commits must not cost its item its record.
+        // records of items that are durably dropped. The store's open, spawned
+        // below, can remove records before the boot transaction commits, and
+        // a migration's drop that never commits must not cost its item its
+        // record.
         let pinned_plan_item_ids: BTreeSet<GlobalId> = match &config.pinned_plan_metrics {
             Some(_) => txn
                 .get_items()
