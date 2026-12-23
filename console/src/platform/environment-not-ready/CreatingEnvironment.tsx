@@ -6,7 +6,14 @@
 // As of the Change Date specified in that file, in accordance with
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
-import { Box, chakra, Flex, Text } from "@chakra-ui/react";
+import {
+  Box,
+  chakra,
+  Flex,
+  ModalContent,
+  ModalOverlay,
+  Text,
+} from "@chakra-ui/react";
 import { keyframes } from "@emotion/react";
 import copyToClipboard from "copy-to-clipboard";
 import { useAtomValue } from "jotai";
@@ -16,11 +23,12 @@ import { Link, Navigate } from "react-router-dom";
 
 import { useSegment } from "~/analytics/segment";
 import { AuthLink } from "~/components/authPageComponents";
+import { MaterializeLogo } from "~/components/MaterializeLogo";
+import { Modal } from "~/components/Modal";
 import { useAppConfig } from "~/config/useAppConfig";
 import { User } from "~/external-library-wrappers/frontegg";
 import { SUPPORT_CHAT_URL } from "~/externalUrls";
 import dmFontsStylesheetUrl from "~/font/dm-fonts.css?url";
-import materializeLogo from "~/img/materialize-logo-white.svg";
 import ProfileDropdown from "~/layouts/ProfileDropdown";
 import docUrls from "~/mz-doc-urls.json";
 import { regionPath } from "~/platform/routeHelpers";
@@ -30,7 +38,7 @@ import {
   Environment,
   useRegionSlug,
 } from "~/store/environments";
-import { AUTH_COLORS, AUTH_FONTS, AUTH_TEXT_RENDERING } from "~/theme/authPage";
+import { AUTH_FONTS, AUTH_TEXT_RENDERING } from "~/theme/authPage";
 
 import {
   AgentPromptParts,
@@ -38,7 +46,11 @@ import {
   buildAgentPromptParts,
   hasConnectionDetails,
 } from "./agentPrompt";
-import { AgentPromptModal } from "./AgentPromptModal";
+import {
+  AgentPromptModal,
+  AppPasswordLink,
+  CopyPromptLabel,
+} from "./AgentPromptModal";
 import {
   getDeploymentPhase,
   getSetupProgress,
@@ -48,38 +60,43 @@ import {
 } from "./setupProgress";
 import {
   COMPACT,
+  DIALOG_CONTAINER,
+  LINK_COLORS,
   MONO_LABEL,
   NO_MOTION,
+  overlayStyle,
   PHONE,
+  PRIMARY_FILL,
+  PRIMARY_FILL_HOVER,
   STACKED,
 } from "./waitingScreenStyles";
+import { ink, WS, WS_VARIABLES } from "./waitingScreenTheme";
 import { WhatYouWillBuild } from "./WhatYouWillBuild";
 import { getWorkload, WorkloadKey, WORKLOADS } from "./workloads";
 
 const READY_TITLE = "Environment ready · Materialize Console";
+const SETUP_TITLE_ID = "environment-setup-title";
 const SCHEDULE_DEMO_URL = "https://materialize.com/demo/";
 
 const PAGE_BACKGROUND = [
   "radial-gradient(ellipse 38% 49% at 24% 55%, rgba(105, 76, 202, 0.06), transparent 98%)",
-  "radial-gradient(ellipse 60% 50% at 54% -10%, #171421, transparent 93%)",
-  AUTH_COLORS.surface,
+  `radial-gradient(ellipse 60% 50% at 54% -10%, ${WS.surfaceGlow}, transparent 93%)`,
+  WS.surface,
 ].join(", ");
 
 /** A window too short for the card at its full size: everything tightens. */
 const SHORT = "@media (max-height: 830px)";
 
-const GREEN = "#4FCB94";
+const GREEN = WS.green;
 
 const CARD_BACKGROUND = [
-  `radial-gradient(90% 45% at 50% 0%, ${AUTH_COLORS.cardGlow}, transparent 70%) padding-box`,
-  `radial-gradient(120% 60% at 50% 0%, ${AUTH_COLORS.cardSheen}, transparent 60%) padding-box`,
-  `linear-gradient(180deg, ${AUTH_COLORS.cardTop}, ${AUTH_COLORS.cardBottom}) padding-box`,
-  `linear-gradient(180deg, ${AUTH_COLORS.cardEdgeTop}, ${AUTH_COLORS.cardEdgeMiddle} 45%, ${AUTH_COLORS.cardEdgeFoot}) border-box`,
+  `radial-gradient(90% 45% at 50% 0%, ${WS.cardGlow}, transparent 70%) padding-box`,
+  `radial-gradient(120% 60% at 50% 0%, ${WS.cardSheen}, transparent 60%) padding-box`,
+  `linear-gradient(180deg, ${WS.cardTop}, ${WS.cardBottom}) padding-box`,
+  `linear-gradient(180deg, ${WS.cardEdgeTop}, ${WS.cardEdgeMiddle} 45%, ${WS.cardEdgeFoot}) border-box`,
 ].join(", ");
 
-const PRIMARY_FILL = `linear-gradient(180deg, ${AUTH_COLORS.purple400}, color-mix(in oklch, ${AUTH_COLORS.purple400} 55%, ${AUTH_COLORS.purple500})) border-box`;
-const PRIMARY_FILL_HOVER = `linear-gradient(180deg, ${AUTH_COLORS.purple400}, ${AUTH_COLORS.purple400}) border-box`;
-const FOCUS_RING = `0 0 0 3px color-mix(in srgb, ${AUTH_COLORS.purple200} 40%, transparent)`;
+const FOCUS_RING = `0 0 0 3px color-mix(in srgb, ${WS.purple200} 40%, transparent)`;
 const BUTTON_TRANSITION =
   "background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, transform 0.1s ease";
 
@@ -90,10 +107,10 @@ const pillStyle = {
   gap: "10px",
   width: "100%",
   height: "52px",
-  border: `1px solid ${AUTH_COLORS.line}`,
+  border: `1px solid ${WS.line}`,
   borderRadius: "999px",
-  background: AUTH_COLORS.buttonBackground,
-  color: AUTH_COLORS.white,
+  background: WS.buttonBackground,
+  color: WS.buttonText,
   fontFamily: AUTH_FONTS.display,
   fontSize: "17px",
   fontWeight: "400",
@@ -102,7 +119,7 @@ const pillStyle = {
   transition: BUTTON_TRANSITION,
   "&:focus-visible": {
     outline: "none",
-    borderColor: AUTH_COLORS.purple200,
+    borderColor: WS.purple200,
     boxShadow: FOCUS_RING,
   },
   "@media (forced-colors: active)": {
@@ -115,18 +132,15 @@ const pillStyle = {
 const helpStyle = {
   fontSize: "13px",
   lineHeight: "19.5px",
-  color: AUTH_COLORS.textSubtle,
+  color: WS.textSubtle,
 } as const;
 
 const spin = keyframes`
   to { transform: rotate(360deg); }
 `;
-const pop = keyframes`
-  from { transform: scale(0.5); opacity: 0; }
-`;
-const ring = keyframes`
-  from { transform: scale(1); opacity: 0.55; }
-  to { transform: scale(1.9); opacity: 0; }
+const drawCheck = keyframes`
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
 `;
 const readyLight = keyframes`
   0%, 100% { opacity: 0; }
@@ -170,7 +184,7 @@ function useElapsedSeconds(enabledAt: string | undefined, isRunning: boolean) {
  * How many seconds setup took, once it is done. Only known when this page was
  * open to see it finish, and only said when it was quick.
  */
-function useSetupSeconds(enabledAt: string | undefined, isReady: boolean) {
+function useSetupTiming(enabledAt: string | undefined, isReady: boolean) {
   const [openedAt, setOpenedAt] = React.useState(() => Date.now());
   const [wasReady, setWasReady] = React.useState(isReady);
   const [finishedAt, setFinishedAt] = React.useState<number>();
@@ -184,12 +198,17 @@ function useSetupSeconds(enabledAt: string | undefined, isReady: boolean) {
     else setOpenedAt(Date.now());
   }
 
-  if (!isReady || finishedAt === undefined) return undefined;
+  if (!isReady || finishedAt === undefined) {
+    return { completedHere: false, setupSeconds: undefined };
+  }
   const startedAt = enabledAt
     ? Math.min(openedAt, new Date(enabledAt).getTime())
     : openedAt;
   const seconds = Math.max(1, Math.round((finishedAt - startedAt) / 1_000));
-  return seconds <= SLOW_SETUP_SECONDS ? seconds : undefined;
+  return {
+    completedHere: true,
+    setupSeconds: seconds <= SLOW_SETUP_SECONDS ? seconds : undefined,
+  };
 }
 
 const STAGE_ORDER: SetupStage[] = [
@@ -261,43 +280,12 @@ const Divider = () => (
     height="1px"
     marginX="calc(-1 * var(--card-pad))"
     marginY="18px"
-    background={AUTH_COLORS.hairline}
+    background={WS.hairline}
     sx={{ [SHORT]: { marginY: "14px" } }}
   />
 );
 
-const StepLabel = ({ isReady }: { isReady: boolean }) => {
-  const segment = {
-    width: "26px",
-    borderTop: "2px solid rgba(255, 255, 255, 0.42)",
-    borderRadius: "2px",
-  };
-  const current = { ...segment, borderTopColor: AUTH_COLORS.purple200 };
-  const upcoming = {
-    ...segment,
-    borderTop: "2px dashed rgba(255, 255, 255, 0.22)",
-  };
-  return (
-    <Flex alignItems="center" gap="12px">
-      <Text {...MONO_LABEL}>
-        {isReady ? "Step 4 of 4 · Build" : "Step 3 of 4 · Create environment"}
-      </Text>
-      <Flex
-        aria-hidden
-        gap="5px"
-        marginLeft="auto"
-        sx={{ [PHONE]: { display: "none" } }}
-      >
-        <Box sx={segment} />
-        <Box sx={segment} />
-        <Box sx={isReady ? segment : current} />
-        <Box sx={isReady ? current : upcoming} />
-      </Flex>
-    </Flex>
-  );
-};
-
-const ReadyCheck = () => (
+const ReadyCheck = ({ animate }: { animate: boolean }) => (
   <Flex
     as="span"
     aria-hidden
@@ -309,22 +297,6 @@ const ReadyCheck = () => (
     borderRadius="full"
     background={`color-mix(in srgb, ${GREEN} 16%, transparent)`}
     boxShadow={`inset 0 0 0 1px color-mix(in srgb, ${GREEN} 50%, transparent)`}
-    animation={`${pop} 0.42s cubic-bezier(0.2, 0.8, 0.3, 1.25) both`}
-    sx={{
-      "&::after": {
-        content: '""',
-        position: "absolute",
-        inset: "0",
-        borderRadius: "50%",
-        border: `1px solid ${GREEN}`,
-        opacity: 0,
-        animation: `${ring} 0.6s ease-out`,
-      },
-      "@media (prefers-reduced-motion: reduce)": {
-        animation: "none",
-        "&::after": { animation: "none" },
-      },
-    }}
   >
     <chakra.svg
       viewBox="0 0 24 24"
@@ -335,7 +307,13 @@ const ReadyCheck = () => (
       strokeLinecap="round"
       strokeLinejoin="round"
     >
-      <path d="M6.5 12.6l3.7 3.7 7.3-8.1" />
+      <chakra.path
+        d="M6.5 12.6l3.7 3.7 7.3-8.1"
+        pathLength={1}
+        strokeDasharray="1 1"
+        animation={animate ? `${drawCheck} 300ms ease-out` : undefined}
+        sx={NO_MOTION}
+      />
     </chakra.svg>
   </Flex>
 );
@@ -346,6 +324,7 @@ const SetupStatus = ({
   regionId,
   isSlow,
   hasCopiedPrompt,
+  completedHere,
   setupSeconds,
 }: {
   stage: SetupStage;
@@ -353,6 +332,7 @@ const SetupStatus = ({
   regionId: string;
   isSlow: boolean;
   hasCopiedPrompt: boolean;
+  completedHere: boolean;
   /** How long setup took, when this page saw it and it was quick. */
   setupSeconds: number | undefined;
 }) => {
@@ -377,6 +357,7 @@ const SetupStatus = ({
     <Flex direction="column">
       <Text
         as="h1"
+        id={SETUP_TITLE_ID}
         display="grid"
         fontFamily={AUTH_FONTS.display}
         fontSize="34px"
@@ -395,7 +376,7 @@ const SetupStatus = ({
             textWrap: "balance",
             gap: "12px",
             color: "transparent",
-            backgroundImage: `linear-gradient(180deg, ${AUTH_COLORS.white} 20%, ${AUTH_COLORS.titleFoot} 100%)`,
+            backgroundImage: `linear-gradient(180deg, ${WS.titleTop} 20%, ${WS.titleFoot} 100%)`,
             backgroundClip: "text",
             transition: "opacity 180ms ease-out 100ms, visibility 0s",
             "&[aria-hidden=true]": {
@@ -415,13 +396,13 @@ const SetupStatus = ({
         <span aria-hidden={!isReady}>
           Your environment is ready.
           <Box as="span" flex="none" boxSize="28px">
-            {isReady && <ReadyCheck />}
+            {isReady && <ReadyCheck animate={completedHere} />}
           </Box>
         </span>
       </Text>
       {/* Read out when it changes, which is how a screen reader hears that the
           environment is ready. */}
-      <Text role="status" fontSize="15px" color={AUTH_COLORS.textMuted}>
+      <Text role="status" fontSize="15px" color={WS.textMuted}>
         {isReady
           ? hasCopiedPrompt
             ? "Your agent can connect now, or open the console."
@@ -443,15 +424,15 @@ const SetupStatus = ({
           marginTop="16px"
           borderRadius="4px"
           overflow="hidden"
-          background="rgba(255, 255, 255, 0.09)"
-          boxShadow="inset 0 1px 2px rgba(0, 0, 0, 0.45)"
+          background={ink(0.09)}
+          boxShadow={`inset 0 1px 2px ${WS.insetShadow}`}
           sx={{ [SHORT]: { marginTop: "14px" } }}
         >
           <Box
             height="100%"
             transform={`translateX(${progress - 100}%)`}
             borderRadius="4px"
-            backgroundColor={isReady ? GREEN : AUTH_COLORS.purple200}
+            backgroundColor={isReady ? GREEN : WS.purple200}
             boxShadow={
               isReady
                 ? "none"
@@ -481,10 +462,10 @@ const SetupStatus = ({
             const color = isCurrent
               ? isReady
                 ? GREEN
-                : AUTH_COLORS.text
+                : WS.text
               : isDone
-                ? AUTH_COLORS.textMuted
-                : AUTH_COLORS.textFaint;
+                ? WS.textMuted
+                : WS.textFaint;
             return (
               <Text
                 as="li"
@@ -503,7 +484,7 @@ const SetupStatus = ({
                 {isReady && isCurrent && !regionInStatus && (
                   <chakra.span
                     display="none"
-                    color={AUTH_COLORS.textMuted}
+                    color={WS.textMuted}
                     sx={{ [PHONE]: { display: "inline" } }}
                   >
                     {" · "}
@@ -545,50 +526,56 @@ const WorkloadPicker = ({
               type="button"
               aria-pressed={isPicked}
               onClick={() => onChange(isPicked ? undefined : key)}
+              position="relative"
               height="32px"
-              paddingX="13px"
+              paddingX="14px"
               border="1px solid"
-              borderColor={isPicked ? AUTH_COLORS.purple200 : AUTH_COLORS.line}
+              borderColor={isPicked ? WS.purple200 : WS.line}
               borderRadius="999px"
               // The pick is an outline and a tint, so the purple button below
               // stays the one obvious next click.
-              background={
-                isPicked
-                  ? `color-mix(in oklch, ${AUTH_COLORS.purple400} 26%, ${AUTH_COLORS.buttonBackground})`
-                  : AUTH_COLORS.buttonBackground
-              }
-              boxShadow={
-                isPicked
-                  ? "inset 0 1px 0 rgba(255, 255, 255, 0.15), inset 0 0 8px rgba(175, 145, 255, 0.12)"
-                  : "inset 0 1px 0 rgba(255, 255, 255, 0.06)"
-              }
-              color={AUTH_COLORS.text}
+              background={isPicked ? WS.chipSelected : WS.chip}
+              color={isPicked ? WS.purple100 : WS.text}
               fontFamily={AUTH_FONTS.display}
               fontSize="14px"
               lineHeight="1"
               transition={BUTTON_TRANSITION}
               _hover={{
-                background: isPicked
-                  ? undefined
-                  : AUTH_COLORS.buttonBackgroundHover,
-                borderColor: isPicked
-                  ? AUTH_COLORS.purple100
-                  : AUTH_COLORS.submitLineHover,
+                background: isPicked ? undefined : WS.chipHover,
+                borderColor: isPicked ? WS.purple100 : WS.submitLineHover,
               }}
               _active={{ boxShadow: "inset 0 2px 4px rgba(0, 0, 0, 0.3)" }}
               _focusVisible={{
-                outline: `2px solid ${AUTH_COLORS.purple200}`,
+                outline: `2px solid ${WS.purple200}`,
                 outlineOffset: "2px",
               }}
               sx={{
-                [COMPACT]: { paddingX: "11px", fontSize: "13.5px" },
+                [COMPACT]: { paddingX: "13px", fontSize: "13.5px" },
+                [PHONE]: { height: "40px" },
                 "@media (prefers-reduced-motion: no-preference)": {
                   "&:active": { transform: "scale(0.975)" },
                 },
                 ...NO_MOTION,
               }}
             >
-              {name}
+              {isPicked && (
+                <Box
+                  as="span"
+                  aria-hidden
+                  position="absolute"
+                  left="6px"
+                  fontSize="12px"
+                >
+                  ✓
+                </Box>
+              )}
+              <Box
+                as="span"
+                display="inline-block"
+                transform={isPicked ? "translateX(6px)" : undefined}
+              >
+                {name}
+              </Box>
             </chakra.button>
           );
         })}
@@ -599,10 +586,10 @@ const WorkloadPicker = ({
         sx={{ [SHORT]: { marginTop: "8px" } }}
       >
         {!picked
-          ? "Optional. Changes the preview and agent prompt."
+          ? "Pick an example to personalize your prompt."
           : !picked.example
             ? "Your agent will ask what you’re building before it writes any SQL."
-            : `Your agent prompt now uses simulated ${picked.name.toLowerCase()} data.`}
+            : `Using simulated ${picked.name.toLowerCase()} data.`}
       </Text>
     </>
   );
@@ -611,9 +598,11 @@ const WorkloadPicker = ({
 const ConsoleAction = ({
   isReady,
   consolePath,
+  completedHere,
 }: {
   isReady: boolean;
   consolePath: string;
+  completedHere: boolean;
 }) => (
   <>
     {isReady ? (
@@ -623,8 +612,11 @@ const ConsoleAction = ({
         sx={{
           ...pillStyle,
           borderColor: "transparent",
+          color: WS.primaryText,
           background: PRIMARY_FILL,
-          animation: `${illuminate} 420ms ease-out 160ms backwards`,
+          animation: completedHere
+            ? `${illuminate} 420ms ease-out 160ms backwards`
+            : undefined,
           ...NO_MOTION,
           boxShadow:
             "inset 0 1px 0 rgba(255, 255, 255, 0.18), inset 0 -1px 0 rgba(0, 0, 0, 0.16), 0 6px 16px -9px rgba(124, 82, 255, 0.42)",
@@ -646,7 +638,7 @@ const ConsoleAction = ({
         disabled
         sx={{
           ...pillStyle,
-          color: AUTH_COLORS.textMuted,
+          color: WS.textMuted,
           cursor: "default",
         }}
       >
@@ -654,8 +646,8 @@ const ConsoleAction = ({
           aria-hidden
           boxSize="14px"
           borderRadius="50%"
-          border="1.5px solid rgba(255, 255, 255, 0.25)"
-          borderTopColor={AUTH_COLORS.purple200}
+          border={`1.5px solid ${ink(0.25)}`}
+          borderTopColor={WS.purple200}
           animation={`${spin} 0.9s linear infinite`}
           sx={NO_MOTION}
         />
@@ -664,19 +656,19 @@ const ConsoleAction = ({
     )}
     <Text
       {...helpStyle}
+      minHeight={helpStyle.lineHeight}
       marginTop="10px"
       textAlign="center"
       sx={{ [SHORT]: { marginTop: "8px" } }}
     >
-      {isReady
-        ? "Start with the SQL Shell quickstart."
-        : "You can open the console when setup finishes."}
+      {isReady && "Start with the SQL Shell quickstart."}
     </Text>
   </>
 );
 
 const AgentAction = ({
   prompt,
+  workloadName,
   parts,
   canCopy,
   isReady,
@@ -684,6 +676,7 @@ const AgentAction = ({
   onCopied,
 }: {
   prompt: string;
+  workloadName?: string;
   parts: AgentPromptParts;
   /** Not until the prompt has the environment's addresses in it. */
   canCopy: boolean;
@@ -693,22 +686,28 @@ const AgentAction = ({
   onCopied: (prompt: string) => void;
 }) => {
   const [isOpen, setIsOpen] = React.useState(false);
-  // The prompt whose copy just worked, for two seconds. Each copy answers for
-  // itself, so one that fails is never taken for the one before it.
-  const [justCopied, setJustCopied] = React.useState<string>();
+  const [result, setResult] = React.useState<{
+    prompt: string;
+    worked: boolean;
+  }>();
   React.useEffect(() => {
-    if (justCopied === undefined) return;
-    const timeout = setTimeout(() => setJustCopied(undefined), 2_000);
+    if (!result) return;
+    if (result.prompt !== prompt) {
+      setResult(undefined);
+      return;
+    }
+    if (!result.worked) return;
+    const timeout = setTimeout(() => setResult(undefined), 2_000);
     return () => clearTimeout(timeout);
-  }, [justCopied]);
+  }, [prompt, result]);
   const copy = async () => {
     const worked = await copyToClipboard(prompt).catch(() => false);
-    if (!worked) return;
-    setJustCopied(prompt);
-    onCopied(prompt);
+    setResult({ prompt, worked });
+    if (worked) onCopied(prompt);
   };
-  const isCopied = justCopied === prompt && hasCopied;
-  const line = <Box flex="1" height="1px" background={AUTH_COLORS.hairline} />;
+  const isCopied = result?.prompt === prompt && result.worked;
+  const failed = result?.prompt === prompt && !result.worked;
+  const line = <Box flex="1" height="1px" background={WS.hairline} />;
   return (
     <Box as="section" aria-labelledby="agent-title">
       <Flex
@@ -720,19 +719,27 @@ const AgentAction = ({
       >
         {line}
         <Text as="h2" id="agent-title" {...helpStyle} fontWeight="400">
-          or set it up with your coding agent
+          or use your coding agent
         </Text>
         {line}
       </Flex>
       <Flex
         alignItems="center"
         gap="12px"
-        sx={{ [PHONE]: { flexDirection: "column", alignItems: "stretch" } }}
+        sx={{
+          [PHONE]: {
+            flexDirection: "column",
+            alignItems: "stretch",
+            gap: "2px",
+          },
+        }}
       >
         <chakra.button
           type="button"
           disabled={!canCopy}
           onClick={copy}
+          // An active live region would keep the background button exposed to screen readers.
+          aria-live={isOpen ? undefined : "polite"}
           sx={{
             ...pillStyle,
             flex: "1",
@@ -740,14 +747,14 @@ const AgentAction = ({
             background: "transparent",
             fontSize: "15px",
             "&:hover:not(:disabled)": {
-              background: AUTH_COLORS.submitHover,
-              borderColor: AUTH_COLORS.submitLineHover,
+              background: WS.submitHover,
+              borderColor: WS.submitLineHover,
             },
             "@media (prefers-reduced-motion: no-preference)": {
               "&:active:not(:disabled)": { transform: "scale(0.985)" },
             },
             "&:disabled": {
-              color: AUTH_COLORS.textFaint,
+              color: WS.textFaint,
               cursor: "default",
             },
             [SHORT]: { height: "42px" },
@@ -756,37 +763,45 @@ const AgentAction = ({
             [PHONE]: { flex: "none", height: "44px" },
           }}
         >
-          {isCopied ? "Copied" : "Copy prompt"}
+          <CopyPromptLabel isCopied={isCopied} />
         </chakra.button>
         <chakra.button
           type="button"
           aria-haspopup="dialog"
+          sx={{ [PHONE]: { minHeight: "44px", paddingX: "12px" } }}
           onClick={() => setIsOpen(true)}
           flex="none"
           alignSelf="center"
           borderRadius="3px"
-          color={AUTH_COLORS.purple200}
+          color={WS.purple200}
           fontFamily={AUTH_FONTS.body}
           fontSize="14px"
           whiteSpace="nowrap"
           transition="color 0.15s ease"
           _hover={{
-            color: AUTH_COLORS.purple100,
+            color: WS.purple100,
             textDecoration: "underline",
             textUnderlineOffset: "3px",
           }}
           _focusVisible={{
-            outline: `2px solid ${AUTH_COLORS.purple200}`,
+            outline: `2px solid ${WS.purple200}`,
             outlineOffset: "2px",
           }}
         >
           Show prompt
         </chakra.button>
       </Flex>
+      {failed && !isOpen && (
+        <Text {...helpStyle} role="alert" color={WS.text} marginTop="8px">
+          Couldn’t copy. Open the prompt to copy it manually.
+        </Text>
+      )}
       <AgentPromptModal
         isOpen={isOpen}
         onClose={() => setIsOpen(false)}
         parts={parts}
+        workloadName={workloadName}
+        manualPrompt={failed ? prompt : undefined}
         canCopy={canCopy}
         isCopied={isCopied}
         onCopy={copy}
@@ -806,11 +821,7 @@ const AgentAction = ({
                 ? "Your environment is ready for your agent."
                 : "Your agent can start now."}{" "}
             {/* Stays after the copy, which is when the password is needed. */}
-            You&rsquo;ll need an{" "}
-            <AuthLink href="/access/app-passwords" isExternal>
-              app password
-            </AuthLink>
-            .
+            You&rsquo;ll need an <AppPasswordLink />.
           </>
         )}
       </Text>
@@ -829,15 +840,16 @@ const FooterLinks = () => {
       marginTop="18px"
       marginX="calc(-1 * var(--card-pad))"
       padding="13px var(--card-pad)"
-      borderTop={`1px solid ${AUTH_COLORS.hairline}`}
+      borderTop={`1px solid ${WS.hairline}`}
       fontSize="14px"
       lineHeight="21px"
       sx={{
-        "& a:not(:hover)": { color: AUTH_COLORS.textMuted },
+        "& a:not(:hover)": { color: WS.textMuted },
         [SHORT]: { marginTop: "14px", paddingY: "11px" },
       }}
     >
       <AuthLink
+        {...LINK_COLORS}
         href={docUrls["/docs/"]}
         isExternal
         onClick={() =>
@@ -850,6 +862,7 @@ const FooterLinks = () => {
         Read the docs
       </AuthLink>
       <AuthLink
+        {...LINK_COLORS}
         href={SUPPORT_CHAT_URL}
         isExternal
         onClick={() =>
@@ -861,7 +874,7 @@ const FooterLinks = () => {
       >
         Join our Slack community
       </AuthLink>
-      <AuthLink href={SCHEDULE_DEMO_URL} isExternal>
+      <AuthLink {...LINK_COLORS} href={SCHEDULE_DEMO_URL} isExternal>
         Talk to our team
       </AuthLink>
     </Flex>
@@ -887,7 +900,10 @@ const CreatingEnvironmentPage = ({
     stage !== "ready",
   );
   useReadyTitle(stage === "ready");
-  const setupSeconds = useSetupSeconds(enabled?.enabledAt, stage === "ready");
+  const { completedHere, setupSeconds } = useSetupTiming(
+    enabled?.enabledAt,
+    stage === "ready",
+  );
   const shown = useFurthest(
     stage ?? "creating",
     environment && stage
@@ -937,19 +953,19 @@ const CreatingEnvironmentPage = ({
       alignItems="center"
       justifyContent="center"
       width="100%"
-      padding="14px 16px 22px"
-      background={PAGE_BACKGROUND}
-      color={AUTH_COLORS.text}
-      fontFamily={AUTH_FONTS.body}
+      padding="30px 48px 44px"
+      borderRadius="inherit"
       fontSize="15px"
       lineHeight="1.5"
       sx={{
-        ...AUTH_TEXT_RENDERING,
         // Contain the profile menu while its popup is being positioned.
         contain: "paint",
         "--card-pad": "36px",
-        [COMPACT]: { "--card-pad": "30px" },
-        [SHORT]: { padding: "10px 16px 14px" },
+        [COMPACT]: {
+          padding: "26px clamp(14px, 50vw - 498px, 24px) 36px",
+          "--card-pad": "30px",
+        },
+        [SHORT]: { paddingTop: "20px", paddingBottom: "30px" },
         [STACKED]: { alignItems: "flex-start", padding: "22px 16px 40px" },
         [PHONE]: { "--card-pad": "22px" },
       }}
@@ -970,26 +986,18 @@ const CreatingEnvironmentPage = ({
         maxWidth="100%"
         sx={{ [STACKED]: { alignItems: "center" } }}
       >
-        <chakra.img
-          src={materializeLogo}
-          alt="Materialize"
+        <MaterializeLogo
           display="block"
           height="26px"
           marginBottom="22px"
-          sx={{
-            [SHORT]: { marginBottom: "16px" },
-            "@media (forced-colors: active) and (prefers-color-scheme: light)":
-              { filter: "invert(1)" },
-          }}
+          sx={{ [SHORT]: { marginBottom: "16px" } }}
         />
         <Flex
           alignItems="flex-start"
-          // Keep 24px side margins near each breakpoint, then let the
-          // columns spread out on larger screens.
-          gap="min(100vw - 1088px, clamp(72px, 20vw - 160px, 144px))"
+          gap="clamp(48px, 100vw - 1240px, 88px)"
           maxWidth="100%"
           sx={{
-            [COMPACT]: { gap: "clamp(32px, 100vw - 968px, 80px)" },
+            [COMPACT]: { gap: "32px" },
             [STACKED]: {
               flexDirection: "column",
               alignItems: "center",
@@ -1009,8 +1017,8 @@ const CreatingEnvironmentPage = ({
             border="1px solid transparent"
             borderRadius="18px"
             background={CARD_BACKGROUND}
-            boxShadow={`0 24px 64px -28px ${AUTH_COLORS.cardShadow}`}
-            outline={`1px dashed ${AUTH_COLORS.cardFrame}`}
+            boxShadow={`0 24px 64px -28px ${WS.cardShadow}`}
+            outline={`1px dashed ${WS.cardFrame}`}
             outlineOffset="10px"
             sx={{
               "&::before": {
@@ -1032,7 +1040,9 @@ const CreatingEnvironmentPage = ({
                 borderRadius: "inherit",
                 background: `radial-gradient(ellipse at 50% 0%, color-mix(in srgb, ${GREEN} 10%, transparent), transparent 70%)`,
                 opacity: 0,
-                animation: isReady ? `${readyLight} 650ms ease-out` : undefined,
+                animation: completedHere
+                  ? `${readyLight} 650ms ease-out`
+                  : undefined,
                 ...NO_MOTION,
               },
               [COMPACT]: { width: "520px" },
@@ -1040,21 +1050,31 @@ const CreatingEnvironmentPage = ({
               [STACKED]: { order: 1, width: "560px" },
             }}
           >
-            <StepLabel isReady={isReady} />
+            <Text {...MONO_LABEL}>
+              {isReady
+                ? "Step 4 of 4 · Build"
+                : "Step 3 of 4 · Create environment"}
+            </Text>
             <SetupStatus
               stage={shown.stage}
               progress={shown.progress}
               regionId={regionId}
               isSlow={elapsedSeconds > SLOW_SETUP_SECONDS}
               hasCopiedPrompt={hasCopiedPrompt}
+              completedHere={completedHere}
               setupSeconds={setupSeconds}
             />
             <Divider />
             <WorkloadPicker workload={workload} onChange={setWorkload} />
             <Box height="16px" sx={{ [SHORT]: { height: "12px" } }} />
-            <ConsoleAction isReady={isReady} consolePath={consolePath} />
+            <ConsoleAction
+              isReady={isReady}
+              consolePath={consolePath}
+              completedHere={completedHere}
+            />
             <AgentAction
               prompt={prompt}
+              workloadName={getWorkload(workload)?.name}
               parts={buildAgentPromptParts(promptDetails)}
               canCopy={hasConnectionDetails(promptDetails)}
               isReady={isReady}
@@ -1094,21 +1114,49 @@ export const CreatingEnvironment = ({ user }: { user: User }) => {
         <meta name="viewport" content="width=device-width, initial-scale=1" />,
         document.head,
       )}
-      <CreatingEnvironmentPage
-        // Another region is another setup, and so is leaving a preview:
-        // nothing carries over, least of all its addresses.
-        key={`${regionId}:${run}:${Boolean(shownPreview)}`}
-        user={user}
-        previewEnvironment={shownPreview}
-      />
-      {PreviewStatesBar && showsPreviewBar && (
-        <React.Suspense fallback={null}>
-          <PreviewStatesBar
-            onPreview={setPreview}
-            onRestart={() => setRun((n) => n + 1)}
+      {/* Stays open until the environment is ready: there is nothing behind
+          it to go back to. The profile menu is inside it. */}
+      <Modal
+        isOpen
+        onClose={() => undefined}
+        closeOnEsc={false}
+        closeOnOverlayClick={false}
+        autoFocus={false}
+        motionPreset="none"
+        portalProps={{ containerRef: DIALOG_CONTAINER }}
+      >
+        <ModalOverlay sx={overlayStyle()} />
+        <ModalContent
+          aria-labelledby={SETUP_TITLE_ID}
+          containerProps={{ paddingY: { lg: "16px" } }}
+          marginY={{ base: "0", lg: "auto" }}
+          width={{ base: "100%", lg: "fit-content" }}
+          maxWidth={{ base: "100vw", lg: "calc(100% - 24px)" }}
+          border={{ lg: `1px solid ${WS.line}` }}
+          borderRadius={{ base: "0", lg: "22px" }}
+          background={PAGE_BACKGROUND}
+          boxShadow={`0 40px 80px -40px ${WS.cardShadow}`}
+          color={WS.text}
+          fontFamily={AUTH_FONTS.body}
+          sx={{ ...AUTH_TEXT_RENDERING, ...WS_VARIABLES }}
+        >
+          <CreatingEnvironmentPage
+            // Another region is another setup, and so is leaving a preview:
+            // nothing carries over, least of all its addresses.
+            key={`${regionId}:${run}:${Boolean(shownPreview)}`}
+            user={user}
+            previewEnvironment={shownPreview}
           />
-        </React.Suspense>
-      )}
+          {PreviewStatesBar && showsPreviewBar && (
+            <React.Suspense fallback={null}>
+              <PreviewStatesBar
+                onPreview={setPreview}
+                onRestart={() => setRun((n) => n + 1)}
+              />
+            </React.Suspense>
+          )}
+        </ModalContent>
+      </Modal>
     </>
   );
 };

@@ -7,7 +7,8 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import React from "react";
 
 import server from "~/api/mocks/server";
@@ -17,6 +18,7 @@ import {
   User,
 } from "~/external-library-wrappers/frontegg";
 import {
+  creatingEnvironment,
   disabledEnvironment,
   healthyEnvironment,
   InitializeStateFn,
@@ -153,23 +155,37 @@ describe("EnvironmentNotReadyRoutes", () => {
     expect(screen.queryByText("Create New")).not.toBeInTheDocument();
   });
 
-  it("shows the waiting screen full window, keeping the profile menu", async () => {
+  it("shows setup in a dialog over the region page, with the profile menu in it", async () => {
     await renderRoutes(["/creating-environment"], ({ set }) =>
       setFakeEnvironment(set, "aws/us-east-1", healthyEnvironment),
     );
+    const dialog = await screen.findByRole("dialog");
     expect(
-      await screen.findByRole("button", { name: "Profile" }),
+      within(dialog).getByText("Your environment is ready."),
+    ).toBeVisible();
+    expect(
+      within(dialog).getByRole("button", { name: "Profile" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "app password" })).toHaveAttribute(
-      "href",
-      "/access/app-passwords",
-    );
-    expect(screen.queryByText("Admin")).not.toBeInTheDocument();
-    // No console footer either: the page fills the window.
-    expect(screen.queryByText("Privacy Policy")).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("link", { name: "app password" }),
+    ).toHaveAttribute("href", "/access/app-passwords");
+    // The page behind is the one the region was enabled from. It is still
+    // drawn, and out of reach while the dialog is open.
+    const page = screen.getByTestId("enable-region");
+    expect(page).toHaveTextContent("Welcome to Materialize");
+    expect(page.closest("[aria-hidden=true]")).not.toBeNull();
     expect(screen.queryByText("Clusters")).not.toBeInTheDocument();
-    expect(screen.queryByText("Create New")).not.toBeInTheDocument();
     expect(screen.queryByTestId("connect-menu-button")).not.toBeInTheDocument();
+  });
+
+  it("stays open: Escape does not close the setup dialog", async () => {
+    const user = userEvent.setup();
+    await renderRoutes(["/creating-environment"], ({ set }) =>
+      setFakeEnvironment(set, "aws/us-east-1", creatingEnvironment),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await user.keyboard("{Escape}");
+    expect(dialog).toBeInTheDocument();
   });
 
   it("does not show the welcome dialog when a region becomes ready", async () => {

@@ -11,13 +11,14 @@ import { useAtomValue } from "jotai";
 import React from "react";
 
 import { DeploymentPhase } from "~/api/cloudGlobalApi";
-import { DEVTOOL_BUTTONS_Z_INDEX } from "~/layouts/zIndex";
 import {
   currentEnvironmentState,
   currentRegionIdAtom,
   EnabledEnvironment,
   Environment,
 } from "~/store/environments";
+
+import { WS } from "./waitingScreenTheme";
 
 // A bar to step through the waiting screen's states without creating an
 // environment. It hands the page an environment to draw and never writes the
@@ -130,34 +131,37 @@ const PreviewStatesBar = ({
     padding: "4px 9px",
     border: "1px solid",
     borderRadius: "6px",
-    background: "#2B2B32",
-    color: "white",
-    _focusVisible: { outline: "2px solid #B9A0F5", outlineOffset: "2px" },
+    background: WS.chip,
+    color: WS.text,
+    _focusVisible: {
+      outline: `2px solid ${WS.purple200}`,
+      outlineOffset: "2px",
+    },
   };
 
   return (
     <Flex
       role="toolbar"
       aria-label="Preview states"
-      position="fixed"
+      // Under the dialog, and inside it so the keyboard can reach it.
+      position="absolute"
       left="50%"
-      bottom="16px"
+      top="calc(100% + 12px)"
       transform="translateX(-50%)"
-      zIndex={DEVTOOL_BUTTONS_Z_INDEX}
       alignItems="center"
       gap="6px"
       maxWidth="calc(100vw - 24px)"
       padding="8px 10px"
-      border="1px dashed rgba(255, 255, 255, 0.3)"
+      border={`1px dashed ${WS.lineHover}`}
       borderRadius="10px"
-      background="rgba(20, 20, 24, 0.94)"
-      color="#C9C9D2"
+      background={WS.cardTop}
+      color={WS.textMuted}
       fontSize="12px"
       lineHeight="1.4"
       whiteSpace="nowrap"
       overflowX="auto"
     >
-      <Text fontWeight="600" color="white" marginRight="4px">
+      <Text fontWeight="600" color={WS.text} marginRight="4px">
         Preview states
       </Text>
       {buttons.map(({ kind, label, onClick }) => (
@@ -166,7 +170,7 @@ const PreviewStatesBar = ({
           type="button"
           aria-pressed={kind === active}
           onClick={onClick}
-          borderColor={kind === active ? "#B9A0F5" : "rgba(255, 255, 255, 0.2)"}
+          borderColor={kind === active ? WS.purple200 : WS.line}
           {...buttonStyle}
         >
           {label}

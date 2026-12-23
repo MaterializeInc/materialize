@@ -91,7 +91,9 @@ const prompt = async (user: ReturnType<typeof userEvent.setup>) => {
   const text = dialog.textContent ?? "";
   await user.keyboard("{Escape}");
   await waitFor(() =>
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    expect(
+      screen.queryByRole("dialog", { name: "Agent prompt" }),
+    ).not.toBeInTheDocument(),
   );
   return text;
 };
@@ -168,6 +170,7 @@ describe("CreatingEnvironment", () => {
 
   it("uses the device width only while the setup page is open", async () => {
     const { unmount } = await renderPage(creatingEnvironment);
+    await screen.findByText("Creating your environment.");
     const viewport = document.head.querySelector('meta[name="viewport"]');
     expect(viewport).toHaveAttribute(
       "content",
@@ -207,11 +210,14 @@ describe("CreatingEnvironment", () => {
 });
 
 describe("CreatingEnvironment, choosing how to start", () => {
-  it("says what opening the console does, before and after it can", async () => {
+  it("shows the quickstart hint only when ready", async () => {
     await renderPage(creatingEnvironment);
     expect(
-      await screen.findByText("You can open the console when setup finishes."),
+      await screen.findByText("Pick an example to personalize your prompt."),
     ).toBeVisible();
+    expect(
+      screen.queryByText("Start with the SQL Shell quickstart."),
+    ).not.toBeInTheDocument();
 
     await pollReturns(healthyEnvironment);
     expect(
@@ -239,9 +245,7 @@ describe("CreatingEnvironment, choosing how to start", () => {
         /player support agent queries the view over MCP.*live leaderboard receives updates over SUBSCRIBE/,
       ),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText("Your agent prompt now uses simulated gaming data."),
-    ).toBeVisible();
+    expect(screen.getByText("Using simulated gaming data.")).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: "Something else" }));
     expect(
@@ -303,6 +307,14 @@ describe("CreatingEnvironment, choosing how to start", () => {
     await user.click(await screen.findByRole("button", { name: "Gaming" }));
     await user.click(screen.getByRole("button", { name: "Show prompt" }));
     const dialog = await screen.findByRole("dialog", { name: "Agent prompt" });
+    expect(within(dialog).getByText("Gaming")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy prompt" })).toHaveAttribute(
+      "aria-live",
+      "polite",
+    );
+    expect(
+      within(dialog).getByRole("link", { name: "app password" }),
+    ).toHaveAttribute("href", "/access/app-passwords");
     expect(dialog).toHaveTextContent("gaming.player_leaderboard");
 
     await pollReturns(healthyEnvironment);
@@ -331,7 +343,7 @@ describe("CreatingEnvironment, choosing how to start", () => {
     await user.click(gaming);
     expect(gaming).toHaveAttribute("aria-pressed", "true");
     const gamingPrompt = await prompt(user);
-    expect(gamingPrompt).toContain("for a gaming workload");
+    expect(gamingPrompt).toContain("for this gaming workload");
     // The same names as the diagram beside it.
     expect(gamingPrompt).toContain(
       "sources: gaming.players, gaming.matches, gaming.purchases",
@@ -394,6 +406,48 @@ describe("CreatingEnvironment, choosing how to start", () => {
         exact: false,
       }),
     ).toBeVisible();
+  });
+
+  it("offers the exact prompt for manual copying and clears the error on retry", async () => {
+    const user = userEvent.setup();
+    document.execCommand = vi.fn(() => false);
+    await renderPage(healthyEnvironment);
+    await user.click(await screen.findByRole("button", { name: "Gaming" }));
+    await user.click(screen.getByRole("button", { name: "Copy prompt" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Open the prompt",
+    );
+    await user.click(screen.getByRole("button", { name: "Show prompt" }));
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Agent prompt" }),
+    );
+    expect(dialog.getByRole("textbox")).toHaveValue(
+      buildAgentPrompt({
+        workload: "gaming",
+        user: dummyValidUser.email,
+        sqlAddress: healthyEnvironment.sqlAddress,
+        httpAddress: healthyEnvironment.httpAddress,
+      }),
+    );
+    document.execCommand = vi.fn(() => true);
+    await user.click(dialog.getByRole("button", { name: "Copy prompt" }));
+    expect(
+      await dialog.findByRole("button", { name: "Copied" }),
+    ).toHaveTextContent("✓ Copied");
+    expect(dialog.queryByRole("alert")).not.toBeInTheDocument();
+    expect(dialog.queryByRole("textbox")).not.toBeInTheDocument();
+  });
+
+  it("clears a clipboard error when the workload changes", async () => {
+    const user = userEvent.setup();
+    document.execCommand = vi.fn(() => false);
+    await renderPage(healthyEnvironment);
+    await user.click(
+      await screen.findByRole("button", { name: "Copy prompt" }),
+    );
+    expect(await screen.findByRole("alert")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Gaming" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("does not take a failed copy for the one before it", async () => {

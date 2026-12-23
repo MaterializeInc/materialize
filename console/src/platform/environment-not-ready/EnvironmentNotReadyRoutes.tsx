@@ -93,48 +93,37 @@ const RegionReadyToast = () => {
   return null;
 };
 
-const NoNavBar = () => null;
-
-const WithAccountNav = (props: { children: React.ReactNode }) => (
-  // The welcome dialog is suppressed here because this flow has its own
-  // region-ready affordances (the toast and the "Open console" button), which
-  // the dialog would cover.
-  <BaseLayout hideWelcomeDialog accountOnlyNav>
-    {props.children}
-  </BaseLayout>
-);
-
 export const EnvironmentNotReadyRoutes = ({ user }: { user: User }) => {
   return (
-    <SentryRoutes>
-      <Route
-        path="enable-region"
-        element={
-          <WithAccountNav>
-            <EnableRegion user={user} />
-          </WithAccountNav>
-        }
-      />
-      <Route
-        path="creating-environment"
-        element={
-          // Full window, with no nav or footer: the profile menu is on the
-          // page itself.
-          <BaseLayout hideWelcomeDialog hideFooter navBarOverride={NoNavBar}>
-            <CreatingEnvironment user={user} />
-          </BaseLayout>
-        }
-      />
-      <Route
-        path=":step"
-        element={
-          <WithAccountNav>
-            <RegionReadyToast />
-            <OnboardingSteps />
-          </WithAccountNav>
-        }
-      />
-      <Route path="*" element={<Navigate to="../enable-region" replace />} />
-    </SentryRoutes>
+    // The welcome dialog is suppressed here because this flow has its own
+    // region-ready affordances (the toast and the "Open console" button), which
+    // the dialog would cover.
+    <BaseLayout hideWelcomeDialog accountOnlyNav>
+      <SentryRoutes>
+        <Route path="enable-region" element={<EnableRegion user={user} />} />
+        <Route
+          path="creating-environment"
+          element={
+            <>
+              {/* On its own, so the page behind never holds up the dialog. */}
+              <React.Suspense fallback={null}>
+                <EnableRegion user={user} isBackdrop />
+              </React.Suspense>
+              <CreatingEnvironment user={user} />
+            </>
+          }
+        />
+        <Route
+          path=":step"
+          element={
+            <>
+              <RegionReadyToast />
+              <OnboardingSteps />
+            </>
+          }
+        />
+        <Route path="*" element={<Navigate to="../enable-region" replace />} />
+      </SentryRoutes>
+    </BaseLayout>
   );
 };

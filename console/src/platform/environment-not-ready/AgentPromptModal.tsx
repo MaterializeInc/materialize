@@ -20,27 +20,50 @@ import {
 } from "@chakra-ui/react";
 import React from "react";
 
+import { AuthLink } from "~/components/authPageComponents";
 import { Modal } from "~/components/Modal";
-import { AUTH_COLORS, AUTH_FONTS, AUTH_TEXT_RENDERING } from "~/theme/authPage";
+import { AUTH_FONTS, AUTH_TEXT_RENDERING } from "~/theme/authPage";
 
 import { AgentPromptBlock, AgentPromptParts } from "./agentPrompt";
 import { PromptTokenKind, tokenizePromptCode } from "./promptSyntax";
-import { MONO_LABEL, NO_MOTION, PHONE } from "./waitingScreenStyles";
+import {
+  DIALOG_CONTAINER,
+  LINK_COLORS,
+  MONO_LABEL,
+  NO_MOTION,
+  overlayStyle,
+  PHONE,
+  PRIMARY_FILL,
+  PRIMARY_FILL_HOVER,
+} from "./waitingScreenStyles";
+import { WS, WS_VARIABLES } from "./waitingScreenTheme";
+
+export const AppPasswordLink = () => (
+  <AuthLink {...LINK_COLORS} href="/access/app-passwords" isExternal>
+    app password
+  </AuthLink>
+);
+
+export const CopyPromptLabel = ({ isCopied }: { isCopied: boolean }) => (
+  <>
+    {isCopied && <span aria-hidden>✓ </span>}
+    {isCopied ? "Copied" : "Copy prompt"}
+  </>
+);
 
 const FOCUS = {
-  outline: `2px solid ${AUTH_COLORS.purple200}`,
+  outline: `2px solid ${WS.purple200}`,
   outlineOffset: "2px",
   boxShadow: "none",
 };
 
-/** One Dark's colours, on the page's own near-black. */
 const CODE_THEME = {
-  background: AUTH_COLORS.inputBackground,
-  text: "#ABB2BF",
-  keyword: "#61AFEF",
-  builtIn: "#E6C07B",
-  attribute: "#D19A66",
-  string: "#98C379",
+  background: WS.inputBackground,
+  text: WS.codeText,
+  keyword: WS.codeKeyword,
+  builtIn: WS.codeBuiltIn,
+  attribute: WS.codeAttribute,
+  string: WS.codeString,
 };
 
 const TOKEN_COLORS: Record<PromptTokenKind, string> = {
@@ -70,26 +93,22 @@ const CodeLine = ({ line }: { line: string }) => (
 /** Words are set as a paragraph. Commands and names keep their lines. */
 const Block = ({ block }: { block: AgentPromptBlock }) =>
   block.kind === "text" ? (
-    <Text fontSize="15px" lineHeight="1.55" color={AUTH_COLORS.text}>
+    <Text fontSize="15px" lineHeight="1.55" color={WS.text}>
       {block.lines.join(" ")}
     </Text>
   ) : (
     <Box
       as="pre"
-      // Long commands scroll sideways inside their box, and the keyboard can
-      // reach them to do it.
-      tabIndex={0}
-      overflowX="auto"
       padding="10px 12px"
-      border={`1px solid ${AUTH_COLORS.line}`}
+      border={`1px solid ${WS.line}`}
       borderRadius="10px"
       background={CODE_THEME.background}
       fontFamily={AUTH_FONTS.mono}
       fontSize="12.5px"
       lineHeight="1.6"
       color={CODE_THEME.text}
-      whiteSpace="pre"
-      _focusVisible={FOCUS}
+      whiteSpace="pre-wrap"
+      overflowWrap="anywhere"
     >
       {block.lines.map((line, index) => (
         <React.Fragment key={index}>
@@ -105,6 +124,8 @@ export const AgentPromptModal = ({
   isOpen,
   onClose,
   parts,
+  workloadName,
+  manualPrompt,
   canCopy,
   isCopied,
   onCopy,
@@ -112,6 +133,8 @@ export const AgentPromptModal = ({
   isOpen: boolean;
   onClose: () => void;
   parts: AgentPromptParts;
+  workloadName?: string;
+  manualPrompt?: string;
   /** Not until the prompt has the environment's addresses in it. */
   canCopy: boolean;
   isCopied: boolean;
@@ -123,24 +146,26 @@ export const AgentPromptModal = ({
     size="2xl"
     isCentered
     scrollBehavior="inside"
+    portalProps={{ containerRef: DIALOG_CONTAINER }}
   >
-    <ModalOverlay background="rgba(5, 4, 10, 0.72)" />
+    <ModalOverlay sx={overlayStyle(true)} />
     <ModalContent
-      border={`1px solid ${AUTH_COLORS.line}`}
+      height={manualPrompt ? "100%" : undefined}
+      border={`1px solid ${WS.line}`}
       // The theme makes a modal a full-screen sheet on small screens.
       borderRadius={{ base: "0", lg: "18px" }}
-      background={`linear-gradient(180deg, ${AUTH_COLORS.cardTop}, ${AUTH_COLORS.cardBottom})`}
-      boxShadow={`0 30px 60px -30px ${AUTH_COLORS.cardShadow}`}
-      color={AUTH_COLORS.text}
+      background={`linear-gradient(180deg, ${WS.cardTop}, ${WS.cardBottom})`}
+      boxShadow={`0 30px 60px -30px ${WS.cardShadow}`}
+      color={WS.text}
       fontFamily={AUTH_FONTS.body}
-      sx={AUTH_TEXT_RENDERING}
+      sx={{ ...AUTH_TEXT_RENDERING, ...WS_VARIABLES }}
     >
       <Text
         {...MONO_LABEL}
         padding="26px 32px 0"
         sx={{ [PHONE]: { paddingX: "22px" } }}
       >
-        For your coding agent
+        {workloadName ?? "For your coding agent"}
       </Text>
       <ModalHeader
         as="h2"
@@ -157,52 +182,75 @@ export const AgentPromptModal = ({
       <ModalCloseButton
         top="20px"
         right="20px"
-        color={AUTH_COLORS.textMuted}
+        color={WS.textMuted}
         _hover={{
-          background: AUTH_COLORS.submitHover,
-          color: AUTH_COLORS.text,
+          background: WS.submitHover,
+          color: WS.text,
         }}
         _focusVisible={FOCUS}
       />
       <ModalBody padding="14px 32px 8px" sx={{ [PHONE]: { paddingX: "22px" } }}>
-        <Text fontSize="15px" lineHeight="1.55" color={AUTH_COLORS.textMuted}>
-          {parts.intro.join(" ")}
-        </Text>
-        <Flex
-          as="ol"
-          direction="column"
-          gap="18px"
-          margin="20px 0 12px"
-          listStyleType="none"
-        >
-          {parts.steps.map((blocks, index) => (
-            <Flex as="li" key={index} gap="14px">
-              <Text
-                aria-hidden
-                flex="none"
-                width="20px"
-                fontFamily={AUTH_FONTS.mono}
-                fontSize="13px"
-                // Sits on the first line of the step's text.
-                lineHeight="23px"
-                color={AUTH_COLORS.purple200}
-              >
-                {index + 1}
-              </Text>
-              <Flex direction="column" gap="10px" flex="1" minWidth="0">
-                {blocks.map((block, blockIndex) => (
-                  <Block key={blockIndex} block={block} />
-                ))}
-              </Flex>
+        {manualPrompt ? (
+          <chakra.textarea
+            aria-label="Prompt to copy manually"
+            readOnly
+            value={manualPrompt}
+            onFocus={(event) => event.currentTarget.select()}
+            width="100%"
+            display="block"
+            height="100%"
+            resize="none"
+            padding="12px"
+            color={WS.text}
+            background={WS.inputBackground}
+            border={`1px solid ${WS.line}`}
+            borderRadius="10px"
+            fontFamily={AUTH_FONTS.mono}
+            fontSize={{ base: "16px", lg: "14px" }}
+            _focusVisible={FOCUS}
+          />
+        ) : (
+          <>
+            <Text fontSize="15px" lineHeight="1.55" color={WS.textMuted}>
+              {parts.intro.join(" ")}
+            </Text>
+            <Flex
+              as="ol"
+              direction="column"
+              gap="18px"
+              margin="20px 0 12px"
+              listStyleType="none"
+            >
+              {parts.steps.map((blocks, index) => (
+                <Flex as="li" key={index} gap="14px">
+                  <Text
+                    aria-hidden
+                    flex="none"
+                    width="20px"
+                    fontFamily={AUTH_FONTS.mono}
+                    fontSize="13px"
+                    // Sits on the first line of the step's text.
+                    lineHeight="23px"
+                    color={WS.purple200}
+                  >
+                    {index + 1}
+                  </Text>
+                  <Flex direction="column" gap="10px" flex="1" minWidth="0">
+                    {blocks.map((block, blockIndex) => (
+                      <Block key={blockIndex} block={block} />
+                    ))}
+                  </Flex>
+                </Flex>
+              ))}
             </Flex>
-          ))}
-        </Flex>
+          </>
+        )}
       </ModalBody>
       <ModalFooter
         gap="16px"
         justifyContent="space-between"
         padding="14px 32px"
-        borderTop={`1px solid ${AUTH_COLORS.hairline}`}
+        borderTop={`1px solid ${WS.hairline}`}
         sx={{
           [PHONE]: {
             paddingX: "22px",
@@ -211,40 +259,45 @@ export const AgentPromptModal = ({
           },
         }}
       >
-        <Text
-          fontSize="13px"
-          lineHeight="19.5px"
-          color={AUTH_COLORS.textSubtle}
-        >
-          {canCopy
-            ? "Paste into Claude Code, Cursor or Codex."
-            : "You can copy it once your environment has an address."}
+        <Text fontSize="13px" lineHeight="19.5px" color={WS.textSubtle}>
+          {manualPrompt ? (
+            <chakra.span role="alert">
+              Couldn’t copy. Select the text above and copy it manually.
+            </chakra.span>
+          ) : canCopy ? (
+            "Paste into Claude Code, Cursor or Codex."
+          ) : (
+            "You can copy it once your environment has an address."
+          )}{" "}
+          You’ll need an <AppPasswordLink />.
         </Text>
         <chakra.button
           type="button"
           disabled={!canCopy}
           onClick={onCopy}
+          aria-live="polite"
           flex="none"
           height="44px"
           paddingX="24px"
-          border={`1px solid ${AUTH_COLORS.line}`}
+          minWidth="146px"
+          border={`1px solid ${WS.line}`}
           borderRadius="999px"
-          background={AUTH_COLORS.buttonBackground}
-          color={AUTH_COLORS.white}
+          borderColor={canCopy ? "transparent" : WS.line}
+          background={canCopy ? PRIMARY_FILL : WS.buttonBackground}
+          color={canCopy ? WS.primaryText : WS.textFaint}
           fontFamily={AUTH_FONTS.display}
           fontSize="15px"
           transition="background-color 0.15s ease, border-color 0.15s ease"
           _focusVisible={FOCUS}
           sx={{
             "&:hover:not(:disabled)": {
-              background: AUTH_COLORS.buttonBackgroundHover,
-              borderColor: AUTH_COLORS.lineHover,
+              background: PRIMARY_FILL_HOVER,
             },
-            "&:disabled": { color: AUTH_COLORS.textFaint, cursor: "default" },
+            "&:disabled": { cursor: "default" },
             ...NO_MOTION,
           }}
         >
-          {isCopied ? "Copied" : "Copy prompt"}
+          <CopyPromptLabel isCopied={isCopied} />
         </chakra.button>
       </ModalFooter>
     </ModalContent>

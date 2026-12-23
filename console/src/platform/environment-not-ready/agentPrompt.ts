@@ -63,7 +63,7 @@ function workloadStep(workload: WorkloadKey | undefined): AgentPromptBlock[] {
   const names = sources.map((source) => `${schema}.${source}`).join(", ");
   return [
     text(
-      `Plan three live sources for a ${picked.name.toLowerCase()} workload and one view`,
+      `Plan three live sources for this ${picked.name.toLowerCase()} workload and one view`,
       `that joins them, in a new schema called ${schema}. Use exactly these names:`,
     ),
     code(`sources: ${names}`, `view:    ${schema}.${view}`),

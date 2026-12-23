@@ -17,7 +17,7 @@ import {
 import { keyframes } from "@emotion/react";
 import React from "react";
 
-import { AUTH_COLORS, AUTH_FONTS } from "~/theme/authPage";
+import { AUTH_FONTS } from "~/theme/authPage";
 
 import {
   COMPACT,
@@ -27,14 +27,14 @@ import {
   PHONE,
   STACKED,
 } from "./waitingScreenStyles";
+import { ink, WS } from "./waitingScreenTheme";
 import { getWorkload, WorkloadExample, WorkloadKey } from "./workloads";
 
-const NODE_SHADOW =
-  "inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 5px 12px -5px rgba(0, 0, 0, 0.5)";
+const NODE_SHADOW = `inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 5px 12px -5px ${WS.shadow}`;
 const NODE = {
-  fill: "linear-gradient(180deg, #1F1F25, #16161A)",
-  edge: `inset 0 0 0 1px rgba(255, 255, 255, 0.09), ${NODE_SHADOW}`,
-  rail: "rgba(171, 162, 197, 0.4)",
+  fill: `linear-gradient(180deg, ${WS.nodeTop}, ${WS.nodeBottom})`,
+  edge: `inset 0 0 0 1px ${ink(0.09)}, ${NODE_SHADOW}`,
+  rail: WS.rail,
 };
 
 /** What the diagram shows until a workload with an example is picked. */
@@ -81,7 +81,7 @@ const SOURCE_RING = {
     inset: "0",
     borderRadius: "inherit",
     pointerEvents: "none",
-    boxShadow: `inset 0 0 0 1px ${AUTH_COLORS.purple200}, 0 0 18px rgba(163, 125, 255, 0.24)`,
+    boxShadow: `inset 0 0 0 1px ${WS.purple200}, 0 0 18px rgba(163, 125, 255, 0.24)`,
     opacity: 0,
     animation: `${highlightSource} 600ms ease-out ${EVENT_AT}ms`,
     ...NO_MOTION,
@@ -111,7 +111,7 @@ const Pulse = ({
     d={path}
     pathLength={100}
     fill="none"
-    stroke={AUTH_COLORS.purple100}
+    stroke={WS.purple100}
     strokeWidth="2"
     strokeLinecap="round"
     strokeDasharray="36 100"
@@ -139,12 +139,12 @@ const DemoValue = ({
       fontSize="13px"
       lineHeight="18px"
       sx={{ fontVariantNumeric: "tabular-nums" }}
-      color={AUTH_COLORS.purple100}
+      color={WS.purple100}
     >
       <chakra.span
         gridArea="1 / 1"
         opacity={0}
-        color={AUTH_COLORS.textMuted}
+        color={WS.textMuted}
         animation={`${fadeOut} 150ms ease-out ${(isAgent ? QUERY_AT : updateAt) - 100}ms backwards`}
         sx={NO_MOTION}
       >
@@ -286,7 +286,7 @@ const NodeIcon = ({ icon }: { icon: keyof typeof ICONS }) => (
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
-    color={icon === "view" ? AUTH_COLORS.purple200 : AUTH_COLORS.white}
+    color={icon === "view" ? WS.purple200 : WS.text}
     strokeWidth="1.5"
     strokeLinecap="round"
     strokeLinejoin="round"
@@ -312,14 +312,14 @@ const ObjectName = ({ name }: { name: string }) => (
 );
 
 const NodeLabel = ({ children }: { children: React.ReactNode }) => (
-  <Text {...MONO_LABEL} fontSize="10.5px" lineHeight="1.5">
+  <Text {...MONO_LABEL} color={WS.textMuted} fontSize="10.5px" lineHeight="1.5">
     {children}
   </Text>
 );
 
 const NodeName = ({ name, isObject }: { name: string; isObject?: boolean }) => (
   <Text
-    color={AUTH_COLORS.text}
+    color={WS.text}
     overflowWrap="anywhere"
     sx={SWAP}
     {...(isObject
@@ -336,7 +336,7 @@ const NodeTag = ({ children }: { children: React.ReactNode }) => (
     fontSize="11px"
     lineHeight="1.5"
     letterSpacing="0.04em"
-    color={AUTH_COLORS.textSubtle}
+    color={WS.textMuted}
   >
     {children}
   </Text>
@@ -400,11 +400,7 @@ const Diagram = ({
             cy={middle}
             r={g.height / 2}
           >
-            <stop
-              offset="30%"
-              stopColor={AUTH_COLORS.purple200}
-              stopOpacity="0.72"
-            />
+            <stop offset="30%" stopColor={WS.purple200} stopOpacity="0.72" />
             <stop offset="100%" stopColor={NODE.rail} />
           </radialGradient>
         </defs>
@@ -440,7 +436,7 @@ const Diagram = ({
             cx={cx}
             cy={cy}
             r="3"
-            fill={AUTH_COLORS.purple200}
+            fill={WS.purple200}
             style={{ filter: "drop-shadow(0 0 3px rgba(178, 142, 255, 0.65))" }}
           />
         ))}
@@ -465,7 +461,7 @@ const Diagram = ({
                 marginTop="4px"
                 fontSize="13px"
                 lineHeight="18px"
-                color={AUTH_COLORS.purple100}
+                color={WS.purple100}
                 animation={`${swapIn} 200ms ease-out ${EVENT_AT}ms backwards`}
                 sx={NO_MOTION}
               >
@@ -484,8 +480,8 @@ const Diagram = ({
         top={`${middle}px`}
         width={`${g.viewWidth}px`}
         padding="12px"
-        background="linear-gradient(180deg, #342B47, #1D192A)"
-        boxShadow={`inset 0 0 0 1px color-mix(in srgb, ${AUTH_COLORS.purple200} 55%, transparent), ${NODE_SHADOW}`}
+        background={`linear-gradient(180deg, ${WS.viewTop}, ${WS.viewBottom})`}
+        boxShadow={`inset 0 0 0 1px color-mix(in srgb, ${WS.purple200} 55%, transparent), 0 10px 24px -12px color-mix(in srgb, ${WS.purple400} 48%, transparent), ${NODE_SHADOW}`}
       >
         {g.hasIcons && <NodeIcon icon="view" />}
         <Box minWidth="0">
@@ -566,7 +562,7 @@ export const WhatYouWillBuild = ({
         [PHONE]: { width: "400px" },
       }}
     >
-      <Text {...MONO_LABEL} color={AUTH_COLORS.purple200}>
+      <Text {...MONO_LABEL} color={WS.purple200}>
         {example && picked
           ? `Simulated example · ${picked.name}`
           : "What you can build"}
@@ -580,7 +576,7 @@ export const WhatYouWillBuild = ({
         fontWeight="400"
         lineHeight="1.15"
         letterSpacing="-0.04em"
-        color={AUTH_COLORS.text}
+        color={WS.text}
         sx={{ ...SWAP, [PHONE]: { fontSize: "24px" } }}
       >
         {names.heading}
@@ -592,7 +588,7 @@ export const WhatYouWillBuild = ({
         minHeight="48px"
         fontSize="15px"
         lineHeight="1.6"
-        color={AUTH_COLORS.textMuted}
+        color={WS.textMuted}
         sx={{
           ...SWAP,
           [COMPACT]: { minHeight: "72px" },
@@ -647,10 +643,10 @@ export const WhatYouWillBuild = ({
           height="40px"
           paddingX="8px"
           fontSize="13px"
-          color={AUTH_COLORS.textMuted}
+          color={WS.textMuted}
           borderRadius="8px"
-          _hover={{ color: AUTH_COLORS.purple100 }}
-          _focusVisible={{ outline: `2px solid ${AUTH_COLORS.purple200}` }}
+          _hover={{ color: WS.purple100 }}
+          _focusVisible={{ outline: `2px solid ${WS.purple200}` }}
           sx={{
             [NO_DIAGRAM]: { display: "none" },
             "@media (prefers-reduced-motion: reduce)": { display: "none" },

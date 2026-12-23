@@ -64,8 +64,6 @@ export interface BaseLayoutProps {
   /** Renders only account-scoped navigation. See NavBarProps.accountOnly. */
   accountOnlyNav?: boolean;
   navBarOverride?: React.FunctionComponent;
-  /** Leaves out the page footer, for a page that fills the window itself. */
-  hideFooter?: boolean;
   sectionNav?: React.ReactNode;
 }
 
@@ -158,11 +156,9 @@ export const BaseLayout = (props: BaseLayoutProps) => {
                 </React.Suspense>
               </AppErrorBoundary>
             </Flex>
-            {!props.hideFooter && (
-              <PageFooter>
-                <OrgTag />
-              </PageFooter>
-            )}
+            <PageFooter>
+              <OrgTag />
+            </PageFooter>
           </VStack>
         </HStack>
       </Flex>
