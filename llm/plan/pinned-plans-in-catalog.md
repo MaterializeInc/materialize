@@ -208,12 +208,6 @@ Catalog-open scenarios for pins:
 3. A read-only boot racing a writable leader leaves the pin shard's upper
    where it was.
 
-### `platform-check-lir-corpus` (SQL-923 follow-up)
-
-Platform check that replays `test/sqllogictest/lir-corpus` as MVs across an
-upgrade with pinning enabled, asserting zero fallbacks. Nightly plus a
-path-triggered PR step on execution-side paths. Depends on #41555.
-
 ### `write-pins-at-promotion` (SQL-720)
 
 - On promotion, write the pins for the plans actually running under the
@@ -231,6 +225,15 @@ substitutes the pinned LIR, so there is no boot-time win and the catalog's MIR
 and metainfo describe the fresh plan. Needs decisions on what `optimized_plan`
 and metainfo hold on a pin hit, `EXPLAIN OPTIMIZED PLAN`, and ordering against
 the expression cache (pin first). Write a short design-doc addendum first.
+
+### `platform-check-lir-corpus` (SQL-923 follow-up)
+
+Platform check that replays `test/sqllogictest/lir-corpus` as MVs across an
+upgrade with pinning enabled, asserting zero fallbacks. Nightly plus a
+path-triggered PR step on execution-side paths. Depends on #41555.
+Comes after `read-pins-at-boot`: mzcompose runs the real binary, which can
+only run pins once instantiation is a dyncfg. Before that, the check would
+pass without running any pin.
 
 ### `pin-introspection-and-notices` (SQL-720)
 
