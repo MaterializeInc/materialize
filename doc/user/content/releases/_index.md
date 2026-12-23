@@ -24,8 +24,7 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 *Released to Materialize Self-Managed: 2026-12-23* <br>
 
 ### Improvements {#v26.56-improvements}
-- **Externally issued certificates for balancerd and the Console**: The `Materialize` resource's `balancerdExternalCertificateSpec` and `consoleExternalCertificateSpec` now accept a `secretName` naming an existing Kubernetes TLS Secret, so a deployment can serve a certificate issued outside the cluster instead of one from cert-manager. Create the Secret before setting `secretName`. To rotate the certificate, update the Secret in place, or name a new Secret if it is immutable (<red>*Materialize Self-Managed only*</red>).
-- **Faster point-lookup planning**: Planning a prepared point lookup now skips optimizer passes that cannot change its plan, a step that took 12% of `environmentd` CPU in a profile of point lookups on a 40-column table and that a micro-benchmark on the same shape cut from 15.3 µs to 7.7 µs for a single filter.
+- **Faster point-lookup planning**: Planning a prepared point lookup now skips optimizer passes that cannot change its plan, which reduces `environmentd` CPU use, especially on wide tables.
 
 ### Bug Fixes {#v26.56-bug-fixes}
 - Fixed `EXPLAIN ANALYZE CLUSTER` and `mz_introspection.mz_mappable_objects` reporting a transient ID for materialized views. Queries that join `mz_mappable_objects` to `mz_lir_mapping` on `global_id`, including saved `EXPLAIN ANALYZE ... AS SQL` output, must now join on `part_global_id`.
