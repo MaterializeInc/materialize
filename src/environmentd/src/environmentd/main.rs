@@ -1240,6 +1240,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
                 now,
                 force_builtin_schema_migration,
                 force_catalog_migration: args.unsafe_force_catalog_migration,
+                instantiate_pinned_plans: false,
             })
             .await
             .maybe_terminate("booting server")?;

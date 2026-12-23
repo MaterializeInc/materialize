@@ -147,9 +147,8 @@ pub const ENABLE_EXPRESSION_CACHE: Config<bool> = Config::new(
 pub const ENABLE_PINNED_PLANS: Config<bool> = Config::new(
     "enable_pinned_plans",
     true,
-    "Store the plans of indexes and materialized views durably, and run the \
-     stored plan at boot. Read at startup, so changing it takes effect on the \
-     next restart.",
+    "Store the plans of indexes and materialized views durably. Read at \
+     startup, so changing it takes effect on the next restart.",
     ParameterScope::Environment,
 );
 

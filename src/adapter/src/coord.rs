@@ -1099,6 +1099,9 @@ pub struct Config {
     pub license_key: ValidatedLicenseKey,
     pub external_login_password_mz_system: Option<Password>,
     pub force_builtin_schema_migration: Option<String>,
+    /// Run stored pinned plans at boot in place of freshly optimized ones.
+    /// Testing only: production stores pins but does not run them yet.
+    pub instantiate_pinned_plans: bool,
 }
 
 /// Metadata about an active connection.
@@ -2274,6 +2277,7 @@ impl Coordinator {
         cached_global_exprs: BTreeMap<GlobalId, GlobalExpressions>,
         uncached_local_exprs: BTreeMap<GlobalId, LocalExpressions>,
         pinned_plans: Option<OpeningPins>,
+        instantiate_pinned_plans: bool,
     ) -> Result<(), AdapterError> {
         let bootstrap_start = Instant::now();
         info!("startup: coordinator init: bootstrap beginning");
@@ -2436,7 +2440,11 @@ impl Coordinator {
                 "startup: coordinator init: bootstrap: waited {:?} for the pinned plan store",
                 wait_start.elapsed()
             );
-            self.pinned_plans = Some(pinned_plans::PinnedPlans::new(handle, opened));
+            self.pinned_plans = Some(pinned_plans::PinnedPlans::new(
+                handle,
+                opened,
+                instantiate_pinned_plans,
+            ));
         }
 
         let optimize_dataflows_start = Instant::now();
@@ -4729,6 +4737,7 @@ pub fn serve(
         license_key,
         external_login_password_mz_system,
         force_builtin_schema_migration,
+        instantiate_pinned_plans,
     }: Config,
 ) -> BoxFuture<'static, Result<(Handle, Client), AdapterError>> {
     async move {
@@ -5159,6 +5168,7 @@ pub fn serve(
                             cached_global_exprs,
                             uncached_local_exprs,
                             pinned_plans,
+                            instantiate_pinned_plans,
                         )
                         .await?;
                     coord

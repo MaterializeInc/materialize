@@ -150,8 +150,11 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
 - Back `pinned_or_fresh_plan` and `drop_pinned_plan` with it, record
   `Unpinnable` outcomes, and delete the file backend and
   `--unsafe-pinned-plans-dir` plumbing.
-- Gate on a new dyncfg. Its production default is a product decision: ask,
-  and use the `mz-feature-flags` skill.
+- Gate on a new dyncfg, `enable_pinned_plans`, on by default: production
+  writes pins so the write path is exercised, but nothing runs them.
+  Running pins at boot sits behind `Config::instantiate_pinned_plans`, which
+  only the test harness sets (`with_pinned_plan_instantiation`), so the
+  existing end-to-end tests keep checking that pins run correctly.
 - Read the enable dyncfg once at boot. When enabled, set
   `pinned_plan_watermark` in the boot transaction if unset, pass it to the
   open, and count `Lookup::Lost` in the lost-write counter. When
@@ -219,6 +222,9 @@ path-triggered PR step on execution-side paths. Depends on #41555.
   where future `LIR_VERSION` migrations go.
 
 ### `read-pins-at-boot` (SQL-720)
+
+Turn `Config::instantiate_pinned_plans` into a dyncfg; its production default
+is a product decision.
 
 Consult the pin before optimizing at boot. Today boot optimizes fully and then
 substitutes the pinned LIR, so there is no boot-time win and the catalog's MIR

@@ -9220,7 +9220,8 @@ fn test_pinned_plans() {
     let data_dir = tempfile::tempdir().unwrap();
     let harness = test_util::TestHarness::default()
         .unsafe_mode()
-        .data_directory(data_dir.path());
+        .data_directory(data_dir.path())
+        .with_pinned_plan_instantiation();
     let join = "SELECT t1.a FROM t1 JOIN t2 ON t1.a = t2.a";
     let global_id = |client: &mut postgres::Client, name: &str| -> String {
         client
@@ -9415,6 +9416,7 @@ fn test_pinned_plans_read_only() {
     let harness = test_util::TestHarness::default()
         .unsafe_mode()
         .data_directory(data_dir.path())
+        .with_pinned_plan_instantiation()
         .with_deploy_generation(1);
 
     let leader = harness.clone().start_blocking();
@@ -9488,6 +9490,7 @@ fn test_pinned_plans_survive_apply_replacement() {
     let harness = test_util::TestHarness::default()
         .unsafe_mode()
         .data_directory(data_dir.path())
+        .with_pinned_plan_instantiation()
         .with_system_parameter_default(
             "enable_replacement_materialized_views".into(),
             "true".into(),
@@ -9643,6 +9646,7 @@ fn test_pinned_plans_survive_alters() {
     let harness = test_util::TestHarness::default()
         .unsafe_mode()
         .data_directory(data_dir.path())
+        .with_pinned_plan_instantiation()
         .with_system_parameter_default("enable_logical_compaction_window".into(), "true".into());
     // Each item's schema and name once the ALTERs below have run.
     let items = [("s2", "v_idx2"), ("s2", "mv2"), ("s2", "mv_idx")];

@@ -526,6 +526,7 @@ fn lir_corpus_covers_lir() {
     let harness = test_util::TestHarness::default()
         .unsafe_mode()
         .data_directory(data_dir.path())
+        .with_pinned_plan_instantiation()
         .with_system_parameter_default("enable_load_generator_datums".into(), "true".into());
 
     // What each view should return, keyed by schema-qualified name.
