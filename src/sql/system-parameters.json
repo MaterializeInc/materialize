@@ -4205,6 +4205,15 @@
       "dyncfg": true
     },
     {
+      "name": "storage_freeze_on_definite_error",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Prototype. Whether a source table that permanently loses its upstream keeps serving its last good contents, with an advancing frontier, instead of recording the error and closing.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "storage_persist_sink_description_lookahead",
       "typeName": "duration",
       "default": "10 s",

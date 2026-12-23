@@ -945,6 +945,7 @@ UNINTERESTING_SYSTEM_PARAMETERS = [
     "pg_schema_validation_interval",
     "pg_source_replication_slot_creation_timeout",
     "pg_source_validate_timeline",
+    "storage_freeze_on_definite_error",
     "sql_server_source_validate_restore_history",
     "storage_enforce_external_addresses",
     "storage_upsert_prevent_snapshot_buffering",

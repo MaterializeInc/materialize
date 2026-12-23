@@ -41,6 +41,7 @@ use mz_persist_client::cache::PersistClientCache;
 use mz_repr::{Diff, GlobalId, RelationDesc, Row};
 use mz_storage_types::configuration::StorageConfiguration;
 use mz_storage_types::controller::CollectionMetadata;
+use mz_storage_types::dyncfgs::STORAGE_FREEZE_ON_DEFINITE_ERROR;
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::{SourceConnection, SourceExport, SourceTimestamp};
 use mz_timely_util::antichain::AntichainExt;
@@ -56,18 +57,19 @@ use timely::dataflow::operators::core::Map as _;
 use timely::dataflow::operators::generic::OutputBuilder;
 use timely::dataflow::operators::generic::builder_rc::OperatorBuilder as OperatorBuilderRc;
 use timely::dataflow::operators::vec::Broadcast;
-use timely::dataflow::operators::{CapabilitySet, Inspect, Leave};
+use timely::dataflow::operators::{Capability, CapabilitySet, Inspect, Leave};
 use timely::dataflow::{Scope, StreamVec};
 use timely::order::TotalOrder;
-use timely::progress::frontier::MutableAntichain;
+use timely::progress::frontier::{AntichainRef, MutableAntichain};
 use timely::progress::{Antichain, Timestamp};
 use tokio::sync::{Semaphore, watch};
 use tokio_stream::wrappers::WatchStream;
-use tracing::trace;
+use tracing::{trace, warn};
 
 use crate::healthcheck::{HealthStatusMessage, HealthStatusUpdate};
 use crate::metrics::StorageMetrics;
 use crate::metrics::source::SourceMetrics;
+use crate::source::probe;
 use crate::source::reclock::ReclockOperator;
 use crate::source::types::{
     Probe, ResumeUppers, SourceMessage, SourceOutput, SourceRender, StackedCollection,
@@ -319,6 +321,10 @@ where
 
     let mut health_streams = vec![];
 
+    let freeze_enabled = STORAGE_FREEZE_ON_DEFINITE_ERROR.get(config.config.config_set());
+    // Every worker's freeze operator has to see the probes, whichever worker produces them.
+    let probe_stream = probe_stream.broadcast();
+
     for (id, export) in exports {
         let name = format!("SourceGenericStats({})", id);
         let mut builder = OperatorBuilderRc::new(name, scope.clone());
@@ -332,6 +338,10 @@ where
         let mut output = OutputBuilder::<_, CapacityContainerBuilder<_>>::from(output);
 
         let mut input = builder.new_input(export.inner, Pipeline);
+        // Disconnected from the outputs, because sources hold their probe capability at the
+        // minimum for as long as they run.
+        let mut probe_input =
+            builder.new_input_connection(probe_stream.clone(), Pipeline, std::iter::empty());
         export_collections.insert(id, new_export.as_collection());
 
         let bytes_read_counter = config.metrics.source_defs.bytes_read.clone();
@@ -341,14 +351,39 @@ where
             .expect("statistics initialized")
             .clone();
 
+        let has_committed_data = config
+            .resume_uppers
+            .get(&id)
+            .is_some_and(|upper| !upper.less_equal(&mz_repr::Timestamp::minimum()));
+
         builder.build(move |mut caps| {
             let mut health_cap = Some(caps.remove(0));
+            let mut freezer =
+                freeze_enabled.then(|| ExportFreezer::new(caps.remove(0), has_committed_data));
 
             move |frontiers| {
                 let mut last_status = None;
                 let mut health_output = health_output.activate();
 
+                probe_input.for_each(|_, probes| {
+                    if let Some(freezer) = &mut freezer {
+                        for probe in probes.drain(..) {
+                            freezer.observe_probe(probe.upstream_frontier);
+                        }
+                    }
+                });
+
                 if frontiers[0].is_empty() {
+                    if let Some(freezer) = &mut freezer {
+                        let released = freezer.advance(frontiers[0].frontier());
+                        let mut output = output.activate();
+                        for (cap, update) in released {
+                            output.session(&cap).give(update);
+                        }
+                        if freezer.just_froze() {
+                            warn!("source({source_id}) export {id} lost its upstream, freezing");
+                        }
+                    }
                     health_cap = None;
                     return;
                 }
@@ -390,9 +425,20 @@ where
                             }
                         }
                     }
+                    if let Some(freezer) = &mut freezer {
+                        freezer.withhold_errors(data);
+                    }
                     let mut output = output.activate();
                     output.session(&cap).give_container(data);
                 });
+
+                if let Some(freezer) = &mut freezer {
+                    let released = freezer.advance(frontiers[0].frontier());
+                    let mut output = output.activate();
+                    for (cap, update) in released {
+                        output.session(&cap).give(update);
+                    }
+                }
             }
         });
     }
@@ -407,7 +453,7 @@ where
     // the recursion limit. `inspect_core` has no such bound, so the cascade
     // never starts. We iterate the container by hand to recover the per-item
     // callback.
-    probe_stream.broadcast().inspect_core(move |event| {
+    probe_stream.inspect_core(move |event| {
         if let Ok((_, data)) = event {
             for probe in data {
                 // We don't care if the receiver is gone
@@ -421,6 +467,113 @@ where
         health.concatenate_flatten::<_, CapacityContainerBuilder<_>>(health_streams),
         tokens,
     )
+}
+
+/// Keeps the export of a source that hit a fatal error open, without the error.
+///
+/// A fatal error is one that is followed by the export's frontier becoming empty. An error the
+/// frontier later passes belongs to the data, such as an undecodable row, and is released
+/// unchanged. Telling the two apart requires withholding every error until the frontier moves.
+///
+/// Once frozen, the export's frontier follows the probed upstream frontier, which claims that
+/// nothing happened upstream after the last ingested update.
+///
+/// TODO: Frozenness is not durable. An export whose source outlives it, for example after a
+/// `TRUNCATE`, resumes past the error on restart and ingests later upstream changes. A source that
+/// is itself lost meets the same error again and refreezes.
+struct ExportFreezer<T: Timestamp> {
+    /// Held at the input frontier while the export is live. Empty once this worker has no part in
+    /// keeping the export open.
+    caps: CapabilitySet<T>,
+    withheld: Vec<ExportUpdate<T>>,
+    /// Whether there are contents to serve. An export that fails before its snapshot has none, and
+    /// must report the error instead of appearing empty.
+    has_data: bool,
+    frozen: bool,
+    announced: bool,
+    probed: Antichain<T>,
+}
+
+type ExportUpdate<T> = (Result<SourceMessage, DataflowError>, T, Diff);
+
+impl<T: Timestamp> ExportFreezer<T> {
+    fn new(cap: Capability<T>, has_data: bool) -> Self {
+        Self {
+            caps: CapabilitySet::from_elem(cap),
+            withheld: Vec::new(),
+            has_data,
+            frozen: false,
+            announced: false,
+            probed: Antichain::from_elem(T::minimum()),
+        }
+    }
+
+    fn observe_probe(&mut self, upstream_frontier: Antichain<T>) {
+        if PartialOrder::less_equal(&self.probed, &upstream_frontier) {
+            self.probed = upstream_frontier;
+        }
+        self.follow_probe();
+    }
+
+    fn withhold_errors(&mut self, data: &mut Vec<ExportUpdate<T>>) {
+        if data.iter().any(|(message, _, _)| message.is_err()) {
+            let (errors, oks) = data.drain(..).partition(|(message, _, _)| message.is_err());
+            *data = oks;
+            let errors: Vec<_> = errors;
+            self.withheld.extend(errors);
+        }
+    }
+
+    /// Reacts to the export's input frontier, returning the withheld errors to emit.
+    fn advance(&mut self, frontier: AntichainRef<'_, T>) -> Vec<(Capability<T>, ExportUpdate<T>)> {
+        if self.frozen || self.caps.is_empty() {
+            return Vec::new();
+        }
+
+        if frontier.is_empty() {
+            // Only the worker that saw the error keeps the export open. That is enough to hold
+            // back the global frontier.
+            if self.has_data && !self.withheld.is_empty() {
+                self.frozen = true;
+                self.withheld.clear();
+                self.follow_probe();
+                return Vec::new();
+            }
+            let released = std::mem::take(&mut self.withheld);
+            let released = released
+                .into_iter()
+                .map(|update| (self.caps.delayed(&update.1), update))
+                .collect();
+            self.caps = CapabilitySet::new();
+            return released;
+        }
+
+        let (withheld, released): (Vec<_>, Vec<_>) = std::mem::take(&mut self.withheld)
+            .into_iter()
+            .partition(|(_, time, _)| frontier.less_equal(time));
+        self.withheld = withheld;
+        let released = released
+            .into_iter()
+            .map(|update| (self.caps.delayed(&update.1), update))
+            .collect();
+        self.has_data |= !frontier.less_equal(&T::minimum());
+        self.caps.downgrade(frontier.iter());
+        released
+    }
+
+    fn follow_probe(&mut self) {
+        // An empty probe means the source finished, which a frozen export must not.
+        if self.frozen && !self.probed.is_empty() {
+            let current = Antichain::from_iter(self.caps.iter().map(|cap| cap.time().clone()));
+            if PartialOrder::less_equal(&current, &self.probed) {
+                self.caps.downgrade(self.probed.iter());
+            }
+        }
+    }
+
+    fn just_froze(&mut self) -> bool {
+        self.frozen && !std::mem::replace(&mut self.announced, true)
+    }
 }
 
 /// Mints new contents for the remap shard based on summaries about the source
@@ -447,7 +600,7 @@ where
         source_exports: _,
         worker_id,
         worker_count,
-        timestamp_interval: _,
+        timestamp_interval,
         remap_metadata,
         as_of,
         resume_uppers: _,
@@ -457,7 +610,7 @@ where
         persist_clients,
         statistics: _,
         shared_remap_upper,
-        config: _,
+        config,
         remap_collection_id,
         busy_signal: _,
     } = config;
@@ -523,6 +676,14 @@ where
         cap_set.downgrade(initial_batch.upper);
 
         let mut prev_probe_ts: Option<mz_repr::Timestamp> = None;
+        // With freezing enabled, the clock outlives the source reader so that frozen exports keep
+        // advancing.
+        //
+        // TODO: This also keeps sources that finish without an error open. The reader has to report
+        // why it stopped before this can be anything but a prototype.
+        let freeze_enabled = STORAGE_FREEZE_ON_DEFINITE_ERROR.get(config.config_set());
+        let mut last_upstream: Option<Antichain<FromTime>> = None;
+        let mut frozen_ticker = probe::Ticker::new(move || timestamp_interval, now_fn.clone());
 
         while !cap_set.is_empty() {
             // We only mint bindings after a successful probe.
@@ -533,15 +694,23 @@ where
                     _ => false,
                 })
                 .await
-                .map(|probe| (*probe).clone())
-                .unwrap_or_else(|_| {
-                    Some(Probe {
-                        probe_ts: now_fn().into(),
-                        upstream_frontier: Antichain::new(),
-                    })
-                });
+                .map(|probe| (*probe).clone());
+            let new_probe = match (new_probe, &last_upstream) {
+                (Ok(probe), _) => probe,
+                (Err(_), Some(upstream_frontier)) if freeze_enabled => Some(Probe {
+                    probe_ts: frozen_ticker.tick().await,
+                    upstream_frontier: upstream_frontier.clone(),
+                }),
+                (Err(_), _) => Some(Probe {
+                    probe_ts: now_fn().into(),
+                    upstream_frontier: Antichain::new(),
+                }),
+            };
 
             let probe = new_probe.expect("known to be Some");
+            if !probe.upstream_frontier.is_empty() {
+                last_upstream = Some(probe.upstream_frontier.clone());
+            }
             prev_probe_ts = Some(probe.probe_ts);
 
             let binding_ts = probe.probe_ts;
