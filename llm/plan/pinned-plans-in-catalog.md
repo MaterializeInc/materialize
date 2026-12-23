@@ -131,6 +131,13 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
 - Fence, batching, bounded retries, and metrics, as above.
 - Not wired into the coordinator.
 
+### `pinned-plan-test-hooks` (SQL-719)
+
+- `TestServer::pinned_plan_shard`, which reads the shard id from the durable
+  catalog read-only, so tests can use `mz_catalog::pinned_plans::testing`
+  (`records`, `corrupt`, `upper`). Enables `mz-catalog/test` from
+  `environmentd`'s `test` feature. No behavior change.
+
 ### `use-catalog-store-instead-of-files` (SQL-719)
 
 - Spawn the open where catalog open reads the expression cache dyncfg, after
@@ -150,14 +157,49 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
   open, and count `Lookup::Lost` in the lost-write counter. When
   disabled, clear it and do not open the store.
 - Open the store after `durable_migrate`, which allocates its shard for
-  existing environments.
+  existing environments. Take the item ids for stale removal before
+  migrations, from the committed state: the boot transaction commits after
+  the store's open, so a migration's drop that never commits must not cost
+  its item its record.
 - Pass the persist client's `dyncfgs`, which receive system-variable updates,
   so `pinned_plan_write_retry_max_duration` can change at runtime.
 - Port `test_pinned_plans_dir`, `test_pinned_plans_read_only`, and
   `test_pinned_plans_survive_apply_replacement` in
   `src/environmentd/tests/server.rs` to the dyncfg. Add a test per ALTER that
   touches an index or MV, asserting whether its pin survives, and a test that
-  a simulated lost write is counted at boot.
+  a simulated lost write is counted at boot. Records land after the DDL
+  returns, so tests wait for them. The read-only test compares the shard's
+  upper across the read-only boot, which shows it wrote nothing at all.
+- Port `lir_corpus_covers_lir` the same way.
+
+### `catalog-open-turmoil-harness` (on hold)
+
+Hold until adapter reviewers weigh in on whether they want it.
+
+A turmoil harness that runs a full `Catalog::open` per simulated host, with
+a chosen access mode, deploy generation, and version, helpers to create user
+indexes and materialized views, and crashes at any step. The existing
+harness in `src/adapter/src/catalog/open/builtin_schema_migration_tests.rs`
+drives only `Migration::run`. Useful beyond pins: read-only opens racing a
+writable leader (the SQL-916 class, for the expression cache too), builtin
+migrations interacting with `durable_migrate` and the boot commit, 0dt
+promotion, and future concurrent `environmentd` processes. First test: an
+existing behavior, such as the expression cache's read-only open. Risks:
+catalog open runs some work on blocking threads outside turmoil's scheduler,
+so a failing seed may not replay exactly; creating items without the
+coordinator needs catalog expertise.
+
+### `pinned-plan-boot-turmoil` (on hold, after the harness)
+
+Catalog-open scenarios for pins:
+
+1. A crash after the store's open fenced and removed stale records, before
+   the boot transaction commits, around a migration that drops an item. The
+   next boot finds every surviving item's record.
+2. A boot with pinning disabled between two enabled boots. Items created in
+   between are not reported lost.
+3. A read-only boot racing a writable leader leaves the pin shard's upper
+   where it was.
 
 ### `platform-check-lir-corpus` (SQL-923 follow-up)
 
