@@ -12,8 +12,8 @@ SQL-923 already wired the seams. `Coordinator::pinned_or_fresh_plan`
 (`src/adapter/src/coord/pinned_plans.rs`) runs at index and MV creation
 (`create_index.rs`, `create_materialized_view.rs`) and at boot (`coord.rs`,
 the index and MV arms of the bootstrap loop). `drop_pinned_plan` runs from
-`catalog_implications.rs`. Pins currently live in a test-only directory set by
-`--unsafe-pinned-plans-dir`. Only that storage is throwaway.
+`catalog_implications.rs`. Until `use-catalog-store-instead-of-files`, pins lived in a test-only
+directory set by `--unsafe-pinned-plans-dir`. Only that storage was throwaway.
 
 ## Decisions
 
@@ -163,11 +163,15 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
   its item its record.
 - Pass the persist client's `dyncfgs`, which receive system-variable updates,
   so `pinned_plan_write_retry_max_duration` can change at runtime.
-- Port `test_pinned_plans_dir`, `test_pinned_plans_read_only`, and
+- Port `test_pinned_plans_dir` (now `test_pinned_plans`),
+  `test_pinned_plans_read_only`, and
   `test_pinned_plans_survive_apply_replacement` in
-  `src/environmentd/tests/server.rs` to the dyncfg. Add a test per ALTER that
-  touches an index or MV, asserting whether its pin survives, and a test that
-  a simulated lost write is counted at boot. Records land after the DDL
+  `src/environmentd/tests/server.rs` to the store.
+  `test_pinned_plans_survive_alters` runs every ALTER that reaches an index or
+  MV (renames of the item, its inputs, schema, and cluster, schema and
+  cluster swaps, RETAIN HISTORY, OWNER) and checks the pins stay unchanged
+  and run after a restart. `test_pinned_plans_count_lost_writes` removes a
+  record and checks the boot counts it and repins. Records land after the DDL
   returns, so tests wait for them. The read-only test compares the shard's
   upper across the read-only boot, which shows it wrote nothing at all.
 - Port `lir_corpus_covers_lir` the same way.

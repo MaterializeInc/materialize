@@ -7,114 +7,87 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Test-only storage for pinned plans, set by `--unsafe-pinned-plans-dir`.
+//! Pinned plans, stored durably by [`mz_catalog::pinned_plans`].
 //!
-//! Each index and materialized view dataflow is pinned in a JSON file named
-//! after its export's `GlobalId`. When the coordinator plans one of these
-//! items, at creation or at boot, it runs the stored plan in place of the
-//! freshly optimized one, and pins the fresh one when nothing is stored. A
-//! test can thereby create items on one release and run their plans on the
-//! next.
+//! Each index and materialized view dataflow is pinned when it is created and
+//! when boot finds it without a usable record. At boot, the coordinator runs
+//! the stored plan in place of the freshly optimized one.
 //!
 //! Only the LIR plan is substituted. The optimized MIR plan and the dataflow
 //! metainfo, including optimizer notices and index usage, still describe the
 //! fresh plan.
-//!
-//! The directory belongs to one environment, like its persist state. A file
-//! left from another environment is instantiated against whatever item now
-//! has its id.
-// TODO(SQL-720): pins will be stored durably in the catalog. Then this module
-// goes away and `Coordinator::pinned_or_fresh_plan` loads from the catalog.
 
-use std::path::PathBuf;
-use std::{fs, io};
+use std::collections::BTreeSet;
 
+use mz_catalog::pinned_plans::{Lookup, OpenedPins, PinRecord, PinnedPlanStoreHandle};
 use mz_compute_types::dataflows::LirDataflowDescription;
-use mz_compute_types::plan::pinned::{self, PinError, PinnedDataflow};
+use mz_compute_types::plan::pinned::{PinError, PinnedDataflow};
 use mz_repr::GlobalId;
 use tracing::{debug, warn};
 
 use crate::coord::Coordinator;
 use crate::optimize::pinned::CatalogInstantiationContext;
 
-/// A directory of pinned plans keyed by `GlobalId`.
+/// The coordinator's access to the pinned plan store.
 #[derive(Debug)]
-pub(crate) struct PinnedPlanFiles {
-    dir: PathBuf,
+pub(crate) struct PinnedPlans {
+    handle: PinnedPlanStoreHandle,
+    /// The store's contents at open. `None` once bootstrap has planned every
+    /// item, so the decoded plans are not held for the process's lifetime.
+    opened: Option<OpenedPins>,
 }
 
-impl PinnedPlanFiles {
-    pub(crate) fn new(dir: PathBuf) -> Self {
-        PinnedPlanFiles { dir }
-    }
-
-    fn path(&self, id: GlobalId) -> PathBuf {
-        self.dir.join(format!("{id}.json"))
-    }
-
-    fn load(&self, id: GlobalId) -> Result<Option<PinnedDataflow>, String> {
-        let path = self.path(id);
-        match fs::read(&path) {
-            Ok(bytes) => pinned::from_json(&bytes)
-                .map(Some)
-                .map_err(|e| format!("parsing {}: {e}", path.display())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("reading {}: {e}", path.display())),
+impl PinnedPlans {
+    pub(crate) fn new(handle: PinnedPlanStoreHandle, opened: OpenedPins) -> Self {
+        PinnedPlans {
+            handle,
+            opened: Some(opened),
         }
     }
 
-    fn store(&self, id: GlobalId, pinned: &PinnedDataflow) -> Result<(), String> {
-        let path = self.path(id);
-        let json = serde_json::to_vec_pretty(pinned).expect("pinned plans serialize");
-        // A crash or a full disk mid-write leaves only the temporary file, so
-        // `load` never sees a partial pin.
-        let tmp = path.with_extension("json.tmp");
-        fs::create_dir_all(&self.dir)
-            .and_then(|()| fs::write(&tmp, json))
-            .and_then(|()| fs::rename(&tmp, &path))
-            .map_err(|e| format!("writing {}: {e}", path.display()))
-    }
-
-    fn remove(&self, id: GlobalId) -> Result<(), String> {
-        let path = self.path(id);
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("removing {}: {e}", path.display())),
-        }
+    pub(crate) fn bootstrap_complete(&mut self) {
+        self.opened = None;
     }
 }
 
 impl Coordinator {
-    /// Returns the plan stored for `id` in place of `plan`, or pins `plan`
-    /// and stores it when nothing usable is stored. Returns `plan` as it is
-    /// when `--unsafe-pinned-plans-dir` is unset or `plan` cannot be pinned.
+    /// Returns the plan stored for `id` in place of `plan`, or `plan` itself
+    /// when nothing usable is stored. Returns `plan` as it is when pinning is
+    /// disabled.
     ///
     /// `id` must name a catalog item already, since pinning and instantiation
     /// both look it up.
     ///
-    /// A stored plan that cannot be read or instantiated is replaced by the
-    /// pin of `plan`. That, and any unexpected failure to pin or store `plan`,
+    /// Unless the store holds a record for `id`, a writable process writes one
+    /// without waiting for it to land: the pin of `plan`, or why `plan` could
+    /// not be pinned. A stored plan that cannot be read or instantiated, or a
+    /// failure to pin `plan` for a reason other than a builtin dependency,
     /// increments `mz_pinned_plan_fallbacks_total`, which a test that expects
     /// to run its stored plans should assert is zero.
-    ///
-    /// A read-only process loads and counts like any other but never writes
-    /// or removes pins.
     pub(crate) fn pinned_or_fresh_plan(
-        &self,
+        &mut self,
         id: GlobalId,
         plan: LirDataflowDescription,
     ) -> LirDataflowDescription {
-        let Some(files) = &self.pinned_plans else {
+        let Some(pinned_plans) = &mut self.pinned_plans else {
             return plan;
+        };
+        let lookup = match &mut pinned_plans.opened {
+            Some(opened) => opened.take(id),
+            // Items created after boot are new, so the store has nothing for
+            // them.
+            None => Lookup::Unrecorded,
         };
         let fallback = |e: String| {
             warn!("pinned plan for {id}: {e}");
             self.metrics.pinned_plan_fallbacks.inc();
         };
 
-        match files.load(id) {
-            Ok(Some(pinned)) => {
+        match lookup {
+            Lookup::Recorded {
+                record: PinRecord::Pinned(pinned),
+                ..
+            } => {
                 let ctx = CatalogInstantiationContext {
                     catalog: self.catalog().state(),
                     transient_ids: &self.transient_id_gen,
@@ -124,43 +97,59 @@ impl Coordinator {
                     Err(e) => fallback(format!("instantiating: {e}")),
                 }
             }
-            Ok(None) => {}
-            Err(e) => fallback(e),
+            Lookup::Recorded {
+                record: PinRecord::Unpinnable(_),
+                ..
+            } => return plan,
+            Lookup::Unreadable(e) => fallback(format!("reading: {e}")),
+            Lookup::Lost => {
+                warn!("pinned plan for {id}: its record was never written");
+                self.metrics.pinned_plan_lost_writes.inc();
+            }
+            Lookup::NewerOnly | Lookup::Unrecorded => {}
         }
 
-        // A read-only process leaves the directory to the leader. Repinning
-        // here would replace a stored plan it failed to load, and the promoted
+        // A read-only process leaves the store to the leader. Repinning here
+        // would replace a stored plan it failed to load, and the promoted
         // leader, which restarts with a fresh counter, would then load the
         // repin without counting the failure.
         if self.controller.read_only() {
             return plan;
         }
-        match PinnedDataflow::pin(plan.clone(), self.catalog().state()) {
-            Ok(pinned) => {
-                if let Err(e) = files.store(id, &pinned) {
-                    fallback(e);
-                }
-            }
+        let record = match PinnedDataflow::pin(plan.clone(), self.catalog().state()) {
+            Ok(pinned) => PinRecord::Pinned(pinned),
             // Dataflows that depend on builtins are routine and run unpinned.
             Err(
                 e @ (PinError::BuiltinCollection(_)
                 | PinError::BuiltinRelation { .. }
                 | PinError::UnstableDependency { .. }),
-            ) => debug!("not pinning {id}: {e}"),
-            Err(e) => fallback(format!("pinning: {e}")),
-        }
+            ) => {
+                debug!("not pinning {id}: {e}");
+                PinRecord::Unpinnable(e.to_string())
+            }
+            Err(e) => {
+                fallback(format!("pinning: {e}"));
+                PinRecord::Unpinnable(e.to_string())
+            }
+        };
+        let pinned_plans = self.pinned_plans.as_ref().expect("checked above");
+        // Not awaited: the store's metrics show a write that does not land,
+        // and the next boot reports it as lost.
+        drop(
+            pinned_plans
+                .handle
+                .update(vec![(id, record)], BTreeSet::new()),
+        );
         plan
     }
 
-    /// Removes the plan stored for `id`, the export of a dropped index or
+    /// Removes the records stored for `id`, the export of a dropped index or
     /// materialized view.
     pub(crate) fn drop_pinned_plan(&self, id: GlobalId) {
-        if let Some(files) = &self.pinned_plans
+        if let Some(pinned_plans) = &self.pinned_plans
             && !self.controller.read_only()
         {
-            if let Err(e) = files.remove(id) {
-                warn!("pinned plan for {id}: {e}");
-            }
+            drop(pinned_plans.handle.update(Vec::new(), BTreeSet::from([id])));
         }
     }
 }

@@ -1232,6 +1232,19 @@ impl<'a> Transaction<'a> {
             .collect())
     }
 
+    /// The `GlobalId` the next [`Self::allocate_user_item_ids`] returns first.
+    pub fn next_user_item_global_id(&self) -> GlobalId {
+        let next_id = self
+            .id_allocator
+            .items()
+            .get(&IdAllocKey {
+                name: USER_ITEM_ALLOC_KEY.to_string(),
+            })
+            .unwrap_or_else(|| panic!("{USER_ITEM_ALLOC_KEY} id allocator missing"))
+            .next_id;
+        GlobalId::User(next_id)
+    }
+
     pub fn allocate_system_replica_id(&mut self) -> Result<ReplicaId, CatalogError> {
         let id = self.get_and_increment_id(SYSTEM_REPLICA_ID_ALLOC_KEY.to_string())?;
         Ok(ReplicaId::System(id))

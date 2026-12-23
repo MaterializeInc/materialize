@@ -970,6 +970,7 @@ UNINTERESTING_SYSTEM_PARAMETERS = [
     "enable_0dt_hydrate_migrated_builtin_mvs",
     "plan_insights_notice_fast_path_clusters_optimize_duration",
     "enable_expression_cache",
+    "enable_pinned_plans",
     "pinned_plan_write_retry_max_duration",
     "mz_metrics_lgalloc_map_refresh_interval",
     "mz_metrics_lgalloc_refresh_interval",
