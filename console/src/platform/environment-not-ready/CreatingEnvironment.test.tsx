@@ -13,9 +13,11 @@ import React from "react";
 import { dummyValidUser } from "~/external-library-wrappers/__mocks__/frontegg";
 import { getStore } from "~/jotai";
 import {
+  currentRegionIdAtom,
   EnabledEnvironment,
   Environment,
   EnvironmentStatus,
+  environmentsWithHealth,
   LoadedEnvironment,
   mergeEnvironmentsWithHealth,
 } from "~/store/environments";
@@ -28,8 +30,10 @@ import {
   setFakeEnvironment,
 } from "~/test/utils";
 
+import { buildAgentPrompt } from "./agentPrompt";
 import { EnvironmentNotReadyRoutes } from "./EnvironmentNotReadyRoutes";
 import { getSetupProgress, getSetupStage } from "./setupProgress";
+import { getWorkload, WORKLOADS } from "./workloads";
 
 const enabledWith = (
   status: EnvironmentStatus,
@@ -69,6 +73,21 @@ const activeStage = () =>
   within(screen.getByRole("list", { name: "Environment setup stages" }))
     .getAllByRole("listitem")
     .find((item) => item.getAttribute("aria-current") === "step");
+
+/**
+ * What the prompt's dialog says. It opens the dialog, reads it and closes it
+ * again, because the page behind an open dialog is hidden from queries.
+ */
+const prompt = async (user: ReturnType<typeof userEvent.setup>) => {
+  await user.click(screen.getByRole("button", { name: "Show prompt" }));
+  const dialog = await screen.findByRole("dialog", { name: "Agent prompt" });
+  const text = dialog.textContent ?? "";
+  await user.keyboard("{Escape}");
+  await waitFor(() =>
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+  );
+  return text;
+};
 
 describe("CreatingEnvironment", () => {
   it("shows the environment being created", async () => {
@@ -192,6 +211,213 @@ describe("CreatingEnvironment, choosing how to start", () => {
       await screen.findByText("Start with the SQL Shell quickstart."),
     ).toBeVisible();
   });
+
+  it("shapes the agent prompt by what is being built, or not at all", async () => {
+    const user = userEvent.setup();
+    await renderPage(creatingEnvironment);
+    await screen.findByText("Creating your environment.");
+
+    expect(await prompt(user)).toContain("Ask me what I'm building.");
+
+    const gaming = screen.getByRole("button", { name: "Gaming" });
+    await user.click(gaming);
+    expect(gaming).toHaveAttribute("aria-pressed", "true");
+    const gamingPrompt = await prompt(user);
+    expect(gamingPrompt).toContain("for a gaming workload");
+    // The same names as the diagram beside it.
+    expect(gamingPrompt).toContain(
+      "sources: gaming.players, gaming.matches, gaming.purchases",
+    );
+    expect(gamingPrompt).toContain("view:    gaming.player_leaderboard");
+
+    await user.click(gaming);
+    expect(gaming).toHaveAttribute("aria-pressed", "false");
+    expect(await prompt(user)).toContain("Ask me what I'm building.");
+  });
+
+  it("fills in the environment's addresses once it has them", async () => {
+    const user = userEvent.setup();
+    await renderPage(creatingEnvironment);
+    await screen.findByText("Creating your environment.");
+    expect(await prompt(user)).toContain(
+      "postgres://user%40example.com@[YOUR HOST]:6875/materialize",
+    );
+
+    await pollReturns(enabledWith(booting));
+    const text = await prompt(user);
+    expect(text).toContain(
+      "postgres://user%40example.com@8zpze6ltqnsjok9vvf2i99st5.us-east-1.aws.example.com:6875/materialize?sslmode=require",
+    );
+    expect(text).toContain(
+      "https://8zpze6ltqnsjok9vvf2i99st5.us-east-1.aws.example.com/api/mcp/developer",
+    );
+  });
+
+  it("says the prompt was copied", async () => {
+    const user = userEvent.setup();
+    document.execCommand = vi.fn(() => true);
+    await renderPage(enabledWith(booting));
+
+    await user.click(
+      await screen.findByRole("button", { name: "Copy prompt" }),
+    );
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeVisible();
+    expect(
+      screen.getByText("Your agent can start now.", { exact: false }),
+    ).toBeVisible();
+  });
+
+  it("does not say so when the copy failed", async () => {
+    const user = userEvent.setup();
+    const refuse = vi.fn(() => false);
+    document.execCommand = refuse;
+    await renderPage(enabledWith(booting));
+
+    await user.click(
+      await screen.findByRole("button", { name: "Copy prompt" }),
+    );
+    await waitFor(() => expect(refuse).toHaveBeenCalled());
+    expect(screen.getByRole("button", { name: "Copy prompt" })).toBeVisible();
+    expect(
+      screen.queryByText("Your agent can start now.", { exact: false }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Paste into Claude Code, Cursor or Codex.", {
+        exact: false,
+      }),
+    ).toBeVisible();
+  });
+
+  it("does not take a failed copy for the one before it", async () => {
+    const user = userEvent.setup();
+    document.execCommand = vi.fn(() => true);
+    await renderPage(enabledWith(booting));
+
+    await user.click(
+      await screen.findByRole("button", { name: "Copy prompt" }),
+    );
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeVisible();
+
+    // Straight away, another prompt, and this time nothing can be copied.
+    await user.click(screen.getByRole("button", { name: "Finance" }));
+    const refuse = vi.fn(() => false);
+    document.execCommand = refuse;
+    await user.click(screen.getByRole("button", { name: "Copy prompt" }));
+    await waitFor(() => expect(refuse).toHaveBeenCalled());
+    expect(screen.getByRole("button", { name: "Copy prompt" })).toBeVisible();
+    expect(
+      screen.queryByText("Your agent can start now.", { exact: false }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the app password link after the prompt is copied", async () => {
+    const user = userEvent.setup();
+    document.execCommand = vi.fn(() => true);
+    await renderPage(enabledWith(booting));
+
+    await user.click(
+      await screen.findByRole("button", { name: "Copy prompt" }),
+    );
+    await screen.findByText("Your agent can start now.", { exact: false });
+    expect(screen.getByRole("link", { name: "app password" })).toHaveAttribute(
+      "href",
+      "/access/app-passwords",
+    );
+  });
+
+  it("stops saying so once the prompt is a different one", async () => {
+    const user = userEvent.setup();
+    document.execCommand = vi.fn(() => true);
+    await renderPage(enabledWith(booting));
+
+    await user.click(
+      await screen.findByRole("button", { name: "Copy prompt" }),
+    );
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Finance" }));
+    expect(screen.getByRole("button", { name: "Copy prompt" })).toBeVisible();
+    expect(
+      screen.queryByText("Your agent can start now.", { exact: false }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("holds copying until the prompt has the environment's addresses", async () => {
+    const user = userEvent.setup();
+    await renderPage(creatingEnvironment);
+    await screen.findByText("Creating your environment.");
+
+    expect(screen.getByRole("button", { name: "Copy prompt" })).toBeDisabled();
+    expect(
+      screen.getByText("You can copy it once your environment has an address."),
+    ).toBeVisible();
+    // It can still be read.
+    expect(await prompt(user)).toContain("[YOUR HOST]");
+
+    await pollReturns(enabledWith(booting));
+    expect(screen.getByRole("button", { name: "Copy prompt" })).toBeEnabled();
+    expect(await prompt(user)).not.toContain("[YOUR HOST]");
+  });
+});
+
+describe("buildAgentPrompt", () => {
+  it("never carries a password", () => {
+    const text = buildAgentPrompt({
+      workload: "finance",
+      user: "user@example.com",
+      sqlAddress: "host.example.com:6875",
+      httpAddress: "host.example.com:443",
+    });
+    expect(text).toContain(
+      "postgres://user%40example.com@host.example.com:6875/",
+    );
+    expect(text).toContain("It needs an app password");
+    expect(text).toContain("Don't ask me to");
+    expect(text).not.toMatch(/user%40example\.com:/);
+  });
+
+  it("names the sources and the view of every workload's example", () => {
+    for (const { key } of WORKLOADS) {
+      const text = buildAgentPrompt({ workload: key });
+      const example = getWorkload(key)?.example;
+      if (!example) {
+        expect(text).toContain("Ask me what I'm building.");
+        continue;
+      }
+      for (const source of example.sources) {
+        expect(text).toContain(`${example.schema}.${source}`);
+      }
+      expect(text).toContain(`${example.schema}.${example.view}`);
+    }
+  });
+
+  it("bounds the SUBSCRIBE and shortens the skill's history", () => {
+    for (const { key } of WORKLOADS) {
+      const text = buildAgentPrompt({ workload: key });
+      expect(text).toContain("SUBSCRIBE to the view for about 10 seconds");
+      expect(text).toContain("an hour of history instead of its default day");
+    }
+  });
+
+  it("uses the quickstart cluster instead of always creating one", () => {
+    expect(buildAgentPrompt({})).toContain(
+      "Use the quickstart cluster if it exists",
+    );
+  });
+
+  it("keeps an example's data out of the skill's default schema", () => {
+    for (const { key } of WORKLOADS) {
+      const text = buildAgentPrompt({ workload: key });
+      const schema = getWorkload(key)?.example?.schema;
+      if (!schema) {
+        expect(text).not.toContain("materialize_demo");
+        continue;
+      }
+      expect(text).toContain(
+        `in the ${schema} schema instead of the skill's default (materialize_demo)`,
+      );
+    }
+  });
 });
 
 describe("CreatingEnvironment, as polling reports progress", () => {
@@ -211,6 +437,31 @@ describe("CreatingEnvironment, as polling reports progress", () => {
     expect(await screen.findByText("Creating your environment.")).toBeVisible();
     expect(bar()).toBeLessThan(20);
     clock.mockRestore();
+  });
+
+  it("carries nothing over to another region", async () => {
+    await renderPage({
+      ...enabledWith(booting),
+      deploymentPhase: "configuring-network",
+    });
+    await screen.findByText("Creating your environment.");
+    expect(activeStage()).toHaveTextContent("Network");
+    expect(screen.getByRole("button", { name: "Copy prompt" })).toBeEnabled();
+
+    // The other region is only being provisioned and has no address yet.
+    await act(() => {
+      const store = getStore();
+      store.set(
+        environmentsWithHealth,
+        new Map(store.get(environmentsWithHealth)).set(
+          "aws/eu-west-1",
+          creatingEnvironment,
+        ),
+      );
+      store.set(currentRegionIdAtom, "aws/eu-west-1");
+    });
+    expect(activeStage()).toHaveTextContent("Provisioning in aws/eu-west-1");
+    expect(screen.getByRole("button", { name: "Copy prompt" })).toBeDisabled();
   });
 
   it("times a setup that starts again from then, not from when the page opened", async () => {
@@ -445,5 +696,42 @@ describe("getSetupStage", () => {
         deploymentPhase: "something-new" as "starting",
       }),
     ).toBe("starting");
+  });
+});
+
+describe("CreatingEnvironment, with phases from the region API", () => {
+  it("moves through the stages as the phases are reported", async () => {
+    await renderPage({
+      ...creatingEnvironment,
+      deploymentPhase: "provisioning",
+    });
+    expect(await screen.findByText("Creating your environment.")).toBeVisible();
+    expect(activeStage()).toHaveTextContent("Provisioning in aws/us-east-1");
+
+    await pollReturns({ ...creatingEnvironment, deploymentPhase: "starting" });
+    expect(activeStage()).toHaveTextContent(/^Starting$/);
+
+    await pollReturns({
+      ...enabledWith(booting),
+      deploymentPhase: "configuring-network",
+    });
+    expect(activeStage()).toHaveTextContent("Network");
+
+    // A poll that reports no phase moves neither the stage nor the bar back.
+    const bar = () =>
+      Number(screen.getByRole("progressbar").getAttribute("aria-valuenow"));
+    const before = bar();
+    await pollReturns(creatingEnvironment);
+    expect(activeStage()).toHaveTextContent("Network");
+    expect(bar()).toBeGreaterThanOrEqual(before);
+    // What could be copied a moment ago still can be.
+    expect(screen.getByRole("button", { name: "Copy prompt" })).toBeEnabled();
+
+    await pollReturns({ ...healthyEnvironment, deploymentPhase: "ready" });
+    expect(await screen.findByText("Your environment is ready.")).toBeVisible();
+    expect(screen.getByRole("progressbar")).toHaveAttribute(
+      "aria-valuenow",
+      "100",
+    );
   });
 });

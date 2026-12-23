@@ -8,6 +8,7 @@
 // by the Apache License, Version 2.0.
 import { Box, chakra, Flex, Text } from "@chakra-ui/react";
 import { keyframes } from "@emotion/react";
+import copyToClipboard from "copy-to-clipboard";
 import { useAtomValue } from "jotai";
 import React from "react";
 import { createPortal } from "react-dom";
@@ -30,6 +31,13 @@ import {
 import { AUTH_COLORS, AUTH_FONTS, AUTH_TEXT_RENDERING } from "~/theme/authPage";
 
 import {
+  AgentPromptParts,
+  buildAgentPrompt,
+  buildAgentPromptParts,
+  hasConnectionDetails,
+} from "./agentPrompt";
+import { AgentPromptModal } from "./AgentPromptModal";
+import {
   getDeploymentPhase,
   getSetupProgress,
   getSetupStage,
@@ -43,6 +51,7 @@ import {
   PHONE,
   STACKED,
 } from "./waitingScreenStyles";
+import { getWorkload, WorkloadKey, WORKLOADS } from "./workloads";
 
 const READY_TITLE = "Environment ready · Materialize Console";
 const SCHEDULE_DEMO_URL = "https://materialize.com/demo/";
@@ -507,6 +516,95 @@ const SetupStatus = ({
   );
 };
 
+const WorkloadPicker = ({
+  workload,
+  onChange,
+}: {
+  workload: WorkloadKey | undefined;
+  onChange: (workload: WorkloadKey | undefined) => void;
+}) => {
+  const picked = getWorkload(workload);
+  return (
+    <>
+      <Text {...MONO_LABEL}>What are you building?</Text>
+      <Flex
+        wrap="wrap"
+        gap="8px"
+        marginTop="10px"
+        role="group"
+        aria-label="What are you building?"
+      >
+        {WORKLOADS.map(({ key, name }) => {
+          const isPicked = key === workload;
+          return (
+            <chakra.button
+              key={key}
+              type="button"
+              aria-pressed={isPicked}
+              onClick={() => onChange(isPicked ? undefined : key)}
+              height="32px"
+              paddingX="13px"
+              border="1px solid"
+              borderColor={isPicked ? AUTH_COLORS.purple200 : AUTH_COLORS.line}
+              borderRadius="999px"
+              // The pick is an outline and a tint, so the purple button below
+              // stays the one obvious next click.
+              background={
+                isPicked
+                  ? `color-mix(in oklch, ${AUTH_COLORS.purple400} 26%, ${AUTH_COLORS.buttonBackground})`
+                  : AUTH_COLORS.buttonBackground
+              }
+              boxShadow={
+                isPicked
+                  ? "inset 0 1px 0 rgba(255, 255, 255, 0.15), inset 0 0 8px rgba(175, 145, 255, 0.12)"
+                  : "inset 0 1px 0 rgba(255, 255, 255, 0.06)"
+              }
+              color={AUTH_COLORS.text}
+              fontFamily={AUTH_FONTS.display}
+              fontSize="14px"
+              lineHeight="1"
+              transition={BUTTON_TRANSITION}
+              _hover={{
+                background: isPicked
+                  ? undefined
+                  : AUTH_COLORS.buttonBackgroundHover,
+                borderColor: isPicked
+                  ? AUTH_COLORS.purple100
+                  : AUTH_COLORS.submitLineHover,
+              }}
+              _active={{ boxShadow: "inset 0 2px 4px rgba(0, 0, 0, 0.3)" }}
+              _focusVisible={{
+                outline: `2px solid ${AUTH_COLORS.purple200}`,
+                outlineOffset: "2px",
+              }}
+              sx={{
+                [COMPACT]: { paddingX: "11px", fontSize: "13.5px" },
+                "@media (prefers-reduced-motion: no-preference)": {
+                  "&:active": { transform: "scale(0.975)" },
+                },
+                ...NO_MOTION,
+              }}
+            >
+              {name}
+            </chakra.button>
+          );
+        })}
+      </Flex>
+      <Text
+        {...helpStyle}
+        marginTop="10px"
+        sx={{ [SHORT]: { marginTop: "8px" } }}
+      >
+        {!picked
+          ? "Optional. Changes the preview and agent prompt."
+          : !picked.example
+            ? "Your agent will ask what you’re building before it writes any SQL."
+            : `Your agent prompt now uses simulated ${picked.name.toLowerCase()} data.`}
+      </Text>
+    </>
+  );
+};
+
 const ConsoleAction = ({
   isReady,
   consolePath,
@@ -574,6 +672,149 @@ const ConsoleAction = ({
   </>
 );
 
+const AgentAction = ({
+  prompt,
+  parts,
+  canCopy,
+  isReady,
+  hasCopied,
+  onCopied,
+}: {
+  prompt: string;
+  parts: AgentPromptParts;
+  /** Not until the prompt has the environment's addresses in it. */
+  canCopy: boolean;
+  isReady: boolean;
+  /** Whether the prompt as it is now is the one that was copied. */
+  hasCopied: boolean;
+  onCopied: (prompt: string) => void;
+}) => {
+  const [isOpen, setIsOpen] = React.useState(false);
+  // The prompt whose copy just worked, for two seconds. Each copy answers for
+  // itself, so one that fails is never taken for the one before it.
+  const [justCopied, setJustCopied] = React.useState<string>();
+  React.useEffect(() => {
+    if (justCopied === undefined) return;
+    const timeout = setTimeout(() => setJustCopied(undefined), 2_000);
+    return () => clearTimeout(timeout);
+  }, [justCopied]);
+  const copy = async () => {
+    const worked = await copyToClipboard(prompt).catch(() => false);
+    if (!worked) return;
+    setJustCopied(prompt);
+    onCopied(prompt);
+  };
+  const isCopied = justCopied === prompt && hasCopied;
+  const line = <Box flex="1" height="1px" background={AUTH_COLORS.hairline} />;
+  return (
+    <Box as="section" aria-labelledby="agent-title">
+      <Flex
+        alignItems="center"
+        gap="14px"
+        margin="18px 0 12px"
+        whiteSpace="nowrap"
+        sx={{ [SHORT]: { margin: "14px 0 10px" } }}
+      >
+        {line}
+        <Text as="h2" id="agent-title" {...helpStyle} fontWeight="400">
+          or set it up with your coding agent
+        </Text>
+        {line}
+      </Flex>
+      <Flex
+        alignItems="center"
+        gap="12px"
+        sx={{ [PHONE]: { flexDirection: "column", alignItems: "stretch" } }}
+      >
+        <chakra.button
+          type="button"
+          disabled={!canCopy}
+          onClick={copy}
+          sx={{
+            ...pillStyle,
+            flex: "1",
+            height: "44px",
+            background: "transparent",
+            fontSize: "15px",
+            "&:hover:not(:disabled)": {
+              background: AUTH_COLORS.submitHover,
+              borderColor: AUTH_COLORS.submitLineHover,
+            },
+            "@media (prefers-reduced-motion: no-preference)": {
+              "&:active:not(:disabled)": { transform: "scale(0.985)" },
+            },
+            "&:disabled": {
+              color: AUTH_COLORS.textFaint,
+              cursor: "default",
+            },
+            [SHORT]: { height: "42px" },
+            // In a column, `flex: 1` would squash it to the height of its text.
+            // A phone keeps the full height to tap, however short its screen.
+            [PHONE]: { flex: "none", height: "44px" },
+          }}
+        >
+          {isCopied ? "Copied" : "Copy prompt"}
+        </chakra.button>
+        <chakra.button
+          type="button"
+          aria-haspopup="dialog"
+          onClick={() => setIsOpen(true)}
+          flex="none"
+          alignSelf="center"
+          borderRadius="3px"
+          color={AUTH_COLORS.purple200}
+          fontFamily={AUTH_FONTS.body}
+          fontSize="14px"
+          whiteSpace="nowrap"
+          transition="color 0.15s ease"
+          _hover={{
+            color: AUTH_COLORS.purple100,
+            textDecoration: "underline",
+            textUnderlineOffset: "3px",
+          }}
+          _focusVisible={{
+            outline: `2px solid ${AUTH_COLORS.purple200}`,
+            outlineOffset: "2px",
+          }}
+        >
+          Show prompt
+        </chakra.button>
+      </Flex>
+      <AgentPromptModal
+        isOpen={isOpen}
+        onClose={() => setIsOpen(false)}
+        parts={parts}
+        canCopy={canCopy}
+        isCopied={isCopied}
+        onCopy={copy}
+      />
+      <Text
+        {...helpStyle}
+        marginTop="10px"
+        sx={{ [SHORT]: { marginTop: "8px" } }}
+      >
+        {!canCopy ? (
+          "You can copy it once your environment has an address."
+        ) : (
+          <>
+            {!hasCopied
+              ? "Paste into Claude Code, Cursor or Codex."
+              : isReady
+                ? "Your environment is ready for your agent."
+                : "Your agent can start now."}{" "}
+            {/* Stays after the copy, which is when the password is needed. */}
+            You&rsquo;ll need an{" "}
+            <AuthLink href="/access/app-passwords" isExternal>
+              app password
+            </AuthLink>
+            .
+          </>
+        )}
+      </Text>
+    </Box>
+  );
+};
+
 const FooterLinks = () => {
   const { track } = useSegment();
   return (
@@ -624,7 +865,7 @@ const FooterLinks = () => {
   );
 };
 
-const CreatingEnvironmentPage = () => {
+const CreatingEnvironmentPage = ({ user }: { user: User }) => {
   const environment = useAtomValue(currentEnvironmentState);
   const regionId = useAtomValue(currentRegionIdAtom);
   const regionSlug = useRegionSlug();
@@ -646,6 +887,10 @@ const CreatingEnvironmentPage = () => {
       httpAddress: enabled.httpAddress,
     },
   );
+  const [workload, setWorkload] = React.useState<WorkloadKey>();
+  // The prompt that was copied, so the note about it goes away as soon as the
+  // prompt on the page is a different one.
+  const [copiedPrompt, setCopiedPrompt] = React.useState<string>();
 
   if (
     !environment ||
@@ -665,6 +910,14 @@ const CreatingEnvironmentPage = () => {
 
   const isReady = stage === "ready";
   const consolePath = regionPath(regionSlug);
+  const promptDetails = {
+    workload,
+    user: user.email,
+    sqlAddress: shown.addresses?.sqlAddress,
+    httpAddress: shown.addresses?.httpAddress,
+  };
+  const prompt = buildAgentPrompt(promptDetails);
+  const hasCopiedPrompt = copiedPrompt === prompt;
 
   return (
     <Flex
@@ -782,11 +1035,21 @@ const CreatingEnvironmentPage = () => {
               progress={shown.progress}
               regionId={regionId}
               isSlow={elapsedSeconds > SLOW_SETUP_SECONDS}
-              hasCopiedPrompt={false}
+              hasCopiedPrompt={hasCopiedPrompt}
               setupSeconds={setupSeconds}
             />
             <Divider />
+            <WorkloadPicker workload={workload} onChange={setWorkload} />
+            <Box height="16px" sx={{ [SHORT]: { height: "12px" } }} />
             <ConsoleAction isReady={isReady} consolePath={consolePath} />
+            <AgentAction
+              prompt={prompt}
+              parts={buildAgentPromptParts(promptDetails)}
+              canCopy={hasConnectionDetails(promptDetails)}
+              isReady={isReady}
+              hasCopied={hasCopiedPrompt}
+              onCopied={setCopiedPrompt}
+            />
             <FooterLinks />
           </Box>
         </Flex>
@@ -795,7 +1058,7 @@ const CreatingEnvironmentPage = () => {
   );
 };
 
-export const CreatingEnvironment = (_props: { user: User }) => {
+export const CreatingEnvironment = ({ user }: { user: User }) => {
   const regionId = useAtomValue(currentRegionIdAtom);
   return (
     <>
@@ -808,6 +1071,7 @@ export const CreatingEnvironment = (_props: { user: User }) => {
         // Another region is another setup: nothing carries over from the
         // last one, least of all its addresses.
         key={regionId}
+        user={user}
       />
     </>
   );

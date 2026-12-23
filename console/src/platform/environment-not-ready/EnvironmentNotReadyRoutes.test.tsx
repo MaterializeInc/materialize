@@ -160,6 +160,10 @@ describe("EnvironmentNotReadyRoutes", () => {
     expect(
       await screen.findByRole("button", { name: "Profile" }),
     ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "app password" })).toHaveAttribute(
+      "href",
+      "/access/app-passwords",
+    );
     expect(screen.queryByText("Admin")).not.toBeInTheDocument();
     // No console footer either: the page fills the window.
     expect(screen.queryByText("Privacy Policy")).not.toBeInTheDocument();
