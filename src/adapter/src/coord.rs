@@ -3569,7 +3569,7 @@ impl Coordinator {
                             }
                         };
 
-                    let physical_plan = self.pinned_or_fresh_plan(global_id, physical_plan);
+                    let physical_plan = self.bootstrap_pinned_plan(global_id, physical_plan);
                     let catalog = self.catalog_mut();
                     catalog.set_optimized_plan(idx.global_id(), optimized_plan);
                     catalog.set_physical_plan(idx.global_id(), physical_plan);
@@ -3669,7 +3669,7 @@ impl Coordinator {
                         }
                     };
 
-                    let physical_plan = self.pinned_or_fresh_plan(global_id, physical_plan);
+                    let physical_plan = self.bootstrap_pinned_plan(global_id, physical_plan);
                     let catalog = self.catalog_mut();
                     catalog.set_optimized_plan(mv.global_id_writes(), optimized_plan);
                     catalog.set_physical_plan(mv.global_id_writes(), physical_plan);

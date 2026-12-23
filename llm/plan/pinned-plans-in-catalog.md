@@ -147,9 +147,14 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
   bootstrap waited for it. Pass the catalog epoch for a writable process
   and register the store's metrics. Drop `OpenedPins` after bootstrap.
 - Do not await store writes on the DDL path.
-- Back `pinned_or_fresh_plan` and `drop_pinned_plan` with it, record
-  `Unpinnable` outcomes, and delete the file backend and
-  `--unsafe-pinned-plans-dir` plumbing.
+- Back the coordinator with it, and delete the file backend and
+  `--unsafe-pinned-plans-dir` plumbing. Split `pinned_or_fresh_plan` by
+  reading and writing: `bootstrap_pinned_plan` only reads (take, instantiate
+  if on, count fallbacks and lost writes), and `write_pin` is the single
+  writer (pin or `Unpinnable(reason)`, not awaited, never when read-only),
+  which CREATE calls. Boot writes nothing, so pre-existing items stay
+  unpinned and unreadable or lost records are counted on every boot until
+  `backfill-pins-in-background`.
 - Gate on a new dyncfg, `enable_pinned_plans`, on by default: production
   writes pins so the write path is exercised, but nothing runs them.
   Running pins at boot sits behind `Config::instantiate_pinned_plans`, which
@@ -178,6 +183,21 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
   returns, so tests wait for them. The read-only test compares the shard's
   upper across the read-only boot, which shows it wrote nothing at all.
 - Port `lir_corpus_covers_lir` the same way.
+
+### `backfill-pins-in-background` (SQL-719)
+
+- `bootstrap_pinned_plan` queues the ids that need a pin: `Unrecorded`,
+  `Unreadable`, `Lost`, `NewerOnly`, and failed instantiations.
+- After bootstrap, a self-sent coordinator message pins up to 100 queued ids
+  from the catalog's physical plans through `write_pin`, skipping dropped
+  items, and re-sends itself until the queue is empty. Boot no longer pays
+  for a clone and pin per item; each batch delays the commands queued
+  behind it.
+- Tests: a boot with an empty store backfills every existing item. Restore
+  the assertions this PR's predecessor dropped: `test_pinned_plans` checks
+  the control's corrupt record is repinned with its fresh plan (reading
+  `t1_a`), and `test_pinned_plans_count_lost_writes` checks the lost record
+  is written again.
 
 ### `catalog-open-turmoil-harness` (on hold)
 
