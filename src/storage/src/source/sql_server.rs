@@ -9,7 +9,7 @@
 
 //! Code to render the ingestion dataflow of a [`SqlServerSourceConnection`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -48,6 +48,10 @@ mod progress;
 mod replication;
 mod snapshot;
 
+/// Used as a partition ID to determine the worker that reads the first capture instance, see
+/// [`assign_workers`].
+static FIRST_READER: &str = "reader";
+
 /// The data output ports of an operator, one per source export in output index order.
 type DataOutputs = SharedFuel<
     Lsn,
@@ -69,9 +73,16 @@ struct SourceOutputInfo {
     output_index: usize,
     /// The basis for the resumption LSN when snapshotting.
     initial_lsn: Lsn,
+    /// The worker that reads this export's capture instance, both its snapshot and its changes.
+    worker_id: usize,
 }
 
 impl SourceOutputInfo {
+    /// Whether this output has not committed its snapshot yet.
+    fn needs_snapshot(&self) -> bool {
+        *self.resume_upper == [Lsn::minimum()]
+    }
+
     /// The [`Lsn`] this output resumes reading from, or the provided fallback [`Lsn`].
     ///
     /// Panics if `resume_upper` is empty, which would mean the output has no
@@ -81,6 +92,28 @@ impl SourceOutputInfo {
             Some(lsn) if *lsn != Lsn::minimum() => *lsn,
             Some(_) => fallback,
             None => panic!("resume_upper has at least one value"),
+        }
+    }
+}
+
+/// Assigns each capture instance to the worker that reads it, round-robin from `first_worker`.
+fn assign_workers(
+    capture_instances: BTreeSet<Arc<str>>,
+    first_worker: usize,
+    worker_count: usize,
+) -> BTreeMap<Arc<str>, usize> {
+    capture_instances
+        .into_iter()
+        .enumerate()
+        .map(|(idx, instance)| (instance, (first_worker + idx) % worker_count))
+        .collect()
+}
+
+/// Drops the capabilities of every data port whose output index is not in `keep`.
+fn release_data_ports(data_cap_sets: &mut [CapabilitySet<Lsn>], keep: &BTreeSet<usize>) {
+    for (output_index, cap_set) in data_cap_sets.iter_mut().enumerate() {
+        if !keep.contains(&output_index) {
+            *cap_set = CapabilitySet::new();
         }
     }
 }
@@ -250,6 +283,22 @@ impl SourceRender for SqlServerSourceConnection {
         StreamVec<'scope, Lsn, Probe<Lsn>>,
         Vec<PressOnDropButton>,
     ) {
+        let capture_instances = config
+            .source_exports
+            .values()
+            .filter_map(|export| match &export.details {
+                SourceExportDetails::SqlServer(details) => {
+                    Some(Arc::clone(&details.capture_instance))
+                }
+                _ => None,
+            })
+            .collect();
+        let workers = assign_workers(
+            capture_instances,
+            config.responsible_worker(FIRST_READER),
+            config.worker_count,
+        );
+
         // Collect the source outputs that we will be exporting.
         let mut source_outputs = BTreeMap::new();
         for (idx, (id, export)) in config.source_exports.iter().enumerate() {
@@ -285,6 +334,7 @@ impl SourceRender for SqlServerSourceConnection {
                 resume_upper: Antichain::from_iter(resume_upper),
                 output_index: idx,
                 initial_lsn: details.initial_lsn,
+                worker_id: workers[&details.capture_instance],
             };
             source_outputs.insert(*id, output_info);
         }
@@ -364,5 +414,23 @@ impl SourceRender for SqlServerSourceConnection {
             progress_probes,
             vec![snapshot_token, repl_token, progress_token],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[mz_ore::test]
+    fn assign_workers_round_robin() {
+        let instances = ["a", "b", "c", "d"].map(Arc::from);
+        let assigned = assign_workers(BTreeSet::from(instances), 2, 3);
+        let expected = [("a", 2), ("b", 0), ("c", 1), ("d", 2)];
+        assert_eq!(
+            assigned,
+            expected
+                .map(|(name, worker)| (Arc::from(name), worker))
+                .into()
+        );
     }
 }

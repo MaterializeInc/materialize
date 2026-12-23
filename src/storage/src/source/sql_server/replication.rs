@@ -7,7 +7,11 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Code to render the ingestion dataflow of a [`SqlServerSourceConnection`].
+//! Renders the operator that replicates changes from SQL Server.
+//!
+//! Each worker streams the changes of the capture instances assigned to it, on its own
+//! connection. The same worker snapshots those capture instances. It hands over the
+//! [`RewindRequest`]s of its snapshot without involving other workers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -27,9 +31,8 @@ use mz_storage_types::sources::sql_server::MAX_LSN_WAIT;
 use mz_timely_util::builder_async::{
     Event as AsyncEvent, OperatorBuilder as AsyncOperatorBuilder, PressOnDropButton,
 };
-use serde::{Deserialize, Serialize};
 use timely::container::CapacityContainerBuilder;
-use timely::dataflow::channels::pact::Exchange;
+use timely::dataflow::channels::pact::Pipeline;
 use timely::dataflow::operators::vec::Map;
 use timely::dataflow::operators::{CapabilitySet, Concat};
 use timely::dataflow::{Scope, StreamVec};
@@ -38,21 +41,14 @@ use timely::progress::Timestamp;
 use crate::metrics::source::sql_server::SqlServerSourceMetrics;
 use crate::source::RawSourceCreationConfig;
 use crate::source::sql_server::{
-    DataOutputs, DefiniteError, ReplicationError, SourceOutputInfo, TransientError, decode,
-    return_definite_error, validate_upstream,
+    DataOutputs, DefiniteError, FIRST_READER, ReplicationError, SourceOutputInfo, TransientError,
+    decode, release_data_ports, return_definite_error, validate_upstream,
 };
 use crate::source::types::{SharedFuel, SignaledFuture, SourceMessage, StackedCollection};
 
-/// Used as a partition ID to determine the worker that is responsible for
-/// reading data from SQL Server.
-///
-/// TODO(sql_server2): It's possible we could have different workers
-/// replicate different tables, if we're using SQL Server's CDC features.
-static REPL_READER: &str = "reader";
-
 /// Asks the replication operator to retract the changes of an export that its snapshot already
 /// contains.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct RewindRequest {
     /// The output index that should be rewound.
     pub(crate) output_index: usize,
@@ -65,7 +61,7 @@ pub(crate) fn render<'scope>(
     config: RawSourceCreationConfig,
     outputs: BTreeMap<GlobalId, SourceOutputInfo>,
     source: SqlServerSourceConnection,
-    rewind_stream: StreamVec<'scope, Lsn, RewindRequest>,
+    rewind_stream: StreamVec<'scope, Lsn, Vec<RewindRequest>>,
     metrics: SqlServerSourceMetrics,
 ) -> (
     Vec<StackedCollection<'scope, Lsn, Result<SourceMessage, DataflowError>>>,
@@ -77,7 +73,7 @@ pub(crate) fn render<'scope>(
 
     // One data output port per source export, in output index order. With concurrent
     // replication a port is held at the minimum only while its export has a pending rewind.
-    // Without it all ports advance together once no rewind is pending.
+    // Without it all ports of a worker advance together once it has no rewind pending.
     let export_count = config.source_exports.len();
     let mut data_outputs = Vec::with_capacity(export_count);
     let mut data_streams = Vec::with_capacity(export_count);
@@ -99,11 +95,9 @@ pub(crate) fn render<'scope>(
         .get(config.config.config_set())
         .is_zero();
 
-    // The operator collects every rewind request before it streams any change, so the rewind
+    // The operator receives its rewind requests before it streams any change, so the rewind
     // input needs no connection to the data ports.
-    let repl_reader_id = u64::cast_from(config.responsible_worker(REPL_READER));
-    let mut rewind_input =
-        builder.new_disconnected_input(rewind_stream, Exchange::new(move |_| repl_reader_id));
+    let mut rewind_input = builder.new_disconnected_input(rewind_stream, Pipeline);
 
     let (button, transient_errors) = builder.build_fallible(move |caps| {
         let busy_signal = Arc::clone(&config.busy_signal);
@@ -112,10 +106,28 @@ pub(crate) fn render<'scope>(
             let [definite_error_cap_set]: &mut [_; 1] = caps.try_into().unwrap();
             let mut data_outputs = SharedFuel::new(data_outputs);
 
-            // TODO(sql_server2): Run ingestions across multiple workers.
-            if !config.responsible_for(REPL_READER) {
+            // An export without an upstream table has a port but no entry in `outputs`. Its
+            // frontier still has to follow the CDC stream, so its port goes to the first reader.
+            let mut read_ports: BTreeSet<usize> = if config.responsible_for(FIRST_READER) {
+                (0..export_count).collect()
+            } else {
+                BTreeSet::new()
+            };
+            for output in outputs.values() {
+                if output.worker_id == config.worker_id {
+                    read_ports.insert(output.output_index);
+                } else {
+                    read_ports.remove(&output.output_index);
+                }
+            }
+            release_data_ports(data_cap_sets, &read_ports);
+            if read_ports.is_empty() {
                 return Ok::<_, TransientError>(());
             }
+            let outputs: Vec<_> = outputs
+                .into_values()
+                .filter(|output| output.worker_id == config.worker_id)
+                .collect();
 
             // The decoder is specific to the export, and each export pulls data from a specific capture instance.
             let mut decoder_map: BTreeMap<_, _> = BTreeMap::new();
@@ -126,7 +138,7 @@ pub(crate) fn render<'scope>(
             let mut included_columns: HashMap<usize, Vec<Arc<str>>> = HashMap::new();
             let mut initial_lsns = BTreeMap::new();
 
-            for output in outputs.values() {
+            for output in &outputs {
                 let key = output.output_index;
                 if decoder_map.insert(key, Arc::clone(&output.decoder)).is_some() {
                     panic!("Multiple decoders for output index {}", output.output_index);
@@ -161,18 +173,33 @@ pub(crate) fn render<'scope>(
             // If initial_lsn == snapshot_lsn, all CDC events at LSNs up to and including the
             // snapshot_lsn are ignored, and no rewinds are issued.
             let mut rewinds = BTreeMap::new();
-            while let Some(event) = rewind_input.next().await {
-                if let AsyncEvent::Data(_, data) = event {
-                    for RewindRequest { output_index, snapshot_lsn } in data {
-                        let initial_lsn = initial_lsns[&output_index];
-                        rewinds.insert(output_index, (initial_lsn, snapshot_lsn));
+            if outputs.iter().any(SourceOutputInfo::needs_snapshot) {
+                // NOTE: Waiting for the input to close would wait for the snapshots of every
+                // worker, because its frontier reflects the capabilities of all of them.
+                let requests = loop {
+                    match rewind_input.next().await {
+                        Some(AsyncEvent::Data(_, mut data)) => {
+                            if let Some(requests) = data.pop() {
+                                break requests;
+                            }
+                        }
+                        Some(AsyncEvent::Progress(_)) => continue,
+                        None => {
+                            return Err(TransientError::Generic(anyhow::anyhow!(
+                                "snapshot ended without sending its rewind requests"
+                            )));
+                        }
                     }
+                };
+                for RewindRequest { output_index, snapshot_lsn } in requests {
+                    let initial_lsn = initial_lsns[&output_index];
+                    rewinds.insert(output_index, (initial_lsn, snapshot_lsn));
                 }
             }
             tracing::debug!("rewinds to process: {rewinds:?}");
 
-            // NOTE: The connection is opened only after the rewind input closes. A connection
-            // opened earlier would sit idle for the whole snapshot.
+            // NOTE: The connection is opened only after the rewind requests arrive. A connection
+            // opened earlier would sit idle while the snapshot waits for its table locks.
             let connection_config = source
                 .connection
                 .resolve_config(
@@ -204,7 +231,7 @@ pub(crate) fn render<'scope>(
 
             // Resumption point is the minimum LSN that has been observed per capture instance.
             let mut resume_lsns = BTreeMap::new();
-            for src_info in outputs.values() {
+            for src_info in &outputs {
                 // initial_lsn is the max lsn observed, but the resume lsn
                 // is the next lsn that should be read.  After a snapshot, initial_lsn
                 // has been read, so replication will start at the next available lsn.
@@ -263,8 +290,8 @@ pub(crate) fn render<'scope>(
                         tracing::debug!(?config.id, ?next_lsn, "got a closed lsn");
                         // A pending rewind emits negated snapshot data at the minimum offset. Its
                         // port has to keep the minimum capability until the rewind resolves.
-                        // Without concurrent replication every port stays there until no rewind
-                        // is pending.
+                        // Without concurrent replication every port of this worker stays there
+                        // until no rewind is pending.
                         rewinds.retain(|_, (_, snapshot_lsn)| next_lsn <= *snapshot_lsn);
                         if rewinds.is_empty() && log_rewinds_complete {
                             tracing::debug!("rewinds complete");
@@ -272,15 +299,11 @@ pub(crate) fn render<'scope>(
                         } else if !rewinds.is_empty() {
                             tracing::debug!("rewinds remaining: {:?}", rewinds);
                         }
-                        if concurrent_replication {
-                            for (output_index, cap_set) in data_cap_sets.iter_mut().enumerate() {
-                                if !rewinds.contains_key(&output_index) {
-                                    cap_set.downgrade([next_lsn]);
+                        if concurrent_replication || rewinds.is_empty() {
+                            for output_index in &read_ports {
+                                if !rewinds.contains_key(output_index) {
+                                    data_cap_sets[*output_index].downgrade([next_lsn]);
                                 }
-                            }
-                        } else if rewinds.is_empty() {
-                            for cap_set in data_cap_sets.iter_mut() {
-                                cap_set.downgrade([next_lsn]);
                             }
                         }
 

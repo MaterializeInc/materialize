@@ -406,11 +406,15 @@ def workflow_snapshot_consistency(
 
 @contextmanager
 def _snapshot_freshness(
-    c: Composition, failpoint: str, testdrive: Testdrive = Testdrive()
+    c: Composition,
+    failpoint: str | None,
+    testdrive: Testdrive = Testdrive(),
+    add_tables: bool = True,
 ) -> Generator[list[str]]:
-    """Runs the setup and add-tables phases of `snapshot-freshness/` against an
-    unorchestrated storage replica that has `failpoint` set. Yields the
-    testdrive arguments for the phases that follow."""
+    """Runs the setup phase of `snapshot-freshness/`, and the add-tables phase
+    unless `add_tables` is false, against an unorchestrated storage replica
+    that has `failpoint` set. Yields the testdrive arguments for the phases
+    that follow."""
     # Start with a fresh state
     for service in ("sql-server", "materialized", "clusterd1"):
         c.kill(service)
@@ -427,7 +431,7 @@ def _snapshot_freshness(
             testdrive,
             Clusterd(
                 name="clusterd1",
-                environment_extra=[f"FAILPOINTS={failpoint}"],
+                environment_extra=[f"FAILPOINTS={failpoint}"] if failpoint else [],
                 workers=4,
             ),
         ):
@@ -442,7 +446,8 @@ def _snapshot_freshness(
             # the objects it creates.
             c.run_testdrive_files(*args, "snapshot-freshness/01-setup.td")
             args.insert(0, "--no-reset")
-            c.run_testdrive_files(*args, "snapshot-freshness/02-add-tables.td")
+            if add_tables:
+                c.run_testdrive_files(*args, "snapshot-freshness/02-add-tables.td")
             yield args
     finally:
         for service in ("clusterd1", "sql-server"):
@@ -485,6 +490,15 @@ def workflow_snapshot_freshness_release(c: Composition) -> None:
         Testdrive(default_timeout="180s"),
     ) as args:
         c.run_testdrive_files(*args, "snapshot-freshness/05-release.td")
+
+
+def workflow_snapshot_lock_isolation(c: Composition) -> None:
+    """Test that a worker that waits for an upstream table lock does not hold up
+    the tables of other workers, neither their snapshots nor their replication
+    nor their upstream writers."""
+
+    with _snapshot_freshness(c, failpoint=None, add_tables=False) as args:
+        c.run_testdrive_files(*args, "snapshot-freshness/06-lock-isolation.td")
 
 
 def workflow_large_scale(c: Composition, parser: WorkflowArgumentParser) -> None:

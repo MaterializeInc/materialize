@@ -8,9 +8,9 @@
 # by the Apache License, Version 2.0.
 
 # Set up a SQL Server source with one hydrated table. The upstream tables that
-# are added to the source later already exist and have data. The snapshot reads
-# its tables in order of their qualified names, so `t_alongside` finishes its
-# read before the `sql_server_snapshot_pause` failpoint holds `t_paused`.
+# are added to the source later already exist and have data. The source assigns
+# its tables round-robin to the 4 workers of the storage cluster, so each of its
+# 3 tables is read by a worker of its own.
 #
 # A rewind resolves once the CDC max LSN passes the snapshot LSN. The
 # DummyTicker job keeps the max LSN advancing while the test is idle.

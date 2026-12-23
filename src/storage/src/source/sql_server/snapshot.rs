@@ -9,10 +9,19 @@
 
 //! Renders the operator that copies the initial snapshot of SQL Server tables.
 //!
-//! The operator locks every table it snapshots at once, so that all of them are read at one
-//! snapshot [`Lsn`]. It emits the rows at [`Lsn::minimum`] and then sends a [`RewindRequest`] per
-//! export, which tells the replication operator to retract the changes the snapshot already
+//! Each worker snapshots the tables of the capture instances assigned to it, on its own
+//! connections. It locks all of its tables at once, so that they are read at one snapshot
+//! [`Lsn`]. It emits the rows at [`Lsn::minimum`] and sends its replication operator a
+//! [`RewindRequest`] per export, which tells it to retract the changes the snapshot already
 //! contains.
+//!
+//! Workers take their snapshots at different [`Lsn`]s. The rewinds bring every export back to its
+//! initial [`Lsn`] at the minimum, so the contents of an export do not depend on its snapshot
+//! [`Lsn`].
+//!
+//! NOTE: A worker must not wait for another worker while it holds table locks. SQL Server detects
+//! deadlocks between the lock requests of different workers and upstream writers, but it cannot
+//! see such a wait.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -43,12 +52,9 @@ use crate::source::RawSourceCreationConfig;
 use crate::source::sql_server::replication::RewindRequest;
 use crate::source::sql_server::{
     PrometheusSqlServerCdcMetrics, ReplicationError, SourceOutputInfo, TransientError, decode,
-    return_definite_error, validate_upstream,
+    release_data_ports, return_definite_error, validate_upstream,
 };
 use crate::source::types::{SharedFuel, SignaledFuture, SourceMessage, StackedCollection};
-
-/// Used as a partition ID to determine the worker that is responsible for snapshotting.
-static SNAPSHOT_READER: &str = "snapshot_reader";
 
 pub(crate) fn render<'scope>(
     scope: Scope<'scope, Lsn>,
@@ -58,17 +64,15 @@ pub(crate) fn render<'scope>(
     metrics: SqlServerSourceMetrics,
 ) -> (
     Vec<StackedCollection<'scope, Lsn, Result<SourceMessage, DataflowError>>>,
-    StreamVec<'scope, Lsn, RewindRequest>,
+    StreamVec<'scope, Lsn, Vec<RewindRequest>>,
     StreamVec<'scope, Lsn, ReplicationError>,
     PressOnDropButton,
 ) {
     let op_name = format!("SqlServerSnapshotReader({})", config.id);
     let mut builder = AsyncOperatorBuilder::new(op_name, scope);
 
-    // One data output port per source export, in output index order. With concurrent
-    // replication each port is held at the minimum only while this operator still has snapshot
-    // data to emit for that export. Without it all ports are held until the entire snapshot
-    // completes. Every export then observes the same frontier.
+    // One data output port per source export, in output index order. A port is held at the
+    // minimum only while this operator still has snapshot data to emit for that export.
     let export_count = config.source_exports.len();
     let mut data_outputs = Vec::with_capacity(export_count);
     let mut data_streams = Vec::with_capacity(export_count);
@@ -96,17 +100,21 @@ pub(crate) fn render<'scope>(
             let [rewind_cap_set, definite_error_cap_set]: &mut [_; 2] = caps.try_into().unwrap();
             let mut data_outputs = SharedFuel::new(data_outputs);
             let worker_id = config.worker_id;
+            let any_snapshot = outputs.values().any(SourceOutputInfo::needs_snapshot);
 
             // The decoder is specific to the export, and each export pulls data from a specific
             // capture instance.
             let mut decoder_map: BTreeMap<_, _> = BTreeMap::new();
-            // Maps the 'capture instance' to the outputs that need a snapshot, with the
-            // initial LSN of each.
+            // Maps each 'capture instance' this worker snapshots to the outputs that need it, with
+            // the initial LSN of each.
             let mut capture_instance_to_snapshot: BTreeMap<Arc<str>, Vec<_>> = BTreeMap::new();
             // Export statistics for a given capture instance
             let mut export_statistics: BTreeMap<_, Vec<_>> = BTreeMap::new();
             for (export_id, output) in outputs.iter() {
-                if *output.resume_upper == [Lsn::minimum()] {
+                if output.worker_id != worker_id {
+                    continue;
+                }
+                if output.needs_snapshot() {
                     decoder_map.insert(output.output_index, Arc::clone(&output.decoder));
                     capture_instance_to_snapshot
                         .entry(Arc::clone(&output.capture_instance))
@@ -132,32 +140,25 @@ pub(crate) fn render<'scope>(
             metrics
                 .snapshot_table_count
                 .set(u64::cast_from(capture_instance_to_snapshot.len()));
-            if capture_instance_to_snapshot.is_empty() {
+            if !any_snapshot {
                 return Ok::<_, TransientError>(());
             }
             for stats in config.statistics.values() {
                 stats.set_snapshot_records_known(0);
                 stats.set_snapshot_records_staged(0);
             }
-            if !config.responsible_for(SNAPSHOT_READER) {
+            if capture_instance_to_snapshot.is_empty() {
                 return Ok(());
             }
 
-            // This operator only emits snapshot data for the exports it snapshots. With
-            // concurrent replication the ports of all other exports close up front. Their
-            // frontiers then follow the replication operator alone.
-            if concurrent_replication {
-                let snapshotting: BTreeSet<usize> = capture_instance_to_snapshot
-                    .values()
-                    .flatten()
-                    .map(|(output_index, _)| *output_index)
-                    .collect();
-                for (output_index, cap_set) in data_cap_sets.iter_mut().enumerate() {
-                    if !snapshotting.contains(&output_index) {
-                        *cap_set = CapabilitySet::new();
-                    }
-                }
-            }
+            // The ports of exports this worker does not snapshot close up front. Their frontiers
+            // then follow the replication operator and the other workers' snapshots.
+            let snapshotting: BTreeSet<usize> = capture_instance_to_snapshot
+                .values()
+                .flatten()
+                .map(|(output_index, _)| *output_index)
+                .collect();
+            release_data_ports(data_cap_sets, &snapshotting);
 
             let connection_config = source
                 .connection
@@ -172,15 +173,16 @@ pub(crate) fn render<'scope>(
             if let Some(definite_error) = validate_upstream(&mut client, &source, &config).await? {
                 return_definite_error(
                     definite_error,
-                    capture_instance_to_snapshot
-                        .values()
-                        .flat_map(|outputs| outputs.iter().map(|(output_index, _)| *output_index)),
+                    snapshotting.into_iter(),
                     &mut data_outputs,
                     data_cap_sets,
                     &definite_error_handle,
                     definite_error_cap_set,
                 )
                 .await;
+                // The replication operator waits for this message. It then validates the upstream
+                // itself and reports the error for every export of this worker.
+                rewinds_handle.give(&rewind_cap_set[0], Vec::new());
                 return Ok(());
             }
 
@@ -273,16 +275,14 @@ pub(crate) fn render<'scope>(
 
             let emit_rewinds =
                 |requests: Vec<RewindRequest>, rewind_cap_set: &mut CapabilitySet<Lsn>| {
-                    for request in requests {
-                        rewinds_handle.give(&rewind_cap_set[0], request);
-                    }
+                    rewinds_handle.give(&rewind_cap_set[0], requests);
                     *rewind_cap_set = CapabilitySet::new();
                 };
 
-            // The rewind requests unblock the replication operator. With concurrent replication
-            // they go out now, before any table is read. The replication operator then reads the
-            // CDC stream while the snapshot runs and stages its data in the dataflow until the
-            // snapshot completes. Without concurrent replication they go out after the snapshot.
+            // The rewind requests unblock this worker's replication operator. With concurrent
+            // replication they go out now, before any table is read. The replication operator then
+            // reads the CDC stream while the snapshot runs and stages its data in the dataflow until
+            // the snapshot completes. Without concurrent replication they go out after the snapshot.
             // That keeps the two phases serial and avoids the staging cost.
             if concurrent_replication {
                 emit_rewinds(std::mem::take(&mut rewind_requests), rewind_cap_set);
@@ -290,6 +290,7 @@ pub(crate) fn render<'scope>(
 
             let mut snapshot_txn = SnapshotTransaction::begin(&mut client).await?;
             fence.release().await?;
+            drop(fence_client);
 
             let report_interval =
                 SNAPSHOT_PROGRESS_REPORT_INTERVAL.handle(config.config.config_set());
@@ -371,10 +372,8 @@ pub(crate) fn render<'scope>(
                 }
                 // A transient error above returns with the capabilities still held. That keeps a
                 // partially copied export from advancing.
-                if concurrent_replication {
-                    for (output_index, _) in output_indexes {
-                        data_cap_sets[*output_index] = CapabilitySet::new();
-                    }
+                for (output_index, _) in output_indexes {
+                    data_cap_sets[*output_index] = CapabilitySet::new();
                 }
             }
             snapshot_txn.rollback().await?;
