@@ -48,6 +48,7 @@ enum Op {
         lir_version: u64,
         pinnable: BTreeSet<u64>,
         read_only: bool,
+        watermark: Option<u64>,
     },
     /// Sends an update without awaiting it. Skipped for an empty or read-only
     /// slot.
@@ -56,8 +57,6 @@ enum Op {
         records: Vec<(u64, u8)>,
         remove: BTreeSet<u64>,
     },
-    /// Sends a watermark without awaiting it. Skipped as `Update` is.
-    SetWatermark { slot: usize, id: u64 },
     /// Another writer appends an entry no release can parse.
     Outside { n: u8 },
 }
@@ -85,7 +84,6 @@ fn record(seed: u8) -> PinRecord {
 #[derive(Debug, Default)]
 struct Model {
     fence: Option<i64>,
-    watermark: Option<u64>,
     /// The seed of the record under each `(id, LIR version)`.
     pins: BTreeMap<(u64, u64), u8>,
     /// The `n` of each outside entry.
@@ -97,7 +95,6 @@ struct Model {
 struct Opened {
     records: BTreeMap<u64, (u64, u8)>,
     lost: BTreeSet<u64>,
-    watermark: Option<u64>,
 }
 
 impl Model {
@@ -117,9 +114,9 @@ impl Model {
         newest
     }
 
-    fn opened(&self, lir_version: u64, pinnable: &BTreeSet<u64>) -> Opened {
+    fn opened(&self, lir_version: u64, pinnable: &BTreeSet<u64>, watermark: Option<u64>) -> Opened {
         let records = self.newest(lir_version, pinnable);
-        let lost = match self.watermark {
+        let lost = match watermark {
             Some(watermark) => pinnable
                 .iter()
                 .filter(|id| **id >= watermark && !self.pins.keys().any(|(i, _)| i == *id))
@@ -127,11 +124,7 @@ impl Model {
                 .collect(),
             None => BTreeSet::new(),
         };
-        Opened {
-            records,
-            lost,
-            watermark: self.watermark,
-        }
+        Opened { records, lost }
     }
 
     fn open(&mut self, epoch: i64, lir_version: u64, pinnable: &BTreeSet<u64>) {
@@ -162,7 +155,6 @@ impl Model {
                     self.pins.insert((*id, lir_version), *seed);
                 }
             }
-            Op::SetWatermark { id, .. } => self.watermark = Some(*id),
             Op::Open { .. } | Op::Outside { .. } => unreachable!("not sent to a store"),
         }
     }
@@ -172,12 +164,6 @@ impl Model {
         let mut contents = BTreeMap::new();
         if let Some(fence) = self.fence {
             contents.insert(Bytes::from("fence"), Bytes::from(fence.to_string()));
-        }
-        if let Some(watermark) = self.watermark {
-            contents.insert(
-                Bytes::from("watermark"),
-                Bytes::from(format!("u{watermark}")),
-            );
         }
         for ((id, version), seed) in &self.pins {
             contents.insert(
@@ -240,9 +226,10 @@ impl Harness {
                 lir_version,
                 pinnable,
                 read_only,
+                watermark,
             } => {
                 self.settle().await;
-                let expected = self.model.opened(*lir_version, pinnable);
+                let expected = self.model.opened(*lir_version, pinnable, *watermark);
                 let access = if *read_only {
                     Access::ReadOnly
                 } else {
@@ -262,6 +249,7 @@ impl Harness {
                     shard_id: self.shard_id,
                     pinnable_ids: pinnable.iter().map(|id| GlobalId::User(*id)).collect(),
                     access,
+                    watermark: watermark.map(GlobalId::User),
                     dyncfgs,
                     metrics: PinnedPlanStoreMetrics::register(&MetricsRegistry::new()),
                 };
@@ -292,10 +280,6 @@ impl Harness {
                             id => panic!("{op:?}: unexpected id {id}"),
                         })
                         .collect(),
-                    watermark: opened.watermark.map(|id| match id {
-                        GlobalId::User(id) => id,
-                        id => panic!("{op:?}: unexpected watermark {id}"),
-                    }),
                 };
                 assert_eq!(actual, expected, "{op:?}");
                 self.slots[*slot] = Some(Slot {
@@ -306,7 +290,11 @@ impl Harness {
                     sent: Vec::new(),
                 });
             }
-            Op::Update { slot, .. } | Op::SetWatermark { slot, .. } => {
+            Op::Update {
+                slot,
+                records,
+                remove,
+            } => {
                 let writable = self.slots[*slot]
                     .as_ref()
                     .is_some_and(|slot| !slot.read_only);
@@ -323,24 +311,16 @@ impl Harness {
                     self.settle().await;
                 }
                 let slot = self.slots[*slot].as_mut().expect("writable");
-                let sent = match &op {
-                    Op::Update {
-                        records, remove, ..
-                    } => slot
-                        .handle
-                        .update(
-                            records
-                                .iter()
-                                .map(|(id, seed)| (GlobalId::User(*id), record(*seed)))
-                                .collect(),
-                            remove.iter().map(|id| GlobalId::User(*id)).collect(),
-                        )
-                        .boxed(),
-                    Op::SetWatermark { id, .. } => {
-                        slot.handle.set_watermark(GlobalId::User(*id)).boxed()
-                    }
-                    _ => unreachable!(),
-                };
+                let sent = slot
+                    .handle
+                    .update(
+                        records
+                            .iter()
+                            .map(|(id, seed)| (GlobalId::User(*id), record(*seed)))
+                            .collect(),
+                        remove.iter().map(|id| GlobalId::User(*id)).collect(),
+                    )
+                    .boxed();
                 slot.sent.push((op.clone(), sent));
                 // Checked once the slot's operations are awaited.
                 return;
@@ -363,15 +343,24 @@ fn ids(max: usize) -> impl Strategy<Value = BTreeSet<u64>> {
 }
 
 fn op() -> impl Strategy<Value = Op> {
-    let open = (0..2usize, 1..=3i64, 1..=2u64, ids(6), any::<bool>()).prop_map(
-        |(slot, epoch, lir_version, pinnable, read_only)| Op::Open {
-            slot,
-            epoch,
-            lir_version,
-            pinnable,
-            read_only,
-        },
-    );
+    let open = (
+        0..2usize,
+        1..=3i64,
+        1..=2u64,
+        ids(6),
+        any::<bool>(),
+        prop::option::of(0..IDS),
+    )
+        .prop_map(
+            |(slot, epoch, lir_version, pinnable, read_only, watermark)| Op::Open {
+                slot,
+                epoch,
+                lir_version,
+                pinnable,
+                read_only,
+                watermark,
+            },
+        );
     let update = (
         0..2usize,
         prop::collection::vec((0..IDS, any::<u8>()), 0..4),
@@ -382,12 +371,10 @@ fn op() -> impl Strategy<Value = Op> {
             records,
             remove,
         });
-    let watermark = (0..2usize, 0..IDS).prop_map(|(slot, id)| Op::SetWatermark { slot, id });
     let outside = (0..4u8).prop_map(|n| Op::Outside { n });
     proptest::strategy::Union::new_weighted(vec![
         (2, open.boxed()),
         (4, update.boxed()),
-        (1, watermark.boxed()),
         (1, outside.boxed()),
     ])
 }

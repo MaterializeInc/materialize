@@ -78,6 +78,7 @@ fn config(
         shard_id,
         pinnable_ids: pinnable_ids.into_iter().map(GlobalId::User).collect(),
         access,
+        watermark: None,
         dyncfgs: dyncfgs(Duration::from_secs(30)),
         metrics,
     }
@@ -385,8 +386,8 @@ fn a_write_stuck_in_persist_shows_on_the_gauge_and_lands_after_repair() {
     );
 }
 
-/// The leader crashes at a seed-chosen point while writing a record above
-/// the watermark. The next leader's open finds the record or reports it lost,
+/// The leader crashes at a seed-chosen point while writing a record at the
+/// watermark. The next leader's open finds the record or reports it lost,
 /// never neither nor both, and never an unreadable record (property 5).
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
@@ -413,7 +414,6 @@ fn a_crash_mid_write_leaves_the_record_or_reports_it_lost() {
                     let persist = persist(location).await;
                     let config = config(persist, shard_id, [], writable(1), metrics());
                     let (handle, _) = PinnedPlanStoreHandle::spawn(config).await;
-                    handle.set_watermark(GlobalId::User(0)).await;
                     ready.borrow_mut().replace(());
                     tokio::time::sleep(write_after).await;
                     handle
@@ -439,7 +439,8 @@ fn a_crash_mid_write_leaves_the_record_or_reports_it_lost() {
                 let (location, next) = (location.clone(), Rc::clone(&next));
                 async move {
                     let persist = persist(location).await;
-                    let config = config(persist, shard_id, [0], writable(2), metrics());
+                    let mut config = config(persist, shard_id, [0], writable(2), metrics());
+                    config.watermark = Some(GlobalId::User(0));
                     let (_, opened) = PinnedPlanStoreHandle::spawn(config).await;
                     next.borrow_mut().replace(opened);
                     Ok(())

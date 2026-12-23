@@ -24,7 +24,9 @@
 //! watermark, the first user `GlobalId` allocated while pinning was enabled,
 //! lets [`OpenedPins::lost`] tell such a lost write from an item created before
 //! pinning. That is why an item that cannot be pinned still gets a record,
-//! [`PinRecord::Unpinnable`].
+//! [`PinRecord::Unpinnable`]. The watermark is a catalog setting, not an entry
+//! in this shard, so a boot with pinning disabled clears it in the catalog
+//! transaction it commits anyway and never opens the shard.
 //!
 //! # Why it is correct
 //!
@@ -58,17 +60,17 @@
 //!    every version. A record writes the store's version and deletes older
 //!    ones. So an id's last operation determines the result, except that a
 //!    removal followed by a record must still delete the newer versions, which
-//!    is why `PinChange` keeps `clear`. The last watermark wins. Retrying a
-//!    batch recomputes its deletions, so a retry is idempotent.
+//!    is why `PinChange` keeps `clear`. Retrying a batch recomputes its
+//!    deletions, so a retry is idempotent.
 //! 5. *A missing record at or above the watermark means a lost write.* User
 //!    `GlobalId`s are allocated in increasing order, so an item created before
 //!    pinning was enabled is below the watermark. A crash before the write, a
 //!    write dropped after its retries, and a fenced write all leave the same
-//!    missing record. The watermark covers only the latest enable: the caller
-//!    raises it when pinning is re-enabled, so a write lost while pinning was
-//!    enabled before then reads as predating pinning. Pinning is only turned
-//!    off and on again after something has already gone wrong, so this is
-//!    accepted.
+//!    missing record. The watermark covers only the latest enable: a boot
+//!    with pinning disabled clears it and the next enabled boot sets it anew,
+//!    so a write lost while pinning was enabled before then reads as
+//!    predating pinning. Pinning is only turned off and on again after
+//!    something has already gone wrong, so this is accepted.
 //! 6. *Every write finishes or shows as stuck.* A batch is written, fenced, or
 //!    dropped within `pinned_plan_write_retry_max_duration` plus one persist
 //!    call, and its callers' futures resolve in every case. The queue is
@@ -77,18 +79,17 @@
 //!
 //! These rely on the caller to pass every pinnable id when opening (3); to
 //! record every index and materialized view created while pinning is enabled,
-//! set the watermark before writing the first such record, and count `lost`
-//! only while pinning is enabled, since items created while it was disabled
-//! have no records (5); and to pass its current catalog epoch when writable
-//! (1).
+//! commit the watermark to the catalog before writing the first such record,
+//! clear it whenever a boot has pinning disabled, and pass the committed
+//! watermark when opening (5); and to pass its current catalog epoch when
+//! writable (1).
 //!
 //! `pinned_plans_model_tests.rs` checks 1, 3, 4, and 5's computation against
 //! a model of the shard's contents, and `pinned_plans_turmoil_tests.rs` checks
 //! 1, 2, 5, and 6 under simulated races, crashes, and partitions.
 //!
 //! The stored form must stay readable across releases. Keys are UTF-8:
-//! `fence`, whose value is a catalog epoch in decimal; `watermark`, whose
-//! value is a `GlobalId` in its string form; and `pin/<GlobalId>/<LIR
+//! `fence`, whose value is a catalog epoch in decimal, and `pin/<GlobalId>/<LIR
 //! version>`, whose value is a tag byte followed by the payload, `P` and the
 //! pin's JSON or `U` and the UTF-8 reason it could not be pinned.
 
@@ -126,7 +127,6 @@ use tracing::{error, info, warn};
 use crate::durable::Epoch;
 
 const FENCE_KEY: &str = "fence";
-const WATERMARK_KEY: &str = "watermark";
 const PINNED_TAG: u8 = b'P';
 const UNPINNABLE_TAG: u8 = b'U';
 
@@ -177,7 +177,6 @@ impl PinRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Key {
     Fence,
-    Watermark,
     Pin { id: GlobalId, lir_version: u64 },
 }
 
@@ -185,7 +184,6 @@ impl Key {
     fn encode(&self) -> Bytes {
         match self {
             Key::Fence => Bytes::from_static(FENCE_KEY.as_bytes()),
-            Key::Watermark => Bytes::from_static(WATERMARK_KEY.as_bytes()),
             Key::Pin { id, lir_version } => Bytes::from(format!("pin/{id}/{lir_version}")),
         }
     }
@@ -203,10 +201,8 @@ impl Key {
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let key = std::str::from_utf8(bytes).ok()?;
-        match key {
-            FENCE_KEY => return Some(Key::Fence),
-            WATERMARK_KEY => return Some(Key::Watermark),
-            _ => {}
+        if key == FENCE_KEY {
+            return Some(Key::Fence);
         }
         let (id, lir_version) = key.strip_prefix("pin/")?.split_once('/')?;
         Some(Key::Pin {
@@ -263,6 +259,10 @@ pub struct PinnedPlanStoreConfig {
     /// records of any id left out.
     pub pinnable_ids: BTreeSet<GlobalId>,
     pub access: Access,
+    /// The `pinned_plan_watermark` catalog setting: the first user `GlobalId`
+    /// allocated while pinning was enabled, or `None` if it is not. Ids at or
+    /// above it with no record are [`OpenedPins::lost`].
+    pub watermark: Option<GlobalId>,
     /// Holds [`PINNED_PLAN_WRITE_RETRY_MAX_DURATION`], read at each write.
     pub dyncfgs: ConfigSet,
     pub metrics: PinnedPlanStoreMetrics,
@@ -316,9 +316,6 @@ pub struct OpenedPins {
     /// Their item committed but its record never landed. See the module docs,
     /// property 5.
     pub lost: BTreeSet<GlobalId>,
-    /// The first user `GlobalId` allocated while pinning was enabled, if it
-    /// ever was.
-    pub watermark: Option<GlobalId>,
 }
 
 /// One reading of the store's entries, see [`PinnedPlanStore::scan`].
@@ -330,7 +327,6 @@ struct Scan {
     /// Ids with a record at a version after the store's. Unreadable here, but
     /// not lost.
     newer: BTreeSet<GlobalId>,
-    watermark: Option<GlobalId>,
     /// Entries a writable open removes.
     stale: Vec<Bytes>,
     unparsable: usize,
@@ -353,11 +349,9 @@ struct PinnedPlanStore {
     durable_cache: DurableCache<PinCodec>,
     dyncfgs: ConfigSet,
     metrics: PinnedPlanStoreMetrics,
-    // `fence` runs on every write attempt and `scan` on every open attempt.
-    // A process holds one epoch for its lifetime, so one report each is
-    // enough.
+    // `fence` runs on every write attempt. A process holds one epoch for its
+    // lifetime, so one report is enough.
     reported_unparsable_fence: AtomicBool,
-    reported_unparsable_watermark: AtomicBool,
 }
 
 impl PinnedPlanStore {
@@ -375,6 +369,7 @@ impl PinnedPlanStore {
             shard_id,
             pinnable_ids,
             access,
+            watermark,
             dyncfgs,
             metrics,
         }: PinnedPlanStoreConfig,
@@ -392,7 +387,6 @@ impl PinnedPlanStore {
             dyncfgs,
             metrics,
             reported_unparsable_fence: AtomicBool::new(false),
-            reported_unparsable_watermark: AtomicBool::new(false),
         };
 
         let mut scan = store.scan(&pinnable_ids);
@@ -420,7 +414,7 @@ impl PinnedPlanStore {
             }
         }
 
-        let lost = match scan.watermark {
+        let lost = match watermark {
             Some(watermark @ GlobalId::User(_)) => pinnable_ids
                 .iter()
                 .filter(|id| {
@@ -446,7 +440,7 @@ impl PinnedPlanStore {
             records = records.len(),
             unreadable = unreadable.len(),
             lost = lost.len(),
-            watermark = ?scan.watermark,
+            ?watermark,
             stale_unparsable = scan.unparsable,
             stale_dropped_item = scan.dropped_item,
             stale_superseded = scan.superseded,
@@ -456,7 +450,6 @@ impl PinnedPlanStore {
             records,
             unreadable,
             lost,
-            watermark: scan.watermark,
         };
         (store, opened)
     }
@@ -482,24 +475,6 @@ impl PinnedPlanStore {
                 }
                 // Read before each write, see `fence`.
                 Some(Key::Fence) => {}
-                Some(Key::Watermark) => {
-                    match std::str::from_utf8(val).ok().and_then(|s| s.parse().ok()) {
-                        Some(id) => scan.watermark = Some(id),
-                        None => {
-                            if !self
-                                .reported_unparsable_watermark
-                                .swap(true, Ordering::Relaxed)
-                            {
-                                soft_panic_or_log!(
-                                    "unparsable pinned plan watermark {val:?}; lost writes go \
-                                     undetected until the watermark is set again"
-                                );
-                            }
-                            scan.unparsable += 1;
-                            scan.stale.push(key.clone());
-                        }
-                    }
-                }
                 Some(Key::Pin { id, lir_version }) if lir_version > self.lir_version => {
                     scan.newer.insert(id);
                 }
@@ -617,10 +592,6 @@ impl PinnedPlanStore {
                     entries.insert(key.encode(), Some(val.clone()));
                 }
             }
-            if let Some(watermark) = batch.watermark {
-                let val = Bytes::from(watermark.to_string());
-                entries.insert(Key::Watermark.encode(), Some(val));
-            }
             entries.into_iter().collect()
         })
         .await
@@ -673,23 +644,16 @@ async fn decode_in_parallel(
     (records, unreadable)
 }
 
-enum Operation {
-    Update {
-        records: Vec<(GlobalId, PinRecord)>,
-        remove: BTreeSet<GlobalId>,
-        trigger: trigger::Trigger,
-    },
-    SetWatermark {
-        watermark: GlobalId,
-        trigger: trigger::Trigger,
-    },
+struct Operation {
+    records: Vec<(GlobalId, PinRecord)>,
+    remove: BTreeSet<GlobalId>,
+    trigger: trigger::Trigger,
 }
 
 /// The operations queued since the last write, merged into one.
 #[derive(Default)]
 struct Batch {
     pins: BTreeMap<GlobalId, PinChange>,
-    watermark: Option<GlobalId>,
     operations: usize,
     /// Fired, by dropping them, once the batch is written or dropped.
     _triggers: Vec<trigger::Trigger>,
@@ -709,41 +673,35 @@ impl Batch {
     /// Merges `op` in, so that writing the batch has the effect of applying
     /// its operations in order. Within an update, removals apply before
     /// records.
-    fn add(&mut self, op: Operation) {
+    fn add(
+        &mut self,
+        Operation {
+            records,
+            remove,
+            trigger,
+        }: Operation,
+    ) {
         self.operations += 1;
-        match op {
-            Operation::Update {
-                records,
-                remove,
-                trigger,
-            } => {
-                for id in remove {
-                    self.pins.insert(
-                        id,
-                        PinChange {
-                            clear: true,
-                            record: None,
-                        },
-                    );
-                }
-                // "Newer" here means a higher LIR version, not a later write.
-                // A removal invalidates the id's records at every LIR version.
-                // A record supersedes only those at or below the store's
-                // version, because a record at a higher version is a newer
-                // release's plan for the same dataflow and stays valid for
-                // that release. So a record after a removal must keep the
-                // removal's `clear`, or the merged batch would leave the
-                // higher versions the removal deleted.
-                for (id, record) in records {
-                    self.pins.entry(id).or_default().record = Some(record.encode());
-                }
-                self._triggers.push(trigger);
-            }
-            Operation::SetWatermark { watermark, trigger } => {
-                self.watermark = Some(watermark);
-                self._triggers.push(trigger);
-            }
+        for id in remove {
+            self.pins.insert(
+                id,
+                PinChange {
+                    clear: true,
+                    record: None,
+                },
+            );
         }
+        // "Newer" here means a higher LIR version, not a later write. A removal
+        // invalidates the id's records at every LIR version. A record
+        // supersedes only those at or below the store's version, because a
+        // record at a higher version is a newer release's plan for the same
+        // dataflow and stays valid for that release. So a record after a
+        // removal must keep the removal's `clear`, or the merged batch would
+        // leave the higher versions the removal deleted.
+        for (id, record) in records {
+            self.pins.entry(id).or_default().record = Some(record.encode());
+        }
+        self._triggers.push(trigger);
     }
 }
 
@@ -847,19 +805,11 @@ impl PinnedPlanStoreHandle {
         remove: BTreeSet<GlobalId>,
     ) -> impl Future<Output = ()> + use<> {
         let (trigger, rx) = trigger::channel();
-        self.send(Operation::Update {
+        self.send(Operation {
             records,
             remove,
             trigger,
         });
-        rx
-    }
-
-    /// Sets the watermark, see [`OpenedPins::watermark`]. Resolves as
-    /// [`Self::update`] does.
-    pub fn set_watermark(&self, watermark: GlobalId) -> impl Future<Output = ()> + use<> {
-        let (trigger, rx) = trigger::channel();
-        self.send(Operation::SetWatermark { watermark, trigger });
         rx
     }
 }
@@ -922,9 +872,15 @@ mod tests {
             shard_id,
             pinnable_ids: pinnable_ids.into_iter().map(GlobalId::User).collect(),
             access,
+            watermark: None,
             dyncfgs: dyncfgs(Duration::from_secs(30)),
             metrics: PinnedPlanStoreMetrics::register(&MetricsRegistry::new()),
         }
+    }
+
+    fn with_watermark(mut config: PinnedPlanStoreConfig, id: u64) -> PinnedPlanStoreConfig {
+        config.watermark = Some(GlobalId::User(id));
+        config
     }
 
     /// Writes raw entries, as an older or newer release or a corruption would.
@@ -958,7 +914,6 @@ mod tests {
         // them as unparsable.
         let keys = [
             (Key::Fence, "fence"),
-            (Key::Watermark, "watermark"),
             (
                 Key::Pin {
                     id: GlobalId::User(42),
@@ -990,8 +945,6 @@ mod tests {
         let (handle, opened) =
             PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1))).await;
         assert!(opened.records.is_empty());
-        assert_eq!(opened.watermark, None);
-        handle.set_watermark(GlobalId::User(1)).await;
         handle
             .update(
                 vec![
@@ -1002,9 +955,8 @@ mod tests {
             )
             .await;
 
-        let (_, opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], epoch(1))).await;
-        assert_eq!(opened.watermark, Some(GlobalId::User(1)));
+        let config = with_watermark(config(&persist, shard_id, [1, 2], epoch(1)), 1);
+        let (_, opened) = PinnedPlanStoreHandle::spawn(config).await;
         assert_eq!(
             opened.records,
             BTreeMap::from([
@@ -1024,13 +976,12 @@ mod tests {
 
         let (handle, _) =
             PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1))).await;
-        handle.set_watermark(GlobalId::User(5)).await;
         handle
             .update(vec![(GlobalId::User(6), pin(6))], BTreeSet::new())
             .await;
 
-        let (_, opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [4, 5, 6], epoch(1))).await;
+        let config = with_watermark(config(&persist, shard_id, [4, 5, 6], epoch(1)), 5);
+        let (_, opened) = PinnedPlanStoreHandle::spawn(config).await;
         assert_eq!(
             opened.lost,
             BTreeSet::from([GlobalId::User(5)]),
@@ -1044,15 +995,10 @@ mod tests {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
         let newer = pin(1).encode();
-        write_raw(
-            &persist,
-            shard_id,
-            &[("watermark", b"u1"), ("pin/u1/2", &newer[..])],
-        )
-        .await;
+        write_raw(&persist, shard_id, &[("pin/u1/2", &newer[..])]).await;
 
-        let (_, opened) =
-            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1], epoch(1)), 1).await;
+        let config = with_watermark(config(&persist, shard_id, [1], epoch(1)), 1);
+        let (_, opened) = PinnedPlanStoreHandle::spawn_at(config, 1).await;
         assert!(opened.records.is_empty());
         assert!(
             opened.lost.is_empty(),

@@ -47,9 +47,16 @@ item with no pin. We do not prevent that, we detect it:
 - Each stored value is `Pinned(json)` or `Unpinnable(reason)`. Every index and
   MV created while pinning is enabled leaves a record, including ones that
   cannot be pinned (for example, because they depend on builtins).
-- The store holds a watermark: the next user `GlobalId` at the moment pinning
-  was enabled. User `GlobalId`s are allocated by a monotonic counter. If the
-  dyncfg goes off and on again, the watermark is raised to the next id.
+- The catalog setting `pinned_plan_watermark` holds the next user `GlobalId`
+  at the moment pinning was enabled. User `GlobalId`s are allocated by a
+  monotonic counter. The enable dyncfg is read once at boot. A writable boot
+  with pinning enabled sets the watermark if it is unset. A writable boot
+  with pinning disabled clears it in the catalog transaction it commits
+  anyway, and never opens the pin shard. A read-only boot changes neither.
+- The watermark is not an entry in the pin shard. If it were, a boot with
+  pinning disabled would have to open the shard to clear it, or the items it
+  created, which have no records, would read as lost writes once pinning is
+  re-enabled.
 - A write is lost to a crash between commit and write, to a dropped batch, or
   to the fence.
 - At boot, an item at or above the watermark with no record is a lost write
@@ -61,6 +68,12 @@ Moving the write before the commit was considered. It needs a persist write on
 the DDL critical path and pinning against the transaction's catalog state
 before the item exists. Revisit only if the lost-write counter shows it
 matters.
+
+### Ask of every PR: what does a run with pinning disabled leave behind?
+
+The watermark first lived in the pin shard. That only showed up as a problem
+once the enable flag forced the question. Each PR in the stack should answer
+it up front for the state it adds.
 
 ### Read-only processes never write
 
@@ -104,9 +117,11 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
 
 - New store in `mz-catalog`, modeled on `src/catalog/src/expr_cache.rs`:
   `DurableCache` over a new shard, key `(GlobalId, LIR_VERSION)`, value
-  `Pinned(bytes)` or `Unpinnable(reason)`, plus the watermark entry.
-- Shard id setting in `durable.rs`, allocated in `initialize.rs`, with a
-  migration that allocates it for existing environments.
+  `Pinned(bytes)` or `Unpinnable(reason)`, plus the fence entry. The open
+  takes the watermark as an input.
+- Shard id and watermark settings in `durable.rs`. The shard id is allocated
+  in `initialize.rs`, with a migration that allocates it for existing
+  environments. The watermark has accessors only.
 - Open decodes in parallel up to a bound. A writable open removes entries
   whose `GlobalId` is not in the catalog. A read-only open only filters them.
 - Fence, batching, bounded retries, and metrics, as above.
@@ -123,9 +138,10 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
   `--unsafe-pinned-plans-dir` plumbing.
 - Gate on a new dyncfg. Its production default is a product decision: ask,
   and use the `mz-feature-flags` skill.
-- Set the watermark when pinning is enabled (raising it on re-enable), and
-  count `OpenedPins::lost` in the lost-write counter at boot, only while
-  pinning is enabled.
+- Read the enable dyncfg once at boot. When enabled, set
+  `pinned_plan_watermark` in the boot transaction if unset, pass it to the
+  open, and count `OpenedPins::lost` in the lost-write counter. When
+  disabled, clear it and do not open the store.
 - Open the store after `durable_migrate`, which allocates its shard for
   existing environments.
 - Pass the persist client's `dyncfgs`, which receive system-variable updates,
