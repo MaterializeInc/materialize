@@ -86,8 +86,12 @@ missing dependencies.
 If `project.toml` has profile sections, `compile` checks each of them. It also
 checks that objects with [per-profile files](/developer-tools/mz-deploy/profiles/#per-profile-file-overrides)
 have the same columns in every profile. `stage` and `apply` only look at the
-profile you deploy to, so run `compile` in CI first. To check a single profile,
-name it:
+profile you deploy to, so run `compile` in CI first.
+
+Add a section for every profile you deploy, even an empty one such as `[prod]`.
+CI cannot check a profile that `project.toml` does not mention.
+
+To check a single profile, name it:
 
 ```bash
 mz-deploy compile --profile staging

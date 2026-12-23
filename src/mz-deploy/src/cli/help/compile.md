@@ -12,7 +12,12 @@ development and CI pipelines.
 By default, `compile` checks every profile that has a section in
 `project.toml`. Pass `--profile <name>`, or set `MZ_DEPLOY_PROFILE`, to check one
 profile. The default recorded by `mz-deploy profile set` does not narrow the
-check. A project without profile sections compiles once.
+check, and is checked too if it has no section. A project without profile
+sections compiles once.
+
+Add a section for every profile you deploy, even an empty one such as `[prod]`.
+Otherwise `compile` does not know about the profile on machines where it is not
+the default, such as CI runners.
 
 ## Behavior
 

@@ -91,8 +91,9 @@ pub async fn run_without_typecheck(
     .await
 }
 
-/// Compile every profile section of `project.toml` and check that each object with
-/// profile variants has the same columns in all of them.
+/// Compile every profile section of `project.toml`, and the active profile if it
+/// has none, and check that each object with profile variants has the same columns
+/// in all of them.
 ///
 /// A project without profile sections compiles once with the active profile,
 /// like [`run`].
@@ -100,7 +101,7 @@ pub async fn run_without_typecheck(
 /// # Errors
 /// Returns `CliError::ProfilesFailed` with the problems of all profiles.
 pub async fn run_all_profiles(settings: &Settings) -> Result<(), CliError> {
-    let profiles = settings.profile_sections();
+    let profiles = profiles_to_check(settings);
     if profiles.is_empty() {
         return run(settings, true).await.map(|_| ());
     }
@@ -112,10 +113,23 @@ pub async fn run_all_profiles(settings: &Settings) -> Result<(), CliError> {
     .await
 }
 
+/// The profiles for [`run_all_profiles`], or empty if there are no sections.
+fn profiles_to_check(settings: &Settings) -> Vec<String> {
+    let mut profiles = settings.profile_sections();
+    if let Some(active) = settings.profile_name()
+        && !profiles.is_empty()
+        && !profiles.iter().any(|name| name == active)
+    {
+        profiles.push(active.to_string());
+    }
+    profiles
+}
+
 fn run_all_profiles_inner(settings: &Settings, profiles: &[String]) -> Result<(), CliError> {
     let start_time = Instant::now();
     print_compiling(settings);
     warn_unknown_overrides(settings);
+
     let fs = crate::fs::FileSystem::new();
     let mut compiled = Vec::new();
     let mut failures = Vec::new();
@@ -479,7 +493,7 @@ mod tests {
             std::fs::write(path, sql).unwrap();
         }
         let settings = Settings::load(root.path().to_path_buf(), None, None, false, None).unwrap();
-        run_all_profiles_inner(&settings, &settings.profile_sections())
+        run_all_profiles_inner(&settings, &profiles_to_check(&settings))
     }
 
     fn unwrap_failed(
@@ -614,6 +628,31 @@ mod tests {
         compile_with_lock("integer").unwrap();
         let (_, mismatches) = unwrap_failed(compile_with_lock("bigint"));
         assert_eq!(mismatches[0].object, "app.raw.t");
+    }
+
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+    #[mz_ore::test]
+    fn default_profile_without_a_section_is_checked() {
+        let root = tempfile::tempdir().unwrap();
+        crate::config::write_mzprofile(root.path(), "us_prod").unwrap();
+        let result = compile_all_in(
+            &root,
+            REGIONS,
+            &[
+                ("core/a.sql", "CREATE VIEW a AS SELECT 1 AS id;"),
+                ("core/a#us_prod.sql", "CREATE VIEW a AS SELECT 1 AS other;"),
+                ("core/b.sql", "CREATE VIEW b AS SELECT 1 AS id;"),
+                ("core/b#us_prod.sql", "CREATE VIEW b AS SELECT nope AS id;"),
+            ],
+        );
+        let (failures, _) = unwrap_failed(result);
+        let failed: Vec<_> = failures.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(failed, ["us_prod"]);
+
+        std::fs::remove_file(root.path().join("models/app/core/b#us_prod.sql")).unwrap();
+        let (failures, mismatches) = unwrap_failed(compile_all_in(&root, REGIONS, &[]));
+        assert!(failures.is_empty());
+        assert_eq!(mismatches[0].object, "app.core.a");
     }
 
     #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
