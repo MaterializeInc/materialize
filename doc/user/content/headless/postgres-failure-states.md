@@ -150,6 +150,12 @@ write rate, and set `max_slot_wal_keep_size` high enough to cover your longest
 expected outage. Some hosted PostgreSQL services set this value for you and do
 not allow it to be raised.
 
+PostgreSQL can also invalidate a slot for other reasons. For example, a slot on a
+physical replica is invalidated when `wal_level` on the primary is lowered below
+`logical`. On PostgreSQL 17 and later, the error states the reason that
+PostgreSQL reports. On earlier versions, the error always states that the slot
+exceeded the maximum reserved size.
+
 #### Replication slot dropped or rewound
 
 If the slot Materialize is using is dropped upstream, or the upstream is rebuilt
