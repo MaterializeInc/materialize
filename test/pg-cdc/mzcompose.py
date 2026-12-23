@@ -238,6 +238,45 @@ def workflow_replication_slot_failover(
         assert actual == expected, f"expected {expected}, found {actual}"
 
 
+def workflow_slot_idle_timeout(c: Composition, parser: WorkflowArgumentParser) -> None:
+    """
+    Test that the source reports why PostgreSQL invalidated its replication slot.
+    """
+    pg_version = get_targeted_pg_version(parser)
+    # idle_replication_slot_timeout was added in Postgres 18.
+    if pg_version is not None and int(pg_version.split(".")[0]) < 18:
+        return
+    with c.override(
+        create_postgres(
+            pg_version=pg_version,
+            extra_command=["-c", "idle_replication_slot_timeout=1s"],
+        )
+    ):
+        c.up("materialized", "postgres")
+        c.run_testdrive_files("override/slot-idle-timeout-part-1.td")
+
+        with psycopg.connect(
+            host="localhost",
+            user="postgres",
+            password="postgres",
+            port=c.default_port("postgres"),
+            autocommit=True,
+        ) as pg_conn:
+            # Idle slots are only invalidated during a checkpoint.
+            deadline = time.time() + 60
+            while True:
+                pg_conn.execute("CHECKPOINT")
+                reasons = pg_conn.execute(
+                    "SELECT invalidation_reason FROM pg_replication_slots"
+                ).fetchall()
+                if reasons == [("idle_timeout",)]:
+                    break
+                assert time.time() < deadline, f"slot not invalidated: {reasons}"
+                time.sleep(1)
+
+        c.run_testdrive_files("--no-reset", "override/slot-idle-timeout-part-2.td")
+
+
 def workflow_wal_level(c: Composition, parser: WorkflowArgumentParser) -> None:
     pg_version = get_targeted_pg_version(parser)
     for wal_level in ["replica", "minimal"]:

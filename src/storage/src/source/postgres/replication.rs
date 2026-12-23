@@ -946,7 +946,16 @@ async fn raw_stream<'a>(
     let copy_stream = match replication_client.copy_both_simple(query.as_str()).await {
         Ok(copy_stream) => copy_stream,
         Err(err) if err.code() == Some(&SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE) => {
-            return Ok(Err(DefiniteError::InvalidReplicationSlot));
+            let slot_metadata = super::fetch_slot_metadata(
+                &*metadata_client,
+                slot,
+                mz_storage_types::dyncfgs::PG_FETCH_SLOT_RESUME_LSN_INTERVAL
+                    .get(config.config.config_set()),
+            )
+            .await?;
+            return Ok(Err(DefiniteError::InvalidReplicationSlot {
+                reason: slot_metadata.invalidation_reason,
+            }));
         }
         Err(err) => return Err(err.into()),
     };
