@@ -26,7 +26,7 @@ dependencies = [
 ]
 ```
 
-An entry can use the profile's [SQL variables](/developer-tools/mz-deploy/profiles/#per-profile-sql-variables),
+An entry can use [SQL variables](/developer-tools/mz-deploy/profiles/#sql-variables),
 so each environment can read from its own upstream:
 
 ```toml

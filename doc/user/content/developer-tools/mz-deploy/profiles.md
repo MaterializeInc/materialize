@@ -98,18 +98,22 @@ Note that the suffix includes the delimiter — write `"_staging"`, not
 When you combine a profile suffix with the staging deploy suffix, the names
 stack: `foo` becomes `foo_staging`, then `foo_staging_a1b2c3d`.
 
-## Per-profile SQL variables
+## SQL variables
 
-Variables parameterize values that differ across profiles. Define them in
-`project.toml`:
+Variables parameterize values in your SQL files. Define them in `project.toml`.
+The top-level `[variables]` section applies to every profile, and a profile can
+override its values or add more:
 
 ```toml
-[profiles.staging.variables]
-compute_cluster = "staging_compute"
+[variables]
+compute_cluster = "compute"
+currency = "USD"
 
-[profiles.production.variables]
-compute_cluster = "production_compute"
+[staging.variables]
+compute_cluster = "staging_compute"
 ```
+
+Here `staging` uses its own `compute_cluster` and the shared `currency`.
 
 Reference variables in SQL using psql-compatible syntax:
 
@@ -127,7 +131,7 @@ Three substitution forms are available:
 - `:"var"` — double-quoted identifier with escaping.
 
 Variables resolve before SQL parsing. If a SQL file references a variable that is
-not defined for the active profile, compilation fails with an error.
+defined neither in `[variables]` nor for the active profile, compilation fails with an error.
 
 ## Per-profile file overrides
 

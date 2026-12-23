@@ -72,7 +72,8 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub security: SecurityConfig,
     /// psql-style variables resolved in SQL files before parsing.
-    /// Defined per profile as `[<profile>.variables]` in `project.toml`.
+    /// Defined per profile as `[<profile>.variables]` in `project.toml`, on top
+    /// of the shared `[variables]`.
     #[serde(default)]
     pub variables: BTreeMap<String, String>,
     /// When true, treat the target as if RBAC is disabled: skip all role
@@ -94,7 +95,10 @@ pub struct ProfileConfig {
 #[derive(Debug, Deserialize, Clone)]
 pub struct ProjectSettings {
     pub mz_version: Option<String>,
-
+    /// Variables shared by all profiles, from the top-level `[variables]`
+    /// section. A profile's own `variables` take precedence.
+    #[serde(default)]
+    variables: BTreeMap<String, String>,
     #[serde(flatten)]
     pub profiles: BTreeMap<String, ProfileConfig>,
     /// Raw dependency strings from the `dependencies` array in `project.toml`.
@@ -166,22 +170,25 @@ impl ProjectSettings {
         }
     }
 
-    /// Returns the profile config for the given profile name.
+    /// Returns the config for the given profile, or for no profile, with the
+    /// shared variables merged in.
     ///
     /// Falls back to `ProfileConfig::default()` if no entry exists, except for
     /// the built-in [`EMULATOR_PROFILE_NAME`] profile, which defaults to
     /// `emulator = true`. A user-defined entry of the same name wins.
-    pub fn config_for_profile(&self, profile_name: &str) -> ProfileConfig {
-        if let Some(config) = self.profiles.get(profile_name) {
-            return config.clone();
+    pub fn config_for_profile(&self, profile_name: Option<&str>) -> ProfileConfig {
+        let section = profile_name.and_then(|name| self.profiles.get(name));
+        let mut config = section.cloned().unwrap_or_else(|| ProfileConfig {
+            emulator: profile_name == Some(EMULATOR_PROFILE_NAME),
+            ..Default::default()
+        });
+        for (name, value) in &self.variables {
+            config
+                .variables
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
         }
-        if profile_name == EMULATOR_PROFILE_NAME {
-            return ProfileConfig {
-                emulator: true,
-                ..Default::default()
-            };
-        }
-        ProfileConfig::default()
+        config
     }
 
     /// Returns the profile suffix for the given profile name, if configured.
@@ -282,7 +289,7 @@ pub enum ConfigError {
     )]
     InvalidDependency { entry: String },
     #[error(
-        "dependency '{entry}' uses variable '{variable}', which is not defined for the active profile"
+        "dependency '{entry}' uses variable '{variable}', which is not defined for the active profile or in [variables]"
     )]
     UndefinedDependencyVariable { entry: String, variable: String },
     #[error(
@@ -631,7 +638,7 @@ impl ProfilesConfig {
 ///
 /// `profile_name` is `None` for commands that don't require a connection
 /// (`compile`, `test`, `explain`) when no profile is set. In that mode
-/// `profile_config` is the default (no variables, no suffix), and any SQL
+/// `profile_config` holds only the shared variables, and any SQL
 /// referencing an unresolved variable will fail with a hint to set a profile.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -643,7 +650,7 @@ pub struct Settings {
     /// Resolved Docker image for the ephemeral container used by `test` and `explain`.
     pub docker_image: String,
     /// Per-profile config (security, profile_suffix) — used for SecretResolver.
-    /// Default-constructed (empty variables, no suffix) when `profile_name` is `None`.
+    /// Holds only the shared variables when `profile_name` is `None`.
     pub profile_config: ProfileConfig,
     /// The whole of `project.toml`, including inactive profiles.
     project_settings: ProjectSettings,
@@ -657,7 +664,7 @@ impl Settings {
     /// `needs_connection` controls whether a connection profile is loaded from
     /// `profiles.toml`. Commands like `compile` and `test` don't need one and
     /// will succeed with no profile selected; in that case `profile_name`
-    /// is `None` and `profile_config` is default.
+    /// is `None` and `profile_config` holds only the shared variables.
     pub fn load(
         directory: PathBuf,
         cli_profile: Option<&str>,
@@ -681,10 +688,7 @@ impl Settings {
             },
         };
 
-        let profile_config = match &profile_name {
-            Some(name) => project_settings.config_for_profile(name),
-            None => ProfileConfig::default(),
-        };
+        let profile_config = project_settings.config_for_profile(profile_name.as_deref());
 
         let docker_image = match docker_image_override {
             Some(image) => image.to_string(),
@@ -722,7 +726,7 @@ impl Settings {
             directory: self.directory.clone(),
             profile_name: Some(name.to_string()),
             docker_image: self.docker_image.clone(),
-            profile_config: self.project_settings.config_for_profile(name),
+            profile_config: self.project_settings.config_for_profile(Some(name)),
             project_settings: self.project_settings.clone(),
             connection: None,
         }
@@ -807,6 +811,35 @@ mod tests {
     }
 
     #[mz_ore::test]
+    fn shared_variables_apply_to_every_profile() {
+        let settings = load_toml(
+            r#"
+            dependencies = [":core_db.contract.a"]
+            [variables]
+            core_db = "core"
+            tz = "UTC"
+            [uk.variables]
+            tz = "Europe/London"
+            [us]
+            "#,
+        )
+        .unwrap();
+        for (profile, tz) in [
+            (Some("uk"), "Europe/London"),
+            (Some("us"), "UTC"),
+            (Some("no_section"), "UTC"),
+            (Some(EMULATOR_PROFILE_NAME), "UTC"),
+            (None, "UTC"),
+        ] {
+            let variables = settings.config_for_profile(profile).variables;
+            assert_eq!(variables["tz"], tz, "{profile:?}");
+            assert_eq!(variables["core_db"], "core", "{profile:?}");
+            settings.resolve_dependencies(&variables).unwrap();
+        }
+        assert!(!settings.profiles.contains_key("variables"));
+    }
+
+    #[mz_ore::test]
     fn dependencies_substitute_profile_variables() {
         let settings = load_toml(
             r#"
@@ -820,7 +853,7 @@ mod tests {
         )
         .unwrap();
         let resolve = |profile: &str| -> Result<Vec<String>, ConfigError> {
-            let config = settings.config_for_profile(profile);
+            let config = settings.config_for_profile(Some(profile));
             let ids = settings.resolve_dependencies(&config.variables)?;
             Ok(ids.iter().map(|id| id.to_string()).collect())
         };
@@ -886,7 +919,7 @@ mod tests {
             profile_suffix = "_staging"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("staging");
+        let config = settings.config_for_profile(Some("staging"));
         assert_eq!(config.profile_suffix.as_deref(), Some("_staging"));
     }
 
@@ -898,7 +931,7 @@ mod tests {
             emulator = true
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("local");
+        let config = settings.config_for_profile(Some("local"));
         assert!(config.emulator);
     }
 
@@ -910,14 +943,14 @@ mod tests {
             profile_suffix = "_staging"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("staging");
+        let config = settings.config_for_profile(Some("staging"));
         assert!(!config.emulator);
     }
 
     #[mz_ore::test]
     fn test_builtin_emulator_config_defaults_emulator_true() {
         let settings: ProjectSettings = toml::from_str("").unwrap();
-        let config = settings.config_for_profile(EMULATOR_PROFILE_NAME);
+        let config = settings.config_for_profile(Some(EMULATOR_PROFILE_NAME));
         assert!(config.emulator);
     }
 
@@ -929,7 +962,7 @@ mod tests {
             profile_suffix = "_local"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile(EMULATOR_PROFILE_NAME);
+        let config = settings.config_for_profile(Some(EMULATOR_PROFILE_NAME));
         // The user's entry wins, so `emulator` is whatever they set (default false).
         assert!(!config.emulator);
         assert_eq!(config.profile_suffix.as_deref(), Some("_local"));
@@ -943,7 +976,7 @@ mod tests {
             aws_profile = "prod-aws"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("prod");
+        let config = settings.config_for_profile(Some("prod"));
         assert!(config.profile_suffix.is_none());
         assert_eq!(config.security.aws_profile(), Some("prod-aws"));
     }
@@ -986,7 +1019,7 @@ mod tests {
             profile_suffix = "_prod"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("prod");
+        let config = settings.config_for_profile(Some("prod"));
         assert_eq!(config.profile_suffix.as_deref(), Some("_prod"));
         assert_eq!(config.security.aws_profile(), None);
     }
@@ -1000,7 +1033,7 @@ mod tests {
             pg_host = "staging-replica.internal"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("staging");
+        let config = settings.config_for_profile(Some("staging"));
         assert_eq!(
             config.variables.get("cluster").map(|s| s.as_str()),
             Some("staging_cluster")
@@ -1019,7 +1052,7 @@ mod tests {
             profile_suffix = "_prod"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("prod");
+        let config = settings.config_for_profile(Some("prod"));
         assert!(config.variables.is_empty());
     }
 
@@ -1028,7 +1061,7 @@ mod tests {
         let toml = r#"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("nonexistent");
+        let config = settings.config_for_profile(Some("nonexistent"));
         assert!(config.variables.is_empty());
     }
 

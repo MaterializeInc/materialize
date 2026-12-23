@@ -171,10 +171,7 @@ impl Backend {
         match ProjectSettings::load(&root) {
             Ok(ps) => {
                 let name = resolve_lsp_profile_name(&root);
-                let config = match &name {
-                    Some(n) => ps.config_for_profile(n),
-                    None => Default::default(),
-                };
+                let config = ps.config_for_profile(name.as_deref());
                 *self.variables.write().await = config.variables.clone();
                 *self.profile_name.write().await = name;
                 *self.settings.write().await = Some(ps);
@@ -348,10 +345,7 @@ impl Backend {
             match settings_guard.as_ref() {
                 Some(ps) => {
                     let profile = resolve_lsp_profile_name(&root);
-                    let config = match &profile {
-                        Some(name) => ps.config_for_profile(name),
-                        None => Default::default(),
-                    };
+                    let config = ps.config_for_profile(profile.as_deref());
                     (
                         profile,
                         config.profile_suffix.clone(),

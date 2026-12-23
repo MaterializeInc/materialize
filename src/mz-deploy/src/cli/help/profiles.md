@@ -216,16 +216,23 @@ then the staging suffix stacks on top:
 - `profile_suffix = "_staging"` + staging suffix `_a` →
   `foo` → `foo_staging` → `foo_staging_a`
 
-## Per-profile SQL variables
+## SQL variables
 
-Variables let you parameterize SQL files with values that differ per profile,
-using psql-compatible syntax. Define variables in `project.toml`:
+Variables let you parameterize SQL files, using psql-compatible syntax. Define
+them in `project.toml`. The top-level `[variables]` section applies to every
+profile, and a profile can override its values or add more:
 
 ```toml
+[variables]
+cluster = "compute"
+pg_host = "replica.internal"
+
 [staging.variables]
-cluster = "staging_cluster"
 pg_host = "staging-replica.internal"
 ```
+
+Here `staging` uses its own `pg_host` and the shared `cluster`. Because of this
+section, a profile cannot be configured under the name `variables`.
 
 Then reference them in any SQL file:
 
@@ -248,9 +255,8 @@ If a SQL file references a variable that is not defined for the active
 profile, compilation fails with an error listing all undefined variables.
 
 `compile`, `test`, and `explain` work without an active profile when
-your SQL doesn't reference any `:variables` and you haven't configured
-`profile_suffix`. As soon as a variable is referenced (or a profile is
-explicitly selected), the active profile is required.
+your SQL only references variables from the shared `[variables]` section. A
+variable that only profiles define needs an active profile.
 
 ## Per-profile secret configuration
 
