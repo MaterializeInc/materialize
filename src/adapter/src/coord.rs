@@ -1826,8 +1826,8 @@ pub struct Coordinator {
 
     /// A generator for transient [`GlobalId`]s, shareable with other threads.
     transient_id_gen: Arc<TransientIdGen>,
-    /// `None` when pinning is disabled, and until bootstrap has awaited the
-    /// store's open.
+    /// `None` when pinning is disabled or the store's open failed, and until
+    /// bootstrap has awaited the open.
     pinned_plans: Option<pinned_plans::PinnedPlans>,
     /// A map from connection ID to metadata about that connection for all
     /// active connections.
@@ -2435,16 +2435,14 @@ impl Coordinator {
         // from the first global optimization on.
         if let Some(opening) = pinned_plans {
             let wait_start = Instant::now();
-            let (handle, opened) = opening.await;
+            let opened = opening.await;
             info!(
                 "startup: coordinator init: bootstrap: waited {:?} for the pinned plan store",
                 wait_start.elapsed()
             );
-            self.pinned_plans = Some(pinned_plans::PinnedPlans::new(
-                handle,
-                opened,
-                instantiate_pinned_plans,
-            ));
+            self.pinned_plans = opened.map(|(handle, opened)| {
+                pinned_plans::PinnedPlans::new(handle, opened, instantiate_pinned_plans)
+            });
         }
 
         let optimize_dataflows_start = Instant::now();
