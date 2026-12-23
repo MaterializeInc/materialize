@@ -47,11 +47,6 @@ pub fn success(message: &str) {
     );
 }
 
-/// Print an indented note.
-pub fn info(message: &str) {
-    info!("  {}", message);
-}
-
 /// Print a warning message with yellow exclamation symbol.
 pub fn warn(message: &str) {
     info!(

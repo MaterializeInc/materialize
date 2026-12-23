@@ -37,7 +37,7 @@
 //!
 //! Objects may have multiple file variants (e.g., `conn.sql` and
 //! `conn#staging.sql`). All variants are classified for type consistency,
-//! then only the active variant (nearest match in the profile chain, or the
+//! then only the active variant (the active profile's override, or the
 //! default) is fully validated.
 
 mod clusters;
@@ -62,7 +62,7 @@ use crate::project::ir::compiled::{Database, DatabaseObject, FullyQualifiedName,
 use crate::project::resolve::normalize::NormalizingVisitor;
 use crate::project::syntax::input;
 use crate::project::syntax::parser::{LocatedStatement, statement_type_name};
-use crate::project::syntax::profile_files::ProfileChain;
+use crate::project::syntax::profile_files::resolve_variant;
 use mz_sql_parser::ast::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -424,10 +424,10 @@ fn validate_single_variant(
 
 impl DatabaseObject {
     /// Validate all variants of a source-owned database object, check cross-variant consistency,
-    /// and resolve the active variant for the given profile chain.
+    /// and resolve the active variant for the given profile.
     pub fn validate(
         value: input::DatabaseObject,
-        chain: &ProfileChain,
+        active_profile: Option<&str>,
     ) -> Result<Option<Self>, ValidationErrors> {
         let mut errors = Vec::new();
 
@@ -488,9 +488,10 @@ impl DatabaseObject {
 
         // Step 3: Resolve the active variant. If there is none, the object belongs
         // to other profiles, so skip it.
-        let Some(active_variant) =
-            chain.resolve(value.variants.iter().map(|v| (v.profile.as_deref(), v)))
-        else {
+        let Some(active_variant) = resolve_variant(
+            active_profile,
+            value.variants.iter().map(|v| (v.profile.as_deref(), v)),
+        ) else {
             return Ok(None);
         };
 

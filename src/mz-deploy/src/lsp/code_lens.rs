@@ -172,7 +172,6 @@ fn find_test_line(file_text: &str, test_name: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project::syntax::profile_files::ProfileChain;
 
     fn write_project_toml(root: &Path) {
         std::fs::write(root.join("project.toml"), "[project]\nname = \"test\"\n").unwrap();
@@ -183,7 +182,7 @@ mod tests {
         let _project = crate::project::plan_sync(
             &crate::fs::FileSystem::new(),
             root.path(),
-            &Default::default(),
+            None,
             None,
             &Default::default(),
         )
@@ -224,7 +223,7 @@ mod tests {
         crate::project::plan_sync(
             &crate::fs::FileSystem::new(),
             root.path(),
-            &ProfileChain::new(vec!["uk".to_string()]),
+            Some("uk"),
             None,
             &Default::default(),
         )

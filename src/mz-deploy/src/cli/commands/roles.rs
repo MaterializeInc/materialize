@@ -30,7 +30,7 @@ pub async fn plan(
 ) -> Result<ApplyResult, CliError> {
     let directory = &settings.directory;
 
-    let definitions = roles::load_roles(directory, &settings.profile_chain, settings.variables())?;
+    let definitions = roles::load_roles(directory, settings.profile_name(), settings.variables())?;
 
     if definitions.is_empty() {
         return Ok(ApplyResult {

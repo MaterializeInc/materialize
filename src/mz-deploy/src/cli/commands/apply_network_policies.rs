@@ -29,7 +29,7 @@ pub async fn plan(
 
     let definitions = network_policies::load_network_policies(
         directory,
-        &settings.profile_chain,
+        settings.profile_name(),
         settings.variables(),
     )?;
 

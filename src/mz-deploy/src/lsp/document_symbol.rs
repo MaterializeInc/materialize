@@ -201,7 +201,7 @@ mod tests {
         let _project = crate::project::plan_sync(
             &crate::fs::FileSystem::new(),
             root.path(),
-            &Default::default(),
+            None,
             None,
             &Default::default(),
         )

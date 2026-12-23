@@ -34,11 +34,6 @@ columns in every profile where they exist. Column names, types, and order are
 compared. Nullability is not, so a region that lacks a column can select a typed
 `NULL` for it. Any difference is an error.
 
-A section that other profiles extend is skipped if it only holds what they
-inherit. It is checked if it sets `profile_suffix`, `security`, or `emulator`,
-or if it has its own lock file. To check a skipped profile, name it with
-`--profile`.
-
 With `--profile`, columns are not compared across profiles, and variants that
 the profile does not use are only parsed. `stage`, `apply`, and `test` also look
 at a single profile, so run a plain `compile` in CI before you deploy.

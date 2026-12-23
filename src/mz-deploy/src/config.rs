@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::project::ir::object_id::ObjectId;
-use crate::project::syntax::profile_files::{ProfileChain, unknown_override_files};
+use crate::project::syntax::profile_files::unknown_override_files;
 use crate::project::syntax::variables::resolve_variables;
 use crate::types::{SHARED_LOCK_FILE, profile_lock_file};
 
@@ -63,9 +63,6 @@ impl SecurityConfig {
 /// variables that are resolved in SQL files before parsing.
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct ProfileConfig {
-    /// Another section of `project.toml` to inherit from. Only file overrides
-    /// and `variables` are inherited.
-    pub extends: Option<String>,
     /// Optional suffix to append to database and cluster names for this profile.
     /// For example, `profile_suffix = "_staging"` would rename `materialize` to
     /// `materialize_staging` and `analytics` to `analytics_staging`.
@@ -153,15 +150,10 @@ impl ProjectSettings {
     pub fn load(project_directory: &Path) -> Result<Self, ConfigError> {
         let path = project_directory.join("project.toml");
         match fs::read_to_string(&path) {
-            Ok(content) => {
-                let settings: Self =
-                    toml::from_str(&content).map_err(|source| ConfigError::ParseError {
-                        path: path.display().to_string(),
-                        source,
-                    })?;
-                settings.validate_extends()?;
-                Ok(settings)
-            }
+            Ok(content) => toml::from_str(&content).map_err(|source| ConfigError::ParseError {
+                path: path.display().to_string(),
+                source,
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Err(ConfigError::ProjectSettingsNotFound {
                     path: path.display().to_string(),
@@ -174,83 +166,14 @@ impl ProjectSettings {
         }
     }
 
-    /// Check that every `extends` names an existing section and that no profile
-    /// extends itself, directly or through other profiles.
-    fn validate_extends(&self) -> Result<(), ConfigError> {
-        for name in self.profiles.keys() {
-            let chain = self.profile_chain(name);
-            let last = chain.names().last().expect("chain contains the profile");
-            let Some(parent) = self.profiles.get(last).and_then(|c| c.extends.as_ref()) else {
-                continue;
-            };
-            // The chain only stops at a profile that has a parent when that
-            // parent is missing or already in the chain.
-            if self.profiles.contains_key(parent) {
-                let mut cycle = chain.names().to_vec();
-                cycle.push(parent.clone());
-                return Err(ConfigError::ExtendsCycle { cycle });
-            }
-            return Err(ConfigError::UnknownParentProfile {
-                profile: last.clone(),
-                parent: parent.clone(),
-            });
-        }
-        Ok(())
-    }
-
-    /// The profile followed by everything it extends, nearest first.
-    pub fn profile_chain(&self, profile_name: &str) -> ProfileChain {
-        let mut names = vec![profile_name.to_string()];
-        while let Some(parent) = names
-            .last()
-            .and_then(|name| self.profiles.get(name))
-            .and_then(|config| config.extends.as_ref())
-            .filter(|parent| self.profiles.contains_key(*parent) && !names.contains(parent))
-        {
-            names.push(parent.clone());
-        }
-        ProfileChain::new(names)
-    }
-
-    /// Split the profile sections into those that describe an environment and
-    /// those that only serve as a parent for others.
-    ///
-    /// A section that others extend still counts as an environment if it sets
-    /// something that is not inherited, or if `lock` has run against it.
-    fn partition_profiles(&self, directory: &Path) -> (Vec<String>, Vec<String>) {
-        let parents: BTreeSet<&String> = self
-            .profiles
-            .values()
-            .filter_map(|config| config.extends.as_ref())
-            .collect();
-        self.profiles.keys().cloned().partition(|name| {
-            let config = &self.profiles[name];
-            !parents.contains(name)
-                || config.profile_suffix.is_some()
-                || config.security.aws_profile().is_some()
-                || config.emulator
-                || directory.join(profile_lock_file(name)).exists()
-        })
-    }
-
-    /// Returns the profile config for the given profile name, with variables
-    /// inherited along its `extends` chain.
+    /// Returns the profile config for the given profile name.
     ///
     /// Falls back to `ProfileConfig::default()` if no entry exists, except for
     /// the built-in [`EMULATOR_PROFILE_NAME`] profile, which defaults to
     /// `emulator = true`. A user-defined entry of the same name wins.
     pub fn config_for_profile(&self, profile_name: &str) -> ProfileConfig {
         if let Some(config) = self.profiles.get(profile_name) {
-            let mut config = config.clone();
-            for ancestor in self.profile_chain(profile_name).names().iter().skip(1) {
-                for (name, value) in &self.profiles[ancestor].variables {
-                    config
-                        .variables
-                        .entry(name.clone())
-                        .or_insert_with(|| value.clone());
-                }
-            }
-            return config;
+            return config.clone();
         }
         if profile_name == EMULATOR_PROFILE_NAME {
             return ProfileConfig {
@@ -346,10 +269,6 @@ pub enum ConfigError {
     ProjectSettingsNotFound { path: String },
     #[error("profile '{name}' not found in configuration")]
     ProfileNotFound { name: String },
-    #[error("profile '{profile}' extends '{parent}', but project.toml has no [{parent}] section")]
-    UnknownParentProfile { profile: String, parent: String },
-    #[error("profiles extend each other in a cycle: {}", .cycle.join(" -> "))]
-    ExtendsCycle { cycle: Vec<String> },
     #[error("environment variable '{var}' not found for profile '{profile}'")]
     EnvVarNotFound { var: String, profile: String },
     #[error(
@@ -718,10 +637,9 @@ impl ProfilesConfig {
 pub struct Settings {
     /// Project root directory (from --directory, default ".").
     pub directory: PathBuf,
-    /// The active profile (CLI --profile overrides `.mzprofile`) and the
-    /// profiles it extends. Empty when no profile is configured and the command
-    /// doesn't require one.
-    pub profile_chain: ProfileChain,
+    /// Active profile name (CLI --profile overrides `.mzprofile`). `None` when
+    /// no profile is configured and the command doesn't require one.
+    pub profile_name: Option<String>,
     /// Resolved Docker image for the ephemeral container used by `test` and `explain`.
     pub docker_image: String,
     /// Per-profile config (security, profile_suffix) — used for SecretResolver.
@@ -768,11 +686,6 @@ impl Settings {
             None => ProfileConfig::default(),
         };
 
-        let profile_chain = match &profile_name {
-            Some(name) => project_settings.profile_chain(name),
-            None => ProfileChain::default(),
-        };
-
         let docker_image = match docker_image_override {
             Some(image) => image.to_string(),
             None => project_settings.docker_image(),
@@ -790,7 +703,7 @@ impl Settings {
 
         Ok(Settings {
             directory,
-            profile_chain,
+            profile_name,
             docker_image,
             profile_config,
             project_settings,
@@ -800,14 +713,14 @@ impl Settings {
 
     /// The active profile name, if one is set.
     pub fn profile_name(&self) -> Option<&str> {
-        self.profile_chain.active()
+        self.profile_name.as_deref()
     }
 
     /// The same project with `name` as the active profile and no connection.
     pub fn for_profile(&self, name: &str) -> Settings {
         Settings {
             directory: self.directory.clone(),
-            profile_chain: self.project_settings.profile_chain(name),
+            profile_name: Some(name.to_string()),
             docker_image: self.docker_image.clone(),
             profile_config: self.project_settings.config_for_profile(name),
             project_settings: self.project_settings.clone(),
@@ -815,10 +728,9 @@ impl Settings {
         }
     }
 
-    /// The names of all sections in `project.toml`, as `(environments, parents)`,
-    /// where a parent only exists for other sections to extend.
-    pub fn partition_profiles(&self) -> (Vec<String>, Vec<String>) {
-        self.project_settings.partition_profiles(&self.directory)
+    /// The names of all profile sections in `project.toml`.
+    pub fn profile_sections(&self) -> Vec<String> {
+        self.project_settings.profiles.keys().cloned().collect()
     }
 
     /// External dependencies declared in `project.toml`, with the active
@@ -849,7 +761,7 @@ impl Settings {
             .project_settings
             .profiles
             .keys()
-            .chain(self.profile_chain.names())
+            .chain(&self.profile_name)
             .cloned()
             .chain([EMULATOR_PROFILE_NAME.to_string()])
             .collect();
@@ -892,85 +804,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("project.toml"), toml).unwrap();
         ProjectSettings::load(dir.path())
-    }
-
-    #[mz_ore::test]
-    fn extends_inherits_variables_and_nothing_else() {
-        let settings = load_toml(
-            r#"
-            [emea]
-            profile_suffix = "_emea"
-            emulator = true
-            [emea.variables]
-            currency = "EUR"
-            tz = "Europe/Paris"
-            [emea.security]
-            aws_profile = "emea"
-
-            [uk]
-            extends = "emea"
-            [uk.variables]
-            tz = "Europe/London"
-
-            [uk_prod]
-            extends = "uk"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(
-            settings.profile_chain("uk_prod").names(),
-            ["uk_prod", "uk", "emea"]
-        );
-        let config = settings.config_for_profile("uk_prod");
-        assert_eq!(config.variables["currency"], "EUR");
-        assert_eq!(config.variables["tz"], "Europe/London");
-        assert_eq!(config.profile_suffix, None);
-        assert_eq!(config.security.aws_profile(), None);
-        assert!(!config.emulator);
-    }
-
-    #[mz_ore::test]
-    fn extends_unknown_parent_is_rejected() {
-        let err = load_toml("[a]\nextends = \"b\"\n[b]\nextends = \"missing\"\n").unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "profile 'b' extends 'missing', but project.toml has no [missing] section"
-        );
-    }
-
-    #[mz_ore::test]
-    fn extends_cycle_is_rejected() {
-        let err = load_toml("[a]\nextends = \"b\"\n[b]\nextends = \"a\"\n").unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "profiles extend each other in a cycle: a -> b -> a"
-        );
-        load_toml("[a]\nextends = \"a\"\n").unwrap_err();
-    }
-
-    #[mz_ore::test]
-    fn parent_only_sections_are_not_environments() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = load_toml(
-            r#"
-            [uk.variables]
-            tz = "Europe/London"
-            [uk_prod]
-            extends = "uk"
-            [us]
-            profile_suffix = "_us"
-            [us_dev]
-            extends = "us"
-            [au]
-            [au_dev]
-            extends = "au"
-            "#,
-        )
-        .unwrap();
-        fs::write(dir.path().join("types.au.lock"), "").unwrap();
-        let (environments, parents) = settings.partition_profiles(dir.path());
-        assert_eq!(environments, ["au", "au_dev", "uk_prod", "us", "us_dev"]);
-        assert_eq!(parents, ["uk"]);
     }
 
     #[mz_ore::test]

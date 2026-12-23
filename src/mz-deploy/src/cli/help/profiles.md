@@ -252,33 +252,6 @@ your SQL doesn't reference any `:variables` and you haven't configured
 `profile_suffix`. As soon as a variable is referenced (or a profile is
 explicitly selected), the active profile is required.
 
-## Sharing configuration with `extends`
-
-A section in `project.toml` can name one parent. Use this when several
-environments share a definition, for example all environments of a region:
-
-```toml
-[uk.variables]
-tz = "Europe/London"
-
-[uk_dev]
-extends = "uk"
-profile_suffix = "_dev"
-
-[uk_prod]
-extends = "uk"
-```
-
-- **File overrides** are inherited. Both `uk_dev` and `uk_prod` use
-  `name#uk.sql`, unless a `name#uk_dev.sql` or `name#uk_prod.sql` exists.
-- **Variables** are inherited. A profile's own value replaces its parent's.
-- **Nothing else is inherited.** Each profile sets its own `profile_suffix`,
-  `security`, and `emulator`.
-
-A parent can extend another profile in turn. It needs no entry in
-`profiles.toml` unless you deploy to it. Extending a section that does not
-exist, or a cycle, is a configuration error.
-
 ## Per-profile secret configuration
 
 In `project.toml`, you can configure secret resolution settings under a
@@ -306,8 +279,7 @@ is replaced, including indexes, grants, comments, and unit tests.
 ### Naming convention
 
     name.sql                → default (used when no override matches)
-    name#<profile>.sql      → used when <profile> is the active profile, or
-                              when the active profile extends it
+    name#<profile>.sql      → used when <profile> is the active profile
 
 The delimiter is a hash (`#`). The split happens on the **last**
 occurrence, and because `#` cannot appear in a SQL identifier, the object
@@ -317,9 +289,8 @@ name may freely contain underscores. For example,
 
 ### Resolution rules
 
-- **Nearest match wins:** The override for the active profile is used
-  first, then the override for the profile it extends, and so on. If none
-  matches, the default file is used.
+- **Profile match wins:** The override for the active profile is used if it
+  exists. Otherwise the default file is used.
 - **Columns must match:** `mz-deploy compile` checks every profile and
   requires all variants of an object to produce the same column names, types,
   and order. Commands that work with a single profile only parse the variants

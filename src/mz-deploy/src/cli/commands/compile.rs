@@ -91,42 +91,31 @@ pub async fn run_without_typecheck(
     .await
 }
 
-/// Compile every environment in `project.toml` and check that each object with
+/// Compile every profile section of `project.toml` and check that each object with
 /// profile variants has the same columns in all of them.
 ///
-/// Sections that only serve as a parent for others are skipped. A project
-/// without profile sections compiles once with the active profile, like [`run`].
+/// A project without profile sections compiles once with the active profile,
+/// like [`run`].
 ///
 /// # Errors
 /// Returns `CliError::ProfilesFailed` with the problems of all profiles.
 pub async fn run_all_profiles(settings: &Settings) -> Result<(), CliError> {
-    let (profiles, parents) = settings.partition_profiles();
+    let profiles = settings.profile_sections();
     if profiles.is_empty() {
         return run(settings, true).await.map(|_| ());
     }
     let settings = settings.clone();
     mz_ore::task::spawn_blocking(
         || "compile-all-profiles",
-        move || run_all_profiles_inner(&settings, &profiles, &parents),
+        move || run_all_profiles_inner(&settings, &profiles),
     )
     .await
 }
 
-fn run_all_profiles_inner(
-    settings: &Settings,
-    profiles: &[String],
-    parents: &[String],
-) -> Result<(), CliError> {
+fn run_all_profiles_inner(settings: &Settings, profiles: &[String]) -> Result<(), CliError> {
     let start_time = Instant::now();
     print_compiling(settings);
     warn_unknown_overrides(settings);
-    for parent in parents {
-        progress::info(&format!(
-            "not checking profile {parent} on its own because other profiles extend it; use \
-             --profile {parent} if you deploy to it"
-        ));
-    }
-
     let fs = crate::fs::FileSystem::new();
     let mut compiled = Vec::new();
     let mut failures = Vec::new();
@@ -315,7 +304,7 @@ fn compile_profile(
     let project = project::plan_sync(
         fs,
         settings.directory.clone(),
-        &settings.profile_chain,
+        settings.profile_name(),
         settings.profile_suffix(),
         settings.variables(),
     )?;
@@ -466,14 +455,11 @@ mod tests {
     use super::*;
 
     const REGIONS: &str = r#"
-        [uk.variables]
-        uk_only = "x"
-        [uk_dev]
-        extends = "uk"
+        [au_dev]
         profile_suffix = "_dev"
-        [uk_prod]
-        extends = "uk"
         [au_prod]
+        [uk_prod.variables]
+        uk_only = "x"
     "#;
 
     fn compile_all(project_toml: &str, files: &[(&str, &str)]) -> Result<(), CliError> {
@@ -493,8 +479,7 @@ mod tests {
             std::fs::write(path, sql).unwrap();
         }
         let settings = Settings::load(root.path().to_path_buf(), None, None, false, None).unwrap();
-        let (profiles, parents) = settings.partition_profiles();
-        run_all_profiles_inner(&settings, &profiles, &parents)
+        run_all_profiles_inner(&settings, &settings.profile_sections())
     }
 
     fn unwrap_failed(
@@ -521,7 +506,7 @@ mod tests {
                     "CREATE VIEW v AS SELECT 1 AS id, 'a'::text AS s;",
                 ),
                 (
-                    "core/v#uk.sql",
+                    "core/v#uk_prod.sql",
                     "CREATE VIEW v AS WITH c AS (SELECT :'uk_only'::text AS x) \
                      SELECT 1 AS id, NULL::text AS s FROM c;",
                 ),
@@ -546,7 +531,7 @@ mod tests {
                         "core/v.sql",
                         "CREATE VIEW v AS SELECT 1 AS id, 'a'::text AS s;",
                     ),
-                    ("core/v#uk.sql", &format!("CREATE VIEW v AS {uk};")),
+                    ("core/v#uk_prod.sql", &format!("CREATE VIEW v AS {uk};")),
                 ],
             );
             let (failures, mismatches) = unwrap_failed(result);
@@ -567,7 +552,7 @@ mod tests {
                     "CREATE VIEW v AS SELECT 1 AS id, 'a'::text AS status;",
                 ),
                 (
-                    "core/v#uk.sql",
+                    "core/v#uk_prod.sql",
                     "CREATE VIEW v AS SELECT 1 AS id, 'a'::text AS state;",
                 ),
             ],
@@ -576,8 +561,8 @@ mod tests {
         assert_eq!(
             mismatches[0].to_string(),
             "app.core.v has different columns across profiles\n  \
-             au_prod (v.sql): id int4, status text\n  \
-             uk_dev, uk_prod (v#uk.sql): id int4, state text"
+             au_dev, au_prod (v.sql): id int4, status text\n  \
+             uk_prod (v#uk_prod.sql): id int4, state text"
         );
     }
 
@@ -588,7 +573,7 @@ mod tests {
             REGIONS,
             &[
                 ("raw/t.sql", "CREATE TABLE t (id int);"),
-                ("raw/t#uk.sql", "CREATE TABLE t (id bigint);"),
+                ("raw/t#uk_prod.sql", "CREATE TABLE t (id bigint);"),
             ],
         );
         let (_, mismatches) = unwrap_failed(result);
@@ -618,7 +603,7 @@ mod tests {
                         "raw/t.sql",
                         "CREATE TABLE t FROM SOURCE app.src.s (REFERENCE public.t);",
                     ),
-                    ("raw/t#uk.sql", "CREATE TABLE t (id int);"),
+                    ("raw/t#uk_prod.sql", "CREATE TABLE t (id int);"),
                     (
                         "src/s.sql",
                         "CREATE SOURCE s IN CLUSTER c FROM LOAD GENERATOR AUCTION;",
@@ -638,14 +623,14 @@ mod tests {
             REGIONS,
             &[
                 ("core/a.sql", "CREATE VIEW a AS SELECT 1 AS id;"),
-                ("core/a#uk_dev.sql", "CREATE VIEW a AS SELECT nope AS id;"),
+                ("core/a#au_dev.sql", "CREATE VIEW a AS SELECT nope AS id;"),
                 ("core/b.sql", "CREATE VIEW b AS SELECT 1 AS id;"),
-                ("core/b#uk.sql", "CREATE VIEW b AS SELECT 1 AS other;"),
+                ("core/b#uk_prod.sql", "CREATE VIEW b AS SELECT 1 AS other;"),
             ],
         );
         let (failures, mismatches) = unwrap_failed(result);
         let failed: Vec<_> = failures.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(failed, ["uk_dev"]);
+        assert_eq!(failed, ["au_dev"]);
         assert_eq!(mismatches.len(), 1);
         assert_eq!(mismatches[0].object, "app.core.b");
     }
@@ -653,16 +638,17 @@ mod tests {
     #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
     #[mz_ore::test]
     fn object_missing_from_a_profile_fails_only_if_read() {
-        let only_uk = ("core/v#uk.sql", "CREATE VIEW v AS SELECT 1 AS id;");
+        let only_uk = ("core/v#uk_prod.sql", "CREATE VIEW v AS SELECT 1 AS id;");
         compile_all(REGIONS, &[only_uk]).unwrap();
 
         let reader = ("core/r.sql", "CREATE VIEW r AS SELECT id FROM app.core.v;");
         let (failures, _) = unwrap_failed(compile_all(REGIONS, &[only_uk, reader]));
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].0, "au_prod");
-        assert!(matches!(
-            failures[0].1,
-            CliError::DefinedForOtherProfiles { .. }
-        ));
+        let failed: Vec<_> = failures.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(failed, ["au_dev", "au_prod"]);
+        assert!(
+            failures
+                .iter()
+                .all(|(_, error)| matches!(error, CliError::DefinedForOtherProfiles { .. }))
+        );
     }
 }

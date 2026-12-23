@@ -164,8 +164,7 @@ CREATE CONNECTION pg_conn TO POSTGRES (
 Resolution rules:
 
 - When the active profile matches a variant, that variant wins. Otherwise
-  `mz-deploy` uses the variant of the profile it
-  [extends](#share-configuration-with-extends), then the default file.
+  `mz-deploy` uses the default file.
 - The variant replaces the entire file, including indexes, grants, comments,
   and unit tests.
 - All variants must share the same primary statement type.
@@ -184,33 +183,6 @@ columns everywhere.
 [`mz-deploy compile`](/developer-tools/mz-deploy/local-development/#compile-and-validate)
 checks every profile and fails if the variants of an object differ in column names,
 types, or order. If a region lacks a column, select a typed `NULL` for it.
-
-## Share configuration with `extends`
-
-A section in `project.toml` can name one parent. All environments of a region can
-then share one definition:
-
-```toml
-[uk.variables]
-tz = "Europe/London"
-
-[uk_dev]
-extends = "uk"
-profile_suffix = "_dev"
-
-[uk_prod]
-extends = "uk"
-```
-
-```nofmt
-models/app/billing/invoice_status.sql       # default
-models/app/billing/invoice_status#uk.sql    # used by uk_dev and uk_prod
-```
-
-A profile inherits its parent's file overrides and variables, and its own values
-take precedence. Nothing else is inherited, so set `profile_suffix` and `security`
-in each profile that needs them. The parent needs no entry in `profiles.toml`
-unless you deploy to it.
 
 ## Per-profile secret configuration
 

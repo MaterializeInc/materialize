@@ -45,7 +45,6 @@
 //! - every file variant that can affect active-variant resolution
 //! - the full path of every file variant
 //! - the cached content hash of those variants
-//! - the active profile and the profiles it extends
 //! - the compile-time variable map
 //!
 //! As a result:
@@ -91,7 +90,7 @@ use crate::project::ir::object_id::ObjectId;
 use crate::project::ir::{compiled, graph};
 use crate::project::syntax::input;
 use crate::project::syntax::parser::{parse_inactive_variant, parse_statements_with_context};
-use crate::project::syntax::profile_files::{ProfileChain, collect_all_sql_files};
+use crate::project::syntax::profile_files::{collect_all_sql_files, resolve_variant};
 use crate::verbose;
 use cache::BuildArtifact;
 use cache::build_artifact::{CompiledObjectArtifact, CompiledObjectArtifactData, ObjectStateRow};
@@ -241,11 +240,12 @@ enum ObjectPlanResult {
 pub(crate) fn compile_sync<P: AsRef<Path>>(
     fs: &crate::fs::FileSystem,
     root: P,
-    chain: &ProfileChain,
+    active_profile: Option<&str>,
     profile_suffix: Option<&str>,
     variables: &BTreeMap<String, String>,
 ) -> Result<graph::Project, ProjectError> {
-    compile_sync_with_stats(fs, root, chain, profile_suffix, variables).map(|(project, _)| project)
+    compile_sync_with_stats(fs, root, active_profile, profile_suffix, variables)
+        .map(|(project, _)| project)
 }
 
 /// Internal entry point that returns compile statistics alongside the project.
@@ -267,14 +267,14 @@ pub(crate) fn compile_sync<P: AsRef<Path>>(
 fn compile_sync_with_stats<P: AsRef<Path>>(
     fs: &crate::fs::FileSystem,
     root: P,
-    chain: &ProfileChain,
+    active_profile: Option<&str>,
     profile_suffix: Option<&str>,
     variables: &BTreeMap<String, String>,
 ) -> Result<(graph::Project, CompileStats), ProjectError> {
     // The empty string can't collide with a real profile name (validation
     // rejects it) and produces a stable cache namespace.
-    let profile_set = chain.active().is_some();
-    let profile = chain.active().unwrap_or("");
+    let profile_set = active_profile.is_some();
+    let profile = active_profile.unwrap_or("");
     let root = root.as_ref();
     let mut db =
         BuildArtifact::open(root, profile, profile_suffix, variables).map_err(LoadError::from)?;
@@ -285,7 +285,7 @@ fn compile_sync_with_stats<P: AsRef<Path>>(
         .iter()
         .filter(|d| {
             let tags = d.variants.iter().map(|v| (v.profile.as_deref(), ()));
-            chain.resolve(tags).is_none()
+            resolve_variant(active_profile, tags).is_none()
         })
         .map(|d| {
             let id = ObjectId::new(
@@ -319,15 +319,7 @@ fn compile_sync_with_stats<P: AsRef<Path>>(
         .object_descriptors
         .clone()
         .into_par_iter()
-        .map(|descriptor| {
-            stage_object(
-                descriptor,
-                &existing_fingerprints,
-                &file_hashes,
-                chain,
-                variables,
-            )
-        })
+        .map(|descriptor| stage_object(descriptor, &existing_fingerprints, &file_hashes, variables))
         .collect();
 
     // Phase 2: load full artifacts only for fingerprint-level hits — selective.
@@ -407,7 +399,7 @@ fn compile_sync_with_stats<P: AsRef<Path>>(
                     descriptor,
                     object_key,
                     fingerprint,
-                    chain,
+                    active_profile,
                     variables,
                     &miss_file_entries,
                 )
@@ -747,7 +739,6 @@ fn stage_object(
     descriptor: ObjectDescriptor,
     existing_fingerprints: &BTreeMap<String, String>,
     file_hashes: &BTreeMap<PathBuf, String>,
-    chain: &ProfileChain,
     variables: &BTreeMap<String, String>,
 ) -> ObjectPlanStage {
     let object_key = object_key(
@@ -755,7 +746,7 @@ fn stage_object(
         &descriptor.schema_name,
         &descriptor.object_name,
     );
-    let fingerprint = match object_fingerprint(&descriptor, file_hashes, chain, variables) {
+    let fingerprint = match object_fingerprint(&descriptor, file_hashes, variables) {
         Ok(fingerprint) => fingerprint,
         Err(err) => return ObjectPlanStage::ProjectErr(err),
     };
@@ -858,18 +849,18 @@ enum ObjectCompileFailure {
 /// This function is pure (no database writes) and runs in parallel via rayon.
 fn compile_object_uncached(
     descriptor: ObjectDescriptor,
-    chain: &ProfileChain,
+    active_profile: Option<&str>,
     variables: &BTreeMap<String, String>,
     file_entries: &BTreeMap<PathBuf, String>,
 ) -> Result<Option<CachedTypedObject>, ObjectCompileFailure> {
-    let active_path = chain
-        .resolve(
-            descriptor
-                .variants
-                .iter()
-                .map(|v| (v.profile.as_deref(), &v.path)),
-        )
-        .cloned();
+    let active_path = resolve_variant(
+        active_profile,
+        descriptor
+            .variants
+            .iter()
+            .map(|v| (v.profile.as_deref(), &v.path)),
+    )
+    .cloned();
     let mut variants = Vec::new();
     for variant in descriptor.variants {
         let sql = file_entries.get(&variant.path).cloned().ok_or_else(|| {
@@ -881,7 +872,7 @@ fn compile_object_uncached(
             )
         })?;
         let statements = if Some(&variant.path) == active_path.as_ref() {
-            let profile_set = chain.active().is_some();
+            let profile_set = active_profile.is_some();
             parse_statements_with_context(&sql, variant.path.clone(), variables, profile_set)
                 .map(Some)
         } else {
@@ -911,7 +902,7 @@ fn compile_object_uncached(
         variants,
     };
 
-    match compiled::DatabaseObject::validate(raw_object, chain) {
+    match compiled::DatabaseObject::validate(raw_object, active_profile) {
         Ok(Some(typed_object)) => Ok(Some(CachedTypedObject {
             db_name: descriptor.db_name,
             schema_name: descriptor.schema_name,
@@ -932,17 +923,18 @@ fn compile_object(
     descriptor: ObjectDescriptor,
     object_key: String,
     fingerprint: String,
-    chain: &ProfileChain,
+    active_profile: Option<&str>,
     variables: &BTreeMap<String, String>,
     file_entries: &BTreeMap<PathBuf, String>,
 ) -> ObjectCompileResult {
-    let compiled = match compile_object_uncached(descriptor, chain, variables, file_entries) {
-        Ok(compiled) => compiled,
-        Err(ObjectCompileFailure::Validation(errs)) => {
-            return ObjectCompileResult::ValidationErr(errs);
-        }
-        Err(ObjectCompileFailure::Project(err)) => return ObjectCompileResult::ProjectErr(err),
-    };
+    let compiled =
+        match compile_object_uncached(descriptor, active_profile, variables, file_entries) {
+            Ok(compiled) => compiled,
+            Err(ObjectCompileFailure::Validation(errs)) => {
+                return ObjectCompileResult::ValidationErr(errs);
+            }
+            Err(ObjectCompileFailure::Project(err)) => return ObjectCompileResult::ProjectErr(err),
+        };
 
     let artifact = match &compiled {
         Some(object) => CompiledObjectArtifact::Object(compiled_object_to_artifact_data(object)),
@@ -968,18 +960,16 @@ fn compile_object(
 /// The fingerprint is a hex-encoded hash of:
 ///
 /// - the object's logical key (`db_name`, `schema_name`, `object_name`)
-/// - the active profile and the profiles it extends
 /// - every compile-time variable binding (name and value)
 /// - every file variant's path, profile tag, and content hash
 ///
 /// Two invocations produce the same fingerprint if and only if the object's
-/// identity, profile chain, variables, file paths, and file contents are all identical.
+/// identity, variables, file paths, and file contents are all identical.
 /// This is the cache key: a matching fingerprint means the cached artifact
 /// is safe to reuse without recompilation.
 fn object_fingerprint(
     descriptor: &ObjectDescriptor,
     file_hashes: &BTreeMap<PathBuf, String>,
-    chain: &ProfileChain,
     variables: &BTreeMap<String, String>,
 ) -> Result<String, ProjectError> {
     let mut hasher = Sha256::new();
@@ -989,12 +979,6 @@ fn object_fingerprint(
     hasher.update([0]);
     hasher.update(descriptor.object_name.as_bytes());
     hasher.update([0]);
-    // The cache namespace covers the active profile's name but not what it
-    // extends, so an edit to `extends` alone has to invalidate the entry here.
-    for name in chain.names() {
-        hasher.update(name.as_bytes());
-        hasher.update([0xfd]);
-    }
     for (name, value) in variables {
         hasher.update(name.as_bytes());
         hasher.update([0]);

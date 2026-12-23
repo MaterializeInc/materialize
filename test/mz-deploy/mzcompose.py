@@ -920,14 +920,13 @@ def workflow_multi_profile(c: Composition, parser: WorkflowArgumentParser) -> No
         assert len(rows) == 1
         assert rows[0][0] == "staging"
 
-        # `staging` extends `nonprod`, so 'status' uses status#nonprod.sql with
-        # a variable that only `nonprod` defines.
+        # Verify MV 'status' uses the staging override.
         rows = c.sql_query(
             "SELECT status FROM app__staging.core.status",
             database="app__staging",
             user="deploy_user",
         )
-        assert [row[0] for row in rows] == ["open-np"], rows
+        assert [row[0] for row in rows] == ["open-staging"], rows
 
         # The override replaces the whole file, so only staging has its index.
         rows = c.sql_query(
@@ -935,7 +934,7 @@ def workflow_multi_profile(c: Composition, parser: WorkflowArgumentParser) -> No
             "JOIN mz_objects o ON i.on_id = o.id "
             "JOIN mz_schemas sc ON o.schema_id = sc.id "
             "JOIN mz_databases db ON sc.database_id = db.id "
-            "WHERE i.name = 'status_nonprod_idx'"
+            "WHERE i.name = 'status_staging_idx'"
         )
         assert [row[0] for row in rows] == ["app__staging"], rows
 
@@ -1012,7 +1011,6 @@ def workflow_multi_profile(c: Composition, parser: WorkflowArgumentParser) -> No
         result = run_mz_deploy(c, "multi-profile/v1", "compile")
         for profile in ["default", "staging"]:
             assert f"Checking {profile}" in result.stderr, result.stderr
-        assert "Checking nonprod" not in result.stderr, result.stderr
 
     with c.test_case("mz-deploy-multi-profile-override-edit-is-isolated"):
         override = (
@@ -1022,7 +1020,7 @@ def workflow_multi_profile(c: Composition, parser: WorkflowArgumentParser) -> No
             / "models"
             / "app"
             / "core"
-            / "status#nonprod.sql"
+            / "status#staging.sql"
         )
         original = override.read_text()
         override.write_text(original.replace("'open-'", "'pending-'"))

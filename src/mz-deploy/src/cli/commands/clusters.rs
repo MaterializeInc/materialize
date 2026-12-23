@@ -36,7 +36,7 @@ pub async fn plan(
 
     let definitions = clusters::load_clusters(
         directory,
-        &settings.profile_chain,
+        settings.profile_name(),
         settings.profile_suffix(),
         settings.variables(),
     )?;

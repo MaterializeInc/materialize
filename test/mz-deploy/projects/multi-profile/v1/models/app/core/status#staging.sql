@@ -13,9 +13,9 @@ CREATE MATERIALIZED VIEW status
     WITH active AS (
         SELECT id FROM app.public.my_table WHERE label <> 'closed'
     )
-    SELECT id, 'open-' || :'nonprod_tag' AS status FROM active;
+    SELECT id, 'open-' || :'env_label' AS status FROM active;
 
-CREATE INDEX status_nonprod_idx IN CLUSTER compute ON status (id);
+CREATE INDEX status_staging_idx IN CLUSTER compute ON status (id);
 
 EXECUTE UNIT TEST status_skips_closed
 FOR app.core.status
@@ -23,5 +23,5 @@ MOCK public.my_table(id integer, label text) AS (
     SELECT * FROM (VALUES (1, 'a'), (2, 'closed'))
 )
 EXPECTED(id integer, status text) AS (
-    SELECT * FROM (VALUES (1, 'open-np'))
+    SELECT * FROM (VALUES (1, 'open-staging'))
 );

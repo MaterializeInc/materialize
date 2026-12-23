@@ -10,8 +10,8 @@
 //! Profile-specific file override resolution.
 //!
 //! Files can be named `name#<tag>.sql` to override `name.sql` when the active
-//! profile, or one of the profiles it `extends`, is called `<tag>`. The `#`
-//! delimiter is split on the **last** occurrence (`rsplit_once`).
+//! profile is called `<tag>`. The `#` delimiter is split on the **last**
+//! occurrence (`rsplit_once`).
 //!
 //! ## Resolution Algorithm
 //!
@@ -23,8 +23,8 @@
 //!    group (e.g., two defaults, or two overrides for the same profile) are
 //!    rejected with `LoadError::DuplicateProfileObject`.
 //!
-//! 3. **Resolve** the active variant with [`ProfileChain::resolve`], which takes
-//!    the nearest match along the chain and falls back to the default file.
+//! 3. **Resolve** the active variant with [`resolve_variant`], which takes the
+//!    active profile's override and falls back to the default file.
 //!
 //! **Key Insight:** `#` cannot appear in a SQL identifier, so a well-formed
 //! variant filename contains exactly one `#`. This lets object names freely
@@ -50,45 +50,22 @@ pub(crate) fn parse_file_stem(stem: &str) -> (&str, Option<&str>) {
     (stem, None)
 }
 
-/// The active profile followed by the profiles it `extends`, nearest first.
-///
-/// Empty when no profile is selected.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProfileChain(Vec<String>);
-
-impl ProfileChain {
-    pub fn new(names: Vec<String>) -> Self {
-        Self(names)
+/// Pick the active variant from `(tag, value)` pairs, where a `None` tag is the
+/// default file. Returns `None` if no tag matches `profile` and there is no
+/// default.
+pub(crate) fn resolve_variant<'a, T>(
+    profile: Option<&str>,
+    variants: impl IntoIterator<Item = (Option<&'a str>, T)>,
+) -> Option<T> {
+    let mut default = None;
+    for (tag, value) in variants {
+        match tag {
+            None => default = Some(value),
+            Some(_) if tag == profile => return Some(value),
+            Some(_) => {}
+        }
     }
-
-    /// The active profile name, or `None` when no profile is selected.
-    pub fn active(&self) -> Option<&str> {
-        self.0.first().map(|name| name.as_str())
-    }
-
-    pub fn names(&self) -> &[String] {
-        &self.0
-    }
-
-    /// Pick the active variant from `(tag, value)` pairs, where a `None` tag is
-    /// the default file. Returns `None` if no tag is in the chain and there is
-    /// no default.
-    pub(crate) fn resolve<'a, T>(
-        &self,
-        variants: impl IntoIterator<Item = (Option<&'a str>, T)>,
-    ) -> Option<T> {
-        variants
-            .into_iter()
-            .filter_map(|(tag, value)| {
-                let distance = match tag {
-                    Some(tag) => self.0.iter().position(|name| name == tag)?,
-                    None => self.0.len(),
-                };
-                Some((distance, value))
-            })
-            .min_by_key(|(distance, _)| *distance)
-            .map(|(_, value)| value)
-    }
+    default
 }
 
 /// All files for a single object name, grouped by profile.
@@ -122,7 +99,7 @@ impl ObjectFiles {
 /// define. Returns an empty vec if `directory` doesn't exist.
 pub(crate) fn load_definitions<D>(
     directory: &Path,
-    chain: &ProfileChain,
+    profile: Option<&str>,
     variables: &BTreeMap<String, String>,
     classify: impl Fn(&str, &Path, Vec<LocatedStatement>) -> Result<D, Vec<ValidationError>>,
 ) -> Result<Vec<D>, ProjectError> {
@@ -141,7 +118,7 @@ pub(crate) fn load_definitions<D>(
     let mut errors = Vec::new();
 
     for object_files in collect_all_sql_files(directory)? {
-        let active_path = chain.resolve(object_files.variants());
+        let active_path = resolve_variant(profile, object_files.variants());
         for (_, path) in object_files.variants() {
             let is_active = Some(path) == active_path;
             let sql = std::fs::read_to_string(path).map_err(|e| LoadError::FileReadFailed {

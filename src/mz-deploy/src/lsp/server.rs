@@ -343,7 +343,7 @@ impl Backend {
 
         self.load_settings().await;
         let root = self.root.read().await.clone();
-        let (chain, profile_suffix, variables) = {
+        let (profile, profile_suffix, variables) = {
             let settings_guard = self.settings.read().await;
             match settings_guard.as_ref() {
                 Some(ps) => {
@@ -352,23 +352,24 @@ impl Backend {
                         Some(name) => ps.config_for_profile(name),
                         None => Default::default(),
                     };
-                    let chain = match &profile {
-                        Some(name) => ps.profile_chain(name),
-                        None => Default::default(),
-                    };
                     (
-                        chain,
+                        profile,
                         config.profile_suffix.clone(),
                         config.variables.clone(),
                     )
                 }
-                None => (Default::default(), None, BTreeMap::new()),
+                None => (None, None, BTreeMap::new()),
             }
         };
 
         let fs = self.build_overlay().await;
-        let build_result =
-            project::plan_sync(&fs, &root, &chain, profile_suffix.as_deref(), &variables);
+        let build_result = project::plan_sync(
+            &fs,
+            &root,
+            profile.as_deref(),
+            profile_suffix.as_deref(),
+            &variables,
+        );
 
         // Extract validation diagnostics from the build result (pure).
         let mut new_diagnostics = match &build_result {
@@ -399,7 +400,7 @@ impl Backend {
             if let Some(tc_err) = self
                 .run_typecheck(
                     Arc::clone(project),
-                    chain.active().unwrap_or(""),
+                    profile.as_deref().unwrap_or(""),
                     profile_suffix.as_deref(),
                     &variables,
                 )
@@ -433,7 +434,7 @@ impl Backend {
             if guard.is_none() {
                 *guard = try_open_project_cache(
                     &root,
-                    chain.active().unwrap_or(""),
+                    profile.as_deref().unwrap_or(""),
                     profile_suffix.as_deref(),
                     &variables,
                 );

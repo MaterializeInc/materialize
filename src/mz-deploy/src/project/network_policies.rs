@@ -15,7 +15,7 @@
 
 use crate::project::error::{ProjectError, ValidationError, ValidationErrorKind};
 use crate::project::syntax::parser::{LocatedStatement, statement_type_name};
-use crate::project::syntax::profile_files::{ProfileChain, load_definitions};
+use crate::project::syntax::profile_files::load_definitions;
 use mz_sql_parser::ast::{
     CommentObjectType, CommentStatement, CreateNetworkPolicyStatement, GrantPrivilegesStatement,
     GrantTargetSpecification, GrantTargetSpecificationInner, ObjectType, Raw, RawNetworkPolicyName,
@@ -41,12 +41,12 @@ pub(crate) struct NetworkPolicyDefinition {
 /// Returns an empty vec if `network-policies/` doesn't exist (the directory is optional).
 pub(crate) fn load_network_policies(
     root: &Path,
-    chain: &ProfileChain,
+    profile: Option<&str>,
     variables: &BTreeMap<String, String>,
 ) -> Result<Vec<NetworkPolicyDefinition>, ProjectError> {
     load_definitions(
         &root.join("network-policies"),
-        chain,
+        profile,
         variables,
         classify_network_policy_statements,
     )
@@ -208,10 +208,6 @@ fn classify_network_policy_statements(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn chain(profile: &str) -> ProfileChain {
-        ProfileChain::new(vec![profile.to_string()])
-    }
     use std::fs;
     use tempfile::TempDir;
 
@@ -222,8 +218,7 @@ mod tests {
     #[mz_ore::test]
     fn test_load_network_policies_no_directory() {
         let dir = create_test_dir();
-        let result =
-            load_network_policies(dir.path(), &chain("default"), &BTreeMap::new()).unwrap();
+        let result = load_network_policies(dir.path(), Some("default"), &BTreeMap::new()).unwrap();
         assert!(
             result.is_empty(),
             "should return empty vec when network-policies/ doesn't exist"
@@ -243,8 +238,7 @@ mod tests {
         )
         .unwrap();
 
-        let result =
-            load_network_policies(dir.path(), &chain("default"), &BTreeMap::new()).unwrap();
+        let result = load_network_policies(dir.path(), Some("default"), &BTreeMap::new()).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "office_access");
         assert_eq!(result[0].comments.len(), 1);
@@ -262,8 +256,7 @@ mod tests {
         )
         .unwrap();
 
-        let result =
-            load_network_policies(dir.path(), &chain("default"), &BTreeMap::new()).unwrap();
+        let result = load_network_policies(dir.path(), Some("default"), &BTreeMap::new()).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "office_access");
         assert!(result[0].grants.is_empty());
@@ -282,7 +275,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_network_policies(dir.path(), &chain("default"), &BTreeMap::new());
+        let result = load_network_policies(dir.path(), Some("default"), &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error when policy name doesn't match filename"
@@ -301,7 +294,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_network_policies(dir.path(), &chain("default"), &BTreeMap::new());
+        let result = load_network_policies(dir.path(), Some("default"), &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error when no CREATE NETWORK POLICY statement"
@@ -321,7 +314,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_network_policies(dir.path(), &chain("default"), &BTreeMap::new());
+        let result = load_network_policies(dir.path(), Some("default"), &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error on unsupported statement type"
@@ -341,7 +334,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_network_policies(dir.path(), &chain("default"), &BTreeMap::new());
+        let result = load_network_policies(dir.path(), Some("default"), &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error when comment targets wrong policy"
@@ -366,8 +359,7 @@ mod tests {
         )
         .unwrap();
 
-        let result =
-            load_network_policies(dir.path(), &chain("default"), &BTreeMap::new()).unwrap();
+        let result = load_network_policies(dir.path(), Some("default"), &BTreeMap::new()).unwrap();
         assert_eq!(result.len(), 2);
         // Sorted by filename
         assert_eq!(result[0].name, "office_access");

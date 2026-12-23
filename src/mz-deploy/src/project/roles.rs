@@ -15,7 +15,7 @@
 
 use crate::project::error::{ProjectError, ValidationError, ValidationErrorKind};
 use crate::project::syntax::parser::{LocatedStatement, statement_type_name};
-use crate::project::syntax::profile_files::{ProfileChain, load_definitions};
+use crate::project::syntax::profile_files::load_definitions;
 use mz_sql_parser::ast::{
     AlterRoleStatement, CommentObjectType, CommentStatement, CreateRoleStatement,
     GrantRoleStatement, Raw, Statement,
@@ -42,12 +42,12 @@ pub(crate) struct RoleDefinition {
 /// Returns an empty vec if `roles/` doesn't exist (the directory is optional).
 pub(crate) fn load_roles(
     root: &Path,
-    chain: &ProfileChain,
+    profile: Option<&str>,
     variables: &BTreeMap<String, String>,
 ) -> Result<Vec<RoleDefinition>, ProjectError> {
     load_definitions(
         &root.join("roles"),
-        chain,
+        profile,
         variables,
         classify_role_statements,
     )
@@ -208,10 +208,6 @@ fn classify_role_statements(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn chain(profile: &str) -> ProfileChain {
-        ProfileChain::new(vec![profile.to_string()])
-    }
     use std::fs;
     use tempfile::TempDir;
 
@@ -222,7 +218,7 @@ mod tests {
     #[mz_ore::test]
     fn test_load_roles_no_directory() {
         let dir = create_test_dir();
-        let result = load_roles(dir.path(), &chain("default"), &BTreeMap::new()).unwrap();
+        let result = load_roles(dir.path(), Some("default"), &BTreeMap::new()).unwrap();
         assert!(
             result.is_empty(),
             "should return empty vec when roles/ doesn't exist"
@@ -244,7 +240,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_roles(dir.path(), &chain("default"), &BTreeMap::new()).unwrap();
+        let result = load_roles(dir.path(), Some("default"), &BTreeMap::new()).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "analyst");
         assert_eq!(result[0].alter_stmts.len(), 1);
@@ -260,7 +256,7 @@ mod tests {
 
         fs::write(roles_dir.join("reader.sql"), "CREATE ROLE reader;").unwrap();
 
-        let result = load_roles(dir.path(), &chain("default"), &BTreeMap::new()).unwrap();
+        let result = load_roles(dir.path(), Some("default"), &BTreeMap::new()).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "reader");
         assert!(result[0].alter_stmts.is_empty());
@@ -276,7 +272,7 @@ mod tests {
 
         fs::write(roles_dir.join("analyst.sql"), "CREATE ROLE wrong_name;").unwrap();
 
-        let result = load_roles(dir.path(), &chain("default"), &BTreeMap::new());
+        let result = load_roles(dir.path(), Some("default"), &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error when role name doesn't match filename"
@@ -291,7 +287,7 @@ mod tests {
 
         fs::write(roles_dir.join("analyst.sql"), "GRANT analyst TO joe;").unwrap();
 
-        let result = load_roles(dir.path(), &chain("default"), &BTreeMap::new());
+        let result = load_roles(dir.path(), Some("default"), &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error when no CREATE ROLE statement"
@@ -311,7 +307,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_roles(dir.path(), &chain("default"), &BTreeMap::new());
+        let result = load_roles(dir.path(), Some("default"), &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error on unsupported statement type"
@@ -331,7 +327,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_roles(dir.path(), &chain("default"), &BTreeMap::new());
+        let result = load_roles(dir.path(), Some("default"), &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error when ALTER targets wrong role"
@@ -351,7 +347,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_roles(dir.path(), &chain("default"), &BTreeMap::new());
+        let result = load_roles(dir.path(), Some("default"), &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error when grant targets wrong role"
@@ -371,7 +367,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_roles(dir.path(), &chain("default"), &BTreeMap::new());
+        let result = load_roles(dir.path(), Some("default"), &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error when comment targets wrong role"
@@ -388,7 +384,7 @@ mod tests {
 
         fs::write(roles_dir.join("writer.sql"), "CREATE ROLE writer;").unwrap();
 
-        let result = load_roles(dir.path(), &chain("default"), &BTreeMap::new()).unwrap();
+        let result = load_roles(dir.path(), Some("default"), &BTreeMap::new()).unwrap();
         assert_eq!(result.len(), 2);
         // Sorted by filename
         assert_eq!(result[0].name, "analyst");

@@ -55,8 +55,6 @@ pub(crate) mod resolve;
 pub(crate) mod roles;
 pub(crate) mod syntax;
 
-use syntax::profile_files::ProfileChain;
-
 // Re-export commonly used types
 pub(crate) use ir::graph::ModStatement;
 
@@ -89,14 +87,22 @@ impl SchemaQualifier {
 /// blocking thread pool.
 pub(crate) async fn plan(
     root: PathBuf,
-    chain: ProfileChain,
+    profile: Option<String>,
     profile_suffix: Option<String>,
     variables: BTreeMap<String, String>,
     fs: crate::fs::FileSystem,
 ) -> Result<ir::graph::Project, error::ProjectError> {
     mz_ore::task::spawn_blocking(
         || "project::plan",
-        move || plan_sync(&fs, root, &chain, profile_suffix.as_deref(), &variables),
+        move || {
+            plan_sync(
+                &fs,
+                root,
+                profile.as_deref(),
+                profile_suffix.as_deref(),
+                &variables,
+            )
+        },
     )
     .await
 }
@@ -104,10 +110,6 @@ pub(crate) async fn plan(
 #[cfg(test)]
 mod plan_tests {
     use super::*;
-
-    fn chain(names: &[&str]) -> ProfileChain {
-        ProfileChain::new(names.iter().map(|name| name.to_string()).collect())
-    }
 
     /// Write `files` under `models/app/public/` of a new project.
     fn project_with(files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -123,7 +125,7 @@ mod plan_tests {
 
     fn compile(
         root: &tempfile::TempDir,
-        chain: &ProfileChain,
+        profile: Option<&str>,
         variables: &[(&str, &str)],
     ) -> Result<ir::graph::Project, error::ProjectError> {
         let variables = variables
@@ -133,7 +135,7 @@ mod plan_tests {
         plan_sync(
             &crate::fs::FileSystem::new(),
             root.path(),
-            chain,
+            profile,
             None,
             &variables,
         )
@@ -148,34 +150,20 @@ mod plan_tests {
 
     #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
     #[mz_ore::test]
-    fn view_override_resolves_to_nearest_profile_in_chain() {
+    fn view_override_wins_over_the_default_file() {
         let root = project_with(&[
             ("v.sql", "CREATE VIEW v AS SELECT 'default' AS a;"),
             ("v#uk.sql", "CREATE VIEW v AS SELECT 'uk' AS a;"),
-            ("v#uk_prod.sql", "CREATE VIEW v AS SELECT 'uk_prod' AS a;"),
+            ("v#us.sql", "CREATE VIEW v AS SELECT 'us' AS a;"),
         ]);
-        for (names, expected) in [
-            (vec!["uk_prod", "uk"], "'uk_prod'"),
-            (vec!["uk_dev", "uk"], "'uk'"),
-            (vec!["au"], "'default'"),
-            (vec![], "'default'"),
+        for (profile, expected) in [
+            (Some("uk"), "'uk'"),
+            (Some("au"), "'default'"),
+            (None, "'default'"),
         ] {
-            let project = compile(&root, &chain(&names), &[]).unwrap();
-            assert!(only_stmt(&project).contains(expected), "{names:?}");
+            let project = compile(&root, profile, &[]).unwrap();
+            assert!(only_stmt(&project).contains(expected), "{profile:?}");
         }
-    }
-
-    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
-    #[mz_ore::test]
-    fn changing_only_extends_recompiles_the_object() {
-        let root = project_with(&[
-            ("v.sql", "CREATE VIEW v AS SELECT 'default' AS a;"),
-            ("v#uk.sql", "CREATE VIEW v AS SELECT 'uk' AS a;"),
-        ]);
-        let before = compile(&root, &chain(&["prod"]), &[]).unwrap();
-        assert!(only_stmt(&before).contains("'default'"));
-        let after = compile(&root, &chain(&["prod", "uk"]), &[]).unwrap();
-        assert!(only_stmt(&after).contains("'uk'"));
     }
 
     #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
@@ -185,12 +173,12 @@ mod plan_tests {
             ("v.sql", "CREATE VIEW v AS SELECT 'default' AS a;"),
             ("v#uk.sql", "CREATE VIEW v AS SELECT :'uk_only' AS a;"),
         ]);
-        let au = compile(&root, &chain(&["au"]), &[]).unwrap();
+        let au = compile(&root, Some("au"), &[]).unwrap();
         assert!(only_stmt(&au).contains("'default'"));
 
-        let err = compile(&root, &chain(&["uk"]), &[]).unwrap_err();
+        let err = compile(&root, Some("uk"), &[]).unwrap_err();
         assert!(err.to_string().contains("uk_only"), "{err}");
-        let uk = compile(&root, &chain(&["uk"]), &[("uk_only", "x")]).unwrap();
+        let uk = compile(&root, Some("uk"), &[("uk_only", "x")]).unwrap();
         assert!(only_stmt(&uk).contains("'x'"));
     }
 
@@ -204,7 +192,7 @@ mod plan_tests {
                 "CREATE MATERIALIZED VIEW v IN CLUSTER c AS SELECT 1 AS a;",
             ),
         ]);
-        assert!(compile(&root, &chain(&["au"]), &[]).is_err());
+        assert!(compile(&root, Some("au"), &[]).is_err());
     }
 
     #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
@@ -214,7 +202,7 @@ mod plan_tests {
             ("v#uk.sql", "CREATE VIEW v AS SELECT 1 AS a;"),
             ("v#us.sql", "CREATE VIEW v AS SELECT 2 AS a;"),
         ]);
-        let project = compile(&root, &chain(&["au"]), &[]).unwrap();
+        let project = compile(&root, Some("au"), &[]).unwrap();
         assert_eq!(project.iter_objects().count(), 0);
         assert_eq!(
             project.other_profile_objects,
@@ -246,14 +234,7 @@ mod plan_tests {
         // Without overlay, planning fails.
         let fs = crate::fs::FileSystem::new();
         assert!(
-            plan_sync(
-                &fs,
-                root.path(),
-                &ProfileChain::default(),
-                None,
-                &Default::default()
-            )
-            .is_err(),
+            plan_sync(&fs, root.path(), None, None, &Default::default()).is_err(),
             "disk-only plan should fail on unparseable SQL"
         );
 
@@ -261,14 +242,8 @@ mod plan_tests {
         let mut overlay = BTreeMap::new();
         overlay.insert(sql_path, "CREATE VIEW foo AS SELECT 1 AS x;\n".to_string());
         let fs = crate::fs::FileSystem::with_overlay(overlay);
-        let project = plan_sync(
-            &fs,
-            root.path(),
-            &ProfileChain::default(),
-            None,
-            &Default::default(),
-        )
-        .expect("overlay should supply parseable SQL");
+        let project = plan_sync(&fs, root.path(), None, None, &Default::default())
+            .expect("overlay should supply parseable SQL");
 
         let id = ir::object_id::ObjectId::new(
             "mydb".to_string(),
@@ -301,14 +276,8 @@ mod plan_tests {
         .unwrap();
 
         let fs = crate::fs::FileSystem::new();
-        let project = plan_sync(
-            &fs,
-            root.path(),
-            &ProfileChain::default(),
-            Some("_dev"),
-            &Default::default(),
-        )
-        .expect("unsuffixed qualified name should validate when suffix is active");
+        let project = plan_sync(&fs, root.path(), None, Some("_dev"), &Default::default())
+            .expect("unsuffixed qualified name should validate when suffix is active");
 
         let id = ir::object_id::ObjectId::new(
             "mydb_dev".to_string(),
@@ -357,14 +326,8 @@ mod plan_tests {
         .unwrap();
 
         let fs = crate::fs::FileSystem::new();
-        let project = plan_sync(
-            &fs,
-            root.path(),
-            &ProfileChain::default(),
-            Some("_dev"),
-            &Default::default(),
-        )
-        .expect("cross-database references should compile under a profile suffix");
+        let project = plan_sync(&fs, root.path(), None, Some("_dev"), &Default::default())
+            .expect("cross-database references should compile under a profile suffix");
 
         let derived_id = ir::object_id::ObjectId::new(
             "db_b_dev".to_string(),
@@ -426,9 +389,9 @@ mod plan_tests {
 pub(crate) fn plan_sync<P: AsRef<Path>>(
     fs: &crate::fs::FileSystem,
     root: P,
-    chain: &ProfileChain,
+    profile: Option<&str>,
     profile_suffix: Option<&str>,
     variables: &BTreeMap<String, String>,
 ) -> Result<ir::graph::Project, error::ProjectError> {
-    compiler::compile_sync(fs, root, chain, profile_suffix, variables)
+    compiler::compile_sync(fs, root, profile, profile_suffix, variables)
 }

@@ -90,7 +90,7 @@ fn compile_project(settings: &Settings) -> Result<Project, CliError> {
     Ok(crate::project::plan_sync(
         &fs,
         &settings.directory,
-        &settings.profile_chain,
+        settings.profile_name(),
         settings.profile_suffix(),
         settings.variables(),
     )?)
