@@ -426,7 +426,7 @@ impl<K: Codec, V: Codec> PartMigration<K, V> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use arrow::array::{
         Array, ArrayBuilder, StringArray, StringBuilder, StructArray, as_string_array,
     };
@@ -465,7 +465,7 @@ mod tests {
     }
 
     #[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-    struct Strings(Vec<String>);
+    pub(crate) struct Strings(pub(crate) Vec<String>);
 
     impl Codec for Strings {
         type Schema = StringsSchema;
@@ -515,7 +515,7 @@ mod tests {
     }
 
     #[derive(Debug, Clone, Default, PartialEq)]
-    struct StringsSchema(Vec<bool>);
+    pub(crate) struct StringsSchema(pub(crate) Vec<bool>);
 
     impl Schema<Strings> for StringsSchema {
         type ArrowColumn = StructArray;
@@ -542,7 +542,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct StringsDecoder(Vec<StringArray>);
+    pub(crate) struct StringsDecoder(Vec<StringArray>);
     impl ColumnDecoder<Strings> for StringsDecoder {
         fn decode(&self, idx: usize, val: &mut Strings) {
             val.0.clear();
@@ -572,7 +572,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct StringsEncoder {
+    pub(crate) struct StringsEncoder {
         fields: Vec<Field>,
         arrays: Vec<StringBuilder>,
     }
