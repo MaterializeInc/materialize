@@ -1,0 +1,10 @@
+dependencies = [":core_db.public.my_table"]
+
+[default.variables]
+core_db = "app"
+
+[staging]
+profile_suffix = "__staging"
+
+[staging.variables]
+core_db = "app__staging"

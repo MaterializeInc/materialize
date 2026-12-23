@@ -212,6 +212,27 @@ impl ProjectSettings {
         ProfileChain::new(names)
     }
 
+    /// Split the profile sections into those that describe an environment and
+    /// those that only serve as a parent for others.
+    ///
+    /// A section that others extend still counts as an environment if it sets
+    /// something that is not inherited, or if `lock` has run against it.
+    fn partition_profiles(&self, directory: &Path) -> (Vec<String>, Vec<String>) {
+        let parents: BTreeSet<&String> = self
+            .profiles
+            .values()
+            .filter_map(|config| config.extends.as_ref())
+            .collect();
+        self.profiles.keys().cloned().partition(|name| {
+            let config = &self.profiles[name];
+            !parents.contains(name)
+                || config.profile_suffix.is_some()
+                || config.security.aws_profile().is_some()
+                || config.emulator
+                || directory.join(profile_lock_file(name)).exists()
+        })
+    }
+
     /// Returns the profile config for the given profile name, with variables
     /// inherited along its `extends` chain.
     ///
@@ -782,6 +803,24 @@ impl Settings {
         self.profile_chain.active()
     }
 
+    /// The same project with `name` as the active profile and no connection.
+    pub fn for_profile(&self, name: &str) -> Settings {
+        Settings {
+            directory: self.directory.clone(),
+            profile_chain: self.project_settings.profile_chain(name),
+            docker_image: self.docker_image.clone(),
+            profile_config: self.project_settings.config_for_profile(name),
+            project_settings: self.project_settings.clone(),
+            connection: None,
+        }
+    }
+
+    /// The names of all sections in `project.toml`, as `(environments, parents)`,
+    /// where a parent only exists for other sections to extend.
+    pub fn partition_profiles(&self) -> (Vec<String>, Vec<String>) {
+        self.project_settings.partition_profiles(&self.directory)
+    }
+
     /// External dependencies declared in `project.toml`, with the active
     /// profile's variables substituted.
     pub fn dependencies(&self) -> Result<BTreeSet<ObjectId>, ConfigError> {
@@ -907,6 +946,31 @@ mod tests {
             "profiles extend each other in a cycle: a -> b -> a"
         );
         load_toml("[a]\nextends = \"a\"\n").unwrap_err();
+    }
+
+    #[mz_ore::test]
+    fn parent_only_sections_are_not_environments() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = load_toml(
+            r#"
+            [uk.variables]
+            tz = "Europe/London"
+            [uk_prod]
+            extends = "uk"
+            [us]
+            profile_suffix = "_us"
+            [us_dev]
+            extends = "us"
+            [au]
+            [au_dev]
+            extends = "au"
+            "#,
+        )
+        .unwrap();
+        fs::write(dir.path().join("types.au.lock"), "").unwrap();
+        let (environments, parents) = settings.partition_profiles(dir.path());
+        assert_eq!(environments, ["au", "au_dev", "uk_prod", "us", "us_dev"]);
+        assert_eq!(parents, ["uk"]);
     }
 
     #[mz_ore::test]

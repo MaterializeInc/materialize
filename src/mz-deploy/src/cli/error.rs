@@ -48,6 +48,44 @@ pub enum MissingObject {
     Role(String),
 }
 
+/// An object whose variants do not all produce the same columns.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ColumnMismatch {
+    /// The object's name, without any profile suffix.
+    pub object: String,
+    pub shapes: Vec<ColumnShape>,
+}
+
+/// The columns that one file produces, and the profiles in which it does.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ColumnShape {
+    pub profiles: Vec<String>,
+    pub file: String,
+    /// Column names and types in position order.
+    pub columns: Vec<(String, String)>,
+}
+
+impl std::fmt::Display for ColumnMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} has different columns across profiles", self.object)?;
+        for shape in &self.shapes {
+            let columns: Vec<_> = shape
+                .columns
+                .iter()
+                .map(|(name, ty)| format!("{name} {ty}"))
+                .collect();
+            write!(
+                f,
+                "\n  {} ({}): {}",
+                shape.profiles.join(", "),
+                shape.file,
+                columns.join(", ")
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Top-level error type for CLI operations.
 ///
 /// This wraps errors from project loading, database operations, and
@@ -260,6 +298,14 @@ pub enum CliError {
         objects: Vec<(ObjectId, Vec<String>)>,
     },
 
+    /// `compile` found problems in at least one profile
+    #[error("{}", format_profiles_summary(.failures, .mismatches))]
+    ProfilesFailed {
+        /// Each failed profile with its error.
+        failures: Vec<(String, CliError)>,
+        mismatches: Vec<ColumnMismatch>,
+    },
+
     /// Declared dependencies not found in the target database during lock
     #[error("declared dependencies not found in target database")]
     DeclaredDependenciesMissing { missing: Vec<ObjectId> },
@@ -267,6 +313,25 @@ pub enum CliError {
     /// Generic error message
     #[error("{0}")]
     Message(String),
+}
+
+fn format_profiles_summary(
+    failures: &[(String, CliError)],
+    mismatches: &[ColumnMismatch],
+) -> String {
+    let mut parts = Vec::new();
+    if !failures.is_empty() {
+        let names: Vec<_> = failures.iter().map(|(name, _)| name.as_str()).collect();
+        parts.push(format!("compile failed for: {}", names.join(", ")));
+    }
+    if !mismatches.is_empty() {
+        let objects: Vec<_> = mismatches.iter().map(|m| m.object.as_str()).collect();
+        parts.push(format!(
+            "columns differ across profiles for: {}",
+            objects.join(", ")
+        ));
+    }
+    parts.join("\n")
 }
 
 fn format_other_profiles(profile: Option<&str>, objects: &[(ObjectId, Vec<String>)]) -> String {
@@ -623,6 +688,11 @@ impl CliError {
                 None => "select one of these profiles with --profile, or add a default \
                          '<name>.sql'"
                     .to_string(),
+            }),
+            Self::ProfilesFailed { mismatches, .. } => (!mismatches.is_empty()).then(|| {
+                "every variant of an object must produce the same columns. If a region lacks \
+                 one, select a typed NULL for it."
+                    .to_string()
             }),
             Self::DeclaredDependenciesMissing { missing } => {
                 let list = missing

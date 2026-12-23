@@ -179,7 +179,11 @@ and `network-policies/`.
 
 Views and materialized views can have overrides too. Use them when the business
 rules behind an object differ by region but its consumers expect the same
-columns everywhere. If a region lacks a column, select a typed `NULL` for it.
+columns everywhere.
+
+[`mz-deploy compile`](/developer-tools/mz-deploy/local-development/#compile-and-validate)
+checks every profile and fails if the variants of an object differ in column names,
+types, or order. If a region lacks a column, select a typed `NULL` for it.
 
 ## Share configuration with `extends`
 

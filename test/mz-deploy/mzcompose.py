@@ -982,6 +982,38 @@ def workflow_multi_profile(c: Composition, parser: WorkflowArgumentParser) -> No
             output = result.stdout + result.stderr
             assert expected in output, output
 
+    with c.test_case("mz-deploy-multi-profile-lock-per-profile"):
+        downstream = PROJECTS_DIR / "multi-profile-downstream" / "v1"
+        locks = {
+            "default": ("app.public.my_table", downstream / "types.default.lock"),
+            "staging": (
+                "app__staging.public.my_table",
+                downstream / "types.staging.lock",
+            ),
+        }
+        try:
+            for profile, (dependency, lock) in locks.items():
+                lock.unlink(missing_ok=True)
+                for command in ["lock", "compile"]:
+                    run_mz_deploy(
+                        c,
+                        "multi-profile-downstream/v1",
+                        command,
+                        "--profile",
+                        profile,
+                    )
+                contents = lock.read_text()
+                assert f'name = "{dependency}"' in contents, contents
+        finally:
+            for _, lock in locks.values():
+                lock.unlink(missing_ok=True)
+
+    with c.test_case("mz-deploy-multi-profile-compile-checks-every-profile"):
+        result = run_mz_deploy(c, "multi-profile/v1", "compile")
+        for profile in ["default", "staging"]:
+            assert f"Checking {profile}" in result.stderr, result.stderr
+        assert "Checking nonprod" not in result.stderr, result.stderr
+
     with c.test_case("mz-deploy-multi-profile-override-edit-is-isolated"):
         override = (
             PROJECTS_DIR
@@ -1011,6 +1043,15 @@ def workflow_multi_profile(c: Composition, parser: WorkflowArgumentParser) -> No
             )
             output = result.stdout + result.stderr
             assert "app__staging.core.status" in output, output
+
+            # A renamed column passes for one profile but not for all of them.
+            override.write_text(original.replace("AS status FROM", "AS state FROM"))
+            run_mz_deploy(c, "multi-profile/v1", "compile", "--profile", "default")
+            result = run_mz_deploy(c, "multi-profile/v1", "compile", check=False)
+            assert result.returncode != 0
+            assert (
+                "app.core.status has different columns across profiles" in result.stderr
+            ), result.stderr
         finally:
             override.write_text(original)
 

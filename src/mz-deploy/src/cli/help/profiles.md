@@ -320,10 +320,10 @@ name may freely contain underscores. For example,
 - **Nearest match wins:** The override for the active profile is used
   first, then the override for the profile it extends, and so on. If none
   matches, the default file is used.
-- **Inactive variants are only parsed:** Invalid SQL in an inactive variant
-  is a compile error, but its columns and references are not checked. A
-  variant that uses a variable the active profile does not define is
-  skipped.
+- **Columns must match:** `mz-deploy compile` checks every profile and
+  requires all variants of an object to produce the same column names, types,
+  and order. Commands that work with a single profile only parse the variants
+  it does not use.
 - **Type consistency enforced:** All variants of an object must share the
   same primary statement type. For example, if `conn.sql` is a
   `CREATE CONNECTION`, then `conn#staging.sql` must also be a

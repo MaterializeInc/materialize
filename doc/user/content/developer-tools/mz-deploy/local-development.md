@@ -83,6 +83,16 @@ mz-deploy compile
 What it catches: parse errors, circular dependencies, type mismatches, and
 missing dependencies.
 
+If `project.toml` has profile sections, `compile` checks each of them. It also
+checks that objects with [per-profile files](/developer-tools/mz-deploy/profiles/#per-profile-file-overrides)
+have the same columns in every profile. `stage` and `apply` only look at the
+profile you deploy to, so run `compile` in CI first. To check a single profile,
+name it:
+
+```bash
+mz-deploy compile --profile staging
+```
+
 ```bash
 mz-deploy compile -v
 ```
