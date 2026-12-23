@@ -84,6 +84,7 @@
 //! Both the snapshot and the replication operators emit one output stream per source export, and
 //! the streams of each export are concatenated pairwise.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -364,8 +365,14 @@ pub enum DefiniteError {
     TableDropped,
     #[error("publication {0:?} does not exist")]
     PublicationDropped(String),
-    #[error("replication slot has been invalidated because it exceeded the maximum reserved size")]
-    InvalidReplicationSlot,
+    #[error(
+        "replication slot has been invalidated because {}",
+        invalidation_cause(.reason.as_deref())
+    )]
+    InvalidReplicationSlot {
+        /// The upstream's `invalidation_reason` for the slot, if it reports one.
+        reason: Option<String>,
+    },
     #[error("unexpected number of columns while parsing COPY output")]
     MissingColumn,
     #[error("failed to parse COPY protocol")]
@@ -407,6 +414,23 @@ pub enum DefiniteError {
         name: String,
         columns: Vec<String>,
     },
+}
+
+/// Describes why a slot was invalidated, given the `invalidation_reason` that PostgreSQL reports.
+fn invalidation_cause(reason: Option<&str>) -> Cow<'static, str> {
+    match reason {
+        // Before PostgreSQL 17 there is no reported reason, and exceeding `max_slot_wal_keep_size`
+        // is the usual cause. It is also what `wal_removed` means.
+        None | Some("wal_removed") => "it exceeded the maximum reserved size".into(),
+        Some("rows_removed") => "rows that it requires were removed upstream".into(),
+        Some("wal_level_insufficient") => {
+            "the wal_level of the upstream primary is insufficient for logical decoding".into()
+        }
+        Some("idle_timeout") => {
+            "it was inactive for longer than idle_replication_slot_timeout".into()
+        }
+        Some(reason) => format!("the upstream reported the reason {}", reason.quoted()).into(),
+    }
 }
 
 fn columns_not_replicated(namespace: &str, name: &str, columns: &[String]) -> String {
@@ -460,7 +484,9 @@ impl From<DefiniteError> for DataflowError {
                 DefiniteError::TableTruncated => SourceErrorDetails::Other(m),
                 DefiniteError::TableDropped => SourceErrorDetails::Other(m),
                 DefiniteError::PublicationDropped(_) => SourceErrorDetails::Initialization(m),
-                DefiniteError::InvalidReplicationSlot => SourceErrorDetails::Initialization(m),
+                DefiniteError::InvalidReplicationSlot { .. } => {
+                    SourceErrorDetails::Initialization(m)
+                }
                 DefiniteError::MissingColumn => SourceErrorDetails::Other(m),
                 DefiniteError::InvalidCopyInput => SourceErrorDetails::Other(m),
                 DefiniteError::InvalidTimelineId { .. } => SourceErrorDetails::Initialization(m),
@@ -575,6 +601,9 @@ struct SlotMetadata {
     /// Whether the slot can no longer be read from, which PostgreSQL reports as a `wal_status` of
     /// `lost`.
     invalidated: bool,
+    /// Why the slot was invalidated, if `invalidated` is set. None on an invalidated slot means the
+    /// upstream predates PostgreSQL 17, which introduced `invalidation_reason`.
+    invalidation_reason: Option<String>,
 }
 
 /// Fetches the state of `slot`, waiting for it to finish initializing.
@@ -585,13 +614,14 @@ async fn fetch_slot_metadata(
 ) -> Result<SlotMetadata, TransientError> {
     loop {
         // `wal_status` exists on PostgreSQL 13 and later, which are also the only versions that
-        // invalidate slots. Reading it through `to_jsonb` yields NULL on earlier versions instead
-        // of failing the query.
+        // invalidate slots. `invalidation_reason` exists on PostgreSQL 17 and later. Reading them
+        // through `to_jsonb` yields NULL on earlier versions instead of failing the query.
         let Some(row) = query_opt(
             &**client,
             sql!(
                 "SELECT active_pid, confirmed_flush_lsn, \
-                    to_jsonb(s) ->> 'wal_status' = 'lost' AS invalidated \
+                    to_jsonb(s) ->> 'wal_status' = 'lost' AS invalidated, \
+                    to_jsonb(s) ->> 'invalidation_reason' AS invalidation_reason \
                  FROM pg_replication_slots s WHERE slot_name = $1"
             ),
             &[&slot],
@@ -610,6 +640,7 @@ async fn fetch_slot_metadata(
                     confirmed_flush_lsn: MzOffset::from(lsn),
                     active_pid: row.get("active_pid"),
                     invalidated: row.get::<_, Option<bool>>("invalidated").unwrap_or(false),
+                    invalidation_reason: row.get("invalidation_reason"),
                 });
             }
             // It can happen that confirmed_flush_lsn is NULL as the slot initializes
@@ -671,5 +702,35 @@ fn decode_utf8_text(bytes: &[u8]) -> Result<Datum<'_>, DefiniteError> {
     match std::str::from_utf8(bytes) {
         Ok(text) => Ok(Datum::String(text)),
         Err(_) => Err(DefiniteError::InvalidUTF8(bytes.to_vec())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[mz_ore::test]
+    fn invalid_replication_slot_names_the_reported_reason() {
+        let message = |reason: Option<&str>| {
+            DefiniteError::InvalidReplicationSlot {
+                reason: reason.map(Into::into),
+            }
+            .to_string()
+        };
+
+        let max_size =
+            "replication slot has been invalidated because it exceeded the maximum reserved size";
+        assert_eq!(message(None), max_size);
+        assert_eq!(message(Some("wal_removed")), max_size);
+        assert_eq!(
+            message(Some("idle_timeout")),
+            "replication slot has been invalidated because it was inactive for longer than \
+             idle_replication_slot_timeout"
+        );
+        assert_eq!(
+            message(Some("new_reason")),
+            "replication slot has been invalidated because the upstream reported the reason \
+             \"new_reason\""
+        );
     }
 }

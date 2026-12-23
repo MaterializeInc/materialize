@@ -586,7 +586,9 @@ pub(crate) fn render<'scope>(
                     )
                     .await?;
                     let prerequisites = if slot_metadata.invalidated {
-                        Err(DefiniteError::InvalidReplicationSlot)
+                        Err(DefiniteError::InvalidReplicationSlot {
+                            reason: slot_metadata.invalidation_reason,
+                        })
                     } else {
                         ensure_replication_prerequisites(
                             &metadata_client,
