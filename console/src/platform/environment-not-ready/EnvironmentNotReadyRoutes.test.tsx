@@ -60,6 +60,7 @@ describe("EnvironmentNotReadyRoutes", () => {
         "Where would you like to run your Materialize environment?",
       ),
     ).toBeVisible();
+    expect(screen.getByText("Privacy Policy")).toBeInTheDocument();
   });
 
   it("hides region setup from a region admin without database access", async () => {
@@ -152,13 +153,16 @@ describe("EnvironmentNotReadyRoutes", () => {
     expect(screen.queryByText("Create New")).not.toBeInTheDocument();
   });
 
-  it("keeps the nav account-only once the region is healthy", async () => {
-    // The nav in this flow is gated on the route, not on health state, so a
-    // healthy region does not reveal region-scoped items until the user leaves.
+  it("shows the waiting screen full window, keeping the profile menu", async () => {
     await renderRoutes(["/creating-environment"], ({ set }) =>
       setFakeEnvironment(set, "aws/us-east-1", healthyEnvironment),
     );
-    expect(await screen.findByText("Admin")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: "Profile" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Admin")).not.toBeInTheDocument();
+    // No console footer either: the page fills the window.
+    expect(screen.queryByText("Privacy Policy")).not.toBeInTheDocument();
     expect(screen.queryByText("Clusters")).not.toBeInTheDocument();
     expect(screen.queryByText("Create New")).not.toBeInTheDocument();
     expect(screen.queryByTestId("connect-menu-button")).not.toBeInTheDocument();
@@ -166,13 +170,11 @@ describe("EnvironmentNotReadyRoutes", () => {
 
   it("does not show the welcome dialog when a region becomes ready", async () => {
     // The dialog would cover the flow's own region-ready affordances (the
-    // toast and the tutorial's "Open console" button).
+    // toast and the "Open console" button).
     await renderRoutes(["/creating-environment"], ({ set }) =>
       setFakeEnvironment(set, "aws/us-east-1", healthyEnvironment),
     );
-    expect(
-      await screen.findByText("We’re creating your environment"),
-    ).toBeVisible();
+    expect(await screen.findByText("Your environment is ready.")).toBeVisible();
     // The dialog mounts asynchronously, so poll for it rather than checking
     // synchronously, which would pass before it had a chance to appear. The
     // explicit timeout overrides the suite-wide asyncUtilTimeout, which would

@@ -24,6 +24,7 @@ import {
   useRegionSlug,
 } from "~/store/environments";
 
+import { CreatingEnvironment } from "./CreatingEnvironment";
 import EnableRegion from "./EnableRegion";
 import { OnboardingSteps } from "./OnboardingSteps";
 
@@ -92,18 +93,48 @@ const RegionReadyToast = () => {
   return null;
 };
 
+const NoNavBar = () => null;
+
+const WithAccountNav = (props: { children: React.ReactNode }) => (
+  // The welcome dialog is suppressed here because this flow has its own
+  // region-ready affordances (the toast and the "Open console" button), which
+  // the dialog would cover.
+  <BaseLayout hideWelcomeDialog accountOnlyNav>
+    {props.children}
+  </BaseLayout>
+);
+
 export const EnvironmentNotReadyRoutes = ({ user }: { user: User }) => {
   return (
-    // The welcome dialog is suppressed here because this flow has its own
-    // region-ready affordances (the toast and the tutorial's "Open console"
-    // button), which the dialog would cover.
-    <BaseLayout hideWelcomeDialog accountOnlyNav>
-      <RegionReadyToast />
-      <SentryRoutes>
-        <Route path="enable-region" element={<EnableRegion user={user} />} />
-        <Route path=":step" element={<OnboardingSteps user={user} />} />
-        <Route path="*" element={<Navigate to="../enable-region" replace />} />
-      </SentryRoutes>
-    </BaseLayout>
+    <SentryRoutes>
+      <Route
+        path="enable-region"
+        element={
+          <WithAccountNav>
+            <EnableRegion user={user} />
+          </WithAccountNav>
+        }
+      />
+      <Route
+        path="creating-environment"
+        element={
+          // Full window, with no nav or footer: the profile menu is on the
+          // page itself.
+          <BaseLayout hideWelcomeDialog hideFooter navBarOverride={NoNavBar}>
+            <CreatingEnvironment user={user} />
+          </BaseLayout>
+        }
+      />
+      <Route
+        path=":step"
+        element={
+          <WithAccountNav>
+            <RegionReadyToast />
+            <OnboardingSteps />
+          </WithAccountNav>
+        }
+      />
+      <Route path="*" element={<Navigate to="../enable-region" replace />} />
+    </SentryRoutes>
   );
 };

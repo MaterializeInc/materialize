@@ -10,7 +10,6 @@
 import {
   Box,
   Button,
-  chakra,
   Flex,
   HStack,
   Spinner,
@@ -22,12 +21,7 @@ import { useAtomValue } from "jotai";
 import React from "react";
 import { Link, Navigate, useParams } from "react-router-dom";
 
-import { useSegment } from "~/analytics/segment";
-import { MaterializeLogo } from "~/components/MaterializeLogo";
-import { User } from "~/external-library-wrappers/frontegg";
-import { SUPPORT_CHAT_URL } from "~/externalUrls";
-import SlackIcon from "~/img/slack.png";
-import docUrls from "~/mz-doc-urls.json";
+import TextLink from "~/components/TextLink";
 import { regionPath } from "~/platform/routeHelpers";
 import { currentEnvironmentState, useRegionSlug } from "~/store/environments";
 import { MaterializeTheme } from "~/theme";
@@ -38,11 +32,10 @@ import ContactSalesCta from "./ContactSalesCta";
 import { TutorialKey } from "./types";
 import { onboardingPath } from "./utils";
 
-export const OnboardingSteps = ({ user }: { user: User }) => {
+export const OnboardingSteps = () => {
   const { colors } = useTheme<MaterializeTheme>();
   const environment = useAtomValue(currentEnvironmentState);
   const { step } = useParams<{ step: TutorialKey }>();
-  const { track } = useSegment();
   const regionSlug = useRegionSlug();
   assert(step);
 
@@ -51,7 +44,6 @@ export const OnboardingSteps = ({ user }: { user: User }) => {
     // React Router ignores `navigate` calls made during the first render.
     return <Navigate to=".." />;
   }
-  const firstStep = tutorialIndex === 0;
   const lastStep = tutorialIndex === TUTORIAL_KEYS.length - 1;
   const slide = TUTORIAL_SLIDES[step];
   const nextSlide = TUTORIAL_KEYS[tutorialIndex + 1];
@@ -85,6 +77,9 @@ export const OnboardingSteps = ({ user }: { user: User }) => {
           width="100%"
           spacing="0"
         >
+          <TextLink as={Link} to="../creating-environment" mb="6">
+            &larr; Back to environment setup
+          </TextLink>
           <Box minW="300px" height="280px">
             <Flex gap="2" marginBottom="10" h="2">
               {TUTORIAL_KEYS.map((key, i) => {
@@ -118,48 +113,9 @@ export const OnboardingSteps = ({ user }: { user: User }) => {
             >
               {slide.text}
             </Text>
-            {firstStep && (
-              <HStack spacing="10">
-                <Button
-                  as="a"
-                  target="_blank"
-                  rel="noreferrer"
-                  variant="card"
-                  size="lg"
-                  maxWidth="200px"
-                  href={SUPPORT_CHAT_URL}
-                  onClick={() => {
-                    track("Link Click", {
-                      label: "Community Slack",
-                      href: SUPPORT_CHAT_URL,
-                    });
-                  }}
-                >
-                  <chakra.img height="6" width="6" src={SlackIcon} /> Join our
-                  Slack community
-                </Button>
-                <Button
-                  as="a"
-                  target="_blank"
-                  href={docUrls["/docs/"]}
-                  variant="card"
-                  size="lg"
-                  maxWidth="200px"
-                  onClick={() => {
-                    track("Link Click", {
-                      label: "Onboarding Docs CTA",
-                      href: docUrls["/docs/"],
-                    });
-                  }}
-                >
-                  <MaterializeLogo markOnly />
-                  Visit our documentation
-                </Button>
-              </HStack>
-            )}
           </Box>
           <Text fontSize="xs" color="foreground.secondary" mb="2">
-            {tutorialIndex === 0 ? "While you wait" : "Next"}:
+            Next:
           </Text>
           <HStack spacing="4" alignItems="center">
             <NextButton
