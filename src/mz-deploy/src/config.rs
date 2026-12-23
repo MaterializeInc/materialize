@@ -32,6 +32,8 @@ use thiserror::Error;
 
 use crate::project::ir::object_id::ObjectId;
 use crate::project::syntax::profile_files::{ProfileChain, unknown_override_files};
+use crate::project::syntax::variables::resolve_variables;
+use crate::types::{SHARED_LOCK_FILE, profile_lock_file};
 
 /// Repository path for the Materialize Docker image, without a tag.
 const DOCKER_IMAGE_BASE: &str = "materialize/materialized";
@@ -99,7 +101,6 @@ pub struct ProjectSettings {
     #[serde(flatten)]
     pub profiles: BTreeMap<String, ProfileConfig>,
     /// Raw dependency strings from the `dependencies` array in `project.toml`.
-    /// Each entry must be a fully qualified `database.schema.object` name.
     #[serde(default, rename = "dependencies")]
     raw_dependencies: Vec<String>,
 }
@@ -253,21 +254,35 @@ impl ProjectSettings {
         }
     }
 
-    /// Parse and validate the `dependencies` array from `project.toml`.
+    /// Resolve the `dependencies` array from `project.toml` for one profile.
     ///
-    /// Each entry must be a fully qualified `database.schema.object` name.
-    /// Returns `ConfigError::InvalidDependency` for entries that are not
-    /// three-dot-separated parts, and `ConfigError::DuplicateDependency` if
-    /// the same object appears more than once.
-    pub fn validate_dependencies(&self) -> Result<BTreeSet<ObjectId>, ConfigError> {
+    /// Each entry must be a fully qualified `database.schema.object` name once
+    /// its psql-style variables are substituted. Entries that name the same
+    /// object are rejected, unless a variable is what makes them equal, since
+    /// they can differ under another profile.
+    pub fn resolve_dependencies(
+        &self,
+        variables: &BTreeMap<String, String>,
+    ) -> Result<BTreeSet<ObjectId>, ConfigError> {
         let mut seen = BTreeSet::new();
+        let mut seen_literal = BTreeSet::new();
         for entry in &self.raw_dependencies {
-            let id = entry
-                .parse::<ObjectId>()
-                .map_err(|_| ConfigError::InvalidDependency {
+            let resolved = resolve_variables(entry, variables);
+            if let Some(variable) = resolved.unresolved.first() {
+                return Err(ConfigError::UndefinedDependencyVariable {
                     entry: entry.clone(),
-                })?;
-            if !seen.insert(id) {
+                    variable: variable.name.clone(),
+                });
+            }
+            let id =
+                resolved
+                    .sql
+                    .parse::<ObjectId>()
+                    .map_err(|_| ConfigError::InvalidDependency {
+                        entry: entry.clone(),
+                    })?;
+            seen.insert(id.clone());
+            if resolved.substitutions.is_empty() && !seen_literal.insert(id) {
                 return Err(ConfigError::DuplicateDependency {
                     entry: entry.clone(),
                 });
@@ -326,6 +341,10 @@ pub enum ConfigError {
         "invalid dependency '{entry}': expected a fully qualified 'database.schema.object' name"
     )]
     InvalidDependency { entry: String },
+    #[error(
+        "dependency '{entry}' uses variable '{variable}', which is not defined for the active profile"
+    )]
+    UndefinedDependencyVariable { entry: String, variable: String },
     #[error(
         "duplicate dependency '{entry}': each object may appear at most once in 'dependencies'"
     )]
@@ -668,7 +687,7 @@ impl ProfilesConfig {
 /// Constructed once in `main.rs` from CLI args + `project.toml` + `profiles.toml`,
 /// then passed to every command. Commands extract what they need (`directory`,
 /// `profile_name`, `profile_suffix`, `docker_image`, `connection()`, `profile_config`,
-/// `dependencies`).
+/// `dependencies()`).
 ///
 /// `profile_name` is `None` for commands that don't require a connection
 /// (`compile`, `test`, `explain`) when no profile is set. In that mode
@@ -689,8 +708,6 @@ pub struct Settings {
     pub profile_config: ProfileConfig,
     /// The whole of `project.toml`, including inactive profiles.
     project_settings: ProjectSettings,
-    /// Validated external dependencies declared in `project.toml`.
-    pub dependencies: BTreeSet<ObjectId>,
     /// Database connection profile. None for commands that don't connect (compile, test).
     connection: Option<Profile>,
 }
@@ -740,8 +757,6 @@ impl Settings {
             None => project_settings.docker_image(),
         };
 
-        let dependencies = project_settings.validate_dependencies()?;
-
         let connection = if needs_connection {
             // Safe to unwrap: if we got here with needs_connection, profile_name is Some.
             let name = profile_name
@@ -758,7 +773,6 @@ impl Settings {
             docker_image,
             profile_config,
             project_settings,
-            dependencies,
             connection,
         })
     }
@@ -766,6 +780,27 @@ impl Settings {
     /// The active profile name, if one is set.
     pub fn profile_name(&self) -> Option<&str> {
         self.profile_chain.active()
+    }
+
+    /// External dependencies declared in `project.toml`, with the active
+    /// profile's variables substituted.
+    pub fn dependencies(&self) -> Result<BTreeSet<ObjectId>, ConfigError> {
+        self.project_settings.resolve_dependencies(self.variables())
+    }
+
+    /// Where `lock` writes the column types it reads for the active profile.
+    ///
+    /// Without a section in `project.toml`, nothing in the project can depend on
+    /// which profile is active except file overrides, so those profiles share
+    /// `types.lock`. That also lets `compile` run with no profile selected.
+    pub fn types_lock_path(&self) -> PathBuf {
+        let file = match self.profile_name() {
+            Some(name) if self.project_settings.profiles.contains_key(name) => {
+                profile_lock_file(name)
+            }
+            _ => SHARED_LOCK_FILE.to_string(),
+        };
+        self.directory.join(file)
     }
 
     /// Override files whose tag matches neither a section of `project.toml` nor
@@ -872,6 +907,50 @@ mod tests {
             "profiles extend each other in a cycle: a -> b -> a"
         );
         load_toml("[a]\nextends = \"a\"\n").unwrap_err();
+    }
+
+    #[mz_ore::test]
+    fn dependencies_substitute_profile_variables() {
+        let settings = load_toml(
+            r#"
+            dependencies = [":core_db.contract.a", "core.contract.a"]
+            [prod.variables]
+            core_db = "core"
+            [env_b.variables]
+            core_db = "core_env_b"
+            [other]
+            "#,
+        )
+        .unwrap();
+        let resolve = |profile: &str| -> Result<Vec<String>, ConfigError> {
+            let config = settings.config_for_profile(profile);
+            let ids = settings.resolve_dependencies(&config.variables)?;
+            Ok(ids.iter().map(|id| id.to_string()).collect())
+        };
+        assert_eq!(resolve("prod").unwrap(), ["core.contract.a"]);
+        assert_eq!(
+            resolve("env_b").unwrap(),
+            ["core.contract.a", "core_env_b.contract.a"]
+        );
+        assert!(matches!(
+            resolve("other"),
+            Err(ConfigError::UndefinedDependencyVariable { .. })
+        ));
+    }
+
+    #[mz_ore::test]
+    fn only_profiles_with_a_section_get_their_own_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("project.toml"), "[uk]\n").unwrap();
+        let lock_file = |profile| {
+            let settings =
+                Settings::load(dir.path().to_path_buf(), profile, None, false, None).unwrap();
+            let path = settings.types_lock_path();
+            path.file_name().unwrap().to_str().unwrap().to_string()
+        };
+        assert_eq!(lock_file(Some("uk")), "types.uk.lock");
+        assert_eq!(lock_file(Some("default")), "types.lock");
+        assert_eq!(lock_file(None), "types.lock");
     }
 
     #[mz_ore::test]
@@ -1066,7 +1145,7 @@ mod tests {
             ]
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let deps = settings.validate_dependencies().unwrap();
+        let deps = settings.resolve_dependencies(&BTreeMap::new()).unwrap();
         assert_eq!(deps.len(), 2);
         assert!(deps.iter().any(|d| d.object() == "customers"));
         assert!(deps.iter().any(|d| d.object() == "orders"));
@@ -1077,7 +1156,12 @@ mod tests {
         let toml = r#"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        assert!(settings.validate_dependencies().unwrap().is_empty());
+        assert!(
+            settings
+                .resolve_dependencies(&BTreeMap::new())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[mz_ore::test]
@@ -1086,7 +1170,7 @@ mod tests {
             dependencies = ["public.orders"]
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let err = settings.validate_dependencies().unwrap_err();
+        let err = settings.resolve_dependencies(&BTreeMap::new()).unwrap_err();
         assert!(matches!(err, ConfigError::InvalidDependency { .. }));
     }
 
@@ -1099,7 +1183,7 @@ mod tests {
             ]
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let err = settings.validate_dependencies().unwrap_err();
+        let err = settings.resolve_dependencies(&BTreeMap::new()).unwrap_err();
         assert!(matches!(err, ConfigError::DuplicateDependency { .. }));
     }
 
@@ -1279,7 +1363,7 @@ mod tests {
     fn validate_dependencies_accepts_user_three_part() {
         let settings: ProjectSettings =
             toml::from_str(r#"dependencies = ["materialize.public.foo"]"#).unwrap();
-        let deps = settings.validate_dependencies().unwrap();
+        let deps = settings.resolve_dependencies(&BTreeMap::new()).unwrap();
         assert_eq!(deps.len(), 1);
         let dep = deps.iter().next().unwrap();
         assert_eq!(dep.database(), Some("materialize"));
@@ -1292,7 +1376,7 @@ mod tests {
         let settings: ProjectSettings =
             toml::from_str(r#"dependencies = ["mz_catalog.mz_objects", "pg_catalog.pg_class"]"#)
                 .unwrap();
-        let deps = settings.validate_dependencies().unwrap();
+        let deps = settings.resolve_dependencies(&BTreeMap::new()).unwrap();
         assert_eq!(deps.len(), 2);
         for dep in &deps {
             assert_eq!(dep.database(), None);
@@ -1302,14 +1386,14 @@ mod tests {
     #[mz_ore::test]
     fn validate_dependencies_rejects_non_system_two_part() {
         let settings: ProjectSettings = toml::from_str(r#"dependencies = ["public.foo"]"#).unwrap();
-        let err = settings.validate_dependencies().unwrap_err();
+        let err = settings.resolve_dependencies(&BTreeMap::new()).unwrap_err();
         assert!(matches!(err, ConfigError::InvalidDependency { .. }));
     }
 
     #[mz_ore::test]
     fn validate_dependencies_rejects_one_part() {
         let settings: ProjectSettings = toml::from_str(r#"dependencies = ["foo"]"#).unwrap();
-        let err = settings.validate_dependencies().unwrap_err();
+        let err = settings.resolve_dependencies(&BTreeMap::new()).unwrap_err();
         assert!(matches!(err, ConfigError::InvalidDependency { .. }));
     }
 
@@ -1318,7 +1402,7 @@ mod tests {
         let settings: ProjectSettings =
             toml::from_str(r#"dependencies = ["mz_catalog.mz_objects", "mz_catalog.mz_objects"]"#)
                 .unwrap();
-        let err = settings.validate_dependencies().unwrap_err();
+        let err = settings.resolve_dependencies(&BTreeMap::new()).unwrap_err();
         assert!(matches!(err, ConfigError::DuplicateDependency { .. }));
     }
 }

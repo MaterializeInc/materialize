@@ -118,7 +118,7 @@ fn run_inner(
     )?;
 
     let validation = project::analysis::deps::validate_dependencies(
-        &settings.dependencies,
+        &settings.dependencies()?,
         &planned_project.external_dependencies,
     );
 
@@ -173,7 +173,8 @@ fn typecheck_project(settings: &Settings, planned_project: &Project) -> Result<(
     let directory = &settings.directory;
     use crate::project::compiler::typecheck;
 
-    let external_types = crate::types::load_types_lock(directory).unwrap_or_default();
+    let external_types =
+        crate::types::load_types_lock(directory, settings.profile_name()).unwrap_or_default();
 
     let (_, stats) = typecheck::run(
         directory,

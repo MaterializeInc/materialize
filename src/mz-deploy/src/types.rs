@@ -562,10 +562,26 @@ fn write_inline_type(out: &mut String, ty: &TypeLock) {
     out.push_str(" }");
 }
 
-/// Load the types.lock file from the specified directory.
-/// Returns an error if the file doesn't exist or cannot be parsed.
-pub(crate) fn load_types_lock(directory: &Path) -> Result<Types, TypesError> {
-    let path = directory.join("types.lock");
+/// The lock file shared by every profile that has no lock file of its own.
+pub(crate) const SHARED_LOCK_FILE: &str = "types.lock";
+
+/// The name of the lock file that belongs to one profile.
+pub(crate) fn profile_lock_file(profile: &str) -> String {
+    format!("types.{profile}.lock")
+}
+
+/// Load the lock file for `profile` from the project root, falling back to
+/// `types.lock` if the profile has no lock file of its own.
+///
+/// Returns an error if neither file exists or the chosen one cannot be parsed.
+pub(crate) fn load_types_lock(
+    directory: &Path,
+    profile: Option<&str>,
+) -> Result<Types, TypesError> {
+    let path = profile
+        .map(|profile| directory.join(profile_lock_file(profile)))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| directory.join(SHARED_LOCK_FILE));
 
     let contents = fs::read_to_string(&path).map_err(|source| TypesError::FileReadFailed {
         path: path.clone(),
@@ -587,15 +603,15 @@ pub(crate) fn load_types_lock(directory: &Path) -> Result<Types, TypesError> {
 }
 
 impl Types {
-    /// Write the types.lock file to the specified directory.
-    /// Overwrites any existing file at that location.
-    pub fn write_types_lock(&self, directory: &Path) -> Result<(), TypesError> {
-        let path = directory.join("types.lock");
-
+    /// Write a lock file to `path`, overwriting any existing file.
+    pub fn write_types_lock(&self, path: &Path) -> Result<(), TypesError> {
         let lock = TypesLock::from(self);
         let contents = write_toml(&lock);
 
-        fs::write(&path, contents).map_err(|source| TypesError::FileWriteFailed { path, source })
+        fs::write(&path, contents).map_err(|source| TypesError::FileWriteFailed {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 
     /// Get the column schema for an object.
@@ -616,6 +632,29 @@ impl Types {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[mz_ore::test]
+    fn profile_lock_wins_over_shared_lock() {
+        let types = |object: &str| Types {
+            tables: BTreeMap::from([(object.parse().unwrap(), BTreeMap::new())]),
+            kinds: BTreeMap::from([(object.parse().unwrap(), ObjectKind::Table)]),
+            ..Types::default()
+        };
+        let locked = |dir: &Path, profile| -> Vec<String> {
+            let types = load_types_lock(dir, profile).unwrap();
+            types.tables.keys().map(|id| id.to_string()).collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        types("db.s.shared")
+            .write_types_lock(&dir.path().join(SHARED_LOCK_FILE))
+            .unwrap();
+        types("db.s.uk")
+            .write_types_lock(&dir.path().join(profile_lock_file("uk")))
+            .unwrap();
+        assert_eq!(locked(dir.path(), Some("uk")), ["db.s.uk"]);
+        assert_eq!(locked(dir.path(), Some("au")), ["db.s.shared"]);
+        assert_eq!(locked(dir.path(), None), ["db.s.shared"]);
+    }
 
     #[mz_ore::test]
     fn test_write_and_read_types_lock_round_trip() {
@@ -690,10 +729,10 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("failed to create temp dir");
         types
-            .write_types_lock(dir.path())
+            .write_types_lock(&dir.path().join(SHARED_LOCK_FILE))
             .expect("failed to write types.lock");
 
-        let loaded = load_types_lock(dir.path()).expect("failed to load types.lock");
+        let loaded = load_types_lock(dir.path(), None).expect("failed to load types.lock");
         assert_eq!(types, loaded);
     }
 
@@ -737,10 +776,10 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("failed to create temp dir");
         types
-            .write_types_lock(dir.path())
+            .write_types_lock(&dir.path().join(SHARED_LOCK_FILE))
             .expect("failed to write types.lock");
 
-        let loaded = load_types_lock(dir.path()).expect("failed to load types.lock");
+        let loaded = load_types_lock(dir.path(), None).expect("failed to load types.lock");
         assert_eq!(types, loaded);
     }
 
@@ -788,10 +827,10 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("failed to create temp dir");
         types
-            .write_types_lock(dir.path())
+            .write_types_lock(&dir.path().join(SHARED_LOCK_FILE))
             .expect("failed to write types.lock");
 
-        let loaded = load_types_lock(dir.path()).expect("failed to load types.lock");
+        let loaded = load_types_lock(dir.path(), None).expect("failed to load types.lock");
         assert_eq!(types, loaded);
     }
 
@@ -810,7 +849,7 @@ columns = [
         let dir = tempfile::tempdir().expect("failed to create temp dir");
         fs::write(dir.path().join("types.lock"), toml).unwrap();
 
-        let loaded = load_types_lock(dir.path()).expect("should parse without comments");
+        let loaded = load_types_lock(dir.path(), None).expect("should parse without comments");
         assert_eq!(loaded.tables.len(), 1);
         assert!(loaded.comments.is_empty());
         let cols = loaded
@@ -882,9 +921,9 @@ columns = [
 
         let dir = tempfile::tempdir().expect("failed to create temp dir");
         types
-            .write_types_lock(dir.path())
+            .write_types_lock(&dir.path().join(SHARED_LOCK_FILE))
             .expect("failed to write types.lock");
-        let loaded = load_types_lock(dir.path()).expect("failed to load types.lock");
+        let loaded = load_types_lock(dir.path(), None).expect("failed to load types.lock");
         assert_eq!(types, loaded);
     }
 
@@ -900,7 +939,7 @@ columns = [
         )
         .unwrap();
 
-        let loaded = load_types_lock(dir.path()).expect("a version 1 file still loads");
+        let loaded = load_types_lock(dir.path(), None).expect("a version 1 file still loads");
         let events = &loaded.tables[&"app.public.events".parse::<ObjectId>().unwrap()];
         assert_eq!(events["id"].r#type, DataType::named("integer"));
     }
@@ -914,7 +953,7 @@ columns = [
         )
         .unwrap();
 
-        let err = load_types_lock(dir.path()).expect_err("a newer format is refused");
+        let err = load_types_lock(dir.path(), None).expect_err("a newer format is refused");
         assert!(
             err.to_string().contains("upgrade mz-deploy"),
             "unexpected error: {err}"
@@ -952,9 +991,9 @@ columns = [
 
         let dir = tempfile::tempdir().expect("failed to create temp dir");
         types
-            .write_types_lock(dir.path())
+            .write_types_lock(&dir.path().join(SHARED_LOCK_FILE))
             .expect("failed to write types.lock");
-        let loaded = load_types_lock(dir.path()).expect("a pseudo token must load back");
+        let loaded = load_types_lock(dir.path(), None).expect("a pseudo token must load back");
         assert_eq!(types, loaded);
     }
 
@@ -971,7 +1010,7 @@ columns = [
         )
         .unwrap();
 
-        let loaded = load_types_lock(dir.path()).expect("a version 1 file still loads");
+        let loaded = load_types_lock(dir.path(), None).expect("a version 1 file still loads");
         let events = &loaded.tables[&"app.public.events".parse::<ObjectId>().unwrap()];
         assert_eq!(events["payload"].r#type, DataType::named("record"));
         assert_eq!(events["tags"].r#type, DataType::named("list"));
@@ -988,7 +1027,7 @@ columns = [
         )
         .unwrap();
 
-        let err = load_types_lock(dir.path()).expect_err("fields on a scalar is rejected");
+        let err = load_types_lock(dir.path(), None).expect_err("fields on a scalar is rejected");
         let message = err.to_string();
         assert!(
             message.contains("events") && message.contains("id"),

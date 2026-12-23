@@ -188,6 +188,12 @@ impl Backend {
         }
     }
 
+    /// Load the active profile's lock file, or no types if there is none.
+    async fn load_types_lock(&self, root: &Path) -> types::Types {
+        let profile = self.profile_name.read().await;
+        types::load_types_lock(root, profile.as_deref()).unwrap_or_default()
+    }
+
     /// Publish parse diagnostics for a single document.
     ///
     /// Updates the parse-diagnostic cache for `uri` and republishes the
@@ -482,7 +488,8 @@ impl Backend {
         variables: &BTreeMap<String, String>,
     ) -> Option<TypeCheckError> {
         let root = self.root.read().await.clone();
-        let types_lock = types::load_types_lock(&root).unwrap_or_default();
+        let active = Some(profile).filter(|name| !name.is_empty());
+        let types_lock = types::load_types_lock(&root, active).unwrap_or_default();
         match project::compiler::typecheck::run(
             &root,
             profile,
@@ -714,13 +721,12 @@ impl LanguageServer for Backend {
         };
 
         let root = self.root.read().await.clone();
+        let types_lock = self.load_types_lock(&root).await;
         let cache_guard = self.project_cache.lock().await;
         let cache = match cache_guard.as_ref() {
             Some(c) => c,
             None => return Ok(None),
         };
-
-        let types_lock = types::load_types_lock(&root).unwrap_or_default();
 
         Ok(hover::resolve_hover(
             &parts,
@@ -743,8 +749,8 @@ impl LanguageServer for Backend {
         let text = doc_text.as_deref().unwrap_or("");
         let prefix = completion::prefix_context(text, position);
 
+        let types_lock = self.load_types_lock(&root).await;
         let cache_guard = self.project_cache.lock().await;
-        let types_lock = types::load_types_lock(&root).unwrap_or_default();
         let items =
             completion::complete(cache_guard.as_ref(), &types_lock, &file_uri, &root, &prefix);
 

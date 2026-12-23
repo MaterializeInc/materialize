@@ -8,13 +8,14 @@
 // by the Apache License, Version 2.0.
 
 //! Generate data contracts command — resolves declared dependencies from
-//! `project.toml` into a `types.lock` file.
+//! `project.toml` into a lock file for the active profile.
 //!
 //! Reads the `dependencies` list from `project.toml` and queries the target
 //! database for each declared object's column schema and kind. Also discovers
 //! `CREATE TABLE FROM SOURCE` tables via full project compilation (a
 //! lightweight syntax-only path is a planned follow-up). Hard-errors if any
-//! declared dependency does not exist in the target database.
+//! declared dependency that the project references does not exist in the target
+//! database.
 
 use std::time::Instant;
 
@@ -22,9 +23,10 @@ use crate::cli::CliError;
 use crate::cli::progress;
 use crate::client::Client;
 use crate::config::Settings;
+use crate::project::ir::graph::Project;
 use crate::project::ir::object_id::ObjectId;
 
-/// Resolve declared dependencies into a types.lock file.
+/// Resolve declared dependencies into the active profile's lock file.
 pub async fn run(settings: &Settings) -> Result<(), CliError> {
     let directory = &settings.directory;
 
@@ -35,9 +37,11 @@ pub async fn run(settings: &Settings) -> Result<(), CliError> {
 
     // Discover source tables via compilation (pragmatic first step;
     // lightweight syntax-only extraction is a follow-up optimization)
-    let source_tables = discover_source_tables(settings)?;
+    let planned = compile_project(settings)?;
+    let source_tables: Vec<ObjectId> = planned.get_tables_from_source().collect();
+    let declared: Vec<ObjectId> = settings.dependencies()?.into_iter().collect();
 
-    if settings.dependencies.is_empty() && source_tables.is_empty() {
+    if declared.is_empty() && source_tables.is_empty() {
         progress::finished("lock", start.elapsed());
         return Ok(());
     }
@@ -49,20 +53,29 @@ pub async fn run(settings: &Settings) -> Result<(), CliError> {
         .map_err(CliError::Connection)?;
 
     // Resolve types for declared dependencies and source tables in one
-    // catalog query. Missing objects (those not in the target catalog) are
-    // surfaced as DeclaredDependenciesMissing with a user-friendly hint.
-    let declared: Vec<ObjectId> = settings.dependencies.iter().cloned().collect();
+    // catalog query.
     let (types, missing) = client
         .types()
         .query_types_for_objects(&declared, &source_tables)
         .await
         .map_err(CliError::Connection)?;
 
+    // `dependencies` is shared by every profile, so it can list objects that
+    // only another profile's variants read. Those may not exist here.
+    let (missing, unused): (Vec<_>, Vec<_>) = missing
+        .into_iter()
+        .partition(|id| planned.external_dependencies.contains(id) || source_tables.contains(id));
+    for id in unused {
+        progress::warn(&format!(
+            "dependency \"{id}\" does not exist in the target database; skipping it because \
+             this profile does not reference it"
+        ));
+    }
     if !missing.is_empty() {
         return Err(CliError::DeclaredDependenciesMissing { missing });
     }
 
-    types.write_types_lock(directory)?;
+    types.write_types_lock(&settings.types_lock_path())?;
 
     progress::finished(
         &format!("locking {} objects", types.tables.len()),
@@ -72,15 +85,13 @@ pub async fn run(settings: &Settings) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Discover CREATE TABLE FROM SOURCE tables by compiling the project.
-fn discover_source_tables(settings: &Settings) -> Result<Vec<ObjectId>, CliError> {
+fn compile_project(settings: &Settings) -> Result<Project, CliError> {
     let fs = crate::fs::FileSystem::new();
-    let planned = crate::project::plan_sync(
+    Ok(crate::project::plan_sync(
         &fs,
         &settings.directory,
         &settings.profile_chain,
         settings.profile_suffix(),
         settings.variables(),
-    )?;
-    Ok(planned.get_tables_from_source().collect())
+    )?)
 }

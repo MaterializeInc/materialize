@@ -24,7 +24,7 @@ The command is **idempotent** — running it multiple times produces the
 same result. Tables that already exist are never modified or recreated.
 
 After creating tables, `apply tables` automatically regenerates
-`types.lock` so that `compile` and `test` have up-to-date type
+the profile's lock file so that `compile` and `test` have up-to-date type
 information.
 
 ## Dependencies

@@ -18,7 +18,8 @@ development and CI pipelines.
    (circular dependencies are rejected).
 3. Reports a summary of objects, schemas, and dependencies found.
 4. Type-checks every statement using the project's type information. Loads
-   external types from `types.lock` and validates column types, function
+   external types from the profile's lock file (see `mz-deploy help lock`)
+   and validates column types, function
    signatures, and dependency schemas. Incremental — re-runs are fast.
 
 Variants that the active profile does not use are only parsed. A syntax error
@@ -42,7 +43,7 @@ generated SQL plan. A passing `compile` guarantees that `stage` and
   locate the cycle.
 - **Type-check failure** — The reported error mirrors what Materialize would
   return. Fix the SQL, or if the error involves an external dependency, run
-  `mz-deploy lock` to refresh `types.lock`.
+  `mz-deploy lock` to refresh the lock file.
 - **Stale incremental cache** — Delete the `target/` build directory and
   re-run.
 
@@ -55,4 +56,4 @@ generated SQL plan. A passing `compile` guarantees that `stage` and
 
 - `mz-deploy stage` — Deploys the compiled plan to a staging environment.
 - `mz-deploy test` — Runs unit tests, which also compile the project first.
-- `mz-deploy lock` — Refresh `types.lock` for type checking.
+- `mz-deploy lock` — Refresh the lock file for type checking.

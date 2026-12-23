@@ -298,7 +298,8 @@ fn validate_target(
 
 /// Load types.lock and open ProjectCache for stub table column schemas.
 fn load_types_and_cache(settings: &Settings) -> (Types, Option<ProjectCache>) {
-    let types_lock = crate::types::load_types_lock(&settings.directory).unwrap_or_default();
+    let types_lock = crate::types::load_types_lock(&settings.directory, settings.profile_name())
+        .unwrap_or_default();
     let types_cache = ProjectCache::open(
         &settings.directory,
         settings.profile_name().unwrap_or(""),
