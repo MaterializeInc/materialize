@@ -24,7 +24,7 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 *Released to Materialize Self-Managed: 2026-12-23* <br>
 
 ### Improvements {#v26.56-improvements}
-- **Externally issued certificates for balancerd and the Console**: The `Materialize` resource's `balancerdExternalCertificateSpec` and `consoleExternalCertificateSpec` now take a `secretName` naming an existing Kubernetes TLS Secret, so a deployment can serve a certificate issued outside the cluster instead of one from cert-manager, and rotate it by naming a new Secret (<red>*Materialize Self-Managed only*</red>).
+- **Externally issued certificates for balancerd and the Console**: The `Materialize` resource's `balancerdExternalCertificateSpec` and `consoleExternalCertificateSpec` now accept a `secretName` naming an existing Kubernetes TLS Secret, so a deployment can serve a certificate issued outside the cluster instead of one from cert-manager. Create the Secret before setting `secretName`. To rotate the certificate, update the Secret in place, or name a new Secret if it is immutable (<red>*Materialize Self-Managed only*</red>).
 - **Faster point-lookup planning**: Planning a prepared point lookup now skips optimizer passes that cannot change its plan, a step that took 12% of `environmentd` CPU in a profile of point lookups on a 40-column table and that a micro-benchmark on the same shape cut from 15.3 µs to 7.7 µs for a single filter.
 
 ### Bug Fixes {#v26.56-bug-fixes}
@@ -43,7 +43,7 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 - Fixed panics when a collection was dropped while a write to its shard was still in flight; the write now fails instead, and a webhook request that hits this receives HTTP 503.
 - Fixed every dropped table leaking a write handle and its two background tasks until the next restart.
 - Fixed an internal certificate spec that set `privateKeyAlgorithm: RSA` without a `privateKeySize` failing with `RSA key size must be at least 2048 bits` and blocking reconciliation of the environment, a regression introduced in v26.54 (<red>*Materialize Self-Managed only*</red>).
-- Fixed a rotated external certificate never reaching running Console pods, whose nginx reads it only at startup; the operator now rolls the Console when its certificate changes, for both cert-manager renewals and supplied Secrets (<red>*Materialize Self-Managed only*</red>).
+- Fixed a rotated external certificate never reaching running Console pods, whose nginx reads it only at startup; the operator now rolls the Console when its certificate changes, for both cert-manager renewals and supplied Secrets. Consoles that already serve TLS restart once after the operator upgrade (<red>*Materialize Self-Managed only*</red>).
 - Fixed the Console rendering an empty page after a signed-out user signed in from a path that is a prefix of one of the authentication routes, such as `/a`.
 - Fixed the Console's SQL Shell failing to render a result that contains a `NULL` array, such as `SELECT NULL::timestamp[]`.
 - Fixed the MCP server accepting three kinds of request the protocol forbids: a fractional request id is now refused with `-32600`, and on the 2026-07-28 revision a `tools/list` carrying an unknown cursor and a notification whose `params` is not an object are refused with `-32602`.
