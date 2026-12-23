@@ -13,6 +13,7 @@ mod builtin_schema_migration;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
@@ -50,8 +51,9 @@ use mz_controller::clusters::ReplicaLogging;
 use mz_controller_types::ClusterId;
 use mz_ore::cast::usize_to_u64;
 use mz_ore::collections::HashSet;
+use mz_ore::future::OreFutureExt;
 use mz_ore::now::{SYSTEM_TIME, to_datetime};
-use mz_ore::{instrument, soft_assert_no_log};
+use mz_ore::{instrument, soft_assert_no_log, soft_panic_or_log};
 use mz_repr::adt::mz_acl_item::PrivilegeMap;
 use mz_repr::namespaces::is_unstable_schema;
 use mz_repr::{CatalogItemId, Diff, GlobalId, RelationVersion, Timestamp};
@@ -128,8 +130,9 @@ pub struct OpenCatalogResult {
 }
 
 /// The pinned plan store's open, running alongside the rest of catalog open
-/// and coordinator bootstrap.
-pub type OpeningPins = mz_ore::task::JoinHandle<(PinnedPlanStoreHandle, OpenedPins)>;
+/// and coordinator bootstrap. Resolves to `None` if the open panicked, and
+/// the process then runs without pinned plans.
+pub type OpeningPins = mz_ore::task::JoinHandle<Option<(PinnedPlanStoreHandle, OpenedPins)>>;
 
 impl Catalog {
     /// Initializes a CatalogState. Separate from [`Catalog::open`] to avoid depending on state
@@ -508,13 +511,37 @@ impl Catalog {
                 Some(mz_ore::task::spawn(
                     || "pinned-plan-store-open",
                     async move {
-                        let opened = PinnedPlanStoreHandle::spawn(store_config).await;
-                        info!(
-                            "startup: coordinator init: catalog open: pinned plan store open complete \
-                         in {:?}",
-                            start.elapsed()
-                        );
-                        opened
+                        // Nothing runs pins in production yet, so a bug in
+                        // the store must not stop the process from booting.
+                        // The enhanced panic handler aborts the process on an
+                        // uncaught panic, so the unwind has to be caught here,
+                        // not at the await in bootstrap. On a panic the store is
+                        // dropped whole, so nothing observes its broken state.
+                        let opened = AssertUnwindSafe(PinnedPlanStoreHandle::spawn(store_config))
+                            .ore_catch_unwind()
+                            .await;
+                        match opened {
+                            Ok(opened) => {
+                                info!(
+                                    "startup: coordinator init: catalog open: pinned plan store \
+                                     open complete in {:?}",
+                                    start.elapsed()
+                                );
+                                Some(opened)
+                            }
+                            Err(panic) => {
+                                let message = panic
+                                    .downcast_ref::<&str>()
+                                    .map(|s| s.to_string())
+                                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                                    .unwrap_or_else(|| "unknown panic".into());
+                                soft_panic_or_log!(
+                                    "pinned plan store open panicked, continuing without \
+                                     pinned plans: {message}"
+                                );
+                                None
+                            }
+                        }
                     },
                 ))
             }
