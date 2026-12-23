@@ -18,6 +18,7 @@ use mz_expr::MirScalarExpr;
 use mz_pgcopy::CopyFormatParams;
 use mz_repr::bytes::ByteSize;
 use mz_repr::{CatalogItemId, GlobalId, RelationDesc};
+use num_enum::{IntoPrimitive, TryFromPrimitive};
 #[cfg(any(test, feature = "proptest"))]
 use proptest_derive::Arbitrary;
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,7 @@ pub struct StorageSinkDesc<S, T = mz_repr::Timestamp> {
     pub connection: StorageSinkConnection,
     pub with_snapshot: bool,
     pub version: u64,
+    pub creation_version: SinkCreationVersion,
     pub envelope: SinkEnvelope,
     pub as_of: Antichain<T>,
     pub from_storage_metadata: S,
@@ -79,6 +81,7 @@ impl<S: Debug + PartialEq, T: Debug + PartialEq + PartialOrder> AlterCompatible
             connection,
             envelope,
             version: _,
+            creation_version,
             // The as-of of the descriptions may differ.
             as_of: _,
             from_storage_metadata,
@@ -95,6 +98,10 @@ impl<S: Debug + PartialEq, T: Debug + PartialEq + PartialOrder> AlterCompatible
                 "connection",
             ),
             (envelope == &other.envelope, "envelope"),
+            (
+                creation_version == &other.creation_version,
+                "creation_version",
+            ),
             // This can legally change from true to false once the snapshot has been
             // written out.
             (*with_snapshot || !other.with_snapshot, "with_snapshot"),
@@ -121,6 +128,51 @@ impl<S: Debug + PartialEq, T: Debug + PartialEq + PartialOrder> AlterCompatible
         }
 
         Ok(())
+    }
+}
+
+/// The version of sink behavior that a sink was created with. This is not a
+/// Materialize release.
+///
+/// A sink writes into an external object that outlives any one release, so a
+/// change to what the sink writes must not apply to a sink that has already
+/// written the old form. Each such change adds a version here, points
+/// [`SinkCreationVersion::LATEST`] at it, and is gated on it through a predicate.
+///
+/// NOTE: The discriminants are persisted in the catalog. Never renumber or
+/// reuse one. A backport of a version must include every earlier version,
+/// because a sink that records it is assumed to have them all.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    IntoPrimitive,
+    TryFromPrimitive
+)]
+#[repr(i32)]
+pub enum SinkCreationVersion {
+    /// The sink was created before creation versions were recorded.
+    #[default]
+    Unrecorded = 0,
+    /// Iceberg sinks write a jsonb string scalar as JSON text, quoted and
+    /// escaped. Earlier sinks wrote the bare string contents.
+    IcebergJsonbStringsAsJson = 1,
+}
+
+impl SinkCreationVersion {
+    /// The version recorded for new sinks.
+    pub const LATEST: Self = Self::IcebergJsonbStringsAsJson;
+
+    /// Whether an Iceberg sink writes a jsonb string scalar as JSON text.
+    pub fn iceberg_jsonb_strings_as_json(self) -> bool {
+        self >= Self::IcebergJsonbStringsAsJson
     }
 }
 
@@ -939,5 +991,29 @@ impl<R: ConnectionResolver> IntoInlineConnection<PostgresSinkConnection, R>
             relation_key_indices,
             key_desc_and_indices,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[mz_ore::test]
+    fn sink_creation_version_latest_is_highest() {
+        let latest = i32::from(SinkCreationVersion::LATEST);
+        assert_eq!(
+            SinkCreationVersion::try_from(latest),
+            Ok(SinkCreationVersion::LATEST)
+        );
+        assert!(
+            SinkCreationVersion::try_from(latest + 1).is_err(),
+            "SinkCreationVersion::LATEST must point at the newest version"
+        );
+    }
+
+    #[mz_ore::test]
+    fn sink_creation_version_gates_iceberg_jsonb_strings() {
+        assert!(!SinkCreationVersion::default().iceberg_jsonb_strings_as_json());
+        assert!(SinkCreationVersion::LATEST.iceberg_jsonb_strings_as_json());
     }
 }

@@ -98,7 +98,8 @@ use mz_storage_types::connections::inline::ReferencedConnection;
 use mz_storage_types::connections::{Connection, KafkaTopicOptions};
 use mz_storage_types::sinks::{
     IcebergSinkConnection, KafkaIdStyle, KafkaSinkConnection, KafkaSinkFormat, KafkaSinkFormatType,
-    PostgresSinkConnection, SinkEnvelope, StorageSinkConnection, iceberg_type_overrides,
+    PostgresSinkConnection, SinkCreationVersion, SinkEnvelope, StorageSinkConnection,
+    iceberg_type_overrides,
 };
 use mz_storage_types::sources::encoding::{
     AvroEncoding, ColumnSpec, CsvEncoding, DataEncoding, ProtobufEncoding, RegexEncoding,
@@ -3279,7 +3280,8 @@ generate_extracted_config!(
     (Snapshot, bool),
     (PartitionStrategy, String),
     (Version, u64),
-    (CommitInterval, Duration)
+    (CommitInterval, Duration),
+    (CreationVersion, i32)
 );
 
 pub fn plan_create_sink(
@@ -3614,7 +3616,14 @@ fn plan_sink(
         partition_strategy: _,
         seen: _,
         commit_interval,
+        creation_version,
     } = with_options.try_into()?;
+
+    let creation_version = creation_version
+        .map(SinkCreationVersion::try_from)
+        .transpose()
+        .map_err(|e| internal_err!("invalid sink CREATION VERSION: {e}"))?
+        .unwrap_or_default();
 
     let connection_builder = match connection {
         CreateSinkConnection::Kafka {
@@ -3681,6 +3690,7 @@ fn plan_sink(
             connection: connection_builder,
             envelope,
             version,
+            creation_version,
             commit_interval,
         },
         with_snapshot,
