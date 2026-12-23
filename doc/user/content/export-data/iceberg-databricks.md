@@ -41,13 +41,25 @@ their data in Azure Data Lake Storage Gen2.
 
 ### Allow network access from Materialize
 
-Materialize reaches Unity Catalog and the storage behind it over the public
-internet. Iceberg catalog connections do not support tunneling through [AWS
-PrivateLink](/sql/create-connection/#aws-privatelink) or [SSH bastion
-hosts](/sql/create-connection/#ssh-tunnel). If your workspace restricts access
-by IP, allow traffic from the [static egress IP
+In Materialize Cloud, Materialize reaches Unity Catalog and the storage behind
+it over the public internet. Iceberg catalog connections do not support
+tunneling through [AWS PrivateLink](/sql/create-connection/#aws-privatelink) or
+[SSH bastion hosts](/sql/create-connection/#ssh-tunnel). If your workspace
+restricts access by IP, allow traffic from the [static egress IP
 addresses](/ingest-data/network-security/static-ips/) associated with your
 Materialize region.
+
+In self-managed Materialize, these connections originate from your own network
+and resolve the workspace and storage hostnames through your environment's DNS,
+so private connectivity that preserves those hostnames needs no
+Materialize-specific configuration. For example, on Azure the sink can reach
+the workspace through [front-end Private
+Link](https://learn.microsoft.com/en-us/azure/databricks/security/network/classic/private-link)
+and the storage account through a [private
+endpoint](https://learn.microsoft.com/en-us/azure/storage/common/storage-private-endpoints),
+with their private DNS zones resolving the public hostnames to private
+addresses; on AWS, likewise through [Databricks front-end
+PrivateLink](https://docs.databricks.com/aws/en/security/network/classic/privatelink).
 
 ### A Unity Catalog metastore with external data access enabled
 
