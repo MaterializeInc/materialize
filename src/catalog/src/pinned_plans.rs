@@ -95,6 +95,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::num::NonZeroUsize;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -187,6 +188,17 @@ impl Key {
             Key::Watermark => Bytes::from_static(WATERMARK_KEY.as_bytes()),
             Key::Pin { id, lir_version } => Bytes::from(format!("pin/{id}/{lir_version}")),
         }
+    }
+
+    /// The range of keys holding `id`'s records, at every LIR version.
+    fn pin_range(id: GlobalId) -> (Bound<Bytes>, Bound<Bytes>) {
+        // `0` is the byte after `/`, so the range ends after the last
+        // `pin/<id>/...` key and before any key of an id that extends `id`'s
+        // string form, such as `u10` for `u1`.
+        (
+            Bound::Included(Bytes::from(format!("pin/{id}/"))),
+            Bound::Excluded(Bytes::from(format!("pin/{id}0"))),
+        )
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
@@ -584,12 +596,14 @@ impl PinnedPlanStore {
     async fn write_batch(&mut self, batch: &Batch) -> WriteOutcome {
         self.write(|store| {
             let mut entries = BTreeMap::new();
-            for key in store.durable_cache.entries_local().map(|(key, _)| key) {
-                if let Some(Key::Pin { id, lir_version }) = Key::decode(key) {
-                    let obsolete = batch.pins.get(&id).is_some_and(|change| {
-                        change.clear || (change.record.is_some() && lir_version < store.lir_version)
-                    });
-                    if obsolete {
+            for (id, change) in &batch.pins {
+                let keys = store.durable_cache.range_local(Key::pin_range(*id));
+                for key in keys.map(|(key, _)| key) {
+                    let Some(Key::Pin { lir_version, .. }) = Key::decode(key) else {
+                        continue;
+                    };
+                    if change.clear || (change.record.is_some() && lir_version < store.lir_version)
+                    {
                         entries.insert(key.clone(), None);
                     }
                 }
@@ -1303,6 +1317,35 @@ mod tests {
             raw_keys(&persist, shard_id).await,
             BTreeSet::from([Bytes::from("fence"), Bytes::from("pin/u1/2")]),
             "the removal deletes u1's version 3 record, which the record alone would keep"
+        );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: returning ready events from epoll_wait is not yet implemented
+    async fn a_write_touches_only_its_own_ids_records() {
+        let persist = PersistClient::new_for_tests().await;
+        let shard_id = ShardId::new();
+        let (u1, u10) = (pin(1).encode(), pin(10).encode());
+        write_raw(
+            &persist,
+            shard_id,
+            &[("pin/u1/1", &u1[..]), ("pin/u10/1", &u10[..])],
+        )
+        .await;
+
+        let (handle, _) =
+            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1, 10], epoch(1)), 2).await;
+        handle
+            .update(vec![(GlobalId::User(1), pin(1))], BTreeSet::new())
+            .await;
+        assert_eq!(
+            raw_keys(&persist, shard_id).await,
+            BTreeSet::from([
+                Bytes::from("fence"),
+                Bytes::from("pin/u1/2"),
+                Bytes::from("pin/u10/1"),
+            ]),
+            "rewriting u1 removes its older version and leaves u10's"
         );
     }
 
