@@ -38,7 +38,7 @@ use mz_sql_parser::ast::visit::{Visit, visit_function};
 use mz_sql_parser::ast::visit_mut::{VisitMut, visit_expr_mut};
 use mz_sql_parser::ast::{
     AlterSourceAction, AlterSourceAddSubsourceOptionName, AlterSourceStatement, AvroDocOn,
-    CastFailureMode, ColumnName, CreateMaterializedViewStatement, CreateSinkConnection,
+    CastFailureMode, ColumnDef, ColumnName, CreateMaterializedViewStatement, CreateSinkConnection,
     CreateSinkOptionName, CreateSinkStatement, CreateSourceOptionName, CreateSubsourceOption,
     CreateSubsourceOptionName, CreateTableFromSourceStatement, CsrConfigOption,
     CsrConfigOptionName, CsrConnection, CsrSeedAvro, CsrSeedProtobuf, CsrSeedProtobufSchema,
@@ -48,8 +48,8 @@ use mz_sql_parser::ast::{
     MaterializedViewOptionName, MySqlConfigOption, MySqlConfigOptionName, PgConfigOption,
     PgConfigOptionName, RawItemName, ReaderSchemaSelectionStrategy, RefreshAtOptionValue,
     RefreshEveryOptionValue, RefreshOptionValue, SourceEnvelope, SqlServerConfigOption,
-    SqlServerConfigOptionName, Statement, TableFromSourceColumns, TableFromSourceOption,
-    TableFromSourceOptionName, UnresolvedItemName,
+    SqlServerConfigOptionName, Statement, TableConstraint, TableFromSourceColumns,
+    TableFromSourceOption, TableFromSourceOptionName, UnresolvedItemName,
 };
 use mz_sql_server_util::desc::SqlServerTableDesc;
 use mz_storage_types::configuration::StorageConfiguration;
@@ -2250,6 +2250,67 @@ fn prepare_table_from_source(
     })
 }
 
+/// What purification generates for the statement of one table of a source
+/// that replicates an upstream database.
+pub(super) struct SourceExportStatementValues {
+    pub(super) columns: Vec<ColumnDef<Aug>>,
+    pub(super) constraints: Vec<TableConstraint<Aug>>,
+    pub(super) text_columns: Option<Vec<WithOptionValue<Aug>>>,
+    pub(super) exclude_columns: Option<Vec<WithOptionValue<Aug>>>,
+    pub(super) details: SourceExportStatementDetails,
+    pub(super) external_reference: UnresolvedItemName,
+}
+
+impl SourceExportStatementValues {
+    /// Writes these values into the parts of a `CREATE TABLE .. FROM SOURCE`
+    /// statement. `source_type` names the kind of source in an error.
+    fn apply(
+        self,
+        source_type: &str,
+        columns: &mut TableFromSourceColumns<Aug>,
+        constraints: &mut Vec<TableConstraint<Aug>>,
+        with_options: &mut Vec<TableFromSourceOption<Aug>>,
+    ) -> Result<(), PlanError> {
+        if let Some(text_cols_option) = with_options
+            .iter_mut()
+            .find(|option| option.name == TableFromSourceOptionName::TextColumns)
+        {
+            if let Some(text_columns) = self.text_columns {
+                text_cols_option.value = Some(WithOptionValue::Sequence(text_columns));
+            }
+        }
+        if let Some(exclude_cols_option) = with_options
+            .iter_mut()
+            .find(|option| option.name == TableFromSourceOptionName::ExcludeColumns)
+        {
+            if let Some(exclude_columns) = self.exclude_columns {
+                exclude_cols_option.value = Some(WithOptionValue::Sequence(exclude_columns));
+            }
+        }
+        match columns {
+            TableFromSourceColumns::Defined(_) => {
+                // Purification is what populates the `Defined` variant;
+                // reaching this is an internal invariant violation.
+                bail_internal!("column definitions cannot be explicitly set for this source type")
+            }
+            TableFromSourceColumns::NotSpecified => {
+                *columns = TableFromSourceColumns::Defined(self.columns);
+                *constraints = self.constraints;
+            }
+            TableFromSourceColumns::Named(_) => {
+                sql_bail!("columns cannot be named for {source_type} sources")
+            }
+        }
+        with_options.push(TableFromSourceOption {
+            name: TableFromSourceOptionName::Details,
+            value: Some(WithOptionValue::Value(Value::String(hex::encode(
+                self.details.into_proto().encode_to_vec(),
+            )))),
+        });
+        Ok(())
+    }
+}
+
 fn finish_table_from_source(
     catalog: &dyn SessionCatalog,
     mut stmt: CreateTableFromSourceStatement<Aug>,
@@ -2271,14 +2332,7 @@ fn finish_table_from_source(
     match &purified_export.details {
         PurifiedExportDetails::Postgres { .. } => {
             let mut unsupported_cols = vec![];
-            let postgres::PostgresExportStatementValues {
-                columns: gen_columns,
-                constraints: gen_constraints,
-                text_columns: gen_text_columns,
-                exclude_columns: gen_exclude_columns,
-                details: gen_details,
-                external_reference: _,
-            } = postgres::generate_source_export_statement_values(
+            let values = postgres::generate_source_export_statement_values(
                 &scx,
                 purified_export,
                 &mut unsupported_cols,
@@ -2289,147 +2343,23 @@ fn finish_table_from_source(
                     cols: unsupported_cols,
                 })?;
             }
-
-            if let Some(text_cols_option) = with_options
-                .iter_mut()
-                .find(|option| option.name == TableFromSourceOptionName::TextColumns)
-            {
-                if let Some(gen_text_columns) = gen_text_columns {
-                    text_cols_option.value = Some(WithOptionValue::Sequence(gen_text_columns));
-                }
-            }
-            if let Some(exclude_cols_option) = with_options
-                .iter_mut()
-                .find(|option| option.name == TableFromSourceOptionName::ExcludeColumns)
-            {
-                if let Some(gen_exclude_columns) = gen_exclude_columns {
-                    exclude_cols_option.value =
-                        Some(WithOptionValue::Sequence(gen_exclude_columns));
-                }
-            }
-            match columns {
-                TableFromSourceColumns::Defined(_) => {
-                    // Purification is what populates the `Defined` variant;
-                    // reaching this is an internal invariant violation.
-                    bail_internal!(
-                        "column definitions cannot be explicitly set for this source type"
-                    )
-                }
-                TableFromSourceColumns::NotSpecified => {
-                    *columns = TableFromSourceColumns::Defined(gen_columns);
-                    *constraints = gen_constraints;
-                }
-                TableFromSourceColumns::Named(_) => {
-                    sql_bail!("columns cannot be named for Postgres sources")
-                }
-            }
-            with_options.push(TableFromSourceOption {
-                name: TableFromSourceOptionName::Details,
-                value: Some(WithOptionValue::Value(Value::String(hex::encode(
-                    gen_details.into_proto().encode_to_vec(),
-                )))),
-            })
+            values.apply("Postgres", columns, constraints, with_options)?;
         }
         PurifiedExportDetails::MySql { .. } => {
-            let mysql::MySqlExportStatementValues {
-                columns: gen_columns,
-                constraints: gen_constraints,
-                text_columns: gen_text_columns,
-                exclude_columns: gen_exclude_columns,
-                details: gen_details,
-                external_reference: _,
-            } = mysql::generate_source_export_statement_values(&scx, purified_export)?;
-
-            if let Some(text_cols_option) = with_options
-                .iter_mut()
-                .find(|option| option.name == TableFromSourceOptionName::TextColumns)
-            {
-                if let Some(gen_text_columns) = gen_text_columns {
-                    text_cols_option.value = Some(WithOptionValue::Sequence(gen_text_columns));
-                }
-            }
-            if let Some(exclude_cols_option) = with_options
-                .iter_mut()
-                .find(|option| option.name == TableFromSourceOptionName::ExcludeColumns)
-            {
-                if let Some(gen_exclude_columns) = gen_exclude_columns {
-                    exclude_cols_option.value =
-                        Some(WithOptionValue::Sequence(gen_exclude_columns));
-                }
-            }
-            match columns {
-                TableFromSourceColumns::Defined(_) => {
-                    // Purification is what populates the `Defined` variant;
-                    // reaching this is an internal invariant violation.
-                    bail_internal!(
-                        "column definitions cannot be explicitly set for this source type"
-                    )
-                }
-                TableFromSourceColumns::NotSpecified => {
-                    *columns = TableFromSourceColumns::Defined(gen_columns);
-                    *constraints = gen_constraints;
-                }
-                TableFromSourceColumns::Named(_) => {
-                    sql_bail!("columns cannot be named for MySQL sources")
-                }
-            }
-            with_options.push(TableFromSourceOption {
-                name: TableFromSourceOptionName::Details,
-                value: Some(WithOptionValue::Value(Value::String(hex::encode(
-                    gen_details.into_proto().encode_to_vec(),
-                )))),
-            })
+            mysql::generate_source_export_statement_values(&scx, purified_export)?.apply(
+                "MySQL",
+                columns,
+                constraints,
+                with_options,
+            )?;
         }
         PurifiedExportDetails::SqlServer { .. } => {
-            let sql_server::SqlServerExportStatementValues {
-                columns: gen_columns,
-                constraints: gen_constraints,
-                text_columns: gen_text_columns,
-                excl_columns: gen_excl_columns,
-                details: gen_details,
-                external_reference: _,
-            } = sql_server::generate_source_export_statement_values(&scx, purified_export)?;
-
-            if let Some(text_cols_option) = with_options
-                .iter_mut()
-                .find(|opt| opt.name == TableFromSourceOptionName::TextColumns)
-            {
-                if let Some(gen_text_columns) = gen_text_columns {
-                    text_cols_option.value = Some(WithOptionValue::Sequence(gen_text_columns));
-                }
-            }
-            if let Some(exclude_cols_option) = with_options
-                .iter_mut()
-                .find(|opt| opt.name == TableFromSourceOptionName::ExcludeColumns)
-            {
-                if let Some(gen_excl_columns) = gen_excl_columns {
-                    exclude_cols_option.value = Some(WithOptionValue::Sequence(gen_excl_columns));
-                }
-            }
-
-            match columns {
-                TableFromSourceColumns::NotSpecified => {
-                    *columns = TableFromSourceColumns::Defined(gen_columns);
-                    *constraints = gen_constraints;
-                }
-                TableFromSourceColumns::Named(_) => {
-                    sql_bail!("columns cannot be named for SQL Server sources")
-                }
-                TableFromSourceColumns::Defined(_) => {
-                    // Purification is what populates the `Defined` variant;
-                    // reaching this is an internal invariant violation.
-                    bail_internal!(
-                        "column definitions cannot be explicitly set for this source type"
-                    )
-                }
-            }
-
-            with_options.push(TableFromSourceOption {
-                name: TableFromSourceOptionName::Details,
-                value: Some(WithOptionValue::Value(Value::String(hex::encode(
-                    gen_details.into_proto().encode_to_vec(),
-                )))),
-            })
+            sql_server::generate_source_export_statement_values(&scx, purified_export)?.apply(
+                "SQL Server",
+                columns,
+                constraints,
+                with_options,
+            )?;
         }
         PurifiedExportDetails::LoadGenerator { .. } => {
             let (desc, output) = match purified_export.details {

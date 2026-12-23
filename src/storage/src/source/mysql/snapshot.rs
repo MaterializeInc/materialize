@@ -124,7 +124,6 @@ use mz_ore::future::InTask;
 use mz_ore::iter::IteratorExt;
 use mz_ore::metrics::MetricsFutureExt;
 use mz_repr::{Diff, Row, SqlScalarType};
-use mz_storage_types::dyncfgs::STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD;
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::MySqlSourceConnection;
 use mz_storage_types::sources::mysql::{GtidPartition, gtid_set_frontier};
@@ -143,7 +142,9 @@ use tracing::trace;
 
 use crate::metrics::source::mysql::MySqlSnapshotMetrics;
 use crate::source::RawSourceCreationConfig;
-use crate::source::types::{SharedFuel, SignaledFuture, SourceMessage, StackedCollection};
+use crate::source::types::{
+    SharedFuel, SignaledFuture, SourceMessage, StackedCollection, snapshot_failpoint_pause,
+};
 use crate::statistics::SourceStatistics;
 
 use super::schemas::verify_schemas;
@@ -761,13 +762,7 @@ pub(crate) fn render<'scope>(
             .push(output);
     }
 
-    // Read at render time, matching the value the persist sink reads in the same dataflow build.
-    // A read in the async body can observe an `UpdateConfiguration` sequenced after this dataflow's
-    // creation and disagree with the sink because the `ConfigSet` is updated in place.
-    // A nonzero lookahead is the switch, see `STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD`.
-    let concurrent_replication = !STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD
-        .get(config.config.config_set())
-        .is_zero();
+    let concurrent_replication = config.concurrent_replication();
 
     let (button, transient_errors): (_, StreamVec<'scope, GtidPartition, Rc<TransientError>>) =
         builder.build_fallible(move |caps| {
@@ -1111,7 +1106,7 @@ pub(crate) fn render<'scope>(
                         None => continue,
                     };
 
-                    mysql_snapshot_failpoint_pause(&table.1).await;
+                    snapshot_failpoint_pause("mysql_snapshot_pause", &table.1).await;
 
                     let mut snapshot_staged = 0;
                     let (query, params) = build_snapshot_query(outputs, pk_range);
@@ -1193,30 +1188,6 @@ pub(crate) fn render<'scope>(
         errors,
         button.press_on_drop(),
     )
-}
-
-/// Test-only pause point, run before this worker reads any rows of `table`. Configuring the
-/// failpoint as `mysql_snapshot_pause=return(<table name>)` holds the snapshot of that table until
-/// the failpoint is deactivated. `return(<table name>:<millis>)` holds it for that many
-/// milliseconds instead. The snapshot then completes in the same dataflow incarnation.
-async fn mysql_snapshot_failpoint_pause(table: &str) {
-    let held_since = std::time::Instant::now();
-    loop {
-        let held = fail::eval("mysql_snapshot_pause", |payload| {
-            let (paused_table, millis) = payload
-                .as_deref()
-                .map(|p| p.split_once(':').unwrap_or((p, "")))
-                .unwrap_or_default();
-            paused_table == table
-                && millis.parse::<u64>().map_or(true, |millis| {
-                    held_since.elapsed() < Duration::from_millis(millis)
-                })
-        });
-        match held {
-            Some(true) => tokio::time::sleep(Duration::from_millis(100)).await,
-            _ => break,
-        }
-    }
 }
 
 /// Drops the capabilities of every data port whose output index is not in `keep`.

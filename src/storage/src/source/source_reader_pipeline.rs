@@ -41,6 +41,7 @@ use mz_persist_client::cache::PersistClientCache;
 use mz_repr::{Diff, GlobalId, RelationDesc, Row};
 use mz_storage_types::configuration::StorageConfiguration;
 use mz_storage_types::controller::CollectionMetadata;
+use mz_storage_types::dyncfgs::STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD;
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::{SourceConnection, SourceExport, SourceTimestamp};
 use mz_timely_util::antichain::AntichainExt;
@@ -150,6 +151,18 @@ impl RawSourceCreationConfig {
     /// Returns true if this worker is responsible for handling the given partition.
     pub fn responsible_for<P: Hash>(&self, partition: P) -> bool {
         self.responsible_worker(partition) == self.worker_id
+    }
+
+    /// Whether the source reads its upstream's changes while it snapshots a table. A nonzero
+    /// lookahead is the switch, see `STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD`.
+    ///
+    /// NOTE: Call this at render time, as the persist sink of the same dataflow reads the value
+    /// then. The `ConfigSet` is updated in place, so a read in an operator's async body can observe
+    /// an `UpdateConfiguration` sequenced after the dataflow's creation and disagree with the sink.
+    pub fn concurrent_replication(&self) -> bool {
+        !STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD
+            .get(self.config.config_set())
+            .is_zero()
     }
 }
 
