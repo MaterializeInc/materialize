@@ -3576,6 +3576,12 @@ metrics:
     stored since process start.
   source: src/adapter/src/metrics.rs
   visibility: internal
+- name: mz_pinned_plan_lost_writes_total
+  help: >-
+    Indexes and materialized views found at boot without the pinned plan record
+    their creation should have written.
+  source: src/adapter/src/metrics.rs
+  visibility: internal
 - name: mz_pinned_plan_store_oldest_pending_write_timestamp_seconds
   help: >-
     When the oldest write not yet applied to the pinned plan store was requested,

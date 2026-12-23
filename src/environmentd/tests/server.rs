@@ -34,7 +34,8 @@ use jsonwebtoken::{DecodingKey, EncodingKey};
 use mz_adapter::session::SessionConfig;
 use mz_auth::password::Password;
 use mz_auth::{Authenticated, AuthenticatorKind};
-use mz_compute_types::plan::pinned::{self, PinnedDataflow};
+use mz_catalog::pinned_plans::{PinRecord, testing as pin_testing};
+use mz_compute_types::plan::LIR_VERSION;
 use mz_environmentd::test_util::{self, Ca, KAFKA_ADDRS, PostgresErrorExt, make_pg_tls};
 use mz_environmentd::{WebSocketAuth, WebSocketResponse};
 use mz_frontegg_auth::{
@@ -9172,8 +9173,37 @@ fn test_cluster_labeled_metrics_are_removed_at_zero_replicas() {
     }
 }
 
-/// With `--unsafe-pinned-plans-dir`, indexes and materialized views run their
-/// pinned plans after a restart, even when the optimizer would now plan them
+/// Returns the pinned plan record for `id` at this release's LIR version, once
+/// `done` holds of it. Records are written after the DDL that creates or drops
+/// their item returns.
+fn await_pin_record(
+    server: &test_util::TestServerWithRuntime,
+    id: &str,
+    done: impl Fn(&Option<Result<PinRecord, String>>) -> bool,
+) -> Option<Result<PinRecord, String>> {
+    let (persist, shard_id) = server.pinned_plan_shard();
+    let id: mz_repr::GlobalId = id.parse().unwrap();
+    Retry::default()
+        .max_duration(Duration::from_secs(60))
+        .retry(|_state| {
+            let record = server
+                .runtime()
+                .block_on(pin_testing::records(&persist, shard_id))
+                .remove(&(id, LIR_VERSION));
+            if done(&record) {
+                Ok(record)
+            } else {
+                Err(record)
+            }
+        })
+        .unwrap_or_else(|record| panic!("pinned plan record for {id}: {record:?}"))
+}
+
+fn pinned(record: &Option<Result<PinRecord, String>>) -> bool {
+    matches!(record, Some(Ok(PinRecord::Pinned(_))))
+}
+
+/// Indexes and materialized views run their pinned plans after a restart, even when the optimizer would now plan them
 /// differently. Here the difference is an index on `t1` created after the
 /// items, which replanning at boot picks up.
 ///
@@ -9186,13 +9216,11 @@ fn test_cluster_labeled_metrics_are_removed_at_zero_replicas() {
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
-fn test_pinned_plans_dir() {
+fn test_pinned_plans() {
     let data_dir = tempfile::tempdir().unwrap();
-    let pins_dir = tempfile::tempdir().unwrap();
     let harness = test_util::TestHarness::default()
         .unsafe_mode()
-        .data_directory(data_dir.path())
-        .with_pinned_plans_dir(pins_dir.path());
+        .data_directory(data_dir.path());
     let join = "SELECT t1.a FROM t1 JOIN t2 ON t1.a = t2.a";
     let global_id = |client: &mut postgres::Client, name: &str| -> String {
         client
@@ -9211,7 +9239,6 @@ fn test_pinned_plans_dir() {
             .unwrap()
             .get(0)
     };
-    let pin_file = |id: &str| pins_dir.path().join(format!("{id}.json"));
     let fallbacks = |server: &test_util::TestServerWithRuntime| {
         test_util::get_counter_value(
             server.metrics_registry(),
@@ -9251,22 +9278,23 @@ fn test_pinned_plans_dir() {
         let mv = global_id(&mut client, "mv");
         let idx = global_id(&mut client, "idx");
         let control = global_id(&mut client, "control");
-        assert!(pin_file(&mv).exists(), "creating {mv} pinned it");
-        assert!(pin_file(&idx).exists(), "creating {idx} pinned it");
         let deep_idx = global_id(&mut client, "deep_idx");
-        assert!(
-            pin_file(&deep_idx).exists(),
-            "creating {deep_idx} pinned it"
-        );
-        // Refused pins do not count as fallbacks, which the assertion below
-        // checks.
+        for id in [&mv, &idx, &control, &deep_idx] {
+            await_pin_record(&server, id, pinned);
+        }
+        // Refused pins are recorded with their reason, and do not count as
+        // fallbacks, which the assertion below checks.
         for (name, refusal) in [
-            ("builtin_mv", "reads a builtin collection"),
-            ("builtin_relation_mv", "depends on a builtin relation"),
-            ("unstable_mv", "depends on an unstable builtin"),
+            ("builtin_mv", "builtin collection"),
+            ("builtin_relation_mv", "builtin relation"),
+            ("unstable_mv", "unstable builtin"),
         ] {
             let id = global_id(&mut client, name);
-            assert!(!pin_file(&id).exists(), "{name} ({id}) {refusal}");
+            await_pin_record(
+                &server,
+                &id,
+                |record| matches!(record, Some(Ok(PinRecord::Unpinnable(reason))) if reason.contains(refusal)),
+            );
         }
         for (create, name, drop) in [
             (
@@ -9282,15 +9310,17 @@ fn test_pinned_plans_dir() {
         ] {
             client.batch_execute(create).unwrap();
             let id = global_id(&mut client, name);
-            assert!(pin_file(&id).exists(), "creating {name} ({id}) pinned it");
+            await_pin_record(&server, &id, pinned);
             client.batch_execute(drop).unwrap();
-            assert!(
-                !pin_file(&id).exists(),
-                "dropping {name} ({id}) removed its pin"
-            );
+            await_pin_record(&server, &id, Option::is_none);
         }
         assert_eq!(fallbacks(&server), 0);
-        std::fs::write(pin_file(&control), "not a pinned plan").unwrap();
+        let (persist, shard_id) = server.pinned_plan_shard();
+        server.runtime().block_on(pin_testing::corrupt(
+            &persist,
+            shard_id,
+            control.parse().unwrap(),
+        ));
         (mv, idx, control)
     };
 
@@ -9305,8 +9335,9 @@ fn test_pinned_plans_dir() {
     );
     assert_eq!(fallbacks(&server), 1, "only the control fell back");
     let t1_a = global_id(&mut client, "t1_a");
-    let repinned: PinnedDataflow = pinned::from_json(&std::fs::read(pin_file(&control)).unwrap())
-        .expect("the control's unreadable pin was replaced by a loadable one");
+    let Some(Ok(PinRecord::Pinned(repinned))) = await_pin_record(&server, &control, pinned) else {
+        unreachable!("awaited a pin");
+    };
     assert!(
         repinned
             .sink_exports
@@ -9373,21 +9404,18 @@ fn test_pinned_plans_dir() {
     }
 }
 
-/// A read-only deployment counts a stored plan it cannot load but leaves the
-/// file alone, so the leader it becomes, which restarts with a fresh counter,
-/// counts the failure too.
+/// A read-only deployment counts a stored plan it cannot load but writes
+/// nothing to the store, so the leader it becomes, which restarts with a fresh
+/// counter, counts the failure too.
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
 fn test_pinned_plans_read_only() {
     let data_dir = tempfile::tempdir().unwrap();
-    let pins_dir = tempfile::tempdir().unwrap();
     let harness = test_util::TestHarness::default()
         .unsafe_mode()
         .data_directory(data_dir.path())
-        .with_pinned_plans_dir(pins_dir.path())
         .with_deploy_generation(1);
-    let unreadable = "not a pinned plan";
 
     let leader = harness.clone().start_blocking();
     let mut client = leader.connect(postgres::NoTls).unwrap();
@@ -9406,8 +9434,19 @@ fn test_pinned_plans_read_only() {
         )
         .unwrap()
         .get(0);
-    let pin_file = pins_dir.path().join(format!("{id}.json"));
-    std::fs::write(&pin_file, unreadable).unwrap();
+    await_pin_record(&leader, &id, pinned);
+    let (persist, shard_id) = leader.pinned_plan_shard();
+    leader.runtime().block_on(pin_testing::corrupt(
+        &persist,
+        shard_id,
+        id.parse().unwrap(),
+    ));
+    let upper = |server: &test_util::TestServerWithRuntime| {
+        server
+            .runtime()
+            .block_on(pin_testing::upper(&persist, shard_id))
+    };
+    let before = upper(&leader);
 
     let follower = harness.with_deploy_generation(2).start_blocking();
     Retry::default()
@@ -9426,9 +9465,9 @@ fn test_pinned_plans_read_only() {
         })
         .expect("the read-only deployment counted the unreadable pin");
     assert_eq!(
-        std::fs::read_to_string(&pin_file).unwrap(),
-        unreadable,
-        "the read-only deployment left the pin for the leader"
+        upper(&follower),
+        before,
+        "the read-only deployment wrote nothing to the store"
     );
 }
 
@@ -9438,7 +9477,7 @@ fn test_pinned_plans_read_only() {
 ///
 /// A freshly planned index reads the replacement's id instead, so the id tells
 /// the two plans apart. A plan cached from before the apply also reads the old
-/// id, so the restart forces a cache miss as `test_pinned_plans_dir` does. The
+/// id, so the restart forces a cache miss as `test_pinned_plans` does. The
 /// `control` index, on a second view with its own applied replacement and
 /// with its pin made unreadable, checks both.
 #[mz_ore::test]
@@ -9446,11 +9485,9 @@ fn test_pinned_plans_read_only() {
 #[allow(clippy::disallowed_methods)]
 fn test_pinned_plans_survive_apply_replacement() {
     let data_dir = tempfile::tempdir().unwrap();
-    let pins_dir = tempfile::tempdir().unwrap();
     let harness = test_util::TestHarness::default()
         .unsafe_mode()
         .data_directory(data_dir.path())
-        .with_pinned_plans_dir(pins_dir.path())
         .with_system_parameter_default(
             "enable_replacement_materialized_views".into(),
             "true".into(),
@@ -9471,7 +9508,6 @@ fn test_pinned_plans_survive_apply_replacement() {
         ids.sort_by_key(|id| id[1..].parse::<u64>().unwrap());
         ids
     };
-    let pin_file = |id: &str| pins_dir.path().join(format!("{id}.json"));
     let rows = |client: &mut postgres::Client| -> Vec<(i32, i32)> {
         client
             .query("SELECT a, b FROM tgt ORDER BY a", &[])
@@ -9508,13 +9544,15 @@ fn test_pinned_plans_survive_apply_replacement() {
         let [control] = <[String; 1]>::try_from(global_ids(&mut client, "control")).unwrap();
         let [_, control_new] =
             <[String; 2]>::try_from(global_ids(&mut client, "control_tgt")).unwrap();
-        for (name, id) in [("tgt", &new), ("tgt_i", &index)] {
-            assert!(
-                pin_file(id).exists(),
-                "{name} ({id}) keeps its pin through the apply"
-            );
+        for id in [&new, &index, &control] {
+            await_pin_record(&server, id, pinned);
         }
-        std::fs::write(pin_file(&control), "not a pinned plan").unwrap();
+        let (persist, shard_id) = server.pinned_plan_shard();
+        server.runtime().block_on(pin_testing::corrupt(
+            &persist,
+            shard_id,
+            control.parse().unwrap(),
+        ));
         (old, index, control, control_new)
     };
 
@@ -9573,4 +9611,202 @@ fn test_pinned_plans_survive_apply_replacement() {
         [(1, 2), (2, 3)],
         "the pinned index serves the replacement's output, including on new input"
     );
+}
+
+#[allow(clippy::disallowed_methods)]
+fn item_global_id(client: &mut postgres::Client, schema: &str, name: &str) -> String {
+    client
+        .query_one(
+            "SELECT g.global_id
+             FROM mz_internal.mz_object_global_ids g
+             JOIN mz_objects o ON g.id = o.id
+             JOIN mz_schemas s ON o.schema_id = s.id
+             WHERE s.name = $1 AND o.name = $2",
+            &[&schema, &name],
+        )
+        .unwrap()
+        .get(0)
+}
+
+fn pin_counter(server: &test_util::TestServerWithRuntime, name: &str) -> u64 {
+    test_util::get_counter_value(server.metrics_registry(), name, &[])
+}
+
+/// Every ALTER that applies to an index or materialized view, or to what it
+/// reads or lives in, keeps its global id, so its pin stays as it was and
+/// runs after a restart.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_survive_alters() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path())
+        .with_system_parameter_default("enable_logical_compaction_window".into(), "true".into());
+    // Each item's schema and name once the ALTERs below have run.
+    let items = [("s2", "v_idx2"), ("s2", "mv2"), ("s2", "mv_idx")];
+
+    let records = {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        for stmt in [
+            "CREATE CLUSTER c (SIZE 'scale=1,workers=1')",
+            "CREATE CLUSTER d (SIZE 'scale=1,workers=1')",
+            "CREATE SCHEMA s1",
+            "CREATE SCHEMA s2",
+            "CREATE ROLE r",
+            "GRANT r TO materialize",
+            "CREATE TABLE s1.t (a int, b int) WITH (RETAIN HISTORY FOR '1 hour')",
+            "INSERT INTO s1.t VALUES (1, 2)",
+            // `r` comes to own `mv`, and reading a view checks its owner's
+            // privileges on what it reads.
+            "GRANT USAGE ON SCHEMA s1, s2 TO r",
+            "GRANT SELECT ON s1.t TO r",
+            "CREATE VIEW s1.v AS SELECT a, b + 1 AS c FROM s1.t",
+            "CREATE INDEX v_idx IN CLUSTER c ON s1.v (a)",
+            "CREATE MATERIALIZED VIEW s1.mv IN CLUSTER c AS \
+             SELECT a, sum(b) AS s FROM s1.t GROUP BY a",
+            "CREATE INDEX mv_idx IN CLUSTER c ON s1.mv (a)",
+        ] {
+            client
+                .batch_execute(stmt)
+                .unwrap_or_else(|e| panic!("{stmt}: {e:?}"));
+        }
+        let ids = [
+            item_global_id(&mut client, "s1", "v_idx"),
+            item_global_id(&mut client, "s1", "mv"),
+            item_global_id(&mut client, "s1", "mv_idx"),
+        ];
+        let records = ids
+            .iter()
+            .map(|id| await_pin_record(&server, id, pinned))
+            .collect::<Vec<_>>();
+        let (persist, shard_id) = server.pinned_plan_shard();
+        let current = || {
+            let mut stored = server
+                .runtime()
+                .block_on(pin_testing::records(&persist, shard_id));
+            ids.iter()
+                .map(|id| stored.remove(&(id.parse().unwrap(), LIR_VERSION)))
+                .collect::<Vec<_>>()
+        };
+        for alter in [
+            "ALTER INDEX s1.v_idx RENAME TO v_idx2",
+            "ALTER MATERIALIZED VIEW s1.mv RENAME TO mv2",
+            "ALTER VIEW s1.v RENAME TO v2",
+            "ALTER TABLE s1.t RENAME TO t2",
+            "ALTER INDEX s1.v_idx2 SET (RETAIN HISTORY FOR '1 hour')",
+            "ALTER MATERIALIZED VIEW s1.mv2 SET (RETAIN HISTORY FOR '1 hour')",
+            "ALTER MATERIALIZED VIEW s1.mv2 OWNER TO r",
+            "ALTER SCHEMA s1 RENAME TO s3",
+            "ALTER SCHEMA s3 SWAP WITH s2",
+            "ALTER CLUSTER c RENAME TO c2",
+            "ALTER CLUSTER c2 SWAP WITH d",
+        ] {
+            client
+                .batch_execute(alter)
+                .unwrap_or_else(|e| panic!("{alter}: {e:?}"));
+            assert_eq!(current(), records, "{alter} left the pins as they were");
+        }
+        for ((schema, name), id) in items.iter().zip(&ids) {
+            assert_eq!(
+                &item_global_id(&mut client, schema, name),
+                id,
+                "{schema}.{name} kept its global id"
+            );
+        }
+        records
+    };
+
+    let server = harness.start_blocking();
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    assert_eq!(pin_counter(&server, "mz_pinned_plan_fallbacks_total"), 0);
+    assert_eq!(pin_counter(&server, "mz_pinned_plan_lost_writes_total"), 0);
+    let (persist, shard_id) = server.pinned_plan_shard();
+    let mut stored = server
+        .runtime()
+        .block_on(pin_testing::records(&persist, shard_id));
+    for ((schema, name), record) in items.iter().zip(records) {
+        let id: mz_repr::GlobalId = item_global_id(&mut client, schema, name).parse().unwrap();
+        assert_eq!(
+            stored.remove(&(id, LIR_VERSION)),
+            record,
+            "{schema}.{name} ran its pin without replacing it"
+        );
+    }
+    client
+        .batch_execute("INSERT INTO s2.t2 VALUES (2, 5)")
+        .unwrap();
+    let rows = |client: &mut postgres::Client, query: &str| -> Vec<(i32, i64)> {
+        Retry::default()
+            .retry(|_state| {
+                let rows: Vec<(i32, i64)> = client
+                    .query(query, &[])
+                    .unwrap()
+                    .iter()
+                    .map(|row| (row.get(0), row.get(1)))
+                    .collect();
+                if rows.len() == 2 { Ok(rows) } else { Err(rows) }
+            })
+            .unwrap_or_else(|rows| panic!("{query}: {rows:?}"))
+    };
+    assert_eq!(
+        rows(&mut client, "SELECT a, c::int8 FROM s2.v2 ORDER BY a"),
+        [(1, 3), (2, 6)]
+    );
+    assert_eq!(
+        rows(&mut client, "SELECT a, s::int8 FROM s2.mv2 ORDER BY a"),
+        [(1, 2), (2, 5)]
+    );
+}
+
+/// An index whose record is missing though it was created after the
+/// watermark is counted as a lost write at boot, runs a fresh plan, and is
+/// pinned again.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_count_lost_writes() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path());
+
+    let id = {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        for stmt in [
+            "CREATE TABLE t (a int)",
+            "INSERT INTO t VALUES (1)",
+            "CREATE INDEX t_idx ON t (a)",
+        ] {
+            client
+                .batch_execute(stmt)
+                .unwrap_or_else(|e| panic!("{stmt}: {e:?}"));
+        }
+        let id = item_global_id(&mut client, "public", "t_idx");
+        await_pin_record(&server, &id, pinned);
+        let (persist, shard_id) = server.pinned_plan_shard();
+        server
+            .runtime()
+            .block_on(pin_testing::remove(&persist, shard_id, id.parse().unwrap()));
+        assert_eq!(pin_counter(&server, "mz_pinned_plan_lost_writes_total"), 0);
+        id
+    };
+
+    let server = harness.start_blocking();
+    assert_eq!(pin_counter(&server, "mz_pinned_plan_lost_writes_total"), 1);
+    assert_eq!(
+        pin_counter(&server, "mz_pinned_plan_fallbacks_total"),
+        0,
+        "a lost write is not a fallback"
+    );
+    await_pin_record(&server, &id, pinned);
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    let count: i64 = client
+        .query_one("SELECT count(*) FROM t", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 1);
 }

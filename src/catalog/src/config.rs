@@ -95,6 +95,11 @@ pub struct StateConfig {
     /// Overrides the current value of the [`mz_adapter_types::dyncfgs::ENABLE_EXPRESSION_CACHE`]
     /// feature flag.
     pub enable_expression_cache_override: Option<bool>,
+    /// Metrics for the pinned plan store, which catalog open spawns when
+    /// [`mz_adapter_types::dyncfgs::ENABLE_PINNED_PLANS`] is on. `None` leaves
+    /// the store and its watermark untouched, for tools that never plan
+    /// dataflows.
+    pub pinned_plan_metrics: Option<crate::pinned_plans::PinnedPlanStoreMetrics>,
     /// Helm chart version
     pub helm_chart_version: Option<String>,
     pub external_login_password_mz_system: Option<Password>,

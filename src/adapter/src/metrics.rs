@@ -53,6 +53,7 @@ pub struct Metrics {
     pub as_of_queries: IntCounterVec,
     pub canceled_peeks: IntCounter,
     pub pinned_plan_fallbacks: IntCounter,
+    pub pinned_plan_lost_writes: IntCounter,
     pub linearize_message_seconds: HistogramVec,
     pub linearize_read_immediate_seconds: Histogram,
     pub linearize_read_delayed_seconds: Histogram,
@@ -195,6 +196,11 @@ impl Metrics {
                 name: "mz_pinned_plan_fallbacks_total",
                 help: "The number of times a pinned plan could not be loaded, \
                        instantiated, pinned, or stored since process start.",
+            )),
+            pinned_plan_lost_writes: registry.register(metric!(
+                name: "mz_pinned_plan_lost_writes_total",
+                help: "Indexes and materialized views found at boot without the pinned \
+                       plan record their creation should have written.",
             )),
             linearize_read_immediate_seconds: linearize_message_seconds.with_label_values(&["read", "true"]),
             linearize_read_delayed_seconds: linearize_message_seconds.with_label_values(&["read", "false"]),

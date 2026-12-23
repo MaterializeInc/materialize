@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use futures::future::{BoxFuture, FutureExt};
 use itertools::{Either, Itertools};
 use mz_adapter_types::bootstrap_builtin_cluster_config::BootstrapBuiltinClusterConfig;
-use mz_adapter_types::dyncfgs::ENABLE_EXPRESSION_CACHE;
+use mz_adapter_types::dyncfgs::{ENABLE_EXPRESSION_CACHE, ENABLE_PINNED_PLANS};
 use mz_audit_log::{
     CreateOrDropClusterReplicaReasonV1, EventDetails, EventType, ObjectType, VersionedEvent,
 };
@@ -45,6 +45,7 @@ use mz_catalog::memory::error::{Error, ErrorKind};
 use mz_catalog::memory::objects::{
     CommentsMap, DefaultPrivileges, RoleAuth, StateUpdate, StateUpdateKind,
 };
+use mz_catalog::pinned_plans::{Access, OpenedPins, PinnedPlanStoreConfig, PinnedPlanStoreHandle};
 use mz_controller::clusters::ReplicaLogging;
 use mz_controller_types::ClusterId;
 use mz_ore::cast::usize_to_u64;
@@ -101,6 +102,8 @@ pub struct InitializeStateResult {
     pub cached_global_exprs: BTreeMap<GlobalId, GlobalExpressions>,
     /// The local expressions that were NOT cached in `expr_cache_handle`.
     pub uncached_local_exprs: BTreeMap<GlobalId, LocalExpressions>,
+    /// See [`OpenCatalogResult::pinned_plans`].
+    pub pinned_plans: Option<OpeningPins>,
 }
 
 pub struct OpenCatalogResult {
@@ -118,7 +121,15 @@ pub struct OpenCatalogResult {
     pub cached_global_exprs: BTreeMap<GlobalId, GlobalExpressions>,
     /// The local expressions that were NOT cached in the expression cache.
     pub uncached_local_exprs: BTreeMap<GlobalId, LocalExpressions>,
+    /// The pinned plan store's open, if pinning is enabled. Awaited before
+    /// the first global optimization at bootstrap, so it overlaps applying
+    /// catalog items and the rest of bootstrap up to then.
+    pub pinned_plans: Option<OpeningPins>,
 }
+
+/// The pinned plan store's open, running alongside the rest of catalog open
+/// and coordinator bootstrap.
+pub type OpeningPins = mz_ore::task::JoinHandle<(PinnedPlanStoreHandle, OpenedPins)>;
 
 impl Catalog {
     /// Initializes a CatalogState. Separate from [`Catalog::open`] to avoid depending on state
@@ -201,10 +212,25 @@ impl Catalog {
         };
 
         let deploy_generation = storage.get_deployment_generation().await?;
+        let epoch = storage.epoch();
 
         let mut updates: Vec<_> = storage.sync_to_current_updates().await?;
         assert!(!updates.is_empty(), "initial catalog snapshot is missing");
         let mut txn = storage.transaction().await?;
+
+        // Taken before migrations, so the pinned plan store removes only the
+        // records of items that are durably dropped. The boot transaction
+        // commits after the store's open, and a migration's drop that never
+        // commits must not cost its item its record.
+        let pinned_plan_item_ids: BTreeSet<GlobalId> = match &config.pinned_plan_metrics {
+            Some(_) => txn
+                .get_items()
+                .flat_map(|item| {
+                    std::iter::once(item.global_id).chain(item.extra_versions.into_values())
+                })
+                .collect(),
+            None => BTreeSet::new(),
+        };
 
         // Migrate/update durable data before we start loading the in-memory catalog.
         let new_builtin_collections = {
@@ -386,6 +412,12 @@ impl Catalog {
             }
         }
 
+        // The expression cache takes the persist client by value.
+        let pinned_plan_persist = config.persist_client.clone();
+        // The persist client's dyncfgs receive system variable updates, so
+        // the store's retry budget follows changes at runtime.
+        let pinned_plan_dyncfgs = config.persist_client.dyncfgs().clone();
+
         let expr_cache_start = Instant::now();
         info!("startup: coordinator init: catalog open: expr cache open beginning");
         // We wait until after the `pre_item_updates` to open the cache so we can get accurate
@@ -450,6 +482,53 @@ impl Catalog {
             "startup: coordinator init: catalog open: expr cache open complete in {:?}",
             expr_cache_start.elapsed()
         );
+
+        let pinned_plans = match config.pinned_plan_metrics {
+            Some(metrics) if ENABLE_PINNED_PLANS.get(state.system_config().dyncfgs()) => {
+                if !config.read_only && txn.get_pinned_plan_watermark().is_none() {
+                    let watermark = txn.next_user_item_global_id();
+                    txn.set_pinned_plan_watermark(Some(watermark))?;
+                }
+                let store_config = PinnedPlanStoreConfig {
+                    persist: pinned_plan_persist,
+                    shard_id: txn
+                        .get_pinned_plan_shard()
+                        .expect("pinned plan shard should exist for opened catalogs"),
+                    item_ids: pinned_plan_item_ids,
+                    access: if config.read_only {
+                        Access::ReadOnly
+                    } else {
+                        Access::Writable { epoch }
+                    },
+                    watermark: txn.get_pinned_plan_watermark(),
+                    dyncfgs: pinned_plan_dyncfgs,
+                    metrics,
+                };
+                let start = Instant::now();
+                Some(mz_ore::task::spawn(
+                    || "pinned-plan-store-open",
+                    async move {
+                        let opened = PinnedPlanStoreHandle::spawn(store_config).await;
+                        info!(
+                            "startup: coordinator init: catalog open: pinned plan store open complete \
+                         in {:?}",
+                            start.elapsed()
+                        );
+                        opened
+                    },
+                ))
+            }
+            Some(_) => {
+                // Items created while pinning is disabled get no records, so
+                // a watermark left from an earlier enable would report them
+                // as lost writes once pinning is enabled again.
+                if !config.read_only && txn.get_pinned_plan_watermark().is_some() {
+                    txn.set_pinned_plan_watermark(None)?;
+                }
+                None
+            }
+            None => None,
+        };
 
         // When initializing/bootstrapping, we don't use the catalog updates but
         // instead load the catalog fully and then go ahead and apply commands
@@ -583,6 +662,7 @@ impl Catalog {
             expr_cache_handle,
             cached_global_exprs,
             uncached_local_exprs: local_expr_cache.into_uncached_exprs(),
+            pinned_plans,
         })
     }
 
@@ -610,6 +690,7 @@ impl Catalog {
                 expr_cache_handle,
                 cached_global_exprs,
                 uncached_local_exprs,
+                pinned_plans,
             } =
                 // BOXED FUTURE: As of Nov 2023 the returned Future from this function was 7.5KB. This would
                 // get stored on the stack which is bad for runtime performance, and blow up our stack usage.
@@ -655,6 +736,7 @@ impl Catalog {
                 builtin_table_updates,
                 cached_global_exprs,
                 uncached_local_exprs,
+                pinned_plans,
             })
         }
         .instrument(tracing::info_span!("catalog::open"))

@@ -19,12 +19,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use itertools::Itertools;
+use mz_catalog::pinned_plans::{PinRecord, testing as pin_testing};
 use mz_compute_types::plan::LIR_VERSION;
-use mz_compute_types::plan::pinned;
+use mz_compute_types::plan::pinned::{self, PinnedDataflow};
 use mz_environmentd::test_util;
 use mz_ore::error::ErrorExt;
+use mz_ore::retry::Retry;
+use mz_persist_client::{PersistClient, ShardId};
 use mz_sql_parser::ast::display::AstDisplay;
 use mz_sql_parser::ast::{Raw, Statement};
 use mz_sqllogictest::ast::{Mode, Output, Record, Sort};
@@ -495,6 +499,23 @@ fn fallbacks(server: &test_util::TestServerWithRuntime) -> u64 {
     test_util::get_counter_value(server.metrics_registry(), name, &[])
 }
 
+/// Each pin in the store at this release's LIR version, by global id.
+fn pinned_records(
+    server: &test_util::TestServerWithRuntime,
+    persist: &PersistClient,
+    shard_id: ShardId,
+) -> BTreeMap<String, PinnedDataflow> {
+    server
+        .runtime()
+        .block_on(pin_testing::records(persist, shard_id))
+        .into_iter()
+        .filter_map(|((id, lir_version), record)| match record {
+            Ok(PinRecord::Pinned(pin)) if lir_version == LIR_VERSION => Some((id.to_string(), pin)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Wraps every corpus query in a materialized view, restarts so that the views
 /// run their stored pins, and checks that the pins reach every LIR variant.
 #[mz_ore::test]
@@ -502,11 +523,9 @@ fn fallbacks(server: &test_util::TestServerWithRuntime) -> u64 {
 #[allow(clippy::disallowed_methods)]
 fn lir_corpus_covers_lir() {
     let data_dir = tempfile::tempdir().unwrap();
-    let pins_dir = tempfile::tempdir().unwrap();
     let harness = test_util::TestHarness::default()
         .unsafe_mode()
         .data_directory(data_dir.path())
-        .with_pinned_plans_dir(pins_dir.path())
         .with_system_parameter_default("enable_load_generator_datums".into(), "true".into());
 
     // What each view should return, keyed by schema-qualified name.
@@ -610,12 +629,25 @@ fn lir_corpus_covers_lir() {
         assert!(!rows.is_empty());
         for row in rows {
             let (name, id): (String, String) = (row.get(0), row.get(1));
-            assert!(
-                pins_dir.path().join(format!("{id}.json")).exists(),
-                "{name} ({id}) has a pin"
-            );
             items.insert(id, name);
         }
+        // Records land after the DDL that creates their item returns.
+        let (persist, shard_id) = server.pinned_plan_shard();
+        Retry::default()
+            .max_duration(Duration::from_secs(120))
+            .retry(|_state| {
+                let pins = pinned_records(&server, &persist, shard_id);
+                let unpinned: Vec<_> = items
+                    .iter()
+                    .filter(|(id, _)| !pins.contains_key(*id))
+                    .collect();
+                if unpinned.is_empty() {
+                    Ok(())
+                } else {
+                    Err(format!("{unpinned:?}"))
+                }
+            })
+            .unwrap_or_else(|unpinned| panic!("items without pins: {unpinned}"));
         assert_eq!(fallbacks(&server), 0, "every pin was written");
     }
 
@@ -645,21 +677,20 @@ fn lir_corpus_covers_lir() {
     // The items that reach each variant.
     let schema = lir_schema();
     let mut reached: BTreeMap<Variant, BTreeSet<String>> = BTreeMap::new();
-    for entry in fs::read_dir(pins_dir.path()).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            let id = path.file_stem().unwrap().to_str().unwrap();
-            let item = items.get(id).cloned().unwrap_or_else(|| id.to_owned());
-            let pin: Value = pinned::from_json(&fs::read(&path).unwrap())
-                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let mut walk = VariantWalk {
-                schema: &schema,
-                seen: BTreeSet::new(),
-            };
-            walk.container("PinnedDataflow", &pin, &path.display().to_string());
-            for variant in walk.seen {
-                reached.entry(variant).or_default().insert(item.clone());
-            }
+    let (persist, shard_id) = server.pinned_plan_shard();
+    for (id, pin) in pinned_records(&server, &persist, shard_id) {
+        let item = items.get(&id).cloned().unwrap_or_else(|| id.clone());
+        // The walk reads the pin's serialized form, as the schema registry
+        // describes it.
+        let pin: Value =
+            pinned::from_json(&pinned::to_json(&pin)).unwrap_or_else(|e| panic!("{item}: {e}"));
+        let mut walk = VariantWalk {
+            schema: &schema,
+            seen: BTreeSet::new(),
+        };
+        walk.container("PinnedDataflow", &pin, &item);
+        for variant in walk.seen {
+            reached.entry(variant).or_default().insert(item.clone());
         }
     }
 

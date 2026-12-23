@@ -94,7 +94,7 @@ use uuid::Uuid;
 
 // DO NOT add any more imports from `crate` outside of `crate::catalog`.
 pub use crate::catalog::builtin_table_updates::BuiltinTableUpdate;
-pub use crate::catalog::open::{InitializeStateResult, OpenCatalogResult};
+pub use crate::catalog::open::{InitializeStateResult, OpenCatalogResult, OpeningPins};
 pub use crate::catalog::state::CatalogState;
 #[cfg(test)]
 pub(crate) use crate::catalog::state::LocalExpressionCache;
@@ -667,6 +667,7 @@ impl Catalog {
             builtin_table_updates: _,
             cached_global_exprs: _,
             uncached_local_exprs: _,
+            pinned_plans: _,
         } = Catalog::open(Config {
             storage,
             metrics_registry,
@@ -715,6 +716,7 @@ impl Catalog {
                 },
                 persist_client,
                 enable_expression_cache_override,
+                pinned_plan_metrics: None,
                 helm_chart_version: None,
                 external_login_password_mz_system: None,
                 license_key: ValidatedLicenseKey::for_tests(),
