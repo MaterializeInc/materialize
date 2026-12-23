@@ -79,3 +79,5 @@ turmoil.workspace = true
 
 [features]
 default = []
+# Exposes `pinned_plans::testing` to other crates' tests.
+test = []

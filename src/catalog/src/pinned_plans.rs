@@ -49,7 +49,10 @@
 //! 2. *A writable open returns the state it fenced.* Each attempt rescans
 //!    before building its append, so the contents returned are those the
 //!    successful append was made against. A read-only open returns some
-//!    earlier state and writes nothing.
+//!    earlier state and writes nothing, except that opening a shard no
+//!    process has opened makes its first timestamp readable. That happens when
+//!    a read-only process's catalog savepoint allocates the shard, and the
+//!    shard is then never used again.
 //! 3. *An open removes only stale entries:* unparsable ones, records under ids
 //!    outside `item_ids`, and records superseded by a newer version not
 //!    after the open's own. It never removes an id's newest record at or below
@@ -835,6 +838,67 @@ impl PinnedPlanStoreHandle {
     }
 }
 
+/// Inspects and damages the store from outside it, for tests.
+#[cfg(any(test, feature = "test"))]
+pub mod testing {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use mz_compute_types::plan::LIR_VERSION;
+    use mz_durable_cache::{DurableCache, DurableCacheCodec};
+    use mz_persist_client::{Diagnostics, PersistClient};
+    use mz_persist_types::ShardId;
+    use mz_repr::GlobalId;
+    use timely::progress::Antichain;
+
+    use super::{Key, PinCodec, PinRecord};
+
+    /// Every record in the shard, decoded, by id and LIR version.
+    pub async fn records(
+        persist: &PersistClient,
+        shard_id: ShardId,
+    ) -> BTreeMap<(GlobalId, u64), Result<PinRecord, String>> {
+        let cache = DurableCache::<PinCodec>::new(persist, shard_id, "testing").await;
+        cache
+            .entries_local()
+            .filter_map(|(key, val)| match Key::decode(key)? {
+                Key::Pin { id, lir_version } => Some(((id, lir_version), PinRecord::decode(val))),
+                Key::Fence => None,
+            })
+            .collect()
+    }
+
+    /// Replaces `id`'s record at this release's LIR version with bytes no
+    /// release can decode.
+    pub async fn corrupt(persist: &PersistClient, shard_id: ShardId, id: GlobalId) {
+        let mut cache = DurableCache::<PinCodec>::new(persist, shard_id, "testing").await;
+        let key = Key::Pin {
+            id,
+            lir_version: LIR_VERSION,
+        }
+        .encode();
+        cache
+            .set(&key, Some(&Bytes::from_static(b"not a pinned plan")))
+            .await;
+    }
+
+    /// The shard's upper, which advances with every write.
+    pub async fn upper(persist: &PersistClient, shard_id: ShardId) -> Antichain<u64> {
+        let (key_schema, val_schema) = PinCodec::schemas();
+        let mut write = persist
+            .open_writer::<Bytes, Bytes, u64, i64>(
+                shard_id,
+                Arc::new(key_schema),
+                Arc::new(val_schema),
+                Diagnostics::for_tests(),
+            )
+            .await
+            .expect("shard codecs should not change");
+        write.fetch_recent_upper().await.clone()
+    }
+}
+
 #[cfg(test)]
 #[path = "pinned_plans_model_tests.rs"]
 mod model_tests;
@@ -846,6 +910,7 @@ mod turmoil_tests;
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use timely::progress::Antichain;
 
     use bytes::Bytes;
     use mz_dyncfg::ConfigUpdates;
@@ -1185,11 +1250,30 @@ mod tests {
 
     #[mz_ore::test(tokio::test)]
     #[cfg_attr(miri, ignore)] // unsupported operation: returning ready events from epoll_wait is not yet implemented
-    async fn a_read_only_open_does_not_fence() {
+    async fn a_read_only_open_does_not_write() {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
         PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], Access::ReadOnly)).await;
-        assert!(raw_keys(&persist, shard_id).await.is_empty());
+        assert_eq!(
+            testing::upper(&persist, shard_id).await,
+            Antichain::from_elem(1),
+            "opening a new shard makes its first timestamp readable, and nothing more"
+        );
+
+        let (writer, _) =
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1))).await;
+        writer
+            .update(
+                vec![(GlobalId::User(1), pin(1)), (GlobalId::User(2), pin(2))],
+                BTreeSet::new(),
+            )
+            .await;
+
+        // u2 is dropped, so a writable open would remove its record, and the
+        // newer epoch would fence.
+        let before = testing::upper(&persist, shard_id).await;
+        PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1], Access::ReadOnly)).await;
+        assert_eq!(testing::upper(&persist, shard_id).await, before);
     }
 
     #[mz_ore::test(tokio::test)]
