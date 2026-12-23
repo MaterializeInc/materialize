@@ -7,9 +7,8 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 
-# TODO: Reenable when https://linear.app/materializeinc/issue/SS-295 is fixed
-$ skip-if
-SELECT true
+# A dropped replication slot cannot be recreated at the LSN a table resumes
+# from, so the source errors and seals the table instead of recreating it.
 
 $ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
 ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true
@@ -23,10 +22,11 @@ CREATE SCHEMA public;
 
 CREATE TABLE t1 (pk SERIAL PRIMARY KEY, f2 text);
 ALTER TABLE t1 REPLICA IDENTITY FULL;
+INSERT INTO t1 (f2) VALUES ('before');
 
 CREATE PUBLICATION mz_source FOR ALL TABLES;
 
-> CREATE CLUSTER storage REPLICAS (r1 (SIZE 'scale=1,workers=1'))
+> CREATE CLUSTER storage REPLICAS (r1 (SIZE 'scale=1,workers=2'))
 
 > CREATE SECRET pgpass AS 'postgres'
 
@@ -36,26 +36,42 @@ CREATE PUBLICATION mz_source FOR ALL TABLES;
     USER postgres,
     PASSWORD SECRET pgpass
   )
-> BEGIN
+
 > CREATE SOURCE mz_source
   IN CLUSTER storage
   FROM POSTGRES CONNECTION pg (PUBLICATION 'mz_source');
 
 > CREATE TABLE t1 FROM SOURCE mz_source (REFERENCE t1);
-> COMMIT
 
-# Wait for the initial snapshot to be ingested
-> SELECT * FROM t1
+$ postgres-execute connection=postgres://postgres:postgres@postgres
+INSERT INTO t1 (f2) VALUES ('after');
 
-# Stop ingestion by dropping the replica
+> SELECT f2 FROM t1
+before
+after
+
 > DROP CLUSTER REPLICA storage.r1;
 
-# Now drop the replication slot
+$ postgres-verify-slot connection=postgres://postgres:postgres@postgres slot=materialize_% active=false
+
 $ postgres-execute connection=postgres://postgres:postgres@postgres
-SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE 'materialize_%';
 
-# Resume the ingestion by adding a replica to the cluster.
-> CREATE CLUSTER REPLICA storage.r1 SIZE = 'scale=1,workers=1';
+> CREATE CLUSTER REPLICA storage.r1 SIZE = 'scale=1,workers=2';
 
-> SELECT error ~~ 'postgres: slot overcompacted. Requested LSN % but only LSNs % are available%' FROM mz_internal.mz_source_statuses WHERE name = 't1';
+! SELECT * FROM t1
+regex:replication slot "materialize_\w+" does not exist
+
+> SELECT error ~~ '%replication slot "materialize_%" does not exist%'
+  FROM mz_internal.mz_source_statuses
+  WHERE name = 't1'
 true
+
+> SELECT write_frontier IS NULL
+  FROM mz_internal.mz_frontiers
+  JOIN mz_tables ON id = object_id
+  WHERE name = 't1'
+true
+
+$ postgres-execute connection=postgres://postgres:postgres@postgres
+DO $$ BEGIN IF EXISTS (SELECT FROM pg_replication_slots WHERE slot_name LIKE 'materialize_%') THEN RAISE EXCEPTION 'the dropped slot was recreated'; END IF; END $$

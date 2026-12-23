@@ -153,18 +153,17 @@ not allow it to be raised.
 #### Replication slot dropped or rewound
 
 If the slot Materialize is using is dropped upstream, or the upstream is rebuilt
-from a base backup (which does not carry replication slots), a new slot starts
-at the current LSN, past the point the source needs to resume from. The source
-stalls with:
+from a base backup (which does not carry replication slots), a new slot would
+start at the current LSN, past the point the source needs to resume from. The
+source fails with:
 
 ```
-slot overcompacted. Requested LSN ... but only LSNs >= ... are available
+replication slot "materialize_..." does not exist
 ```
 
-For diagnosis steps, see [Slot
-overcompacted](/ingest-data/postgres/slot-overcompacted/). PostgreSQL refuses to
-drop a slot that is in use, so this generally happens only while the source is
-paused or disconnected.
+PostgreSQL refuses to drop a slot that is in use, so this generally happens only
+while the source is paused or disconnected. A source that has not finished
+snapshotting any of its tables recreates the slot instead.
 
 Not every rewind is caught this way. A rewind that leaves the slot able to serve
 the LSN the source asks for, such as [restoring from a volume or disk

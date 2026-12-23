@@ -434,6 +434,7 @@ pub(crate) fn render<'scope>(
     snapshot.broadcast().connect_loop(feedback_handle);
 
     let is_snapshot_leader = config.responsible_for("snapshot_leader");
+    let slot_must_exist = super::slot_must_exist(&table_info);
 
     // A global view of all outputs that will be snapshot by all workers.
     let mut all_outputs = vec![];
@@ -512,7 +513,8 @@ pub(crate) fn render<'scope>(
 
             // The snapshot operator is responsible for creating the replication slot(s).
             // This first slot is the permanent slot that will be used for reading the replication
-            // stream.  A temporary slot is created further on to capture table snapshots.
+            // stream, created only if no export resumes from it. A temporary slot is created
+            // further on to capture table snapshots.
             let replication_client = if is_snapshot_leader {
                 tracing::info!(
                     %id,
@@ -525,14 +527,16 @@ pub(crate) fn render<'scope>(
                     .await?;
                 let main_slot = &connection.publication_details.slot;
 
-                tracing::info!(%id, "ensuring replication slot {main_slot} exists");
-                super::ensure_replication_slot(
-                    &client,
-                    main_slot,
-                    connection.failover,
-                    slot_creation_timeout,
-                )
-                .await?;
+                if !slot_must_exist {
+                    tracing::info!(%id, "ensuring replication slot {main_slot} exists");
+                    super::ensure_replication_slot(
+                        &client,
+                        main_slot,
+                        connection.failover,
+                        slot_creation_timeout,
+                    )
+                    .await?;
+                }
                 Some(client)
             } else {
                 None
@@ -579,22 +583,30 @@ pub(crate) fn render<'scope>(
                             &config.config.connection_context.ssh_tunnel_manager,
                         )
                         .await?;
+                    let main_slot = &connection.publication_details.slot;
                     let slot_metadata = super::fetch_slot_metadata(
                         &metadata_client,
-                        &connection.publication_details.slot,
+                        main_slot,
                         PG_FETCH_SLOT_RESUME_LSN_INTERVAL.get(config.config.config_set()),
                     )
-                    .await?;
-                    let prerequisites = if slot_metadata.invalidated {
-                        Err(DefiniteError::InvalidReplicationSlot)
-                    } else {
-                        ensure_replication_prerequisites(
-                            &metadata_client,
-                            &client,
-                            &connection,
-                            config.config.config_set(),
-                        )
-                        .await?
+                    .await;
+                    let prerequisites = match slot_metadata {
+                        Ok(slot_metadata) if slot_metadata.invalidated => {
+                            Err(DefiniteError::InvalidReplicationSlot)
+                        }
+                        Ok(_) => {
+                            ensure_replication_prerequisites(
+                                &metadata_client,
+                                &client,
+                                &connection,
+                                config.config.config_set(),
+                            )
+                            .await?
+                        }
+                        Err(TransientError::MissingReplicationSlot) if slot_must_exist => {
+                            Err(DefiniteError::ReplicationSlotMissing(main_slot.clone()))
+                        }
+                        Err(err) => Err(err)?,
                     };
                     if let Err(err) = prerequisites {
                         snapshot_handle.give(&snapshot_cap_set[0], Err(err));

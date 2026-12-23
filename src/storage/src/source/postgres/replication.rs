@@ -251,6 +251,7 @@ pub(crate) fn render<'scope>(
         .flat_map(|(_, outputs)| outputs.values().map(|o| o.resume_upper.clone()))
         .collect::<Vec<_>>();
     metrics.tables.set(u64::cast_from(output_uppers.len()));
+    let slot_must_exist = super::slot_must_exist(&table_info);
     // Same values as output_uppers above (output_uppers is derived from source_resume_uppers), but it contains an additional
     // entry for the top-level source when legacy syntax is used.
     let resume_lsns: BTreeMap<GlobalId, MzOffset> = config
@@ -308,15 +309,32 @@ pub(crate) fn render<'scope>(
                 // Wait for the slot to be created
             }
 
-            // The slot is always created by the snapshot operator. If the slot doesn't exist,
-            // when this check runs, this operator will return an error.
+            // The snapshot operator creates the slot unless an export resumes from it. A slot
+            // missing otherwise was dropped since, and a restart recreates it.
             let slot_metadata = super::fetch_slot_metadata(
                 &*metadata_client,
                 slot,
                 mz_storage_types::dyncfgs::PG_FETCH_SLOT_RESUME_LSN_INTERVAL
                     .get(config.config.config_set()),
             )
-            .await?;
+            .await;
+            let slot_metadata = match slot_metadata {
+                Ok(slot_metadata) => slot_metadata,
+                Err(TransientError::MissingReplicationSlot) if slot_must_exist => {
+                    let err = DefiniteError::ReplicationSlotMissing(slot.clone());
+                    emit_definite_error(
+                        err,
+                        &table_info,
+                        &mut data_outputs,
+                        data_cap_sets,
+                        &definite_error_handle,
+                        definite_error_cap_set,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
 
             // We're the only application that should be using this replication
             // slot. The only way that there can be another connection using
@@ -469,28 +487,15 @@ pub(crate) fn render<'scope>(
                             );
                             // If the replication stream cannot be obtained from the resume point there is nothing
                             // else to do. These errors are not retractable.
-                            for outputs in table_info.values() {
-                                for output_index in outputs.keys() {
-                                    // We pick `u64::MAX` as the LSN which will (in practice) never conflict
-                                    // any previously revealed portions of the TVC.
-                                    let update = (
-                                        Err(DataflowError::from(err.clone())),
-                                        MzOffset::from(u64::MAX),
-                                        Diff::ONE,
-                                    );
-                                    data_outputs
-                                        .give(
-                                            *output_index,
-                                            &data_cap_sets[*output_index][0],
-                                            update,
-                                        )
-                                        .await;
-                                }
-                            }
-                            definite_error_handle.give(
-                                &definite_error_cap_set[0],
-                                ReplicationError::Definite(Rc::new(err)),
-                            );
+                            emit_definite_error(
+                                err,
+                                &table_info,
+                                &mut data_outputs,
+                                data_cap_sets,
+                                &definite_error_handle,
+                                definite_error_cap_set,
+                            )
+                            .await;
                             return Ok(());
                         }
                         rewinds.insert(req.output_index, req);
@@ -518,25 +523,15 @@ pub(crate) fn render<'scope>(
                 Err(err) => {
                     // If the replication stream cannot be obtained in a definite way there is
                     // nothing else to do. These errors are not retractable.
-                    for outputs in table_info.values() {
-                        for output_index in outputs.keys() {
-                            // We pick `u64::MAX` as the LSN which will (in practice) never conflict
-                            // any previously revealed portions of the TVC.
-                            let update = (
-                                Err(DataflowError::from(err.clone())),
-                                MzOffset::from(u64::MAX),
-                                Diff::ONE,
-                            );
-                            data_outputs
-                                .give(*output_index, &data_cap_sets[*output_index][0], update)
-                                .await;
-                        }
-                    }
-
-                    definite_error_handle.give(
-                        &definite_error_cap_set[0],
-                        ReplicationError::Definite(Rc::new(err)),
-                    );
+                    emit_definite_error(
+                        err,
+                        &table_info,
+                        &mut data_outputs,
+                        data_cap_sets,
+                        &definite_error_handle,
+                        definite_error_cap_set,
+                    )
+                    .await;
                     return Ok(());
                 }
             };
@@ -680,27 +675,15 @@ pub(crate) fn render<'scope>(
                                     // definite, non-retryable error.
                                     let err =
                                         DefiniteError::InvalidPhysicalReplica { expected, actual };
-                                    for outputs in table_info.values() {
-                                        for output_index in outputs.keys() {
-                                            let update = (
-                                                Err(DataflowError::from(err.clone())),
-                                                // We don't have a clean way to align on when the replica changed so jump straight to u64::MAX to avoid conflicts.
-                                                MzOffset::from(u64::MAX),
-                                                Diff::ONE,
-                                            );
-                                            data_outputs
-                                                .give(
-                                                    *output_index,
-                                                    &data_cap_sets[*output_index][0],
-                                                    update,
-                                                )
-                                                .await;
-                                        }
-                                    }
-                                    definite_error_handle.give(
-                                        &definite_error_cap_set[0],
-                                        ReplicationError::Definite(Rc::new(err)),
-                                    );
+                                    emit_definite_error(
+                                        err,
+                                        &table_info,
+                                        &mut data_outputs,
+                                        data_cap_sets,
+                                        &definite_error_handle,
+                                        definite_error_cap_set,
+                                    )
+                                    .await;
                                     return Ok(());
                                 }
                                 Schema {
@@ -856,6 +839,34 @@ async fn seal_export(
     let update = (Err(error.into()), time, Diff::ONE);
     data_outputs.give(output_index, &cap_set[0], update).await;
     *cap_set = CapabilitySet::new();
+}
+
+/// Emits `err` to every export in `table_info` and reports it as the status of the source.
+///
+/// The error is not retractable, so the caller must stop producing data after this returns.
+async fn emit_definite_error(
+    err: DefiniteError,
+    table_info: &BTreeMap<u32, BTreeMap<usize, SourceOutputInfo>>,
+    data_outputs: &mut DataOutputs,
+    data_cap_sets: &[CapabilitySet<MzOffset>],
+    definite_error_handle: &AsyncOutputHandle<
+        MzOffset,
+        CapacityContainerBuilder<Vec<ReplicationError>>,
+    >,
+    definite_error_cap_set: &CapabilitySet<MzOffset>,
+) {
+    for &output_index in table_info.values().flat_map(BTreeMap::keys) {
+        // We pick `u64::MAX` as the LSN which will (in practice) never conflict
+        // any previously revealed portions of the TVC.
+        let update = (Err(err.clone().into()), MzOffset::from(u64::MAX), Diff::ONE);
+        data_outputs
+            .give(output_index, &data_cap_sets[output_index][0], update)
+            .await;
+    }
+    definite_error_handle.give(
+        &definite_error_cap_set[0],
+        ReplicationError::Definite(Rc::new(err)),
+    );
 }
 
 /// Produces the logical replication stream while taking care of regularly sending standby
