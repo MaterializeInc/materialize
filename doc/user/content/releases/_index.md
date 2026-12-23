@@ -34,7 +34,7 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 - Fixed a side-effecting function such as `pg_cancel_backend` failing to plan when one of its arguments called a catalog-only function such as `mod` or `pow`.
 - Fixed a cancel request for an idle session canceling that session's next statement; the cancel connection now closes only after the cancellation has been applied, as PostgreSQL does.
 - Fixed MySQL sources crash-looping against MySQL 8.3 and later once the upstream server had committed a transaction with a tagged GTID.
-- Fixed PostgreSQL sources reconnecting successfully for minutes after the upstream server was promoted, because the last completed checkpoint still reported the old timeline; the timeline now comes from `IDENTIFY_SYSTEM`, so such a source fails on its first start instead.
+- Fixed PostgreSQL sources reconnecting successfully for minutes after the upstream server was promoted, because the last completed checkpoint still reported the old timeline. The timeline now comes from `IDENTIFY_SYSTEM`, so an existing source fails as soon as it reconnects after a promotion, and a source created within minutes of a promotion fails on its first start.
 - Fixed Kafka sources declared with `INCLUDE TIMESTAMP` panicking and crash-looping their cluster replica on a record with no timestamp, and storing `NULL` in the non-nullable timestamp column for a timestamp out of range; both cases are now reported as errors.
 - Fixed SQL Server sources shifting every `datetimeoffset` value by its own offset; tables created before this release keep decoding with the shift until they are recreated.
 - Fixed a cluster replica crash-looping after a value with undefined privilege bits was written to an `mz_aclitem` or `aclitem` column through a binary parameter, which panicked every read of that table.
@@ -44,7 +44,7 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 - Fixed every dropped table leaking a write handle and its two background tasks until the next restart.
 - Fixed an internal certificate spec that set `privateKeyAlgorithm: RSA` without a `privateKeySize` failing with `RSA key size must be at least 2048 bits` and blocking reconciliation of the environment, a regression introduced in v26.54 (<red>*Materialize Self-Managed only*</red>).
 - Fixed a rotated external certificate never reaching running Console pods, whose nginx reads it only at startup; the operator now rolls the Console when its certificate changes, for both cert-manager renewals and supplied Secrets. Consoles that already serve TLS restart once after the operator upgrade (<red>*Materialize Self-Managed only*</red>).
-- Fixed the Console rendering an empty page after a signed-out user signed in from a path that is a prefix of one of the authentication routes, such as `/a`.
+- Fixed the Console rendering an empty page after a signed-out user signed in from a path that is a prefix of one of the authentication routes, such as `/a` (<red>*Materialize Cloud only*</red>).
 - Fixed the Console's SQL Shell failing to render a result that contains a `NULL` array, such as `SELECT NULL::timestamp[]`.
 - Fixed the MCP server accepting three kinds of request the protocol forbids: a fractional request id is now refused with `-32600`, and on the 2026-07-28 revision a `tools/list` carrying an unknown cursor and a notification whose `params` is not an object are refused with `-32602`.
 
