@@ -131,13 +131,12 @@ not defined for the active profile, compilation fails with an error.
 
 ## Per-profile file overrides
 
-For objects that differ structurally across environments (for example, connections
-pointing to different hosts), use file overrides. Name the variant file with a
-double-underscore suffix: `name__<profile>.sql`.
+For objects that differ structurally across environments, use file overrides.
+Name the variant file `name#<profile>.sql`.
 
 ```nofmt
 models/materialize/public/pg_conn.sql
-models/materialize/public/pg_conn__staging.sql
+models/materialize/public/pg_conn#staging.sql
 ```
 
 ```sql
@@ -152,7 +151,7 @@ CREATE CONNECTION pg_conn TO POSTGRES (
 ```
 
 ```sql
--- models/materialize/public/pg_conn__staging.sql
+-- models/materialize/public/pg_conn#staging.sql
 CREATE CONNECTION pg_conn TO POSTGRES (
     HOST 'staging-replica.internal',
     DATABASE 'app',
@@ -164,13 +163,50 @@ CREATE CONNECTION pg_conn TO POSTGRES (
 
 Resolution rules:
 
-- All variants are validated at compile time, not just the active one.
-- When the active profile matches a variant, that variant wins.
+- When the active profile matches a variant, that variant wins. Otherwise
+  `mz-deploy` uses the variant of the profile it
+  [extends](#share-configuration-with-extends), then the default file.
+- The variant replaces the entire file, including indexes, grants, comments,
+  and unit tests.
 - All variants must share the same primary statement type.
-- Views and materialized views cannot have overrides — use variables instead.
+- If no variant matches and there is no default file, the object does not exist
+  in that profile.
 
-File overrides apply to: `models/` (sources, sinks, tables, connections),
-`clusters/`, `roles/`, and `network-policies/`.
+File overrides apply to every object in `models/`, and to `clusters/`, `roles/`,
+and `network-policies/`.
+
+### Views with different logic per region
+
+Views and materialized views can have overrides too. Use them when the business
+rules behind an object differ by region but its consumers expect the same
+columns everywhere. If a region lacks a column, select a typed `NULL` for it.
+
+## Share configuration with `extends`
+
+A section in `project.toml` can name one parent. All environments of a region can
+then share one definition:
+
+```toml
+[uk.variables]
+tz = "Europe/London"
+
+[uk_dev]
+extends = "uk"
+profile_suffix = "_dev"
+
+[uk_prod]
+extends = "uk"
+```
+
+```nofmt
+models/app/billing/invoice_status.sql       # default
+models/app/billing/invoice_status#uk.sql    # used by uk_dev and uk_prod
+```
+
+A profile inherits its parent's file overrides and variables, and its own values
+take precedence. Nothing else is inherited, so set `profile_suffix` and `security`
+in each profile that needs them. The parent needs no entry in `profiles.toml`
+unless you deploy to it.
 
 ## Per-profile secret configuration
 

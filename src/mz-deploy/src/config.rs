@@ -15,7 +15,7 @@
 //!
 //! - [`Profile`] — Resolved connection details (host, port, credentials).
 //! - [`ProfilesConfig`] — All profiles loaded from a single `profiles.toml`.
-//! - [`ProjectSettings`] — Per-project config: active profile name, optional
+//! - [`ProjectSettings`] — Per-project config: profile sections, optional
 //!   Materialize version / Docker image override, and an optional `dependencies`
 //!   array of fully qualified `database.schema.object` names that this project
 //!   reads from but does not own.
@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::project::ir::object_id::ObjectId;
+use crate::project::syntax::profile_files::{ProfileChain, unknown_override_files};
 
 /// Repository path for the Materialize Docker image, without a tag.
 const DOCKER_IMAGE_BASE: &str = "materialize/materialized";
@@ -60,6 +61,9 @@ impl SecurityConfig {
 /// variables that are resolved in SQL files before parsing.
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct ProfileConfig {
+    /// Another section of `project.toml` to inherit from. Only file overrides
+    /// and `variables` are inherited.
+    pub extends: Option<String>,
     /// Optional suffix to append to database and cluster names for this profile.
     /// For example, `profile_suffix = "_staging"` would rename `materialize` to
     /// `materialize_staging` and `analytics` to `analytics_staging`.
@@ -148,10 +152,15 @@ impl ProjectSettings {
     pub fn load(project_directory: &Path) -> Result<Self, ConfigError> {
         let path = project_directory.join("project.toml");
         match fs::read_to_string(&path) {
-            Ok(content) => toml::from_str(&content).map_err(|source| ConfigError::ParseError {
-                path: path.display().to_string(),
-                source,
-            }),
+            Ok(content) => {
+                let settings: Self =
+                    toml::from_str(&content).map_err(|source| ConfigError::ParseError {
+                        path: path.display().to_string(),
+                        source,
+                    })?;
+                settings.validate_extends()?;
+                Ok(settings)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Err(ConfigError::ProjectSettingsNotFound {
                     path: path.display().to_string(),
@@ -164,14 +173,62 @@ impl ProjectSettings {
         }
     }
 
-    /// Returns the profile config for the given profile name.
+    /// Check that every `extends` names an existing section and that no profile
+    /// extends itself, directly or through other profiles.
+    fn validate_extends(&self) -> Result<(), ConfigError> {
+        for name in self.profiles.keys() {
+            let chain = self.profile_chain(name);
+            let last = chain.names().last().expect("chain contains the profile");
+            let Some(parent) = self.profiles.get(last).and_then(|c| c.extends.as_ref()) else {
+                continue;
+            };
+            // The chain only stops at a profile that has a parent when that
+            // parent is missing or already in the chain.
+            if self.profiles.contains_key(parent) {
+                let mut cycle = chain.names().to_vec();
+                cycle.push(parent.clone());
+                return Err(ConfigError::ExtendsCycle { cycle });
+            }
+            return Err(ConfigError::UnknownParentProfile {
+                profile: last.clone(),
+                parent: parent.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The profile followed by everything it extends, nearest first.
+    pub fn profile_chain(&self, profile_name: &str) -> ProfileChain {
+        let mut names = vec![profile_name.to_string()];
+        while let Some(parent) = names
+            .last()
+            .and_then(|name| self.profiles.get(name))
+            .and_then(|config| config.extends.as_ref())
+            .filter(|parent| self.profiles.contains_key(*parent) && !names.contains(parent))
+        {
+            names.push(parent.clone());
+        }
+        ProfileChain::new(names)
+    }
+
+    /// Returns the profile config for the given profile name, with variables
+    /// inherited along its `extends` chain.
     ///
     /// Falls back to `ProfileConfig::default()` if no entry exists, except for
     /// the built-in [`EMULATOR_PROFILE_NAME`] profile, which defaults to
     /// `emulator = true`. A user-defined entry of the same name wins.
     pub fn config_for_profile(&self, profile_name: &str) -> ProfileConfig {
         if let Some(config) = self.profiles.get(profile_name) {
-            return config.clone();
+            let mut config = config.clone();
+            for ancestor in self.profile_chain(profile_name).names().iter().skip(1) {
+                for (name, value) in &self.profiles[ancestor].variables {
+                    config
+                        .variables
+                        .entry(name.clone())
+                        .or_insert_with(|| value.clone());
+                }
+            }
+            return config;
         }
         if profile_name == EMULATOR_PROFILE_NAME {
             return ProfileConfig {
@@ -253,6 +310,10 @@ pub enum ConfigError {
     ProjectSettingsNotFound { path: String },
     #[error("profile '{name}' not found in configuration")]
     ProfileNotFound { name: String },
+    #[error("profile '{profile}' extends '{parent}', but project.toml has no [{parent}] section")]
+    UnknownParentProfile { profile: String, parent: String },
+    #[error("profiles extend each other in a cycle: {}", .cycle.join(" -> "))]
+    ExtendsCycle { cycle: Vec<String> },
     #[error("environment variable '{var}' not found for profile '{profile}'")]
     EnvVarNotFound { var: String, profile: String },
     #[error(
@@ -617,14 +678,17 @@ impl ProfilesConfig {
 pub struct Settings {
     /// Project root directory (from --directory, default ".").
     pub directory: PathBuf,
-    /// Resolved profile name (CLI --profile overrides project.toml default).
-    /// `None` when no profile is configured and the command doesn't require one.
-    pub profile_name: Option<String>,
+    /// The active profile (CLI --profile overrides `.mzprofile`) and the
+    /// profiles it extends. Empty when no profile is configured and the command
+    /// doesn't require one.
+    pub profile_chain: ProfileChain,
     /// Resolved Docker image for the ephemeral container used by `test` and `explain`.
     pub docker_image: String,
     /// Per-profile config (security, profile_suffix) — used for SecretResolver.
     /// Default-constructed (empty variables, no suffix) when `profile_name` is `None`.
     pub profile_config: ProfileConfig,
+    /// The whole of `project.toml`, including inactive profiles.
+    project_settings: ProjectSettings,
     /// Validated external dependencies declared in `project.toml`.
     pub dependencies: BTreeSet<ObjectId>,
     /// Database connection profile. None for commands that don't connect (compile, test).
@@ -666,6 +730,11 @@ impl Settings {
             None => ProfileConfig::default(),
         };
 
+        let profile_chain = match &profile_name {
+            Some(name) => project_settings.profile_chain(name),
+            None => ProfileChain::default(),
+        };
+
         let docker_image = match docker_image_override {
             Some(image) => image.to_string(),
             None => project_settings.docker_image(),
@@ -685,9 +754,10 @@ impl Settings {
 
         Ok(Settings {
             directory,
-            profile_name,
+            profile_chain,
             docker_image,
             profile_config,
+            project_settings,
             dependencies,
             connection,
         })
@@ -695,7 +765,21 @@ impl Settings {
 
     /// The active profile name, if one is set.
     pub fn profile_name(&self) -> Option<&str> {
-        self.profile_name.as_deref()
+        self.profile_chain.active()
+    }
+
+    /// Override files whose tag matches neither a section of `project.toml` nor
+    /// the active profile, which usually means a typo in the file name.
+    pub fn unknown_override_files(&self) -> Vec<PathBuf> {
+        let known = self
+            .project_settings
+            .profiles
+            .keys()
+            .chain(self.profile_chain.names())
+            .cloned()
+            .chain([EMULATOR_PROFILE_NAME.to_string()])
+            .collect();
+        unknown_override_files(&self.directory, &known)
     }
 
     /// Profile suffix applied to both database and cluster names (e.g., `"_staging"`).
@@ -729,6 +813,94 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load_toml(toml: &str) -> Result<ProjectSettings, ConfigError> {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("project.toml"), toml).unwrap();
+        ProjectSettings::load(dir.path())
+    }
+
+    #[mz_ore::test]
+    fn extends_inherits_variables_and_nothing_else() {
+        let settings = load_toml(
+            r#"
+            [emea]
+            profile_suffix = "_emea"
+            emulator = true
+            [emea.variables]
+            currency = "EUR"
+            tz = "Europe/Paris"
+            [emea.security]
+            aws_profile = "emea"
+
+            [uk]
+            extends = "emea"
+            [uk.variables]
+            tz = "Europe/London"
+
+            [uk_prod]
+            extends = "uk"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.profile_chain("uk_prod").names(),
+            ["uk_prod", "uk", "emea"]
+        );
+        let config = settings.config_for_profile("uk_prod");
+        assert_eq!(config.variables["currency"], "EUR");
+        assert_eq!(config.variables["tz"], "Europe/London");
+        assert_eq!(config.profile_suffix, None);
+        assert_eq!(config.security.aws_profile(), None);
+        assert!(!config.emulator);
+    }
+
+    #[mz_ore::test]
+    fn extends_unknown_parent_is_rejected() {
+        let err = load_toml("[a]\nextends = \"b\"\n[b]\nextends = \"missing\"\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "profile 'b' extends 'missing', but project.toml has no [missing] section"
+        );
+    }
+
+    #[mz_ore::test]
+    fn extends_cycle_is_rejected() {
+        let err = load_toml("[a]\nextends = \"b\"\n[b]\nextends = \"a\"\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "profiles extend each other in a cycle: a -> b -> a"
+        );
+        load_toml("[a]\nextends = \"a\"\n").unwrap_err();
+    }
+
+    #[mz_ore::test]
+    fn unknown_override_files_reports_only_unmatched_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("project.toml"), "[uk]\n").unwrap();
+        for file in [
+            "models/app/public/v.sql",
+            "models/app/public/v#uk.sql",
+            "models/app/public/v#ukk.sql",
+            "models/app/public/v#active.sql",
+            "models/app/public/v#emulator.sql",
+            "roles/r#typo.sql",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let settings =
+            Settings::load(root.to_path_buf(), Some("active"), None, false, None).unwrap();
+        assert_eq!(
+            settings.unknown_override_files(),
+            [
+                root.join("models/app/public/v#ukk.sql"),
+                root.join("roles/r#typo.sql")
+            ]
+        );
+    }
 
     #[mz_ore::test]
     fn test_profile_config_deserializes_profile_suffix() {

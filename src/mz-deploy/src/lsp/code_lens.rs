@@ -20,6 +20,7 @@
 
 use crate::project::compiler::cache::ProjectCache;
 use crate::project::ir::object_id::ObjectId;
+use crate::project::syntax::profile_files::parse_file_stem;
 use crate::types::ObjectKind;
 use std::path::Path;
 use tower_lsp::lsp_types::*;
@@ -44,22 +45,31 @@ pub(super) fn code_lenses(
         None => return Vec::new(),
     };
 
-    let object_name = file_uri
-        .to_file_path()
-        .ok()
-        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
-    let object_name = match object_name {
-        Some(name) => name,
-        None => return Vec::new(),
+    let Some(file_path) = file_uri.to_file_path().ok() else {
+        return Vec::new();
     };
+    let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let (object_name, _) = parse_file_stem(stem);
 
-    let file_object_id = ObjectId::new(default_db.clone(), default_schema.clone(), object_name);
+    let file_object_id = ObjectId::new(
+        default_db.clone(),
+        default_schema.clone(),
+        object_name.to_string(),
+    );
     let fqn = file_object_id.to_string();
 
     let cached_obj = match project_cache.get_object(&file_object_id) {
         Some(obj) => obj,
         None => return Vec::new(),
     };
+
+    // Explain and test commands run against the active variant, so a lens in any
+    // other variant would act on a different definition than the one shown.
+    if root.join(&cached_obj.file_path) != file_path {
+        return Vec::new();
+    }
 
     let mut lenses = Vec::new();
 
@@ -162,6 +172,7 @@ fn find_test_line(file_text: &str, test_name: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project::syntax::profile_files::ProfileChain;
 
     fn write_project_toml(root: &Path) {
         std::fs::write(root.join("project.toml"), "[project]\nname = \"test\"\n").unwrap();
@@ -172,7 +183,7 @@ mod tests {
         let _project = crate::project::plan_sync(
             &crate::fs::FileSystem::new(),
             root.path(),
-            None,
+            &Default::default(),
             None,
             &Default::default(),
         )
@@ -198,6 +209,36 @@ mod tests {
     fn test_find_test_line_not_found() {
         let text = "CREATE VIEW foo AS SELECT 1;\n";
         assert_eq!(find_test_line(text, "nonexistent"), None);
+    }
+
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+    #[mz_ore::test]
+    fn lenses_appear_only_on_the_active_variant() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("models/mydb/public");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sql = "CREATE MATERIALIZED VIEW foo IN CLUSTER c AS SELECT 1 AS id;\n";
+        std::fs::write(dir.join("foo.sql"), sql).unwrap();
+        std::fs::write(dir.join("foo#uk.sql"), sql).unwrap();
+        write_project_toml(root.path());
+        crate::project::plan_sync(
+            &crate::fs::FileSystem::new(),
+            root.path(),
+            &ProfileChain::new(vec!["uk".to_string()]),
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        let cache = ProjectCache::open(root.path(), "uk", None, &Default::default())
+            .unwrap()
+            .unwrap();
+
+        let count = |file: &str| {
+            let uri = Url::from_file_path(dir.join(file)).unwrap();
+            code_lenses(&uri, sql, root.path(), Some(&cache)).len()
+        };
+        assert_eq!(count("foo#uk.sql"), 1);
+        assert_eq!(count("foo.sql"), 0);
     }
 
     #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`

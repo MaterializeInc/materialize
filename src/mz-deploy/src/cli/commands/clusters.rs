@@ -32,12 +32,11 @@ pub async fn plan(
     client: &Client,
     executor: &DeploymentExecutor<'_>,
 ) -> Result<ApplyResult, CliError> {
-    let profile = settings.connection();
     let directory = &settings.directory;
 
     let definitions = clusters::load_clusters(
         directory,
-        &profile.name,
+        &settings.profile_chain,
         settings.profile_suffix(),
         settings.variables(),
     )?;

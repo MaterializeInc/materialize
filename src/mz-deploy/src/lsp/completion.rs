@@ -81,6 +81,7 @@
 
 use crate::project::compiler::cache::ProjectCache;
 use crate::project::ir::object_id::ObjectId;
+use crate::project::syntax::profile_files::parse_file_stem;
 use crate::types::{ColumnType, ObjectKind, Types};
 use mz_sql_lexer::keywords::KEYWORDS;
 use ropey::Rope;
@@ -135,7 +136,10 @@ fn resolve_context<'a>(
     let file_object = file_uri
         .to_file_path()
         .ok()
-        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .and_then(|p| {
+            let stem = p.file_stem()?.to_string_lossy();
+            Some(parse_file_stem(&stem).0.to_string())
+        })
         .and_then(|object_name| {
             let file_object_id =
                 ObjectId::new(default_db.clone(), default_schema.clone(), object_name);
@@ -591,7 +595,7 @@ mod tests {
         let _project = crate::project::plan_sync(
             &crate::fs::FileSystem::new(),
             root.path(),
-            None,
+            &Default::default(),
             None,
             &Default::default(),
         )

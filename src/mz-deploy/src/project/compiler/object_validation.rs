@@ -37,8 +37,8 @@
 //!
 //! Objects may have multiple file variants (e.g., `conn.sql` and
 //! `conn#staging.sql`). All variants are classified for type consistency,
-//! then only the active variant (matching profile or default) is fully
-//! validated. Views and materialized views do not allow profile overrides.
+//! then only the active variant (nearest match in the profile chain, or the
+//! default) is fully validated.
 
 mod clusters;
 mod identifiers;
@@ -62,6 +62,7 @@ use crate::project::ir::compiled::{Database, DatabaseObject, FullyQualifiedName,
 use crate::project::resolve::normalize::NormalizingVisitor;
 use crate::project::syntax::input;
 use crate::project::syntax::parser::{LocatedStatement, statement_type_name};
+use crate::project::syntax::profile_files::ProfileChain;
 use mz_sql_parser::ast::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -423,10 +424,10 @@ fn validate_single_variant(
 
 impl DatabaseObject {
     /// Validate all variants of a source-owned database object, check cross-variant consistency,
-    /// and resolve the active variant for the given profile.
+    /// and resolve the active variant for the given profile chain.
     pub fn validate(
         value: input::DatabaseObject,
-        profile: &str,
+        chain: &ProfileChain,
     ) -> Result<Option<Self>, ValidationErrors> {
         let mut errors = Vec::new();
 
@@ -479,51 +480,21 @@ impl DatabaseObject {
                     ));
                 }
             }
-
-            // Step 3: Check view/MV restriction
-            let has_overrides = value.variants.iter().any(|v| v.profile.is_some());
-            if has_overrides
-                && (ref_type == ObjectType::View || ref_type == ObjectType::MaterializedView)
-            {
-                for variant in &value.variants {
-                    if let Some(ref prof) = variant.profile {
-                        errors.push(ValidationError::with_file(
-                            ValidationErrorKind::ProfileOverrideNotAllowed {
-                                object_name: value.name.clone(),
-                                object_type: object_type_name(ref_type).to_string(),
-                                override_profile: prof.clone(),
-                                override_path: variant.path.clone(),
-                            },
-                            variant.path.clone(),
-                        ));
-                    }
-                }
-            }
         }
 
         if !errors.is_empty() {
             return Err(ValidationErrors::new(errors));
         }
 
-        // Step 4: Resolve active variant — pick profile match or fall back to default.
-        // If no matching profile variant and no default variant exist, skip this object
-        // (it belongs to a different profile).
-        let active_variant = value
-            .variants
-            .iter()
-            .find(|v| v.profile.as_deref() == Some(profile))
-            .or_else(|| value.variants.iter().find(|v| v.profile.is_none()));
-
-        let active_variant = match active_variant {
-            Some(v) => v,
-            None => {
-                // No variant matches the active profile and no default exists.
-                // This object is defined only for other profiles — skip it.
-                return Ok(None);
-            }
+        // Step 3: Resolve the active variant. If there is none, the object belongs
+        // to other profiles, so skip it.
+        let Some(active_variant) =
+            chain.resolve(value.variants.iter().map(|v| (v.profile.as_deref(), v)))
+        else {
+            return Ok(None);
         };
 
-        // Step 5: Fully validate the active variant
+        // Step 4: Fully validate the active variant
         validate_single_variant(
             &value.name,
             &value.database,

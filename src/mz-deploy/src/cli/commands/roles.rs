@@ -28,10 +28,9 @@ pub async fn plan(
     client: &Client,
     executor: &DeploymentExecutor<'_>,
 ) -> Result<ApplyResult, CliError> {
-    let profile = settings.connection();
     let directory = &settings.directory;
 
-    let definitions = roles::load_roles(directory, &profile.name, settings.variables())?;
+    let definitions = roles::load_roles(directory, &settings.profile_chain, settings.variables())?;
 
     if definitions.is_empty() {
         return Ok(ApplyResult {

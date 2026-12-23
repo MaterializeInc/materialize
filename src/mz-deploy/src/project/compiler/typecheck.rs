@@ -455,6 +455,7 @@ fn compute_external_digests(external_types: &Types) -> BTreeMap<String, String> 
 mod run_tests {
     use super::*;
     use crate::project::compiler::compile_sync;
+    use crate::project::syntax::profile_files::ProfileChain;
     use crate::types::DataType;
     use std::collections::BTreeMap;
     use std::fs;
@@ -484,7 +485,8 @@ mod run_tests {
         );
 
         let fs = crate::fs::FileSystem::new();
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let (merged, _stats) = run(
             root,
             "default",
@@ -533,7 +535,8 @@ mod run_tests {
         );
 
         let fs = crate::fs::FileSystem::new();
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let (merged, _stats) = run(
             root,
             "default",
@@ -578,7 +581,8 @@ mod run_tests {
         );
 
         let fs = crate::fs::FileSystem::new();
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let (merged, _stats) = run(
             root,
             "default",
@@ -653,7 +657,8 @@ mod run_tests {
         };
 
         let fs = crate::fs::FileSystem::new();
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let (merged, _stats) = run(root, "default", None, &BTreeMap::new(), &project, external)
             .expect("record-typed external dependency should typecheck");
 
@@ -688,7 +693,8 @@ mod run_tests {
 
         let fs = crate::fs::FileSystem::new();
         // First run: prime the cache.
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let (_, first) = run(
             root,
             "default",
@@ -702,7 +708,8 @@ mod run_tests {
         assert_eq!(first.skipped, 0);
 
         // Second run: nothing changed, both views should be skipped.
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let (_, second) = run(
             root,
             "default",
@@ -740,7 +747,8 @@ mod run_tests {
         );
 
         let fs = crate::fs::FileSystem::new();
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let _ = run(
             root,
             "default",
@@ -757,7 +765,8 @@ mod run_tests {
             "models/materialize/public/v1.sql",
             "CREATE VIEW v1 AS SELECT a FROM (SELECT * FROM materialize.storage.t1)",
         );
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let (_, stats) = run(
             root,
             "default",
@@ -837,7 +846,8 @@ mod run_tests {
 
         let fs = crate::fs::FileSystem::new();
         // Prime.
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let _ = run(
             root,
             "default",
@@ -849,7 +859,8 @@ mod run_tests {
         .unwrap();
 
         // Same externals → both views skip.
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let (_, stats) = run(
             root,
             "default",
@@ -863,7 +874,8 @@ mod run_tests {
         assert_eq!(stats.ran, 0);
 
         // Change t_a's column type → only v_ext_a dirties.
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let (_, stats) = run(
             root,
             "default",
@@ -900,7 +912,8 @@ mod run_tests {
         );
 
         let fs = crate::fs::FileSystem::new();
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let _ = run(
             root,
             "default",
@@ -917,7 +930,8 @@ mod run_tests {
             "models/materialize/public/v1.sql",
             "CREATE VIEW v1 AS SELECT a, b FROM materialize.storage.t1",
         );
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let (_, stats) = run(
             root,
             "default",
@@ -954,7 +968,8 @@ mod run_tests {
         );
 
         let fs = crate::fs::FileSystem::new();
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let first = run(
             root,
             "default",
@@ -967,7 +982,8 @@ mod run_tests {
 
         // Second run: identical project, identical files. The failed view
         // must run again and surface the same error — not be skipped.
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let second = run(
             root,
             "default",
@@ -1001,7 +1017,8 @@ mod run_tests {
         );
 
         let fs = crate::fs::FileSystem::new();
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         run(
             root,
             "default",
@@ -1017,7 +1034,8 @@ mod run_tests {
             "models/materialize/public/v1.sql",
             "CREATE VIEW v1 AS SELECT no_such_column FROM materialize.storage.t1",
         );
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let second = run(
             root,
             "default",
@@ -1028,7 +1046,8 @@ mod run_tests {
         );
         assert!(second.is_err(), "edit should surface typecheck error");
 
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let third = run(
             root,
             "default",
@@ -1063,7 +1082,8 @@ mod run_tests {
         );
 
         let fs = crate::fs::FileSystem::new();
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let _ = run(
             root,
             "default",
@@ -1080,7 +1100,8 @@ mod run_tests {
             "models/materialize/storage/t1.sql",
             "CREATE TABLE t1 (b int)",
         );
-        let project = compile_sync(&fs, root, None, None, &BTreeMap::new()).unwrap();
+        let project =
+            compile_sync(&fs, root, &ProfileChain::default(), None, &BTreeMap::new()).unwrap();
         let result = run(
             root,
             "default",

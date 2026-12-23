@@ -68,6 +68,24 @@ pub struct LocatedStatement {
     pub byte_offset: usize,
 }
 
+/// Parse a variant that the active profile does not use.
+///
+/// Returns `Ok(None)` if the file uses variables the active profile does not
+/// define, because only the profiles that select the variant can resolve them.
+pub(crate) fn parse_inactive_variant(
+    sql: &str,
+    path: PathBuf,
+    variables: &BTreeMap<String, String>,
+) -> Result<Option<Vec<LocatedStatement>>, ParseError> {
+    if !super::variables::resolve_variables(sql, variables)
+        .unresolved
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    parse_statements_with_context(sql, path, variables, true).map(Some)
+}
+
 /// Parse SQL statements and add file context to any errors.
 ///
 /// Resolves psql-style variables (`:foo`, `:'foo'`, `:"foo"`) before parsing.

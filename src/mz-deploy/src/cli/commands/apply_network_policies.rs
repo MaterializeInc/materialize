@@ -25,11 +25,13 @@ pub async fn plan(
     client: &Client,
     executor: &DeploymentExecutor<'_>,
 ) -> Result<ApplyResult, CliError> {
-    let profile = settings.connection();
     let directory = &settings.directory;
 
-    let definitions =
-        network_policies::load_network_policies(directory, &profile.name, settings.variables())?;
+    let definitions = network_policies::load_network_policies(
+        directory,
+        &settings.profile_chain,
+        settings.variables(),
+    )?;
 
     if definitions.is_empty() {
         return Ok(ApplyResult {

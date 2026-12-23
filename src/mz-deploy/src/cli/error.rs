@@ -252,6 +252,14 @@ pub enum CliError {
     #[error("undeclared external dependencies")]
     UndeclaredDependencies { undeclared: Vec<ObjectId> },
 
+    /// The project reads objects whose files all belong to other profiles
+    #[error("{}", format_other_profiles(.profile.as_deref(), .objects))]
+    DefinedForOtherProfiles {
+        profile: Option<String>,
+        /// Each object with the tags of the files that define it.
+        objects: Vec<(ObjectId, Vec<String>)>,
+    },
+
     /// Declared dependencies not found in the target database during lock
     #[error("declared dependencies not found in target database")]
     DeclaredDependenciesMissing { missing: Vec<ObjectId> },
@@ -259,6 +267,22 @@ pub enum CliError {
     /// Generic error message
     #[error("{0}")]
     Message(String),
+}
+
+fn format_other_profiles(profile: Option<&str>, objects: &[(ObjectId, Vec<String>)]) -> String {
+    let mut message = match profile {
+        Some(profile) => {
+            format!("the project reads objects that are not defined for profile '{profile}':")
+        }
+        None => "the project reads objects that are only defined for specific profiles:".into(),
+    };
+    for (id, tags) in objects {
+        message.push_str(&format!(
+            "\n  {id} is only defined for: {}",
+            tags.join(", ")
+        ));
+    }
+    message
 }
 
 impl CliError {
@@ -591,6 +615,15 @@ impl CliError {
                     "mz-deploy lock".if_supports_color(Stream::Stderr, |t| t.cyan())
                 ))
             }
+            Self::DefinedForOtherProfiles { profile, .. } => Some(match profile {
+                Some(profile) => format!(
+                    "add a '<name>#{profile}.sql' file, extend a profile that has one, or add a \
+                     default '<name>.sql'"
+                ),
+                None => "select one of these profiles with --profile, or add a default \
+                         '<name>.sql'"
+                    .to_string(),
+            }),
             Self::DeclaredDependenciesMissing { missing } => {
                 let list = missing
                     .iter()

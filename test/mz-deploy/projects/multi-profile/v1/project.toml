@@ -1,4 +1,8 @@
+[nonprod.variables]
+nonprod_tag = "np"
+
 [staging]
+extends = "nonprod"
 profile_suffix = "__staging"
 
 [staging.variables]

@@ -252,6 +252,33 @@ your SQL doesn't reference any `:variables` and you haven't configured
 `profile_suffix`. As soon as a variable is referenced (or a profile is
 explicitly selected), the active profile is required.
 
+## Sharing configuration with `extends`
+
+A section in `project.toml` can name one parent. Use this when several
+environments share a definition, for example all environments of a region:
+
+```toml
+[uk.variables]
+tz = "Europe/London"
+
+[uk_dev]
+extends = "uk"
+profile_suffix = "_dev"
+
+[uk_prod]
+extends = "uk"
+```
+
+- **File overrides** are inherited. Both `uk_dev` and `uk_prod` use
+  `name#uk.sql`, unless a `name#uk_dev.sql` or `name#uk_prod.sql` exists.
+- **Variables** are inherited. A profile's own value replaces its parent's.
+- **Nothing else is inherited.** Each profile sets its own `profile_suffix`,
+  `security`, and `emulator`.
+
+A parent can extend another profile in turn. It needs no entry in
+`profiles.toml` unless you deploy to it. Extending a section that does not
+exist, or a cycle, is a configuration error.
+
 ## Per-profile secret configuration
 
 In `project.toml`, you can configure secret resolution settings under a
@@ -273,12 +300,14 @@ used when resolving secrets from AWS Secrets Manager via the
 
 SQL files can be specialized per profile using the naming convention
 `name#<profile>.sql` (note the **hash**). When a profile is active, its
-override replaces the default file of the same object name.
+override replaces the default file of the same object name. The whole file
+is replaced, including indexes, grants, comments, and unit tests.
 
 ### Naming convention
 
     name.sql                → default (used when no override matches)
-    name#<profile>.sql      → used when <profile> is the active profile
+    name#<profile>.sql      → used when <profile> is the active profile, or
+                              when the active profile extends it
 
 The delimiter is a hash (`#`). The split happens on the **last**
 occurrence, and because `#` cannot appear in a SQL identifier, the object
@@ -288,22 +317,24 @@ name may freely contain underscores. For example,
 
 ### Resolution rules
 
-- **All variants are validated:** Every profile variant of an object is
-  loaded and validated at compile time, not just the active one. Invalid
-  SQL in a non-active variant is still a compile error.
-- **Profile match wins:** If both `name.sql` and `name#<profile>.sql`
-  exist and that profile is active, the profile variant is used. Other
-  variants are validated but not included in the compiled output.
+- **Nearest match wins:** The override for the active profile is used
+  first, then the override for the profile it extends, and so on. If none
+  matches, the default file is used.
+- **Inactive variants are only parsed:** Invalid SQL in an inactive variant
+  is a compile error, but its columns and references are not checked. A
+  variant that uses a variable the active profile does not define is
+  skipped.
 - **Type consistency enforced:** All variants of an object must share the
   same primary statement type. For example, if `conn.sql` is a
   `CREATE CONNECTION`, then `conn#staging.sql` must also be a
   `CREATE CONNECTION`. A type mismatch is a compile error.
-- **No overrides for views or materialized views:** Views and materialized
-  views cannot have profile-specific overrides. Use per-profile SQL
-  variables instead (see above).
 - **Profile-only files are valid:** A file like `secret#staging.sql` with
   no corresponding `secret.sql` default is loaded when `staging` is active
-  and skipped for all other profiles.
+  and skipped for all other profiles. Omitting the default file is a way to
+  make every environment state its own definition. A new profile without one
+  fails to compile if anything reads the object.
+- **Unknown profiles are warnings:** An override whose profile has no section
+  in `project.toml` is probably a typo, so `compile` warns about it.
 - **Duplicates are errors:** Two files resolving to the same object name
   for the same profile (e.g., two `conn.sql` defaults) produce an error.
 
@@ -311,8 +342,7 @@ name may freely contain underscores. For example,
 
 Profile file overrides apply to all SQL object directories:
 
-- `models/` — sources, sinks, tables, connections (not views or materialized
-  views — see restriction above)
+- `models/` — every object type, including views and materialized views
 - `clusters/` — cluster definitions
 - `roles/` — role definitions
 - `network-policies/` — network policy definitions

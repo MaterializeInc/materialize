@@ -100,10 +100,19 @@ fn run_inner(
         progress::action("Compiling", &shown.display().to_string());
     }
 
+    if show_progress {
+        for path in settings.unknown_override_files() {
+            progress::warn(&format!(
+                "{} matches no profile section in project.toml",
+                path.strip_prefix(directory).unwrap_or(&path).display()
+            ));
+        }
+    }
+
     let planned_project = project::plan_sync(
         &fs,
         directory.clone(),
-        settings.profile_name(),
+        &settings.profile_chain,
         settings.profile_suffix(),
         settings.variables(),
     )?;
@@ -127,6 +136,19 @@ fn run_inner(
     if !validation.undeclared.is_empty() {
         let mut undeclared: Vec<_> = validation.undeclared.into_iter().collect();
         undeclared.sort();
+        let other_profiles: Vec<_> = undeclared
+            .iter()
+            .filter_map(|id| {
+                let tags = planned_project.other_profile_objects.get(id)?;
+                Some((id.clone(), tags.clone()))
+            })
+            .collect();
+        if !other_profiles.is_empty() {
+            return Err(CliError::DefinedForOtherProfiles {
+                profile: settings.profile_name().map(|name| name.to_string()),
+                objects: other_profiles,
+            });
+        }
         return Err(CliError::UndeclaredDependencies { undeclared });
     }
 

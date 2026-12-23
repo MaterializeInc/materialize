@@ -12,9 +12,8 @@ development and CI pipelines.
 ## Behavior
 
 1. Loads all `.sql` files from the `models/` directory tree, including every
-   profile variant (`name#<profile>.sql`). All variants are validated, then
-   the active profile determines which variant is used — see
-   `mz-deploy help profiles` for details.
+   profile variant (`name#<profile>.sql`). The active profile determines
+   which variant is used — see `mz-deploy help profiles` for details.
 2. Resolves inter-object dependencies and performs a topological sort
    (circular dependencies are rejected).
 3. Reports a summary of objects, schemas, and dependencies found.
@@ -22,8 +21,9 @@ development and CI pipelines.
    external types from `types.lock` and validates column types, function
    signatures, and dependency schemas. Incremental — re-runs are fast.
 
-Every profile variant is validated regardless of `--profile`, so a syntax
-error in `foo#staging.sql` will still fail `compile --profile production`.
+Variants that the active profile does not use are only parsed. A syntax error
+in `foo#staging.sql` fails `compile --profile production`, but a type error
+does not.
 
 With `-v`, also prints the full dependency graph, deployment order, and
 generated SQL plan. A passing `compile` guarantees that `stage` and

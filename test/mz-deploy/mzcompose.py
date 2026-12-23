@@ -800,6 +800,12 @@ def workflow_multi_profile(c: Composition, parser: WorkflowArgumentParser) -> No
         assert len(rows) == 1
         assert rows[0][0] == "production"
 
+        # Verify MV 'status' uses the default file.
+        rows = c.sql_query(
+            "SELECT status FROM app.core.status", database="app", user="deploy_user"
+        )
+        assert [row[0] for row in rows] == ["open"], rows
+
         # Verify ambiguous view works (variable pragma + slice syntax)
         rows = c.sql_query(
             "SELECT arr_slice::text, b FROM app.core.ambiguous ORDER BY b",
@@ -914,6 +920,25 @@ def workflow_multi_profile(c: Composition, parser: WorkflowArgumentParser) -> No
         assert len(rows) == 1
         assert rows[0][0] == "staging"
 
+        # `staging` extends `nonprod`, so 'status' uses status#nonprod.sql with
+        # a variable that only `nonprod` defines.
+        rows = c.sql_query(
+            "SELECT status FROM app__staging.core.status",
+            database="app__staging",
+            user="deploy_user",
+        )
+        assert [row[0] for row in rows] == ["open-np"], rows
+
+        # The override replaces the whole file, so only staging has its index.
+        rows = c.sql_query(
+            "SELECT db.name FROM mz_indexes i "
+            "JOIN mz_objects o ON i.on_id = o.id "
+            "JOIN mz_schemas sc ON o.schema_id = sc.id "
+            "JOIN mz_databases db ON sc.database_id = db.id "
+            "WHERE i.name = 'status_nonprod_idx'"
+        )
+        assert [row[0] for row in rows] == ["app__staging"], rows
+
         # Verify ambiguous view works in staging
         rows = c.sql_query(
             "SELECT arr_slice::text, b FROM app__staging.core.ambiguous ORDER BY b",
@@ -945,6 +970,49 @@ def workflow_multi_profile(c: Composition, parser: WorkflowArgumentParser) -> No
         )
         dry_run = parse_dry_run_json(result)
         assert count_actions(dry_run["phases"], "created") == 0
+
+    with c.test_case("mz-deploy-multi-profile-unit-tests"):
+        for profile, expected in [
+            ("default", "status_is_open"),
+            ("staging", "status_skips_closed"),
+        ]:
+            result = run_mz_deploy(
+                c, "multi-profile/v1", "test", "--no-docker", "--profile", profile
+            )
+            output = result.stdout + result.stderr
+            assert expected in output, output
+
+    with c.test_case("mz-deploy-multi-profile-override-edit-is-isolated"):
+        override = (
+            PROJECTS_DIR
+            / "multi-profile"
+            / "v1"
+            / "models"
+            / "app"
+            / "core"
+            / "status#nonprod.sql"
+        )
+        original = override.read_text()
+        override.write_text(original.replace("'open-'", "'pending-'"))
+        try:
+            result = run_mz_deploy(
+                c, "multi-profile/v1", "stage", "--dry-run", "--allow-dirty"
+            )
+            output = result.stdout + result.stderr
+            assert "app.core.status" not in output, output
+            result = run_mz_deploy(
+                c,
+                "multi-profile/v1",
+                "stage",
+                "--dry-run",
+                "--allow-dirty",
+                "--profile",
+                "staging",
+            )
+            output = result.stdout + result.stderr
+            assert "app__staging.core.status" in output, output
+        finally:
+            override.write_text(original)
 
 
 def workflow_profiles(c: Composition, parser: WorkflowArgumentParser) -> None:
