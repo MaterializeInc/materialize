@@ -9223,8 +9223,9 @@ fn pin_counter(server: &test_util::TestServerWithRuntime, name: &str) -> u64 {
 }
 
 /// Indexes and materialized views run their pinned plans after a restart,
-/// even when the optimizer would now plan them differently. Here the difference is an index on `t1` created after the
-/// items, which replanning at boot picks up.
+/// even when the optimizer would now plan them differently. Here the
+/// difference is an index on `t1` created after the items, which replanning
+/// at boot picks up.
 ///
 /// Within one build, items are only replanned at boot when the optimizer
 /// features differ from their cached plans', so the restart changes
@@ -9622,6 +9623,60 @@ fn test_pinned_plans_survive_apply_replacement() {
         [(1, 2), (2, 3)],
         "the pinned index serves the replacement's output, including on new input"
     );
+}
+
+/// A boot with pinning disabled writes nothing to the store, and clears the
+/// watermark, so an index it creates is pinned, not reported lost, once
+/// pinning is enabled again.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_disabled() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path());
+    let enabled = |enabled: bool| {
+        harness
+            .clone()
+            .with_system_parameter_default("enable_pinned_plans".into(), enabled.to_string())
+    };
+
+    // Sets the watermark.
+    drop(enabled(true).start_blocking());
+
+    let id = {
+        let server = enabled(false).start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        let (persist, shard_id) = server.pinned_plan_shard();
+        let upper = || {
+            server
+                .runtime()
+                .block_on(pin_testing::upper(&persist, shard_id))
+        };
+        let before = upper();
+        for stmt in [
+            "CREATE TABLE t (a int)",
+            "CREATE INDEX t_idx ON t (a)",
+            "CREATE INDEX dropped_idx ON t (a)",
+            "DROP INDEX dropped_idx",
+        ] {
+            client
+                .batch_execute(stmt)
+                .unwrap_or_else(|e| panic!("{stmt}: {e:?}"));
+        }
+        let id = item_global_id(&mut client, "public", "t_idx");
+        assert_eq!(
+            upper(),
+            before,
+            "a disabled boot wrote nothing to the store"
+        );
+        id
+    };
+
+    let server = enabled(true).start_blocking();
+    await_pin_record(&server, &id, pinned);
+    assert_eq!(pin_counter(&server, "mz_pinned_plan_lost_writes_total"), 0);
 }
 
 /// Every ALTER that applies to an index or materialized view, or to what it

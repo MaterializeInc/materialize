@@ -195,7 +195,7 @@ impl Metrics {
             pinned_plan_fallbacks: registry.register(metric!(
                 name: "mz_pinned_plan_fallbacks_total",
                 help: "The number of times a pinned plan could not be loaded, \
-                       instantiated, pinned, or stored since process start.",
+                       instantiated, or pinned since process start.",
             )),
             pinned_plan_lost_writes: registry.register(metric!(
                 name: "mz_pinned_plan_lost_writes_total",

@@ -64,9 +64,10 @@ impl Coordinator {
     /// `id` must name a catalog item already, since pinning and instantiation
     /// both look it up.
     ///
-    /// Unless the store holds a record for `id`, a writable process writes one
-    /// without waiting for it to land: the pin of `plan`, or why `plan` could
-    /// not be pinned. A stored plan that cannot be read or instantiated, or a
+    /// When the store holds no usable record for `id` (none at this LIR
+    /// version, an unreadable one, or a pin that failed to instantiate), a
+    /// writable process writes one without waiting for it to land: the pin of
+    /// `plan`, or why `plan` could not be pinned. A stored plan that cannot be read or instantiated, or a
     /// failure to pin `plan` for a reason other than a builtin dependency,
     /// increments `mz_pinned_plan_fallbacks_total`, which a test that expects
     /// to run its stored plans should assert is zero.
@@ -113,6 +114,10 @@ impl Coordinator {
                 ..
             } => return plan,
             Lookup::Unreadable(e) => fallback(format!("reading: {e}")),
+            // A read-only process's catalog snapshot can include an item the
+            // leader committed but whose record had not landed by the time of
+            // the store's scan, so only a writable process counts lost writes.
+            Lookup::Lost if self.controller.read_only() => {}
             Lookup::Lost => {
                 warn!("pinned plan for {id}: its record was never written");
                 self.metrics.pinned_plan_lost_writes.inc();
