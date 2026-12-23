@@ -16,6 +16,7 @@ import { Link, Navigate } from "react-router-dom";
 
 import { useSegment } from "~/analytics/segment";
 import { AuthLink } from "~/components/authPageComponents";
+import { useAppConfig } from "~/config/useAppConfig";
 import { User } from "~/external-library-wrappers/frontegg";
 import { SUPPORT_CHAT_URL } from "~/externalUrls";
 import dmFontsStylesheetUrl from "~/font/dm-fonts.css?url";
@@ -26,6 +27,7 @@ import { regionPath } from "~/platform/routeHelpers";
 import {
   currentEnvironmentState,
   currentRegionIdAtom,
+  Environment,
   useRegionSlug,
 } from "~/store/environments";
 import { AUTH_COLORS, AUTH_FONTS, AUTH_TEXT_RENDERING } from "~/theme/authPage";
@@ -866,8 +868,16 @@ const FooterLinks = () => {
   );
 };
 
-const CreatingEnvironmentPage = ({ user }: { user: User }) => {
-  const environment = useAtomValue(currentEnvironmentState);
+const CreatingEnvironmentPage = ({
+  user,
+  previewEnvironment,
+}: {
+  user: User;
+  /** An environment to draw in place of the real one, from the preview bar. */
+  previewEnvironment?: Environment;
+}) => {
+  const realEnvironment = useAtomValue(currentEnvironmentState);
+  const environment = previewEnvironment ?? realEnvironment;
   const regionId = useAtomValue(currentRegionIdAtom);
   const regionSlug = useRegionSlug();
   const enabled = environment?.state === "enabled" ? environment : undefined;
@@ -1060,8 +1070,23 @@ const CreatingEnvironmentPage = ({ user }: { user: User }) => {
   );
 };
 
+// Loaded only where the stack switcher is on, so never on the production
+// console. The tests leave it out.
+const PreviewStatesBar =
+  import.meta.env.MODE !== "test"
+    ? React.lazy(() => import("./PreviewStatesBar"))
+    : undefined;
+
 export const CreatingEnvironment = ({ user }: { user: User }) => {
+  // A new key starts the page over. Only the preview bar asks for one.
+  const [run, setRun] = React.useState(0);
   const regionId = useAtomValue(currentRegionIdAtom);
+  // What the preview bar asks the page to draw. The store is left alone.
+  const [preview, setPreview] = React.useState<Environment>();
+  const appConfig = useAppConfig();
+  const showsPreviewBar =
+    appConfig.mode === "cloud" && appConfig.stackSwitcherEnabled;
+  const shownPreview = showsPreviewBar ? preview : undefined;
   return (
     <>
       {/* Scope the mobile viewport to this route so the rest of Console keeps its layout. */}
@@ -1070,11 +1095,20 @@ export const CreatingEnvironment = ({ user }: { user: User }) => {
         document.head,
       )}
       <CreatingEnvironmentPage
-        // Another region is another setup: nothing carries over from the
-        // last one, least of all its addresses.
-        key={regionId}
+        // Another region is another setup, and so is leaving a preview:
+        // nothing carries over, least of all its addresses.
+        key={`${regionId}:${run}:${Boolean(shownPreview)}`}
         user={user}
+        previewEnvironment={shownPreview}
       />
+      {PreviewStatesBar && showsPreviewBar && (
+        <React.Suspense fallback={null}>
+          <PreviewStatesBar
+            onPreview={setPreview}
+            onRestart={() => setRun((n) => n + 1)}
+          />
+        </React.Suspense>
+      )}
     </>
   );
 };
