@@ -28,25 +28,21 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 - **Faster point-lookup planning**: Planning a prepared point lookup now skips optimizer passes that cannot change its plan, a step that took 12% of `environmentd` CPU in a profile of point lookups on a 40-column table and that a micro-benchmark on the same shape cut from 15.3 µs to 7.7 µs for a single filter.
 
 ### Bug Fixes {#v26.56-bug-fixes}
-- Fixed `EXPLAIN ANALYZE CLUSTER` and `mz_introspection.mz_mappable_objects` reporting a materialized view under a transient ID that joined to nothing and changed on every restart; both now report the view's catalog global ID, each row gains a `part` column naming the part of the dataflow it describes, and a query that joined `mz_mappable_objects` to `mz_lir_mapping` on `global_id`, including saved output of `EXPLAIN ANALYZE ... AS SQL`, must now join on `part_global_id`.
-- Fixed `COPY INTO ... FROM` a CSV or Parquet file without a column list storing the file's values in the wrong columns, silently or with `failed to decode Row from a record batch`, when two of the table's columns shared a type and a `DEFAULT`.
-- Fixed `datediff` with a week, day, hour, minute, second, or millisecond unit returning the whole units elapsed instead of the unit boundaries crossed, so that `datediff('day', '2023-01-01 23:59:59', '2023-01-02 00:00:00')` returned 0 rather than 1.
-- Fixed a side-effecting function such as `pg_cancel_backend` failing to plan when one of its arguments called a catalog-only function such as `mod` or `pow`.
-- Fixed a cancel request for an idle session canceling that session's next statement; the cancel connection now closes only after the cancellation has been applied, as PostgreSQL does.
-- Fixed MySQL sources crash-looping against MySQL 8.3 and later once the upstream server had committed a transaction with a tagged GTID.
-- Fixed PostgreSQL sources reconnecting successfully for minutes after the upstream server was promoted, because the last completed checkpoint still reported the old timeline. The timeline now comes from `IDENTIFY_SYSTEM`, so an existing source fails as soon as it reconnects after a promotion, and a source created within minutes of a promotion fails on its first start.
-- Fixed Kafka sources declared with `INCLUDE TIMESTAMP` panicking and crash-looping their cluster replica on a record with no timestamp, and storing `NULL` in the non-nullable timestamp column for a timestamp out of range; both cases are now reported as errors.
-- Fixed SQL Server sources shifting every `datetimeoffset` value by its own offset; tables created before this release keep decoding with the shift until they are recreated.
-- Fixed a cluster replica crash-looping after a value with undefined privilege bits was written to an `mz_aclitem` or `aclitem` column through a binary parameter, which panicked every read of that table.
-- Fixed a `SUBSCRIBE` that one worker had dropped releasing the read holds on its storage inputs before every worker had finished with it, which could halt a replica with `cannot serve requested as_of` when workers drifted apart under memory pressure.
-- Fixed a panic when a materialized view was dropped before its dataflow had been created.
-- Fixed panics when a collection was dropped while a write to its shard was still in flight; the write now fails instead, and a webhook request that hits this receives HTTP 503.
-- Fixed every dropped table leaking a write handle and its two background tasks until the next restart.
-- Fixed an internal certificate spec that set `privateKeyAlgorithm: RSA` without a `privateKeySize` failing with `RSA key size must be at least 2048 bits` and blocking reconciliation of the environment, a regression introduced in v26.54 (<red>*Materialize Self-Managed only*</red>).
-- Fixed a rotated external certificate never reaching running Console pods, whose nginx reads it only at startup; the operator now rolls the Console when its certificate changes, for both cert-manager renewals and supplied Secrets. Consoles that already serve TLS restart once after the operator upgrade (<red>*Materialize Self-Managed only*</red>).
-- Fixed the Console rendering an empty page after a signed-out user signed in from a path that is a prefix of one of the authentication routes, such as `/a` (<red>*Materialize Cloud only*</red>).
-- Fixed the Console's SQL Shell failing to render a result that contains a `NULL` array, such as `SELECT NULL::timestamp[]`.
-- Fixed the MCP server accepting three kinds of request the protocol forbids: a fractional request id is now refused with `-32600`, and on the 2026-07-28 revision a `tools/list` carrying an unknown cursor and a notification whose `params` is not an object are refused with `-32602`.
+- Fixed `EXPLAIN ANALYZE CLUSTER` and `mz_introspection.mz_mappable_objects` reporting a transient ID for materialized views. Queries that join `mz_mappable_objects` to `mz_lir_mapping` on `global_id`, including saved `EXPLAIN ANALYZE ... AS SQL` output, must now join on `part_global_id`.
+- Fixed `COPY INTO ... FROM` a CSV or Parquet file without a column list storing values in the wrong columns when two columns shared a type and a `DEFAULT`.
+- Fixed `datediff` for weeks and finer units returning whole units elapsed instead of unit boundaries crossed.
+- Fixed a cancel request for an idle session canceling that session's next statement.
+- Fixed MySQL sources crash-looping on tagged GTIDs from MySQL 8.3 and later.
+- Fixed PostgreSQL sources not detecting an upstream promotion for several minutes. Existing sources now fail as soon as they reconnect after a promotion, and sources created within minutes of one fail on their first start.
+- Fixed Kafka sources with `INCLUDE TIMESTAMP` crash-looping on records with no timestamp and storing `NULL` for out-of-range timestamps. Both are now reported as errors.
+- Fixed SQL Server sources shifting `datetimeoffset` values by their own offset. Existing tables must be recreated to pick up the fix.
+- Fixed a replica halting with `cannot serve requested as_of` after a `SUBSCRIBE` was dropped under memory pressure.
+- Fixed panics when dropping a materialized view before its dataflow was created, or a collection with a write in flight.
+- Fixed dropped tables leaking resources until the next restart.
+- Fixed internal certificate specs with `privateKeyAlgorithm: RSA` and no `privateKeySize` blocking reconciliation, a regression introduced in v26.54 (<red>*Materialize Self-Managed only*</red>).
+- Fixed the Console serving an old external certificate after rotation. Consoles that already serve TLS restart once after the operator upgrade (<red>*Materialize Self-Managed only*</red>).
+- Fixed the Console's SQL Shell failing to render `NULL` arrays.
+- Fixed the MCP server accepting some malformed requests, such as fractional request IDs.
 
 ## v26.55.0
 *Released to Materialize Cloud: 2026-12-17* <br>
