@@ -21,8 +21,7 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 {{</ note >}}
 
 ## v26.56.0
-*Released to Materialize Cloud: 2026-12-24* <br>
-*Released to Materialize Self-Managed: 2026-12-25* <br>
+*Released to Materialize Self-Managed: 2026-12-23* <br>
 
 ### Improvements {#v26.56-improvements}
 - **Externally issued certificates for balancerd and the Console**: The `Materialize` resource's `balancerdExternalCertificateSpec` and `consoleExternalCertificateSpec` now take a `secretName` naming an existing Kubernetes TLS Secret, so a deployment can serve a certificate issued outside the cluster instead of one from cert-manager, and rotate it by naming a new Secret (<red>*Materialize Self-Managed only*</red>).
