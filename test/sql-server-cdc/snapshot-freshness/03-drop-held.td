@@ -33,10 +33,12 @@ INSERT INTO t_alongside VALUES (40);
 40
 
 # The failpoint is still active, so the snapshot of the new `t_paused` is held
-# as well. The verify phase expects the table to exist.
+# as well. Its initial LSN is past row 300, so that row reaches it through the
+# snapshot. Row 301 is what gets staged as CDC for the new table.
 > CREATE TABLE t_paused FROM SOURCE mz_source (REFERENCE dbo.t_paused);
 
 $ sql-server-execute name=sql-server
+INSERT INTO t_paused VALUES (301);
 INSERT INTO t_before VALUES (4);
 
 > SELECT * FROM t_before
@@ -45,9 +47,11 @@ INSERT INTO t_before VALUES (4);
 3
 4
 
-> SELECT s.name, bool_and(u.snapshot_committed)
+# The verify phase restarts the storage cluster in this state, with CDC staged
+# behind an uncommitted snapshot.
+> SELECT s.name, bool_and(u.snapshot_committed), sum(u.updates_staged) > 0
   FROM mz_internal.mz_source_statuses s
   JOIN mz_internal.mz_source_statistics u ON s.id = u.id
   WHERE s.name = 't_paused'
   GROUP BY s.name
-t_paused false
+t_paused false true

@@ -8,14 +8,14 @@
 # by the Apache License, Version 2.0.
 
 # The storage cluster has restarted without the failpoint. `t_paused`'s
-# snapshot re-runs to completion and every table converges. The row inserted
-# while the snapshot was held appears exactly once. That holds whether it was
-# staged before the restart or picked up by the re-run snapshot.
+# snapshot re-runs to completion and every table converges. Row 301
+# was staged as CDC before the restart and appears exactly once.
 
 > SELECT * FROM t_paused
 100
 200
 300
+301
 
 > SELECT * FROM t_before
 1

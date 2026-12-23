@@ -50,13 +50,14 @@ INSERT INTO t_before VALUES (5);
 4
 5
 
-# Still held.
-> SELECT s.name, bool_and(u.snapshot_committed)
+# Still held, with rows 300 to 303 staged. `snapshot_committed` alone does not
+# show that, since it stays false for a while after the read finishes.
+> SELECT s.name, bool_and(u.snapshot_committed), sum(u.snapshot_records_staged), sum(u.updates_staged)
   FROM mz_internal.mz_source_statuses s
   JOIN mz_internal.mz_source_statistics u ON s.id = u.id
   WHERE s.name = 't_paused'
   GROUP BY s.name
-t_paused false
+t_paused false 0 4
 
 # The hold lifts. The snapshot rows and every staged CDC row appear exactly once.
 > SELECT * FROM t_paused
