@@ -46,3 +46,41 @@ query T
 SELECT attnotnull FROM pg_catalog.pg_attribute WHERE attname = 'nonnull_string_agg'
 ----
 true
+
+# Check that string_agg is nullable, and NULL if a FILTER rejects all rows of a group, even if the input is not null
+statement ok
+CREATE TABLE repro3(f1 int, f2 string NOT NULL);
+
+statement ok
+INSERT INTO repro3 VALUES (1, 'a'), (1, 'b'), (2, 'b');
+
+query ITTBB
+SELECT
+  f1,
+  string_agg(f2, ',') FILTER (WHERE f2 = 'a'),
+  coalesce(string_agg(f2, ',') FILTER (WHERE f2 = 'a'), 'none'),
+  string_agg(f2, ',') FILTER (WHERE f2 = 'a') IS NULL,
+  string_agg(NULL::string, ',') IS NULL
+FROM repro3 GROUP BY f1 ORDER BY f1
+----
+1  a  a  false  true
+2  NULL  none  true  true
+
+# Check the same for an empty window frame. Without the filter on f2 the type is nullable anyway
+query ITTB
+SELECT f1, f2, s, s IS NULL FROM (
+  SELECT f1, f2, string_agg(f2, ',') OVER (PARTITION BY f1 ORDER BY f2 ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) s FROM repro3
+) WHERE f2 < 'c' ORDER BY f1, f2
+----
+1  a  NULL  true
+1  b  a  false
+2  b  NULL  true
+
+statement ok
+CREATE MATERIALIZED VIEW repro3_mv AS SELECT f1, string_agg(f2, ',') FILTER (WHERE f2 = 'a') FROM repro3 GROUP BY f1;
+
+query IT
+SELECT * FROM repro3_mv ORDER BY f1
+----
+1  a
+2  NULL

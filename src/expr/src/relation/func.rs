@@ -2933,12 +2933,15 @@ impl AggregateFunc {
         // null in the presence of null inputs.
         let nullable = match self {
             AggregateFunc::Count => false,
-            // Use the nullability of the underlying column being aggregated, not the Records wrapping it
+            // Use the nullability of the underlying column being aggregated, and of the Records wrapping it
             AggregateFunc::StringAgg { .. } => match input_type.scalar_type {
-                // The outer Record wraps the input in the first position, and any ORDER BY expressions afterwards
+                // The outer Record wraps the input in the first position, and any ORDER BY expressions afterwards.
+                // Window aggregates pass it as nullable, because a frame can be empty.
                 SqlScalarType::Record { fields, .. } => match &fields[0].1.scalar_type {
-                    // The inner Record is a (value, separator) tuple
-                    SqlScalarType::Record { fields, .. } => fields[0].1.nullable,
+                    // The inner Record is a (value, separator) tuple, or NULL if FILTER rejects the row
+                    SqlScalarType::Record { fields: tuple, .. } => {
+                        input_type.nullable || fields[0].1.nullable || tuple[0].1.nullable
+                    }
                     _ => unreachable!(),
                 },
                 _ => unreachable!(),
