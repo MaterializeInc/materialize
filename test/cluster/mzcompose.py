@@ -3657,6 +3657,28 @@ def workflow_test_read_then_write_through_view_serializable(c: Composition) -> N
     c.sql("DROP CLUSTER stalled CASCADE")
 
 
+def workflow_test_pgwire_rows_keep_their_encoding(c: Composition) -> None:
+    """Rows must keep the encoding of their own statement when the next one starts
+    before they reach the client."""
+    c.up("materialized")
+
+    with c.sql_connection() as conn:
+        # The 64 MiB first row overflows every socket buffer on the way to us, which
+        # parks the second row in the server. Encoding this one-column row with the
+        # two columns of the second statement panics.
+        conn.pgconn.send_query(
+            b"SELECT repeat('x', n) FROM (VALUES (67108864), (0)) t (n) ORDER BY n DESC; SELECT 1, 2"
+        )
+        # Reading before the server has started the second statement lets the parked
+        # row drain in time and hides the bug.
+        time.sleep(5)
+        results = []
+        while result := conn.pgconn.get_result():
+            results.append((result.ntuples, result.nfields, result.error_message))
+
+    assert results == [(2, 1, b""), (1, 2, b"")], results
+
+
 def workflow_test_pgwire_metrics(c: Composition) -> None:
     """Test metrics collected in the Adapter frontend, i.e., `pgwire.rs`"""
 
