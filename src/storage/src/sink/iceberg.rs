@@ -178,6 +178,8 @@ const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
 /// more memory.
 const DEFAULT_ARRAY_BUILDER_DATA_CAPACITY: usize = 1024;
 
+/// A row group is uploaded in one request, which OpenDAL's `TimeoutLayer` aborts after 10 seconds.
+const TARGET_FILE_SIZE: usize = 64 * 1024 * 1024;
 /// The prefix for Parquet files written by this sink.
 const PARQUET_FILE_PREFIX: &str = "mz_data";
 /// The number of batch descriptions to mint ahead of the observed frontier. This determines how
@@ -450,9 +452,10 @@ impl EnvelopeHandler for UpsertEnvelopeHandler {
         )
         .with_arrow_schema(Arc::clone(&self.ctx.arrow_schema))
         .context("Arrow schema validation failed")?;
-        let data_rolling_writer = RollingFileWriterBuilder::new_with_default_file_size(
+        let data_rolling_writer = RollingFileWriterBuilder::new(
             data_parquet_writer,
             Arc::clone(&self.ctx.current_schema),
+            TARGET_FILE_SIZE,
             self.ctx.file_io.clone(),
             self.ctx.location_generator.clone(),
             self.ctx.file_name_generator.clone(),
@@ -464,9 +467,10 @@ impl EnvelopeHandler for UpsertEnvelopeHandler {
             self.ctx.writer_properties.clone(),
             Arc::clone(&self.pos_schema),
         );
-        let pos_rolling_writer = RollingFileWriterBuilder::new_with_default_file_size(
+        let pos_rolling_writer = RollingFileWriterBuilder::new(
             pos_parquet_writer,
             Arc::clone(&self.ctx.current_schema),
+            TARGET_FILE_SIZE,
             self.ctx.file_io.clone(),
             self.ctx.location_generator.clone(),
             self.ctx.file_name_generator.clone(),
@@ -478,9 +482,10 @@ impl EnvelopeHandler for UpsertEnvelopeHandler {
             self.ctx.writer_properties.clone(),
             Arc::clone(&self.eq_schema),
         );
-        let eq_rolling_writer = RollingFileWriterBuilder::new_with_default_file_size(
+        let eq_rolling_writer = RollingFileWriterBuilder::new(
             eq_parquet_writer,
             Arc::clone(&self.ctx.current_schema),
+            TARGET_FILE_SIZE,
             self.ctx.file_io.clone(),
             self.ctx.location_generator.clone(),
             self.ctx.file_name_generator.clone(),
@@ -571,9 +576,10 @@ impl EnvelopeHandler for AppendEnvelopeHandler {
         )
         .with_arrow_schema(Arc::clone(&self.ctx.arrow_schema))
         .context("Arrow schema validation failed")?;
-        let data_rolling_writer = RollingFileWriterBuilder::new_with_default_file_size(
+        let data_rolling_writer = RollingFileWriterBuilder::new(
             data_parquet_writer,
             Arc::clone(&self.ctx.current_schema),
+            TARGET_FILE_SIZE,
             self.ctx.file_io.clone(),
             self.ctx.location_generator.clone(),
             self.ctx.file_name_generator.clone(),
@@ -2356,7 +2362,7 @@ where
 mod tests {
     use iceberg::spec::{ListType, MapType, PrimitiveType, Type};
     use iceberg::writer::file_writer::location_generator::LocationGenerator;
-    use mz_repr::SqlScalarType;
+    use mz_repr::{Datum, SqlScalarType};
     use mz_storage_types::sinks::ICEBERG_UINT64_DECIMAL_PRECISION;
 
     use super::*;
@@ -3065,6 +3071,83 @@ mod tests {
             entry_fields[1].metadata().get(ARROW_EXTENSION_NAME_KEY),
             Some(&"materialize.v1.string".to_string()),
         );
+    }
+
+    /// The sizes of the files that `handler` writes for twenty updates of a 4 MiB row.
+    async fn file_sizes<H: EnvelopeHandler>(handler: H) -> Vec<u64> {
+        let mut writer = handler.create_writer(true).await.unwrap();
+        let mut rows = handler.new_row_batch();
+        for i in 0..20 {
+            let row = |version| {
+                let value = format!("{version}{i:03}").repeat(1 << 20);
+                Some(Row::pack_slice(&[Datum::String(&value)]))
+            };
+            let diff_pair = DiffPair {
+                before: row("a"),
+                after: row("b"),
+            };
+            rows.push(&None, diff_pair, Timestamp::MIN, &mut writer)
+                .await
+                .unwrap();
+        }
+        rows.flush(&mut writer).await.unwrap();
+        let files = writer.close().await.unwrap();
+        files.iter().map(|file| file.file_size_in_bytes()).collect()
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // too slow
+    async fn large_batches_are_split_into_files() {
+        let desc = mz_repr::RelationDesc::builder()
+            .with_column("key", SqlScalarType::String.nullable(false))
+            .finish();
+        let (schema, _) = relation_desc_to_iceberg_schema(&desc).unwrap();
+        let writer_context = |schema: &ArrowSchema| {
+            let current_schema = arrow_schema_to_schema_auto_assign_ids(schema).unwrap();
+            let arrow_schema =
+                merge_materialize_metadata_into_iceberg_schema(schema, &current_schema).unwrap();
+            WriterContext {
+                arrow_schema: Arc::new(arrow_schema),
+                current_schema: Arc::new(current_schema),
+                file_io: iceberg::io::FileIO::new_with_memory(),
+                location_generator: DefaultLocationGenerator::with_data_location(
+                    "memory://data".into(),
+                ),
+                file_name_generator: DefaultFileNameGenerator::new(
+                    PARQUET_FILE_PREFIX.into(),
+                    None,
+                    iceberg::spec::DataFileFormat::Parquet,
+                ),
+                writer_properties: WriterProperties::new(),
+                encoding: ArrowEncoding::default(),
+            }
+        };
+
+        let ctx = writer_context(&build_schema_with_append_columns(&schema));
+        let user_schema = ArrowSchema::new(ctx.arrow_schema.fields()[..1].to_vec());
+        let append = AppendEnvelopeHandler {
+            ctx,
+            user_schema_for_append: Arc::new(user_schema),
+        };
+        let ctx = writer_context(&schema);
+        let pos_schema = arrow_schema_to_schema(&PositionDeleteWriterConfig::arrow_schema());
+        let eq_config =
+            EqualityDeleteWriterConfig::new(vec![1], Arc::clone(&ctx.current_schema)).unwrap();
+        let eq_schema = arrow_schema_to_schema(eq_config.projected_arrow_schema_ref());
+        let upsert = UpsertEnvelopeHandler {
+            equality_ids: vec![1],
+            pos_schema: Arc::new(pos_schema.unwrap()),
+            eq_schema: Arc::new(eq_schema.unwrap()),
+            eq_config,
+            schema_with_op: Arc::new(build_schema_with_op_column(&ctx.arrow_schema)),
+            ctx,
+        };
+
+        for sizes in [file_sizes(append).await, file_sizes(upsert).await] {
+            assert!(sizes.iter().sum::<u64>() >= 160 << 20, "{sizes:?}");
+            // A file may exceed 64 MiB by one record batch of 8 MiB.
+            assert!(sizes.iter().all(|size| *size < 73 << 20), "{sizes:?}");
+        }
     }
 
     mod with_ready_batches {
