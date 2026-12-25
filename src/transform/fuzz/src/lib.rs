@@ -491,12 +491,7 @@ pub fn fuzz_features() -> OptimizerFeatures {
 /// the product of every leaf's row count. Generated join trees nest, so that is
 /// reachable in principle and would surface as an `oom-*`/`timeout-*` artifact
 /// blamed on the optimizer.
-///
-/// Declining to fold is already a benign skip on both oracles, so a cap costs
-/// nothing: it is well above the largest product measured over these generators
-/// (~5e5 rows) while keeping peak allocation in the hundreds of MB against the
-/// runner's `-rss_limit_mb=4096`.
-pub const FOLD_ROW_LIMIT: usize = 1_000_000;
+pub const FOLD_ROW_LIMIT: usize = 200_000;
 
 /// Apply `transform` over the whole plan through its recursive driver
 /// (`Transform::transform` -> `actually_perform_transform`), not `action`.
