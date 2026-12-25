@@ -2011,7 +2011,10 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
 
                 let file_io = table.file_io().clone();
 
-                let writer_properties = WriterProperties::new();
+                // With several row groups a file can get wrong bounds (apache/iceberg-rust#3536).
+                let writer_properties = WriterProperties::builder()
+                    .set_max_row_group_row_count(None)
+                    .build();
 
                 let ctx = WriterContext {
                     arrow_schema,

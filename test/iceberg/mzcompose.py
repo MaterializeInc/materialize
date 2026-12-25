@@ -1047,3 +1047,13 @@ def workflow_legacy_uuid_column(c: Composition) -> None:
         "--var=aws-endpoint=minio:9000",
         "legacy-uuid-column.td",
     )
+
+
+def workflow_truncated_bounds(c: Composition) -> None:
+    key = _setup(c)
+
+    c.run_testdrive_files(
+        f"--var=s3-access-key={key}",
+        "--var=aws-endpoint=minio:9000",
+        "truncated-bounds.td",
+    )
