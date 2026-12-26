@@ -183,6 +183,7 @@ test = [
     "mz-frontegg-mock",
     "tracing-capture",
     "mz-orchestrator-tracing/capture",
+    "mz-catalog/test",
 ]
 tokio-console = [
     "mz-ore/tokio-console",

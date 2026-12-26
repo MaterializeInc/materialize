@@ -883,6 +883,18 @@ pub mod testing {
             .await;
     }
 
+    /// Removes `id`'s record at this release's LIR version, as a write lost
+    /// after its item's catalog commit would leave it.
+    pub async fn remove(persist: &PersistClient, shard_id: ShardId, id: GlobalId) {
+        let mut cache = DurableCache::<PinCodec>::new(persist, shard_id, "testing").await;
+        let key = Key::Pin {
+            id,
+            lir_version: LIR_VERSION,
+        }
+        .encode();
+        cache.set(&key, None).await;
+    }
+
     /// The shard's upper, which advances with every write.
     pub async fn upper(persist: &PersistClient, shard_id: ShardId) -> Antichain<u64> {
         let (key_schema, val_schema) = PinCodec::schemas();

@@ -48,10 +48,10 @@ use mz_ore::task;
 use mz_ore::tracing::{
     OpenTelemetryConfig, StderrLogConfig, StderrLogFormat, TracingConfig, TracingHandle,
 };
-use mz_persist_client::PersistLocation;
 use mz_persist_client::cache::PersistClientCache;
 use mz_persist_client::cfg::{CONSENSUS_CONNECTION_POOL_MAX_SIZE, PersistConfig};
 use mz_persist_client::rpc::PersistGrpcPubSubServer;
+use mz_persist_client::{PersistClient, PersistLocation, ShardId};
 use mz_postgres_util::{
     Sql, batch_execute as pg_batch_execute, execute as pg_execute, query_one as pg_query_one, sql,
 };
@@ -901,6 +901,12 @@ impl Listeners {
             "localhost:{}",
             self.inner.http["external"].handle.local_addr.port()
         );
+        let persist_location = PersistLocation {
+            blob_uri: format!("file://{}/persist/blob", data_directory.display())
+                .parse()
+                .expect("invalid blob URI"),
+            consensus_uri,
+        };
         let catalog_config = CatalogConfig {
             persist_clients: Arc::clone(&persist_clients),
             metrics: Arc::new(mz_catalog::durable::Metrics::new(&MetricsRegistry::new())),
@@ -918,13 +924,8 @@ impl Listeners {
                     clusterd_image: "clusterd".into(),
                     init_container_image: None,
                     deploy_generation: config.deploy_generation,
-                    persist_location: PersistLocation {
-                        blob_uri: format!("file://{}/persist/blob", data_directory.display())
-                            .parse()
-                            .expect("invalid blob URI"),
-                        consensus_uri,
-                    },
-                    persist_clients,
+                    persist_location: persist_location.clone(),
+                    persist_clients: Arc::clone(&persist_clients),
                     now: config.now.clone(),
                     metrics_registry: metrics_registry.clone(),
                     persist_pubsub_url: format!("http://localhost:{}", persist_pubsub_server_port),
@@ -949,7 +950,7 @@ impl Listeners {
                 restarted_in_place: false,
                 metrics_registry: metrics_registry.clone(),
                 now: config.now,
-                environment_id: config.environment_id,
+                environment_id: config.environment_id.clone(),
                 cors_allowed_origin: AllowOrigin::list(config.cors_allowed_origins.clone()),
                 cors_allowed_origin_list: config.cors_allowed_origins.clone(),
                 cluster_replica_sizes: ClusterReplicaSizeMap::for_tests(),
@@ -995,6 +996,12 @@ impl Listeners {
         Ok(TestServer {
             inner,
             metrics_registry,
+            durable_catalog: DurableCatalogLocation {
+                persist_clients,
+                persist_location,
+                environment_id: config.environment_id,
+                deploy_generation: config.deploy_generation,
+            },
             _persist_shutdown: persist_shutdown,
             _temp_dir: temp_dir,
             _scratch_dir: scratch_dir,
@@ -1006,6 +1013,7 @@ impl Listeners {
 pub struct TestServer {
     pub inner: crate::Server,
     pub metrics_registry: MetricsRegistry,
+    durable_catalog: DurableCatalogLocation,
     // Must drop after `inner`, whose drop joins the coordinator thread. Persist awaits tasks on
     // its isolated runtime, for example to encode batches, and a task cancelled by the shutdown
     // never resolves, so the join would hang.
@@ -1013,6 +1021,14 @@ pub struct TestServer {
     /// The `TempDir`s are saved to prevent them from being dropped, and thus cleaned up too early.
     _temp_dir: Option<TempDir>,
     _scratch_dir: TempDir,
+}
+
+/// Where the server's durable catalog lives, so a test can read it.
+struct DurableCatalogLocation {
+    persist_clients: Arc<PersistClientCache>,
+    persist_location: PersistLocation,
+    environment_id: EnvironmentId,
+    deploy_generation: u64,
 }
 
 /// Shuts down persist's isolated runtime when dropped.
@@ -1036,6 +1052,45 @@ impl Drop for PersistShutdownGuard {
 impl TestServer {
     pub fn connect(&self) -> ConnectBuilder<'_, postgres::NoTls, NoHandle> {
         ConnectBuilder::new(self).no_tls()
+    }
+
+    /// The pinned plan store's persist client and shard, for
+    /// [`mz_catalog::pinned_plans::testing`].
+    pub async fn pinned_plan_shard(&self) -> (PersistClient, ShardId) {
+        let location = &self.durable_catalog;
+        let persist = location
+            .persist_clients
+            .open(location.persist_location.clone())
+            .await
+            .expect("opening persist client");
+        // A read-only open neither fences the server nor writes.
+        let mut catalog = mz_catalog::durable::persist_backed_catalog_state(
+            persist.clone(),
+            location.environment_id.organization_id(),
+            crate::BUILD_INFO.semver_version(),
+            Some(location.deploy_generation),
+            Arc::new(mz_catalog::durable::Metrics::new(&MetricsRegistry::new())),
+            mz_catalog::durable::AuditLogParts::Skip,
+        )
+        .await
+        .expect("opening the durable catalog")
+        .open_read_only(&mz_catalog::durable::test_bootstrap_args())
+        .await
+        .expect("opening the durable catalog read-only");
+        let shard_id = catalog
+            .snapshot()
+            .await
+            .expect("reading the durable catalog")
+            .settings
+            .into_iter()
+            .find(|(key, _)| key.name == mz_catalog::durable::PINNED_PLAN_SHARD_KEY)
+            .expect("the pinned plan shard is allocated at init")
+            .1
+            .value
+            .parse()
+            .expect("valid ShardId");
+        catalog.expire().await;
+        (persist, shard_id)
     }
 
     pub async fn enable_feature_flags(&self, flags: &[&'static str]) {
@@ -1347,6 +1402,11 @@ impl TestServerWithRuntime {
     /// Can be used to spawn async tasks.
     pub fn runtime(&self) -> &Arc<Runtime> {
         &self.runtime
+    }
+
+    /// See [`TestServer::pinned_plan_shard`].
+    pub fn pinned_plan_shard(&self) -> (PersistClient, ShardId) {
+        self.runtime.block_on(self.server.pinned_plan_shard())
     }
 
     /// Returns a referece to the inner running `environmentd` [`crate::Server`]`.
