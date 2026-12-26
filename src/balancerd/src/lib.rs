@@ -1231,6 +1231,9 @@ impl PgwireBalancer {
                     });
                     // Do not wait on cancel requests to return because cancellation is best
                     // effort.
+                    // Why the close must be a shutdown: see the `CancelRequest` arm of
+                    // `mz_pgwire::Server::handle_connection`.
+                    let _ = conn.shutdown().await;
                     return Ok(None);
                 }
 
