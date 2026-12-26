@@ -207,7 +207,7 @@ joserfc==1.8.0
     # via authlib
 json5==0.17.3
     # via jupyterlab-server
-jsonpointer==3.12
+jsonpointer==3.13
     # via jsonschema
 jsonschema==4.26.0
     # via
