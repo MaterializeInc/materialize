@@ -27,6 +27,7 @@ from psycopg.sql import SQL, Identifier, Literal
 from materialize.mzcompose.composition import Composition
 
 PG_PARAM_RE = re.compile(r"\$(\d+)")
+INVALID_INPUT_SYNTAX = "invalid input syntax for type"
 
 # Per-worker-thread connection reuse. Opening a fresh connection for every query
 # (with up to `max_concurrent_queries` threads) floods environmentd with connection
@@ -68,6 +69,23 @@ def pg_params_to_psycopg(sql: str, params: list[Any]) -> tuple[str, list[Any]]:
         return "%s"
 
     return PG_PARAM_RE.sub(replace, sql.replace("%", "%%")), out_params
+
+
+def _record_query_error(
+    stats: dict[str, Any], query: dict[str, Any], sql: str, error: Exception
+) -> None:
+    message = f"{getattr(error, 'sqlstate', None)}: {error}"
+    stats["failed"] += 1
+    stats["errors"][message].append(sql)
+    # Identical SQL can have different outcomes in the capture. Classify each
+    # execution while we still know which one was replayed.
+    if (
+        query["finished_status"] == "success"
+        and INVALID_INPUT_SYNTAX not in message
+        and "unknown catalog item" not in message
+    ):
+        # A metadata lookup and a regular query can report the same error.
+        stats.setdefault("unexpected_errors", []).append((message, sql))
 
 
 def run_query(
@@ -167,8 +185,7 @@ def run_query(
                         print(f"Success: {sql} (params: {params})")
 
             except psycopg.Error as e:
-                stats["failed"] += 1
-                stats["errors"][f"{e.sqlstate}: {e}"].append(sql)
+                _record_query_error(stats, query, sql, e)
 
                 if query["finished_status"] == "success":
                     if "unknown catalog item" not in str(e):
@@ -182,12 +199,10 @@ def run_query(
         # the connection). Record it, drop the (possibly broken) thread connection
         # so the next query reconnects, and stay non-fatal: a transient blip must
         # not abort the whole continuous-query run.
-        stats["failed"] += 1
-        sqlstate = getattr(e, "sqlstate", None)
-        stats["errors"][f"{sqlstate}: {e}"].append("<connection>")
+        _record_query_error(stats, query, "<connection>", e)
         _reset_connection()
         if verbose:
-            print(f"Connection failure ({sqlstate}): {e}")
+            print(f"Connection failure ({getattr(e, 'sqlstate', None)}): {e}")
 
 
 def continuous_queries(

@@ -12,4 +12,7 @@ description: Runs an mzcompose file
 author: "Materialize, Inc."
 requirements: []
 configuration:
+  properties:
+    refresh:
+      type: boolean
   additionalProperties: false

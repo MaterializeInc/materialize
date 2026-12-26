@@ -220,6 +220,57 @@ bin/mzcompose --find workload-replay run test
 bin/mzcompose --find workload-replay down
 ```
 
+### Large catalog upgrade
+
+The `large-workload-upgrade` release qualification step runs the Terraform
+`aws-workload-replay` workflow. It selects the large scalable capture by
+metadata from the pinned workload repository. A private client pod loads
+synthetic PostgreSQL and Kafka data at the capture's default volume (1% of
+recorded data). SQL sessions survive Kubernetes API disconnects.
+
+On the previous published minor, the workflow adds 27,000 items and 27 million
+rows across schemas with reader roles and default privileges. It keeps all
+captured views and duplicates only those created within 30 seconds. Both
+generations share the compute quota, so larger replicas use half their
+captured CPUs, rounded up to an operator size between four and 24 CPUs.
+
+At full scale the test requires 30,000 user items, 350 clusters and 260 replicas.
+After the generated replicas come online, it times restart, catch-up and
+promotion under concurrent DDL. It compares catalog counts across promotion
+and replays queries, ingestion and DDL for 12 hours. Both query and ingestion
+counts must advance hourly. The test checks leader and system replica health
+every minute and fails on unexpected query errors, pod replacements or restarts.
+
+See [qualification.py](../../misc/python/materialize/workload_replay/qualification.py)
+for timing limits and query error exclusions. Baseline latency violations fail
+the test after replay. The coordinator check logs known slow view stages
+([SQL-579](https://linear.app/materializeinc/issue/SQL-579)) and slow commands
+matched once to a slow catalog transaction in this or the preceding interval
+([SQL-585](https://linear.app/materializeinc/issue/SQL-585)). The 30-second DDL
+limit still applies. Only this test records wallclock lag every 15 minutes
+([SQL-649](https://linear.app/materializeinc/issue/SQL-649)).
+
+For ten minutes of replay with full initial data and 27 added schemas, select
+the step with `CI_EXTRA_ARGS={"large-workload-upgrade":"--scale 0.1 --runtime 600"}`.
+
+For a three-minute smoke test, install the AWS CLI, Terraform, Helm and kubectl,
+authenticate to scratch and set `TAG` to a published release. The workflow
+destroys its `replay` workspace resources on exit. After an interruption,
+repeat the command with `--no-setup --no-test` to clean up.
+
+```bash
+AWS_PROFILE=scratch bin/mzcompose --find terraform run aws-workload-replay --smoke --tag "$TAG"
+```
+
+For local Docker, set `CAPTURE` to a small workload with views, queries and
+ongoing ingestion. Use a separate project because startup clears its volumes.
+
+```bash
+bin/mzcompose --project-name replay-smoke --find workload-replay run large-upgrade \
+  --scale 0.01 --factor-initial-data 0.0001 --runtime 120 "$CAPTURE"
+bin/mzcompose --project-name replay-smoke --find workload-replay down
+```
+
 ## Replay Execution Phases
 
 The replay executes in four phases:
