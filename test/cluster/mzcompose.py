@@ -3895,22 +3895,29 @@ def workflow_test_metrics_retention_across_restart(c: Composition) -> None:
     """
 
     # There are three kinds of retained-metrics objects currently:
-    #  * tables (like `mz_cluster_replicas`)
-    #  * indexes (like `mz_cluster_replicas_ind`)
+    #  * tables (like `mz_object_arrangement_size_history`)
+    #  * indexes (like `mz_object_arrangement_size_history_ts_ind`)
 
     # Generally, metrics tables are indexed in `mz_catalog_server` and
     # not indexed in the `quickstart` cluster, so we can use that to
-    # collect the `since` frontiers we want.
+    # collect the `since` frontiers we want. Catalog queries are routed to
+    # `mz_catalog_server` regardless of the session's cluster, so the table
+    # query turns that routing off.
     def collect_sinces() -> tuple[int, int]:
         with c.sql_cursor() as cur:
             cur.execute("SET cluster = default;")
-            cur.execute("EXPLAIN TIMESTAMP FOR SELECT * FROM mz_cluster_replicas;")
+            cur.execute("SET auto_route_catalog_queries = false;")
+            cur.execute(
+                "EXPLAIN TIMESTAMP FOR SELECT * FROM mz_internal.mz_object_arrangement_size_history;"
+            )
             explain = cur.fetchall()[0][0]
         table_since = parse_since_from_explain(explain)
 
         with c.sql_cursor() as cur:
             cur.execute("SET cluster = mz_catalog_server;")
-            cur.execute("EXPLAIN TIMESTAMP FOR SELECT * FROM mz_cluster_replicas;")
+            cur.execute(
+                "EXPLAIN TIMESTAMP FOR SELECT * FROM mz_internal.mz_object_arrangement_size_history;"
+            )
             explain = cur.fetchall()[0][0]
         index_since = parse_since_from_explain(explain)
 
@@ -8348,11 +8355,11 @@ def workflow_test_sql_cluster_disk(c: Composition) -> None:
                 noswap_nonzero true
                 """))
 
-    # Restart with `noswap,nonzero` flipped to `disabled: True`. The catalog
-    # writes every size to `mz_cluster_replica_size_internal`, including
+    # Restart with `noswap,nonzero` flipped to `disabled: True`.
+    # `mz_cluster_replica_size_internal` lists every size, including
     # disabled ones, so `disk` for the existing `noswap_nonzero` cluster and
     # its replica should still resolve to `true`. The public
-    # `mz_cluster_replica_sizes` table lists the disabled row as disabled,
+    # `mz_cluster_replica_sizes` view lists the disabled row as disabled,
     # which the final assertion checks.
     c.kill("materialized")
     sizes_with_disabled = dict(sizes)

@@ -16,7 +16,7 @@ reset-server
 # the `disk` column of the mz_clusters / mz_cluster_replicas MVs; they
 # must stay locked down to the system user.
 
-statement error permission denied for TABLE
+statement error permission denied for VIEW
 SELECT * FROM mz_internal.mz_cluster_replica_size_internal
 
 # The mz_system user can query it.
