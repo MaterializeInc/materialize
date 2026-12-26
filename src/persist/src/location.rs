@@ -21,7 +21,7 @@ use bytes::Bytes;
 use futures_util::Stream;
 use mz_ore::bytes::SegmentedBytes;
 use mz_ore::cast::u64_to_usize;
-use mz_postgres_client::error::PostgresError;
+use mz_postgres_client::error::{ConnectionError, PoolError, PostgresError};
 use mz_proto::RustType;
 use proptest_derive::Arbitrary;
 use serde::{Deserialize, Serialize};
@@ -365,12 +365,12 @@ impl From<azure_core::Error> for ExternalError {
     }
 }
 
-impl From<deadpool_postgres::PoolError> for ExternalError {
-    fn from(x: deadpool_postgres::PoolError) -> Self {
+impl From<PoolError> for ExternalError {
+    fn from(x: PoolError) -> Self {
         match x {
             // We have logic for turning a postgres Error into an ExternalError,
             // so use it.
-            deadpool_postgres::PoolError::Backend(x) => ExternalError::from(x),
+            PoolError::Backend(ConnectionError::Postgres(x)) => ExternalError::from(x),
             x => ExternalError::Indeterminate(Indeterminate {
                 inner: anyhow::Error::new(x),
             }),
@@ -1083,5 +1083,15 @@ pub mod tests {
     fn timeout_error() {
         assert!(ExternalError::new_timeout(Instant::now()).is_timeout());
         assert!(!ExternalError::from(anyhow!("foo")).is_timeout());
+    }
+
+    #[mz_ore::test]
+    fn token_error_is_indeterminate() {
+        let token_err = google_cloud_gax::error::CredentialsError::from_msg(true, "no token");
+        let err = PoolError::Backend(ConnectionError::Token(token_err));
+        assert!(matches!(
+            ExternalError::from(err),
+            ExternalError::Indeterminate(_)
+        ));
     }
 }
