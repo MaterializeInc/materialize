@@ -51,9 +51,9 @@ black==26.12.0
     # via
     #   -r requirements.in
     #   jupyter-black
-boto3==1.45.2
+boto3==1.45.7
     # via -r requirements.in
-boto3-stubs==1.45.2
+boto3-stubs==1.45.7
     # via -r requirements.in
 botocore==1.45.7
     # via
@@ -439,7 +439,7 @@ pyarrow==27.0.0
     # via
     #   -r requirements.in
     #   pyarrow-stubs
-pyarrow-stubs==26.0.1.20261216
+pyarrow-stubs==26.0.1.20261223
     # via -r requirements.in
 pycparser==3.12 ; implementation_name != 'PyPy'
     # via cffi
@@ -556,7 +556,7 @@ rpds-py==2026.9.1
     #   referencing
 ruamel-yaml==0.19.1
     # via -r requirements.in
-ruff==0.17.7
+ruff==0.17.8
     # via -r requirements.in
 s3transfer==0.19.5
     # via boto3
@@ -627,17 +627,17 @@ turbohtml==1.17.5
     # via nbconvert
 twine==7.0.0
     # via -r requirements.in
-ty==1.4.0
+ty==1.5.0
     # via -r requirements.in
-types-markdown==3.11.4.20261216
+types-markdown==3.11.4.20261217
     # via -r requirements.in
 types-prettytable==3.4.2.6
     # via -r requirements.in
-types-psutil==7.2.2.20261216
+types-psutil==7.2.2.20261217
     # via -r requirements.in
 types-pymysql==1.2.4.20261216
     # via -r requirements.in
-types-pyyaml==6.0.12.20261216
+types-pyyaml==6.0.12.20261220
     # via -r requirements.in
 types-requests==2.33.0.20261030
     # via -r requirements.in

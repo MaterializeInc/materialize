@@ -71,9 +71,9 @@ RUN apt-get update --fix-missing && TZ=UTC DEBIAN_FRONTEND=noninteractive apt-ge
     && sed -i 's/^UID_MIN.*/UID_MIN\t500/' /etc/login.defs
 
 # renovate: datasource=github-release-attachments depName=trufflesecurity/trufflehog
-ARG TRUFFLEHOG_AMD64=v3.100.1@b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69
+ARG TRUFFLEHOG_AMD64=v3.101.0@6e23e5a51c4be627243c31300c3b00f0aa8582d8de691c6be1d0a0b4e4108b67
 # renovate: datasource=github-release-attachments depName=trufflesecurity/trufflehog
-ARG TRUFFLEHOG_ARM64=v3.100.1@017b4f2124199c164579caff85c07839be1c79f6e5908b0f1dd3bccc775c6452
+ARG TRUFFLEHOG_ARM64=v3.101.0@24238c8ce1fd697755db00a229378c629e1f99bef43649e26632e845c3dcf0ea
 
 RUN TRUFFLEHOG_VERSION=${TRUFFLEHOG_AMD64%@*} \
     && curl -fsSL https://github.com/trufflesecurity/trufflehog/releases/download/${TRUFFLEHOG_VERSION}/trufflehog_${TRUFFLEHOG_VERSION#v}_linux_$ARCH_GO.tar.gz > trufflehog.tar.gz \
@@ -85,7 +85,7 @@ RUN TRUFFLEHOG_VERSION=${TRUFFLEHOG_AMD64%@*} \
 # Install Python dependencies. These are necessary to run some of our base tooling.
 COPY requirements.txt /workdir/
 # renovate: datasource=github-releases depName=astral-sh/uv
-ARG UV_VERSION=0.13.17
+ARG UV_VERSION=0.14.0
 RUN curl -LsSf https://astral.sh/uv/$UV_VERSION/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_UNMANAGED_INSTALL=1 sh \
     && uv pip install --system --break-system-packages -r /workdir/requirements.txt && rm /workdir/requirements*.txt \
     && rm -rf /root/.cache/uv
@@ -333,7 +333,7 @@ RUN curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$ARCH_GCC-$AWS_CLI
 # Install the gcloud CLI.
 
 # renovate: datasource=custom.gcloud depName=gcloud
-ARG GCLOUD_VERSION=596.0.0
+ARG GCLOUD_VERSION=596.0.1
 RUN arch_gcloud=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm/" -e "s/amd64/x86_64/") \
     && curl -fsSL "https://storage.googleapis.com/cloud-sdk-release/google-cloud-cli-$GCLOUD_VERSION-linux-$arch_gcloud.tar.gz" > gcloud.tar.gz \
     && tar -xzf gcloud.tar.gz -C /opt \
@@ -356,9 +356,9 @@ RUN arch_gcloud=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm/" -e "s/amd64/x86_64/
 # renovate: datasource=github-release-attachments depName=wjdp/htmltest
 ARG HTMLTEST_AMD64=v0.17.0@775c597ee74899d6002cd2d93076f897f4ba68686bceabe2e5d72e84c57bc0fb
 # renovate: datasource=github-release-attachments depName=gohugoio/hugo
-ARG HUGO_AMD64=v0.172.3@ef3410838b4e45d9ed2daeb8d0bfb788c5bd1f8a0ea5d7c83408c711a2447846
+ARG HUGO_AMD64=v0.173.0@99f2d14d64f05dcb5880e1df5f7c0ab2ab27be03a82a0a58af16e5ab269d41d5
 # renovate: datasource=github-release-attachments depName=sass/dart-sass
-ARG DART_SASS_AMD64=2.1.0@cafcf7b4688f452f5ac8ad0252bea53d611f8048eccb9e2c7a46249493192dd0
+ARG DART_SASS_AMD64=2.3.0@984ea3cd59de90485452afba0676abcce7e7bc218c37257c81271fa7e34cd268
 
 RUN if [ $ARCH_GCC = x86_64 ]; then \
     HTMLTEST_VERSION=${HTMLTEST_AMD64%@*} \
@@ -408,9 +408,9 @@ RUN curl -fsSL https://get.helm.sh/helm-${HELM_VERSION}-linux-$ARCH_GO.tar.gz > 
     && rm helm.tar.gz
 
 # renovate: datasource=github-release-attachments depName=norwoodj/helm-docs
-ARG HELM_DOCS_AMD64=v1.16.0@7dd43f8d36b79eaba79bc9e5b20d5164cf0f04afbc75892c848cd6ab9c643b97
+ARG HELM_DOCS_AMD64=v1.16.1@cb5c16ef31b591c4cfe9c11ff164ec4df9edb9f62c479bfac32749a6af496f8a
 # renovate: datasource=github-release-attachments depName=norwoodj/helm-docs
-ARG HELM_DOCS_ARM64=v1.16.0@9e05944b6cdb41f1cbc282e69894a279b1619b1319ef03d768b7d121fd4be286
+ARG HELM_DOCS_ARM64=v1.16.1@22775fcd3853585d6c7b34fd081212f97092f530e0f0f2a41b1b73492cae92a7
 
 RUN arch_helm_docs=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm64/" -e "s/amd64/x86_64/") \
     && HELM_DOCS_VERSION=${HELM_DOCS_AMD64%@*} \
@@ -490,10 +490,10 @@ RUN arch_zizmor=$(echo "$ARCH_GCC" | sed -e "s/amd64/x86_64/") \
     && mv zizmor /usr/local/bin \
     && rm zizmor.tar.gz
 
-# renovate: datasource=github-release-attachments depName=mozilla/sccache
-ARG SCCACHE_AMD64=v0.21.0@178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80
-# renovate: datasource=github-release-attachments depName=mozilla/sccache
-ARG SCCACHE_ARM64=v0.21.0@3665b29aa28a6bf40eb13cbc559a0597822d3cf6c868015de1dacd8372266918
+# renovate: datasource=custom.sccache depName=mozilla/sccache packageName=x86_64
+ARG SCCACHE_AMD64=v0.22.0@4b3f16ecc0fb2062961848ec79443fe1a925be80b9d1f9a6985a4fbd839e357c
+# renovate: datasource=custom.sccache depName=mozilla/sccache packageName=aarch64
+ARG SCCACHE_ARM64=v0.22.0@cacd62d3ca19167f6ab9a0aeb571bef7b1da368ef008817f3f40074ffa5aceb0
 
 RUN SCCACHE_VERSION=${SCCACHE_AMD64%@*} \
     && curl -fsSL https://github.com/mozilla/sccache/releases/download/${SCCACHE_VERSION}/sccache-${SCCACHE_VERSION}-$ARCH_GCC-unknown-linux-musl.tar.gz > sccache.tar.gz \
