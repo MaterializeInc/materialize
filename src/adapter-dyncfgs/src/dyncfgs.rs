@@ -286,7 +286,7 @@ pub const ENABLE_MCP_DEVELOPER_QUERY_TOOL: Config<bool> = Config::new(
 /// its own.
 pub const ENABLE_MCP_UNIFIED: Config<bool> = Config::new(
     "enable_mcp_unified",
-    false,
+    true,
     "Whether the unified MCP HTTP endpoint is enabled. When false, requests to /api/mcp return 503 Service Unavailable.",
     ParameterScope::Environment,
 );
