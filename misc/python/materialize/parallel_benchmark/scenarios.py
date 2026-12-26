@@ -29,6 +29,7 @@ from materialize.parallel_benchmark.framework import (
     State,
     TdAction,
     TdPhase,
+    connect_for_benchmark,
     disabled,
     execute_query,
 )
@@ -578,8 +579,7 @@ class GrantRevokeAllTables(Action):
         self.grant = f"GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {grantees}"
         self.revoke = f"REVOKE SELECT ON ALL TABLES IN SCHEMA {schema} FROM {grantees}"
         self.conn_info = conn_info
-        self.conn = conn_info.connect()
-        self.conn.autocommit = True
+        self.conn = connect_for_benchmark(conn_info)
         self.cur = self.conn.cursor()
 
     def _run(self, conns: queue.Queue):
@@ -1425,8 +1425,7 @@ class HydrationChurn(Action):
         self._connect()
 
     def _connect(self) -> None:
-        conn = self.conn_info.connect()
-        conn.autocommit = True
+        conn = connect_for_benchmark(self.conn_info)
         cur = conn.cursor()
         old = self.conn
         self.conn = conn

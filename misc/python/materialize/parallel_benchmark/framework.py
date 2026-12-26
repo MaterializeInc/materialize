@@ -155,6 +155,25 @@ class State:
     load_deadline: float = 0
 
 
+def connect_for_benchmark(
+    conn_info: PgConnInfo, setup: Sequence[str] = ()
+) -> psycopg.Connection:
+    """Open an autocommit connection and apply the benchmark's session setup."""
+    conn = conn_info.connect()
+    try:
+        conn.autocommit = True
+        # Auto-prepare adds a round trip to the sixth execution on each
+        # connection, inflating tail latency across the pool.
+        conn.prepare_threshold = None
+        for statement in setup:
+            with conn.cursor() as cur:
+                cur.execute(statement.encode())
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
 def execute_query(cur: psycopg.Cursor, query: str) -> None:
     while True:
         try:
@@ -208,8 +227,7 @@ class StandaloneQuery(Action):
         self.strict_serializable = strict_serializable
 
     def _run(self, conns: queue.Queue):
-        conn = self.conn_info.connect()
-        conn.autocommit = True
+        conn = connect_for_benchmark(self.conn_info)
         with conn.cursor() as cur:
             if not self.strict_serializable:
                 cur.execute("SET TRANSACTION_ISOLATION TO 'SERIALIZABLE'")
@@ -238,8 +256,7 @@ class ReuseConnQuery(Action):
         self._reconnect()
 
     def _reconnect(self) -> None:
-        self.conn = self.conn_info.connect()
-        self.conn.autocommit = True
+        self.conn = connect_for_benchmark(self.conn_info)
         self.cur = self.conn.cursor()
         self.cur.execute(
             f"SET TRANSACTION_ISOLATION TO '{'STRICT SERIALIZABLE' if self.strict_serializable else 'SERIALIZABLE'}'"
@@ -268,27 +285,13 @@ class PooledConn:
     def __init__(self, conn_info: PgConnInfo, setup: list[str]):
         self.conn_info = conn_info
         self.setup = setup
-        self.conn = self._connect()
-
-    def _connect(self) -> psycopg.Connection:
-        conn = self.conn_info.connect()
-        try:
-            conn.autocommit = True
-            for statement in self.setup:
-                with conn.cursor() as cur:
-                    cur.execute(statement.encode())
-        except Exception:
-            # A half-built connection is not usable and nothing else holds a
-            # reference to it, so close it rather than leaking the session.
-            conn.close()
-            raise
-        return conn
+        self.conn = connect_for_benchmark(conn_info, setup)
 
     def reconnect(self) -> None:
         # Built before the old one is discarded, so a failure here leaves this
         # slot holding a working connection rather than a closed one. The
         # caller returns the slot to the pool however this ends.
-        conn = self._connect()
+        conn = connect_for_benchmark(self.conn_info, self.setup)
         self.conn.close()
         self.conn = conn
 

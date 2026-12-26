@@ -28,10 +28,12 @@ A Rust `cargo bench` target must reference the production allocator with a
 `src/repr/benches/row.rs`). Without it the bench runs on the system allocator,
 not jemalloc.
 
-Scalability Test and Parallel Benchmark connect with psycopg 3 and leave
-`prepare_threshold` at its default of 5, so a query switches to a prepared
-statement on its sixth execution per connection. Set it explicitly and warm
-connections up when per-query latency matters.
+Scalability Test leaves psycopg's `prepare_threshold` at its default of 5, so
+a query switches to a prepared statement on its sixth execution per connection.
+Set it explicitly and warm connections up when per-query latency matters.
+
+In Parallel Benchmark, use `connect_for_benchmark` for new actions. It disables
+auto-prepare to keep the extra round trip out of measured latency.
 
 ---
 
