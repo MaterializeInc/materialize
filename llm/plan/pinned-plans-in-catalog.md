@@ -1,0 +1,229 @@
+# Plan: store pinned plans durably and instantiate them
+
+Implements SQL-719 (store `PinnedDataflow` durably) and SQL-720 (instantiate
+pins when available). Background: `doc/developer/design/20260826_pinned_lir.md`.
+
+This file lands with `catalog-stores-pinned-plans` and is removed by the last
+PR of the stack.
+
+## Starting point
+
+SQL-923 already wired the seams. `Coordinator::pinned_or_fresh_plan`
+(`src/adapter/src/coord/pinned_plans.rs`) runs at index and MV creation
+(`create_index.rs`, `create_materialized_view.rs`) and at boot (`coord.rs`,
+the index and MV arms of the bootstrap loop). `drop_pinned_plan` runs from
+`catalog_implications.rs`. Pins currently live in a test-only directory set by
+`--unsafe-pinned-plans-dir`. Only that storage is throwaway.
+
+## Decisions
+
+### Key: `(GlobalId, LIR_VERSION)`
+
+`LIR_VERSION` is in the key because during a 0dt upgrade two live
+`environmentd` processes may run different LIR versions.
+
+`GlobalId` rather than `CatalogItemId`, because of `APPLY REPLACEMENT`.
+`MaterializedView::apply_replacement` adds the replacement's `GlobalId` as a
+new version of the target and the replacement's `CatalogItemId` disappears.
+The running dataflow keeps its `GlobalId`, so a `GlobalId`-keyed pin needs no
+rekey. A `CatalogItemId`-keyed pin would have to move from the replacement's
+item to the target's, and a crash mid-move loses it. Renames change neither
+id. A pin's contents already name imports and exports by `GlobalId`, and the
+expression cache uses the same key.
+
+### Storage: a persist-backed sidecar, like the expression cache
+
+A `DurableCache` over a dedicated shard whose id is a catalog setting, as with
+`EXPRESSION_CACHE_SHARD_KEY`. Values are JSON decoded only through
+`mz_compute_types::plan::pinned::from_json`. The catalog does not grow with
+plan size, and plans decode in parallel at open.
+
+### Writes happen after the catalog commit, and lost writes are detectable
+
+Pins are written in the side-effect closure after `catalog_transact`, as
+today. A crash or failed write between commit and pin write leaves a committed
+item with no pin. We do not prevent that, we detect it:
+
+- Each stored value is `Pinned(json)` or `Unpinnable(reason)`. Every index and
+  MV created while pinning is enabled leaves a record, including ones that
+  cannot be pinned (for example, because they depend on builtins).
+- The catalog setting `pinned_plan_watermark` holds the next user `GlobalId`
+  at the moment pinning was enabled. User `GlobalId`s are allocated by a
+  monotonic counter. The enable dyncfg is read once at boot. A writable boot
+  with pinning enabled sets the watermark if it is unset. A writable boot
+  with pinning disabled clears it in the catalog transaction it commits
+  anyway, and never opens the pin shard. A read-only boot changes neither.
+- The watermark is not an entry in the pin shard. If it were, a boot with
+  pinning disabled would have to open the shard to clear it, or the items it
+  created, which have no records, would read as lost writes once pinning is
+  re-enabled.
+- A write is lost to a crash between commit and write, to a dropped batch, or
+  to the fence.
+- At boot, the coordinator takes each index and materialized view from the
+  opened store as it plans it. A take at or above the watermark that finds
+  no record is a lost write and increments `mz_pinned_plan_lost_writes_total`
+  (separate from `mz_pinned_plan_fallbacks_total`). One below the watermark
+  predates pinning and is pinned as usual. Lost writes are found where the
+  coordinator already enumerates exactly the pinnable items, so nothing else
+  has to classify catalog items.
+
+Moving the write before the commit was considered. It needs a persist write on
+the DDL critical path and pinning against the transaction's catalog state
+before the item exists. Revisit only if the lost-write counter shows it
+matters.
+
+### Ask of every PR: what does a run with pinning disabled leave behind?
+
+The watermark first lived in the pin shard. That only showed up as a problem
+once the enable flag forced the question. Each PR in the stack should answer
+it up front for the state it adds.
+
+### Read-only processes never write
+
+A read-only `environmentd` loads, instantiates, and counts, but never writes,
+repins, fences, or garbage-collects. Writes it would have made wait for
+promotion. SQL-916 is the precedent: read-only expression cache opens that
+wrote lost every compare-and-append during DDL bursts.
+
+### One writer at a time: the fence
+
+The LIR version need not change between releases, so an old leader and a newly
+promoted one can write the same key. A fenced-out leader's queued pin write
+could land after the new leader's open and overwrite the new leader's record.
+A writable open therefore writes its catalog epoch under `fence`, in the same
+append that removes stale records, and every write checks the fence after
+syncing and is dropped if a newer epoch is there. Compare-and-append orders a
+stale write against the fence, so the open either sees it or it never lands.
+
+### Writes are batched and bounded
+
+The store's task merges every queued operation into one append, so a burst of
+DDL (or `CLONE OBJECTS` over ~10k objects) costs a handful of round trips.
+Conflicts retry with backoff (10 ms doubling to 1 s) for up to
+`pinned_plan_write_retry_max_duration` (default 30 s), then the batch is
+dropped and the next boot reports its pins as lost. Metrics:
+`mz_pinned_plan_store_write_retries_total`,
+`mz_pinned_plan_store_writes_dropped_total`,
+`mz_pinned_plan_store_writes_fenced_total`, and
+`mz_pinned_plan_store_oldest_pending_write_timestamp_seconds`, which also
+exposes a persist call that hangs. The coordinator never awaits a write on the
+DDL path.
+
+The batching and fence need review by someone who knows the catalog and
+persist well.
+
+## Stack
+
+Branches are `mgree-<name>`, worktrees `~/<name>`.
+
+### `catalog-stores-pinned-plans` (SQL-719)
+
+- New store in `mz-catalog`, modeled on `src/catalog/src/expr_cache.rs`:
+  `DurableCache` over a new shard, key `(GlobalId, LIR_VERSION)`, value
+  `Pinned(bytes)` or `Unpinnable(reason)`, plus the fence entry. The open
+  takes every catalog item's `GlobalId`s, used only to remove dropped items'
+  records, and the watermark. `OpenedPins::take` returns a `Lookup` per id.
+- Shard id and watermark settings in `durable.rs`. The shard id is allocated
+  in `initialize.rs`, with a migration that allocates it for existing
+  environments. The watermark has accessors only.
+- Open decodes in parallel up to a bound. A writable open removes entries
+  whose `GlobalId` is not in the catalog. A read-only open only filters them.
+- Fence, batching, bounded retries, and metrics, as above.
+- Not wired into the coordinator.
+
+### `pinned-plan-test-hooks` (SQL-719)
+
+- `TestServer::pinned_plan_shard`, which reads the shard id from the durable
+  catalog read-only, so tests can use `mz_catalog::pinned_plans::testing`
+  (`records`, `corrupt`, `upper`). Enables `mz-catalog/test` from
+  `environmentd`'s `test` feature. No behavior change.
+
+### `use-catalog-store-instead-of-files` (SQL-719)
+
+- Spawn the open where catalog open reads the expression cache dyncfg, after
+  system config is applied and before items are, so the scan and decode
+  overlap applying items. Await it right before `bootstrap_dataflow_plans`,
+  the first global optimization. Log how long the open took and how long
+  bootstrap waited for it. Pass the catalog epoch for a writable process
+  and register the store's metrics. Drop `OpenedPins` after bootstrap.
+- Do not await store writes on the DDL path.
+- Back `pinned_or_fresh_plan` and `drop_pinned_plan` with it, record
+  `Unpinnable` outcomes, and delete the file backend and
+  `--unsafe-pinned-plans-dir` plumbing.
+- Gate on a new dyncfg. Its production default is a product decision: ask,
+  and use the `mz-feature-flags` skill.
+- Read the enable dyncfg once at boot. When enabled, set
+  `pinned_plan_watermark` in the boot transaction if unset, pass it to the
+  open, and count `Lookup::Lost` in the lost-write counter. When
+  disabled, clear it and do not open the store.
+- Open the store after `durable_migrate`, which allocates its shard for
+  existing environments. Take the item ids for stale removal before
+  migrations, from the committed state: the boot transaction commits after
+  the store's open, so a migration's drop that never commits must not cost
+  its item its record.
+- Pass the persist client's `dyncfgs`, which receive system-variable updates,
+  so `pinned_plan_write_retry_max_duration` can change at runtime.
+- Port `test_pinned_plans_dir`, `test_pinned_plans_read_only`, and
+  `test_pinned_plans_survive_apply_replacement` in
+  `src/environmentd/tests/server.rs` to the dyncfg. Add a test per ALTER that
+  touches an index or MV, asserting whether its pin survives, and a test that
+  a simulated lost write is counted at boot. Records land after the DDL
+  returns, so tests wait for them. The read-only test compares the shard's
+  upper across the read-only boot, which shows it wrote nothing at all.
+- Port `lir_corpus_covers_lir` the same way.
+
+### `catalog-open-turmoil-harness` (on hold)
+
+Hold until adapter reviewers weigh in on whether they want it.
+
+A turmoil harness that runs a full `Catalog::open` per simulated host, with
+a chosen access mode, deploy generation, and version, helpers to create user
+indexes and materialized views, and crashes at any step. The existing
+harness in `src/adapter/src/catalog/open/builtin_schema_migration_tests.rs`
+drives only `Migration::run`. Useful beyond pins: read-only opens racing a
+writable leader (the SQL-916 class, for the expression cache too), builtin
+migrations interacting with `durable_migrate` and the boot commit, 0dt
+promotion, and future concurrent `environmentd` processes. First test: an
+existing behavior, such as the expression cache's read-only open. Risks:
+catalog open runs some work on blocking threads outside turmoil's scheduler,
+so a failing seed may not replay exactly; creating items without the
+coordinator needs catalog expertise.
+
+### `pinned-plan-boot-turmoil` (on hold, after the harness)
+
+Catalog-open scenarios for pins:
+
+1. A crash after the store's open fenced and removed stale records, before
+   the boot transaction commits, around a migration that drops an item. The
+   next boot finds every surviving item's record.
+2. A boot with pinning disabled between two enabled boots. Items created in
+   between are not reported lost.
+3. A read-only boot racing a writable leader leaves the pin shard's upper
+   where it was.
+
+### `platform-check-lir-corpus` (SQL-923 follow-up)
+
+Platform check that replays `test/sqllogictest/lir-corpus` as MVs across an
+upgrade with pinning enabled, asserting zero fallbacks. Nightly plus a
+path-triggered PR step on execution-side paths. Depends on #41555.
+
+### `write-pins-at-promotion` (SQL-720)
+
+- On promotion, write the pins for the plans actually running under the
+  current `LIR_VERSION`, along with any records a read-only process deferred.
+- A pin at an older `LIR_VERSION` falls back for now. This PR owns the hook
+  where future `LIR_VERSION` migrations go.
+
+### `read-pins-at-boot` (SQL-720)
+
+Consult the pin before optimizing at boot. Today boot optimizes fully and then
+substitutes the pinned LIR, so there is no boot-time win and the catalog's MIR
+and metainfo describe the fresh plan. Needs decisions on what `optimized_plan`
+and metainfo hold on a pin hit, `EXPLAIN OPTIMIZED PLAN`, and ordering against
+the expression cache (pin first). Write a short design-doc addendum first.
+
+### `pin-introspection-and-notices` (SQL-720)
+
+An `mz_internal` relation giving each index and MV's pin state: pinned (with
+`LIR_VERSION`), unpinnable (with reason), lost write, or predates pinning.
+Surface fallbacks to users, per the design doc's SLA section.

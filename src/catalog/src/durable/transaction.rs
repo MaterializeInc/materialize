@@ -73,10 +73,10 @@ use crate::durable::{
     AUDIT_LOG_ID_ALLOC_KEY, BUILTIN_MIGRATION_SHARD_KEY, CATALOG_CONTENT_VERSION_KEY, CatalogError,
     DATABASE_ID_ALLOC_KEY, DefaultPrivilege, DurableCatalogError, DurableCatalogState,
     EXPRESSION_CACHE_SHARD_KEY, MOCK_AUTHENTICATION_NONCE_KEY, NetworkPolicy, OID_ALLOC_KEY,
-    SCHEMA_ID_ALLOC_KEY, SYSTEM_CLUSTER_ID_ALLOC_KEY, SYSTEM_CLUSTER_REPLICA_SIZE_ID_ALLOC_KEY,
-    SYSTEM_ITEM_ALLOC_KEY, SYSTEM_REPLICA_ID_ALLOC_KEY, Snapshot, SystemConfiguration,
-    USER_ITEM_ALLOC_KEY, USER_NETWORK_POLICY_ID_ALLOC_KEY, USER_QUERY_POLICY_ID_ALLOC_KEY,
-    USER_ROLE_ID_ALLOC_KEY,
+    PINNED_PLAN_SHARD_KEY, PINNED_PLAN_WATERMARK_KEY, SCHEMA_ID_ALLOC_KEY,
+    SYSTEM_CLUSTER_ID_ALLOC_KEY, SYSTEM_CLUSTER_REPLICA_SIZE_ID_ALLOC_KEY, SYSTEM_ITEM_ALLOC_KEY,
+    SYSTEM_REPLICA_ID_ALLOC_KEY, Snapshot, SystemConfiguration, USER_ITEM_ALLOC_KEY,
+    USER_NETWORK_POLICY_ID_ALLOC_KEY, USER_QUERY_POLICY_ID_ALLOC_KEY, USER_ROLE_ID_ALLOC_KEY,
 };
 use crate::memory::objects::{StateDiff, StateUpdate, StateUpdateKind};
 
@@ -2357,6 +2357,34 @@ impl<'a> Transaction<'a> {
         self.set_setting(
             EXPRESSION_CACHE_SHARD_KEY.to_string(),
             Some(shard_id.to_string()),
+        )
+    }
+
+    pub fn get_pinned_plan_shard(&self) -> Option<ShardId> {
+        self.get_setting(PINNED_PLAN_SHARD_KEY.to_string())
+            .map(|shard_id| shard_id.parse().expect("valid ShardId"))
+    }
+
+    pub fn set_pinned_plan_shard(&mut self, shard_id: ShardId) -> Result<(), CatalogError> {
+        self.set_setting(
+            PINNED_PLAN_SHARD_KEY.to_string(),
+            Some(shard_id.to_string()),
+        )
+    }
+
+    /// See [`crate::pinned_plans::PinnedPlanStoreConfig::watermark`].
+    pub fn get_pinned_plan_watermark(&self) -> Option<GlobalId> {
+        self.get_setting(PINNED_PLAN_WATERMARK_KEY.to_string())
+            .map(|id| id.parse().expect("valid GlobalId"))
+    }
+
+    pub fn set_pinned_plan_watermark(
+        &mut self,
+        watermark: Option<GlobalId>,
+    ) -> Result<(), CatalogError> {
+        self.set_setting(
+            PINNED_PLAN_WATERMARK_KEY.to_string(),
+            watermark.map(|id| id.to_string()),
         )
     }
 
@@ -4839,6 +4867,32 @@ mod tests {
         assert_eq!(db_name, db.name);
         assert_eq!(db_owner, db.owner_id);
         assert_eq!(db_privileges, db.privileges);
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
+    async fn pinned_plan_watermark_is_set_and_cleared() {
+        let persist_client = mz_persist_client::PersistClient::new_for_tests().await;
+        let mut state = TestCatalogStateBuilder::new(persist_client)
+            .with_default_deploy_generation()
+            .unwrap_build()
+            .await
+            .open(SYSTEM_TIME().into(), &test_bootstrap_args())
+            .await
+            .unwrap();
+
+        // A transaction can only begin once the caller has consumed every
+        // update, or it fails with `CatalogOutOfSync`.
+        let _ = state.sync_to_current_updates().await.unwrap();
+        for watermark in [Some(GlobalId::User(7)), None] {
+            let mut txn = state.transaction().await.unwrap();
+            txn.set_pinned_plan_watermark(watermark).unwrap();
+            let commit_ts = txn.upper();
+            txn.commit_internal(commit_ts).await.unwrap();
+            let _ = state.sync_to_current_updates().await.unwrap();
+            let txn = state.transaction().await.unwrap();
+            assert_eq!(txn.get_pinned_plan_watermark(), watermark);
+        }
     }
 
     #[mz_ore::test(tokio::test)]

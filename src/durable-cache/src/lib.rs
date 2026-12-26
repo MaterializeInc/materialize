@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter};
 use std::hash::Hash;
+use std::ops::RangeBounds;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -261,6 +262,17 @@ impl<C: DurableCacheCodec> DurableCache<C> {
     /// Return all entries stored in the cache, without syncing with the durable store.
     pub fn entries_local(&self) -> impl Iterator<Item = (&C::Key, &C::Val)> {
         self.local.iter().map(|(key, val)| (key, &val.decoded_val))
+    }
+
+    /// Return the entries whose keys are in `range`, in key order, without syncing with the
+    /// durable store.
+    pub fn range_local<R: RangeBounds<C::Key>>(
+        &self,
+        range: R,
+    ) -> impl Iterator<Item = (&C::Key, &C::Val)> {
+        self.local
+            .range(range)
+            .map(|(key, val)| (key, &val.decoded_val))
     }
 
     /// Durably set `key` to `value`. A `value` of `None` deletes the entry from the cache.
