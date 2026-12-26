@@ -1490,7 +1490,7 @@ fn with_failing_insert_commit<T: Send + 'static>(
 }
 
 /// Sends `request` and renders its responses up to `ReadyForQuery`, skipping notices and
-/// parameter statuses.
+/// parameter statuses. If the server ends the connection first, the last message is `Closed`.
 fn ws_request_messages(
     ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
     request: serde_json::Value,
@@ -1498,8 +1498,15 @@ fn ws_request_messages(
     ws.send(Message::Text(request.to_string().into())).unwrap();
     let mut msgs = Vec::new();
     loop {
-        let Message::Text(text) = ws.read().unwrap() else {
-            continue;
+        let text = match ws.read() {
+            Ok(Message::Text(text)) => text,
+            Ok(Message::Close(_))
+            | Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => {
+                msgs.push("Closed".to_string());
+                break;
+            }
+            Ok(_) => continue,
+            Err(err) => panic!("WebSocket read failed: {err}"),
         };
         let msg = match serde_json::from_str::<WebSocketResponse>(&text).unwrap() {
             WebSocketResponse::CommandStarting(_) => "CommandStarting".to_string(),
@@ -1703,6 +1710,107 @@ fn test_implicit_commit_failure() {
             .get(0);
         assert_eq!(count, 0, "the failed write to {table} must not land");
     }
+}
+
+/// The WebSocket counterpart of `test_idle_in_transaction_session_timeout` in tests/sql.rs.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+fn test_ws_idle_in_transaction_session_timeout() {
+    fn query(
+        ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+        sql: &str,
+    ) -> Vec<String> {
+        ws_request_messages(ws, serde_json::json!({ "query": sql }))
+    }
+
+    let server = test_util::TestHarness::default()
+        .unsafe_mode()
+        .start_blocking();
+    server.enable_feature_flags(&["unsafe_enable_unsafe_functions"]);
+    // Returns a new WebSocket session with the given timeout, and its connection ID.
+    let connect = |timeout: &str| {
+        let (mut ws, _resp) = tungstenite::connect(server.ws_addr()).unwrap();
+        let startup = test_util::auth_with_ws(&mut ws, BTreeMap::default()).unwrap();
+        let conn_id = startup
+            .iter()
+            .find(|msg| matches!(msg, WebSocketResponse::BackendKeyData(_)))
+            .map(|msg| serde_json::to_value(msg).unwrap()["payload"]["conn_id"].clone())
+            .unwrap();
+        let set = format!("SET idle_in_transaction_session_timeout = '{timeout}'");
+        assert_eq!(
+            query(&mut ws, &set),
+            ["CommandStarting", "CommandComplete SET"]
+        );
+        (ws, conn_id)
+    };
+    let begin = ["CommandStarting", "CommandComplete BEGIN"];
+    let select_1 = ["CommandStarting", "Rows", "Row", "CommandComplete SELECT 1"];
+    let timed_out = ["Error 25P03", "Closed"];
+
+    let (mut ws, conn_id) = connect("100ms");
+    assert_eq!(query(&mut ws, "BEGIN"), begin);
+    // The timeout ends the session before the client sends its next request.
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    let sessions =
+        format!("SELECT count(*) FROM mz_internal.mz_sessions WHERE connection_id = {conn_id}");
+    Retry::default()
+        .max_duration(Duration::from_secs(30))
+        .retry(
+            |_| match client.query_one(&sessions, &[]).unwrap().get::<_, i64>(0) {
+                0 => Ok(()),
+                n => Err(n),
+            },
+        )
+        .expect("an idle transaction must time out");
+    assert_eq!(query(&mut ws, "SELECT 1"), timed_out);
+
+    let (mut ws, _) = connect("100ms");
+    let msgs = query(&mut ws, "BEGIN; SELECT * FROM nonexistent");
+    assert!(
+        msgs.last().is_some_and(|msg| msg.starts_with("Error ")),
+        "the transaction must fail: {msgs:?}"
+    );
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        query(&mut ws, "SELECT 1"),
+        timed_out,
+        "an idle failed transaction must time out"
+    );
+
+    let (mut ws, _) = connect("1s");
+    assert_eq!(query(&mut ws, "BEGIN"), begin);
+    // Ping every 100 ms until 1.4 s, past the 1 s timeout. A timeout that pings restart would
+    // expire at 2.4 s at the earliest.
+    let idle_since = Instant::now();
+    while idle_since.elapsed() < Duration::from_millis(1400) {
+        thread::sleep(Duration::from_millis(100));
+        ws.send(Message::Ping(Default::default()))
+            .expect("the timeout's error must answer a request, not a ping");
+    }
+    assert_eq!(
+        query(&mut ws, "SELECT 1"),
+        timed_out,
+        "pings must neither cancel nor restart the timeout"
+    );
+
+    let (mut ws, _) = connect("500ms");
+    assert_eq!(query(&mut ws, "BEGIN"), begin);
+    assert_eq!(
+        query(&mut ws, "SELECT mz_unsafe.mz_sleep(1)"),
+        select_1,
+        "a request's execution must not count as idle time"
+    );
+    assert_eq!(
+        query(&mut ws, "COMMIT"),
+        ["CommandStarting", "CommandComplete COMMIT"],
+        "a request's execution must not count as idle time"
+    );
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        query(&mut ws, "SELECT 1"),
+        select_1,
+        "a session outside a transaction must not time out"
+    );
 }
 
 /// Implicit commit waits are outside result readiness, but explicit COMMIT executes the wait.
