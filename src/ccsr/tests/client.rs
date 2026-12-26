@@ -28,7 +28,7 @@ pub static SCHEMA_REGISTRY_URL: LazyLock<reqwest::Url> =
 
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(coverage, ignore)] // https://github.com/MaterializeInc/database-issues/issues/5588
-#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_method` on OS `linux`
+#[cfg_attr(miri, ignore)] // aws-lc-rs calls foreign functions, which miri can't run
 async fn test_client() -> Result<(), anyhow::Error> {
     let client = mz_ccsr::ClientConfig::new(SCHEMA_REGISTRY_URL.clone()).build()?;
 
@@ -147,7 +147,7 @@ async fn test_client() -> Result<(), anyhow::Error> {
 }
 
 #[mz_ore::test(tokio::test)]
-#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_method` on OS `linux`
+#[cfg_attr(miri, ignore)] // aws-lc-rs calls foreign functions, which miri can't run
 async fn test_client_subject_and_references() -> Result<(), anyhow::Error> {
     let client = mz_ccsr::ClientConfig::new(SCHEMA_REGISTRY_URL.clone()).build()?;
 
@@ -253,7 +253,7 @@ async fn test_client_subject_and_references() -> Result<(), anyhow::Error> {
 }
 
 #[mz_ore::test(tokio::test)]
-#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_method` on OS `linux`
+#[cfg_attr(miri, ignore)] // aws-lc-rs calls foreign functions, which miri can't run
 #[ignore] // TODO: Reenable when database-issues#6818 is fixed
 async fn test_client_errors() -> Result<(), anyhow::Error> {
     let invalid_schema_registry_url: reqwest::Url = "data::text/plain,Info".parse().unwrap();
@@ -298,7 +298,7 @@ async fn test_client_errors() -> Result<(), anyhow::Error> {
 }
 
 #[mz_ore::test(tokio::test)]
-#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_method` on OS `linux`
+#[cfg_attr(miri, ignore)] // aws-lc-rs calls foreign functions, which miri can't run
 async fn test_server_errors() -> Result<(), anyhow::Error> {
     // When the schema registry gracefully reports an error by including a
     // properly-formatted JSON document in the response, the specific error code
@@ -439,7 +439,7 @@ async fn count_schemas(client: &Client, subject_prefix: &str) -> Result<usize, a
 }
 
 #[mz_ore::test]
-#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_method` on OS `linux`
+#[cfg_attr(miri, ignore)] // aws-lc-rs calls foreign functions, which miri can't run
 fn test_invalid_tls_config_returns_error() {
     use mz_ccsr::tls::Certificate;
 
@@ -457,8 +457,9 @@ fn test_invalid_tls_config_returns_error() {
 
 /// A test certificate and its private key.
 struct TestCert {
-    key: openssl::pkey::PKey<openssl::pkey::Private>,
-    cert: openssl::x509::X509,
+    key: rcgen::KeyPair,
+    params: rcgen::CertificateParams,
+    cert: rcgen::Certificate,
 }
 
 impl TestCert {
@@ -499,89 +500,69 @@ impl TestCert {
         not_before: i64,
         not_after: i64,
     ) -> TestCert {
-        use openssl::asn1::Asn1Time;
-        use openssl::bn::{BigNum, MsbOption};
-        use openssl::ec::{EcGroup, EcKey};
-        use openssl::hash::MessageDigest;
-        use openssl::nid::Nid;
-        use openssl::pkey::PKey;
-        use openssl::x509::extension::{
-            BasicConstraints, ExtendedKeyUsage, SubjectAlternativeName,
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair, PKCS_ECDSA_P256_SHA256, SanType,
         };
-        use openssl::x509::{X509, X509NameBuilder};
 
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
-        let mut name = X509NameBuilder::new().unwrap();
-        for cn in cns {
-            name.append_entry_by_text("CN", cn).unwrap();
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::default();
+        // NOTE: rcgen keeps one value per DN type, so each extra common name
+        // goes in under the commonName OID as a custom type.
+        for (i, cn) in cns.iter().enumerate() {
+            let ty = if i == 0 {
+                DnType::CommonName
+            } else {
+                DnType::CustomDnType(vec![2, 5, 4, 3])
+            };
+            params.distinguished_name.push(ty, *cn);
         }
-        let name = name.build();
-        let mut serial = BigNum::new().unwrap();
-        serial.rand(64, MsbOption::MAYBE_ZERO, false).unwrap();
-
-        let mut cert = X509::builder().unwrap();
-        cert.set_version(2).unwrap();
-        cert.set_serial_number(&serial.to_asn1_integer().unwrap())
-            .unwrap();
-        cert.set_subject_name(&name).unwrap();
-        cert.set_issuer_name(issuer.map_or(&name, |i| i.cert.subject_name()))
-            .unwrap();
-        cert.set_pubkey(&key).unwrap();
-        let days_from_now = |days: i64| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-            Asn1Time::from_unix(i64::try_from(now).unwrap() + days * 86_400).unwrap()
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now + time::Duration::days(not_before);
+        params.not_after = now + time::Duration::days(not_after);
+        params.is_ca = if ca {
+            IsCa::Ca(BasicConstraints::Unconstrained)
+        } else {
+            IsCa::ExplicitNoCa
         };
-        cert.set_not_before(&days_from_now(not_before)).unwrap();
-        cert.set_not_after(&days_from_now(not_after)).unwrap();
-        let mut constraints = BasicConstraints::new();
-        constraints.critical();
-        if ca {
-            constraints.ca();
-        }
-        cert.append_extension(constraints.build().unwrap()).unwrap();
         if !ca {
-            let eku = ExtendedKeyUsage::new()
-                .server_auth()
-                .client_auth()
-                .build()
-                .unwrap();
-            cert.append_extension(eku).unwrap();
+            params.extended_key_usages = vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ];
         }
-        if dns_san.is_some() || ip_san.is_some() {
-            let mut san = SubjectAlternativeName::new();
-            if let Some(dns) = dns_san {
-                san.dns(dns);
-            }
-            if let Some(ip) = ip_san {
-                san.ip(ip);
-            }
-            let ctx = cert.x509v3_context(issuer.map(|i| &*i.cert), None);
-            cert.append_extension(san.build(&ctx).unwrap()).unwrap();
+        if let Some(dns) = dns_san {
+            params
+                .subject_alt_names
+                .push(SanType::DnsName(dns.try_into().unwrap()));
         }
-        let signer = issuer.map_or(&key, |i| &i.key);
-        cert.sign(signer, MessageDigest::sha256()).unwrap();
-        TestCert {
-            key,
-            cert: cert.build(),
+        if let Some(ip) = ip_san {
+            params
+                .subject_alt_names
+                .push(SanType::IpAddress(ip.parse().unwrap()));
         }
+        let cert = match issuer {
+            Some(issuer) => params
+                .signed_by(&key, &Issuer::from_params(&issuer.params, &issuer.key))
+                .unwrap(),
+            None => params.self_signed(&key).unwrap(),
+        };
+        TestCert { key, params, cert }
     }
 
     fn cert_pem(&self) -> Vec<u8> {
-        self.cert.to_pem().unwrap()
+        self.cert.pem().into_bytes()
+    }
+
+    fn key_pem(&self) -> Vec<u8> {
+        self.key.serialize_pem().into_bytes()
     }
 }
 
 /// Returns a PEM-encoded PKCS #8 key and a self-signed certificate for it.
 fn self_signed_pem() -> (Vec<u8>, Vec<u8>) {
     let cert = TestCert::new("ccsr-test", None, false, None);
-    (
-        cert.key.private_key_to_pem_pkcs8().unwrap(),
-        cert.cert_pem(),
-    )
+    (cert.key_pem(), cert.cert_pem())
 }
 
 const TLS_TEST_HOST: &str = "sr.test";
@@ -611,32 +592,43 @@ async fn start_tls_listener(
     server: &TestCert,
     client_ca: Option<&TestCert>,
 ) -> std::net::SocketAddr {
-    use openssl::ssl::{Ssl, SslAcceptor, SslMethod, SslVerifyMode};
+    use std::sync::Arc;
 
-    let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-    acceptor.set_private_key(&server.key).unwrap();
-    acceptor.set_certificate(&server.cert).unwrap();
-    if let Some(client_ca) = client_ca {
-        acceptor
-            .cert_store_mut()
-            .add_cert(client_ca.cert.clone())
-            .unwrap();
-        acceptor.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
-    }
-    let acceptor = acceptor.build();
+    use tokio_rustls::rustls;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::server::WebPkiClientVerifier;
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .unwrap();
+    let builder = match client_ca {
+        Some(client_ca) => {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(client_ca.cert.der().clone()).unwrap();
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .unwrap();
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let cert_chain: Vec<CertificateDer<'static>> = vec![server.cert.der().clone()];
+    let key = PrivateKeyDer::try_from(server.key.serialize_der()).unwrap();
+    let config = builder.with_single_cert(cert_chain, key).unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     mz_ore::task::spawn(|| "start_tls_server", async move {
         loop {
             let (conn, _) = listener.accept().await.unwrap();
-            let ssl = Ssl::new(acceptor.context()).unwrap();
-            let mut stream = tokio_openssl::SslStream::new(ssl, conn).unwrap();
+            let acceptor = acceptor.clone();
             mz_ore::task::spawn(|| "start_tls_server:conn", async move {
                 // Some tests expect the handshake to fail.
-                if std::pin::Pin::new(&mut stream).accept().await.is_err() {
+                let Ok(stream) = acceptor.accept(conn).await else {
                     return;
-                }
+                };
                 let service = service::service_fn(|_req| async {
                     Response::builder()
                         .status(StatusCode::OK)
@@ -652,7 +644,7 @@ async fn start_tls_listener(
 }
 
 #[mz_ore::test(tokio::test)]
-#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `OPENSSL_init_ssl` on OS `linux`
+#[cfg_attr(miri, ignore)] // aws-lc-rs calls foreign functions, which miri can't run
 async fn test_tls_server_verification() {
     use mz_ore::error::ErrorExt;
 
@@ -764,18 +756,14 @@ async fn test_tls_server_verification() {
 }
 
 #[mz_ore::test(tokio::test)]
-#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `OPENSSL_init_ssl` on OS `linux`
+#[cfg_attr(miri, ignore)] // aws-lc-rs calls foreign functions, which miri can't run
 async fn test_tls_client_identity_with_roots() {
     let ca = TestCert::new("ccsr test ca", None, true, None);
     let server = TestCert::new(TLS_TEST_HOST, Some(TLS_TEST_HOST), false, Some(&ca));
     let client_cert = TestCert::new("ccsr test client", None, false, Some(&ca));
     let addr = start_tls_listener(&server, Some(&ca)).await;
 
-    let identity = Identity::from_pem(
-        &client_cert.key.private_key_to_pem_pkcs8().unwrap(),
-        &client_cert.cert_pem(),
-    )
-    .unwrap();
+    let identity = Identity::from_pem(&client_cert.key_pem(), &client_cert.cert_pem()).unwrap();
     let client = tls_client_config(addr, &ca)
         .identity(identity)
         .build()
@@ -793,7 +781,7 @@ async fn test_tls_client_identity_with_roots() {
 }
 
 #[mz_ore::test]
-#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `OPENSSL_init_ssl` on OS `linux`
+#[cfg_attr(miri, ignore)] // aws-lc-rs calls foreign functions, which miri can't run
 fn test_pem_identity() {
     use mz_ccsr::tls::Certificate;
 
@@ -815,7 +803,7 @@ fn test_pem_identity() {
 }
 
 #[mz_ore::test]
-#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_method` on OS `linux`
+#[cfg_attr(miri, ignore)] // aws-lc-rs calls foreign functions, which miri can't run
 fn test_stack_from_pem_error() {
     // Note that this file has file has a malformed certificate after the end of
     // the private key. This is also not a private key in use anywhere to our
