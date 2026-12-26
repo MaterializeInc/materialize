@@ -590,6 +590,18 @@ pub const STATISTICS_RETENTION_DURATION: Config<Duration> = Config::new(
     ParameterScope::Environment,
 );
 
+/// Whether a source export that hits a fatal definite error keeps serving its last good contents.
+///
+/// Environment-scoped because it decides whether a definite error is written. Replicas that
+/// disagree would write different collection contents.
+pub const STORAGE_FREEZE_ON_DEFINITE_ERROR: Config<bool> = Config::new(
+    "storage_freeze_on_definite_error",
+    false,
+    "Prototype. Whether a source table that permanently loses its upstream keeps serving its last \
+    good contents, with an advancing frontier, instead of recording the error and closing.",
+    ParameterScope::Environment,
+);
+
 /// Adds the full set of all storage `Config`s.
 pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
     configs
@@ -628,6 +640,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&SINK_PROGRESS_SEARCH)
         .add(&SQL_SERVER_SOURCE_VALIDATE_RESTORE_HISTORY)
         .add(&STORAGE_DOWNGRADE_SINCE_DURING_FINALIZATION)
+        .add(&STORAGE_FREEZE_ON_DEFINITE_ERROR)
         .add(&STORAGE_ROCKSDB_CLEANUP_TRIES)
         .add(&STORAGE_ROCKSDB_USE_MERGE_OPERATOR)
         .add(&STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD)

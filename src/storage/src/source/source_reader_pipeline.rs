@@ -41,6 +41,7 @@ use mz_persist_client::cache::PersistClientCache;
 use mz_repr::{Diff, GlobalId, RelationDesc, Row};
 use mz_storage_types::configuration::StorageConfiguration;
 use mz_storage_types::controller::CollectionMetadata;
+use mz_storage_types::dyncfgs::STORAGE_FREEZE_ON_DEFINITE_ERROR;
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::{SourceConnection, SourceExport, SourceTimestamp};
 use mz_timely_util::antichain::AntichainExt;
@@ -56,18 +57,19 @@ use timely::dataflow::operators::core::Map as _;
 use timely::dataflow::operators::generic::OutputBuilder;
 use timely::dataflow::operators::generic::builder_rc::OperatorBuilder as OperatorBuilderRc;
 use timely::dataflow::operators::vec::Broadcast;
-use timely::dataflow::operators::{CapabilitySet, Inspect, Leave};
+use timely::dataflow::operators::{Capability, CapabilitySet, Inspect, Leave};
 use timely::dataflow::{Scope, StreamVec};
 use timely::order::TotalOrder;
-use timely::progress::frontier::MutableAntichain;
+use timely::progress::frontier::{AntichainRef, MutableAntichain};
 use timely::progress::{Antichain, Timestamp};
 use tokio::sync::{Semaphore, watch};
 use tokio_stream::wrappers::WatchStream;
-use tracing::trace;
+use tracing::{trace, warn};
 
 use crate::healthcheck::{HealthStatusMessage, HealthStatusUpdate};
 use crate::metrics::StorageMetrics;
 use crate::metrics::source::SourceMetrics;
+use crate::source::probe;
 use crate::source::reclock::ReclockOperator;
 use crate::source::types::{
     Probe, ResumeUppers, SourceMessage, SourceOutput, SourceRender, StackedCollection,
@@ -319,6 +321,10 @@ where
 
     let mut health_streams = vec![];
 
+    let freeze_enabled = STORAGE_FREEZE_ON_DEFINITE_ERROR.get(config.config.config_set());
+    // Every worker's freeze operator has to see the probes, whichever worker produces them.
+    let probe_stream = probe_stream.broadcast();
+
     for (id, export) in exports {
         let name = format!("SourceGenericStats({})", id);
         let mut builder = OperatorBuilderRc::new(name, scope.clone());
@@ -332,6 +338,10 @@ where
         let mut output = OutputBuilder::<_, CapacityContainerBuilder<_>>::from(output);
 
         let mut input = builder.new_input(export.inner, Pipeline);
+        // Disconnected from the outputs, because sources hold their probe capability at the
+        // minimum for as long as they run.
+        let mut probe_input =
+            builder.new_input_connection(probe_stream.clone(), Pipeline, std::iter::empty());
         export_collections.insert(id, new_export.as_collection());
 
         let bytes_read_counter = config.metrics.source_defs.bytes_read.clone();
@@ -341,14 +351,68 @@ where
             .expect("statistics initialized")
             .clone();
 
+        let committed_through = config
+            .resume_uppers
+            .get(&id)
+            .and_then(|upper| upper.as_option())
+            .and_then(|upper| upper.step_back());
+        let resume_position = Antichain::from_iter(
+            config
+                .source_resume_uppers
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .map(C::Time::decode_row),
+        );
+
         builder.build(move |mut caps| {
             let mut health_cap = Some(caps.remove(0));
+            let mut freezer = freeze_enabled
+                .then(|| ExportFreezer::new(caps.remove(0), committed_through, resume_position));
 
             move |frontiers| {
                 let mut last_status = None;
                 let mut health_output = health_output.activate();
 
+                probe_input.for_each(|_, probes| {
+                    if let Some(freezer) = &mut freezer {
+                        for probe in probes.drain(..) {
+                            freezer.observe_probe(probe);
+                        }
+                    }
+                });
+
                 if frontiers[0].is_empty() {
+                    if let Some(freezer) = &mut freezer {
+                        let released = freezer.advance(frontiers[0].frontier());
+                        let mut output = output.activate();
+                        for (cap, update) in released {
+                            if let (Err(error), Some(health_cap)) = (&update.0, &health_cap) {
+                                health_output.session(health_cap).give(HealthStatusMessage {
+                                    id: Some(id),
+                                    namespace: C::STATUS_NAMESPACE.clone(),
+                                    update: export_error_update(error),
+                                });
+                            }
+                            output.session(&cap).give(update);
+                        }
+                        if let (Some(frozen), Some(cap)) =
+                            (freezer.take_announcement(), health_cap.as_ref())
+                        {
+                            warn!("source({source_id}) export {id} froze: {frozen:?}");
+                            health_output.session(cap).give(HealthStatusMessage {
+                                id: Some(id),
+                                namespace: C::STATUS_NAMESPACE.clone(),
+                                update: HealthStatusUpdate::stalled(
+                                    frozen.error,
+                                    Some(format!(
+                                        "frozen: last good as of {}, upstream position {}",
+                                        frozen.last_good, frozen.position,
+                                    )),
+                                ),
+                            });
+                        }
+                    }
                     health_cap = None;
                     return;
                 }
@@ -368,16 +432,11 @@ where
                                 // All errors coming into the data stream are definite.
                                 // Downstream consumers of this data will preserve this
                                 // status.
-                                let hint = match error {
-                                    DataflowError::SourceError(e) if e.hint.is_some() => {
-                                        e.hint.as_deref().map(str::to_string)
-                                    }
-                                    _ => Some(
-                                        "retracting the errored value may resume the source"
-                                            .to_string(),
-                                    ),
-                                };
-                                let update = HealthStatusUpdate::stalled(error.to_string(), hint);
+                                // Whether this error freezes the export is not known yet.
+                                if freeze_enabled {
+                                    continue;
+                                }
+                                let update = export_error_update(error);
                                 let status = HealthStatusMessage {
                                     id: Some(id),
                                     namespace: C::STATUS_NAMESPACE.clone(),
@@ -390,9 +449,29 @@ where
                             }
                         }
                     }
+                    if let Some(freezer) = &mut freezer {
+                        freezer.withhold_errors(data);
+                    }
                     let mut output = output.activate();
                     output.session(&cap).give_container(data);
                 });
+
+                if let Some(freezer) = &mut freezer {
+                    let released = freezer.advance(frontiers[0].frontier());
+                    let mut output = output.activate();
+                    for (cap, update) in released {
+                        if let Err(error) = &update.0 {
+                            health_output
+                                .session(&health_cap)
+                                .give(HealthStatusMessage {
+                                    id: Some(id),
+                                    namespace: C::STATUS_NAMESPACE.clone(),
+                                    update: export_error_update(error),
+                                });
+                        }
+                        output.session(&cap).give(update);
+                    }
+                }
             }
         });
     }
@@ -407,7 +486,7 @@ where
     // the recursion limit. `inspect_core` has no such bound, so the cascade
     // never starts. We iterate the container by hand to recover the per-item
     // callback.
-    probe_stream.broadcast().inspect_core(move |event| {
+    probe_stream.inspect_core(move |event| {
         if let Ok((_, data)) = event {
             for probe in data {
                 // We don't care if the receiver is gone
@@ -421,6 +500,170 @@ where
         health.concatenate_flatten::<_, CapacityContainerBuilder<_>>(health_streams),
         tokens,
     )
+}
+
+fn export_error_update(error: &DataflowError) -> HealthStatusUpdate {
+    let hint = match error {
+        DataflowError::SourceError(e) if e.hint.is_some() => e.hint.as_deref().map(str::to_string),
+        _ => Some("retracting the errored value may resume the source".to_string()),
+    };
+    HealthStatusUpdate::stalled(error.to_string(), hint)
+}
+
+/// Keeps the export of a source that hit a fatal error open, without the error.
+///
+/// A fatal error is one that is followed by the export's frontier becoming empty. An error the
+/// frontier later passes belongs to the data, such as an undecodable row, and is released
+/// unchanged. Telling the two apart requires withholding every error until the frontier moves.
+///
+/// Once frozen, the export's frontier follows the probed upstream frontier, which claims that
+/// nothing happened upstream after the last ingested update. Because of that claim the frontier no
+/// longer tells how old the contents are, so freezing reports the time and position at which the
+/// export was last known to match the upstream.
+///
+/// NOTE: Every restart of a frozen export freezes and reports again, with a later time taken from
+/// the advanced frontier. Only the earliest report of an export is correct.
+///
+/// TODO: Frozenness is not durable. An export whose source outlives it, for example after a
+/// `TRUNCATE`, resumes past the error on restart and ingests later upstream changes. A source that
+/// is itself lost meets the same error again and refreezes.
+struct ExportFreezer<T: Timestamp> {
+    /// Held at the input frontier while the export is live. Empty once this worker has no part in
+    /// keeping the export open.
+    caps: CapabilitySet<T>,
+    withheld: Vec<ExportUpdate<T>>,
+    /// Whether there are contents to serve. An export that fails before its snapshot has none, and
+    /// must report the error instead of appearing empty.
+    has_data: bool,
+    frozen: bool,
+    announcement: Option<Frozen>,
+    probed: Antichain<T>,
+    /// Probes the export has not caught up with, in the order they were taken.
+    pending_probes: VecDeque<Probe<T>>,
+    /// The latest time at which the export was known to match the upstream.
+    last_good: Option<mz_repr::Timestamp>,
+    /// How far into the upstream the export has ingested.
+    position: Antichain<T>,
+}
+
+/// What an export reports about itself when it freezes.
+#[derive(Debug)]
+struct Frozen {
+    error: String,
+    last_good: String,
+    position: String,
+}
+
+type ExportUpdate<T> = (Result<SourceMessage, DataflowError>, T, Diff);
+
+impl<T: SourceTimestamp> ExportFreezer<T> {
+    fn new(
+        cap: Capability<T>,
+        committed_through: Option<mz_repr::Timestamp>,
+        position: Antichain<T>,
+    ) -> Self {
+        Self {
+            caps: CapabilitySet::from_elem(cap),
+            withheld: Vec::new(),
+            has_data: committed_through.is_some(),
+            frozen: false,
+            announcement: None,
+            probed: Antichain::from_elem(T::minimum()),
+            pending_probes: VecDeque::new(),
+            last_good: committed_through,
+            position,
+        }
+    }
+
+    fn observe_probe(&mut self, probe: Probe<T>) {
+        if PartialOrder::less_equal(&self.probed, &probe.upstream_frontier) {
+            self.probed = probe.upstream_frontier.clone();
+        }
+        if !self.frozen && !self.caps.is_empty() {
+            self.pending_probes.push_back(probe);
+        }
+        self.follow_probe();
+    }
+
+    fn withhold_errors(&mut self, data: &mut Vec<ExportUpdate<T>>) {
+        if data.iter().any(|(message, _, _)| message.is_err()) {
+            let (errors, oks) = data.drain(..).partition(|(message, _, _)| message.is_err());
+            *data = oks;
+            let errors: Vec<_> = errors;
+            self.withheld.extend(errors);
+        }
+    }
+
+    /// Reacts to the export's input frontier, returning the withheld errors to emit.
+    fn advance(&mut self, frontier: AntichainRef<'_, T>) -> Vec<(Capability<T>, ExportUpdate<T>)> {
+        if self.frozen || self.caps.is_empty() {
+            return Vec::new();
+        }
+
+        if frontier.is_empty() {
+            // Only the worker that saw the error keeps the export open. That is enough to hold
+            // back the global frontier.
+            if self.has_data && !self.withheld.is_empty() {
+                self.frozen = true;
+                let error = match self.withheld.drain(..).next_back() {
+                    Some((Err(error), _, _)) => error.to_string(),
+                    _ => unreachable!("only errors are withheld"),
+                };
+                self.pending_probes.clear();
+                self.announcement = Some(Frozen {
+                    error,
+                    last_good: self.last_good.map_or_else(
+                        || "unknown".into(),
+                        |ts| mz_ore::now::to_datetime(ts.into()).to_rfc3339(),
+                    ),
+                    position: self.position.pretty().to_string(),
+                });
+                self.follow_probe();
+                return Vec::new();
+            }
+            let released = std::mem::take(&mut self.withheld);
+            let released = released
+                .into_iter()
+                .map(|update| (self.caps.delayed(&update.1), update))
+                .collect();
+            self.caps = CapabilitySet::new();
+            return released;
+        }
+
+        let (withheld, released): (Vec<_>, Vec<_>) = std::mem::take(&mut self.withheld)
+            .into_iter()
+            .partition(|(_, time, _)| frontier.less_equal(time));
+        self.withheld = withheld;
+        let released = released
+            .into_iter()
+            .map(|update| (self.caps.delayed(&update.1), update))
+            .collect();
+        if !frontier.less_equal(&T::minimum()) {
+            self.has_data = true;
+            self.position = frontier.to_owned();
+            while let Some(probe) = self.pending_probes.pop_front_if(|probe| {
+                PartialOrder::less_equal(&probe.upstream_frontier.borrow(), &frontier)
+            }) {
+                self.last_good = self.last_good.max(Some(probe.probe_ts));
+            }
+        }
+        self.caps.downgrade(frontier.iter());
+        released
+    }
+
+    fn follow_probe(&mut self) {
+        // An empty probe means the source finished, which a frozen export must not.
+        if self.frozen && !self.probed.is_empty() {
+            let current = Antichain::from_iter(self.caps.iter().map(|cap| cap.time().clone()));
+            if PartialOrder::less_equal(&current, &self.probed) {
+                self.caps.downgrade(self.probed.iter());
+            }
+        }
+    }
+
+    fn take_announcement(&mut self) -> Option<Frozen> {
+        self.announcement.take()
+    }
 }
 
 /// Mints new contents for the remap shard based on summaries about the source
@@ -447,7 +690,7 @@ where
         source_exports: _,
         worker_id,
         worker_count,
-        timestamp_interval: _,
+        timestamp_interval,
         remap_metadata,
         as_of,
         resume_uppers: _,
@@ -457,7 +700,7 @@ where
         persist_clients,
         statistics: _,
         shared_remap_upper,
-        config: _,
+        config,
         remap_collection_id,
         busy_signal: _,
     } = config;
@@ -523,6 +766,14 @@ where
         cap_set.downgrade(initial_batch.upper);
 
         let mut prev_probe_ts: Option<mz_repr::Timestamp> = None;
+        // With freezing enabled, the clock outlives the source reader so that frozen exports keep
+        // advancing.
+        //
+        // TODO: This also keeps sources that finish without an error open. The reader has to report
+        // why it stopped before this can be anything but a prototype.
+        let freeze_enabled = STORAGE_FREEZE_ON_DEFINITE_ERROR.get(config.config_set());
+        let mut last_upstream: Option<Antichain<FromTime>> = None;
+        let mut frozen_ticker = probe::Ticker::new(move || timestamp_interval, now_fn.clone());
 
         while !cap_set.is_empty() {
             // We only mint bindings after a successful probe.
@@ -533,15 +784,23 @@ where
                     _ => false,
                 })
                 .await
-                .map(|probe| (*probe).clone())
-                .unwrap_or_else(|_| {
-                    Some(Probe {
-                        probe_ts: now_fn().into(),
-                        upstream_frontier: Antichain::new(),
-                    })
-                });
+                .map(|probe| (*probe).clone());
+            let new_probe = match (new_probe, &last_upstream) {
+                (Ok(probe), _) => probe,
+                (Err(_), Some(upstream_frontier)) if freeze_enabled => Some(Probe {
+                    probe_ts: frozen_ticker.tick().await,
+                    upstream_frontier: upstream_frontier.clone(),
+                }),
+                (Err(_), _) => Some(Probe {
+                    probe_ts: now_fn().into(),
+                    upstream_frontier: Antichain::new(),
+                }),
+            };
 
             let probe = new_probe.expect("known to be Some");
+            if !probe.upstream_frontier.is_empty() {
+                last_upstream = Some(probe.upstream_frontier.clone());
+            }
             prev_probe_ts = Some(probe.probe_ts);
 
             let binding_ts = probe.probe_ts;

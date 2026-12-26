@@ -230,14 +230,23 @@ impl SourceRender for PostgresSourceConnection {
         // N.B. Note that we don't check ssh tunnel statuses here. We could, but immediately on
         // restart we are going to set the status to an ssh error correctly, so we don't do this
         // extra work.
+        let freeze = mz_storage_types::dyncfgs::STORAGE_FREEZE_ON_DEFINITE_ERROR
+            .get(config.config.config_set());
         let errs = snapshot_err.concat(repl_err).map(move |err| {
-            // This update will cause the dataflow to restart
             let err_string = err.display_with_causes().to_string();
             let hint = match &err {
                 ReplicationError::Definite(err) => err.hint(),
                 ReplicationError::Transient(_) => None,
             };
-            let update = HealthStatusUpdate::halting(err_string.clone(), hint);
+            let update = match &err {
+                // A restart would find the same error, and frozen exports are never sealed, so
+                // halting here restarts the dataflow forever.
+                ReplicationError::Definite(_) if freeze => {
+                    HealthStatusUpdate::stalled(err_string, hint)
+                }
+                // This update will cause the dataflow to restart
+                _ => HealthStatusUpdate::halting(err_string, hint),
+            };
 
             let namespace = match err {
                 ReplicationError::Transient(err)
