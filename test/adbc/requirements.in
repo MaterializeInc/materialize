@@ -4,4 +4,4 @@
 adbc-driver-manager==1.13.0
 adbc-driver-postgresql==1.13.0
 duckdb==2.0.1
-pyarrow==26.0.1
+pyarrow==27.0.0
