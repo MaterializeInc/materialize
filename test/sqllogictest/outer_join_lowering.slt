@@ -772,6 +772,97 @@ Target cluster: quickstart
 
 EOF
 
+# An ON clause without an equality between the inputs still uses the equijoin strategy, with no
+# join keys. The matched-row `Distinct`s key on no columns and read each input, not the cross product.
+query T multiline
+EXPLAIN DECORRELATED PLAN WITH(humanized expressions, arity) FOR
+SELECT facts.facts_k01, dim01.dim01_k01
+FROM left_joins_raw.facts LEFT JOIN left_joins_raw.dim01 ON true;
+----
+With
+  cte l0 =
+    CrossJoin // { arity: 9 }
+      Constant // { arity: 0 }
+        - ()
+      Get materialize.left_joins_raw.facts // { arity: 9 }
+  cte l1 =
+    CrossJoin // { arity: 6 }
+      Constant // { arity: 0 }
+        - ()
+      Get materialize.left_joins_raw.dim01 // { arity: 6 }
+Return // { arity: 2 }
+  Project (#0{facts_k01}, #9{dim01_k01}) // { arity: 2 }
+    Union // { arity: 15 }
+      Map (null, null, null, null, null, null) // { arity: 15 }
+        Union // { arity: 9 }
+          Negate // { arity: 9 }
+            Project (#0{facts_k01}..=#8{facts_d05}) // { arity: 9 }
+              CrossJoin // { arity: 9 }
+                Get l0 // { arity: 9 }
+                Project () // { arity: 0 }
+                  CrossJoin // { arity: 0 }
+                    Distinct project=[] // { arity: 0 }
+                      Project () // { arity: 0 }
+                        Get l0 // { arity: 9 }
+                    Distinct project=[] // { arity: 0 }
+                      Project () // { arity: 0 }
+                        Get l1 // { arity: 6 }
+          Get l0 // { arity: 9 }
+      Project (#0{facts_k01}..=#14{dim01_d05}) // { arity: 15 }
+        CrossJoin // { arity: 15 }
+          Get l0 // { arity: 9 }
+          Get l1 // { arity: 6 }
+
+Target cluster: quickstart
+
+EOF
+
+# A WHERE on the preserved side still filters `facts` below the cross product.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT facts.facts_k01, dim01.dim01_k01
+FROM left_joins_raw.facts LEFT JOIN left_joins_raw.dim01 ON dim01.dim01_d01 > 3
+WHERE facts.facts_d01 = 5;
+----
+Explained Query:
+  With
+    cte l0 =
+      Project (#0{facts_k01})
+        Filter (#4{facts_d01} = 5)
+          ReadStorage materialize.left_joins_raw.facts
+    cte l1 =
+      ArrangeBy keys=[[]]
+        Get l0
+    cte l2 =
+      Project (#0{dim01_k01})
+        Filter (#1{dim01_d01} > 3)
+          ReadStorage materialize.left_joins_raw.dim01
+  Return
+    Union
+      Map (null)
+        Union
+          Negate
+            CrossJoin type=differential
+              Get l1
+              ArrangeBy keys=[[]]
+                Distinct project=[]
+                  Project ()
+                    Get l2
+          Get l0
+      CrossJoin type=differential
+        Get l1
+        ArrangeBy keys=[[]]
+          Get l2
+
+Source materialize.left_joins_raw.facts
+  filter=((#4{facts_d01} = 5))
+Source materialize.left_joins_raw.dim01
+  filter=((#1{dim01_d01} > 3))
+
+Target cluster: quickstart
+
+EOF
+
 # The following tests are for the EXPLAIN override of this
 # feature flag, so we want to disable it.
 simple conn=mz_system,user=mz_system

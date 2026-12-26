@@ -44,36 +44,35 @@ FROM (a LEFT JOIN b ON b.x = b.y) LEFT JOIN c ON b.k = c.k
 Explained Query:
   With
     cte l0 =
-      CrossJoin type=differential
-        ArrangeBy keys=[[]]
-          ReadStorage materialize.public.a
-        ArrangeBy keys=[[]]
-          Filter (#0 = #1)
-            ReadStorage materialize.public.b
+      ArrangeBy keys=[[]]
+        ReadStorage materialize.public.a
     cte l1 =
-      Union
-        Get l0
-        Project (#0, #2..=#4)
-          Map (null, null, null)
-            Join on=(#0 = #1) type=differential
-              ArrangeBy keys=[[#0]]
-                Union
-                  Negate
-                    Distinct project=[#0]
-                      Project (#0)
-                        Get l0
-                  Distinct project=[#0]
-                    ReadStorage materialize.public.a
-              ArrangeBy keys=[[#0]]
-                ReadStorage materialize.public.a
+      Filter (#0{x} = #1{y})
+        ReadStorage materialize.public.b
     cte l2 =
+      Union
+        Map (null, null, null)
+          Union
+            Negate
+              CrossJoin type=differential
+                Get l0
+                ArrangeBy keys=[[]]
+                  Distinct project=[]
+                    Project ()
+                      Get l1
+            ReadStorage materialize.public.a
+        CrossJoin type=differential
+          Get l0
+          ArrangeBy keys=[[]]
+            Get l1
+    cte l3 =
       ArrangeBy keys=[[#3{k}]]
         Filter (#3{k}) IS NOT NULL
-          Get l1
-    cte l3 =
+          Get l2
+    cte l4 =
       Project (#0..=#3)
         Join on=(#3{k} = #4{k}) type=differential
-          Get l2
+          Get l3
           ArrangeBy keys=[[#0{k}]]
             Filter (#0{k}) IS NOT NULL
               ReadStorage materialize.public.c
@@ -84,18 +83,18 @@ Explained Query:
           Negate
             Project (#0..=#3)
               Join on=(#3{k} = #4) type=differential
-                Get l2
+                Get l3
                 ArrangeBy keys=[[#0]]
                   Distinct project=[#0]
                     Project (#3)
-                      Get l3
-          Get l1
+                      Get l4
+          Get l2
       Project (#0..=#3, #3)
-        Get l3
+        Get l4
 
 Source materialize.public.a
 Source materialize.public.b
-  filter=((#0 = #1))
+  filter=((#0{x} = #1{y}))
 Source materialize.public.c
   filter=((#0{k}) IS NOT NULL)
 
@@ -126,36 +125,35 @@ FROM (a LEFT JOIN b ON b.x = b.y) LEFT JOIN c ON b.k = c.k
 Explained Query:
   With
     cte l0 =
-      CrossJoin type=differential
-        ArrangeBy keys=[[]]
-          ReadStorage materialize.public.a
-        ArrangeBy keys=[[]]
-          Filter (#0 = #1)
-            ReadStorage materialize.public.b
+      ArrangeBy keys=[[]]
+        ReadStorage materialize.public.a
     cte l1 =
-      Union
-        Get l0
-        Project (#0, #2..=#4)
-          Map (null, null, null)
-            Join on=(#0 = #1) type=differential
-              ArrangeBy keys=[[#0]]
-                Union
-                  Negate
-                    Distinct project=[#0]
-                      Project (#0)
-                        Get l0
-                  Distinct project=[#0]
-                    ReadStorage materialize.public.a
-              ArrangeBy keys=[[#0]]
-                ReadStorage materialize.public.a
+      Filter (#0{x} = #1{y})
+        ReadStorage materialize.public.b
     cte l2 =
+      Union
+        Map (null, null, null)
+          Union
+            Negate
+              CrossJoin type=differential
+                Get l0
+                ArrangeBy keys=[[]]
+                  Distinct project=[]
+                    Project ()
+                      Get l1
+            ReadStorage materialize.public.a
+        CrossJoin type=differential
+          Get l0
+          ArrangeBy keys=[[]]
+            Get l1
+    cte l3 =
       ArrangeBy keys=[[#3{k}]]
         Filter (#3{k}) IS NOT NULL
-          Get l1
-    cte l3 =
+          Get l2
+    cte l4 =
       Project (#0..=#3)
         Join on=(#3{k} = #4{k}) type=differential
-          Get l2
+          Get l3
           ArrangeBy keys=[[#0{k}]]
             Filter (#0{k}) IS NOT NULL
               ReadStorage materialize.public.c
@@ -166,18 +164,18 @@ Explained Query:
           Negate
             Project (#0..=#3)
               Join on=(#3{k} = #4) type=differential
-                Get l2
+                Get l3
                 ArrangeBy keys=[[#0]]
                   Distinct project=[#0]
                     Project (#3)
-                      Get l3
-          Get l1
+                      Get l4
+          Get l2
       Project (#0..=#3, #3)
-        Get l3
+        Get l4
 
 Source materialize.public.a
 Source materialize.public.b
-  filter=((#0 = #1))
+  filter=((#0{x} = #1{y}))
 Source materialize.public.c
   filter=((#0{k}) IS NOT NULL)
 
