@@ -23,11 +23,12 @@
 //! potentially unbounded live backlog. Reads are copy-out
 //! ([`ChunkHandle::read_into`]): a resident slot is copied and an evicted
 //! extent decompressed straight into the caller's buffer, all under the
-//! chunk's state lock, so no reference into pool memory escapes the pool and
-//! a read leaves residency untouched. The backing is the extent store of the
-//! design's Layer 1: a slot in a pool-owned anonymous-memory extent arena
-//! holding the chunk's lz4-compressed bytes, later paged to swap or demoted
-//! to file per the pool's [`ExtentBackend`].
+//! chunk's state lock, and a read leaves residency untouched. The one
+//! reference into pool memory that escapes is a [`SlotRead`], which borrows a
+//! resident slot and is counted so that the slot outlives it. The backing is
+//! the extent store of the design's Layer 1: a slot in a pool-owned
+//! anonymous-memory extent arena holding the chunk's lz4-compressed bytes,
+//! later paged to swap or demoted to file per the pool's [`ExtentBackend`].
 //!
 //! Memory descends a ladder of tiers, each with its own ceiling and each
 //! cheaper to vacate than the one above:
@@ -69,6 +70,7 @@ mod testing;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -534,9 +536,11 @@ pub struct Pool(Arc<PoolInner>);
 /// toward each other skip instead of deadlocking.
 ///
 /// Reads copy out under the chunk's state lock, the same lock eviction
-/// takes, so there is no reader-side count and no reader the evictor must
-/// account for. The exception is a plain read of an extent demoted to file,
-/// which copies out after the unlock, sound per `Home::File` in `extent.rs`.
+/// takes, so the evictor has no copy-out reader to account for. The
+/// exception is a plain read of an extent demoted to file, which copies out
+/// after the unlock, sound per `Home::File` in `extent.rs`. A
+/// [`SlotRead`] reads the slot in place after the unlock, and is counted in
+/// `ChunkState::readers` so that nothing releases the slot under it.
 #[derive(Debug)]
 struct PoolInner {
     /// Resident-bytes target, enforced against evictable bytes (resident
@@ -806,9 +810,19 @@ struct ChunkState {
     /// The chunk's slot index within its class's region, held exactly while
     /// the chunk occupies pool memory (the resident states and
     /// `WriteInFlight`). Eviction returns the slot to the region free list.
-    /// Reads copy the slot out under the state lock; no pointer into the
-    /// slot outlives the lock under which it was formed.
+    /// Reads copy the slot out under the state lock, and no pointer into the
+    /// slot outlives that lock except a [`SlotRead`]'s.
     slot: Option<u32>,
+    /// Live [`SlotRead`]s of the slot. While nonzero, budget eviction, the
+    /// eviction hand-off to spill threads, and slot stealing skip the chunk,
+    /// which are the paths that release a live chunk's slot.
+    readers: u32,
+    /// Set when budget enforcement dropped the chunk's queue entry because
+    /// `readers` was nonzero. The last [`SlotRead`] to drop clears it and
+    /// queues the chunk again, so a pass never revisits a borrowed chunk:
+    /// revisiting costs every over-budget insert a walk over all borrowed
+    /// chunks, quadratic over a merge that writes while it reads.
+    parked: bool,
     /// The resident body of a chunk inserted by [`Pool::insert_typed`], in
     /// place of a slot. A resident chunk holds at most one of `slot` and
     /// `typed`; eviction drops whichever it holds.
@@ -844,6 +858,8 @@ impl ChunkMeta {
                 touched: false,
                 freed: false,
                 slot,
+                readers: 0,
+                parked: false,
                 typed: None,
                 extent: None,
                 oversize,
@@ -1580,6 +1596,9 @@ impl PoolInner {
                     // and charged then. Charging it again would end the pass
                     // before it reaches the overage it saw.
                     true
+                } else if state.readers > 0 {
+                    state.parked = true;
+                    false
                 } else if state.touched {
                     state.touched = false;
                     true
@@ -1613,7 +1632,7 @@ impl PoolInner {
     }
 
     fn evict_locked(&self, meta: &Arc<ChunkMeta>, state: &mut ChunkState) {
-        if state.freed || (state.slot.is_none() && state.typed.is_none()) {
+        if state.freed || state.readers > 0 || (state.slot.is_none() && state.typed.is_none()) {
             return;
         }
         match state.residency {
@@ -1624,9 +1643,8 @@ impl PoolInner {
                 let extent = match (state.slot, state.typed.as_deref()) {
                     (Some(slot), _) => {
                         // SAFETY: the slot belongs to this live chunk and the
-                        // state lock is held, so nothing else touches the
-                        // slot while this borrow is live (reads copy out
-                        // under the same lock).
+                        // state lock is held, so nothing writes or releases
+                        // the slot while this borrow is live.
                         let data = unsafe { self.slot_data(meta, slot) };
                         Extent::write(&self.extent_arena, data, meta.codec, Scratch::Shrink)
                     }
@@ -1648,8 +1666,8 @@ impl PoolInner {
             }
             Residency::WriteInFlight | Residency::Evicted | Residency::Oversize => return,
         }
-        // `release_slot`'s precondition holds: the state lock is held and
-        // `!freed` was checked above under it.
+        // `release_slot`'s precondition holds: the state lock is held, and
+        // `!freed` and `readers == 0` were checked above under it.
         self.release_resident(meta, state);
         state.residency = Residency::Evicted;
     }
@@ -1910,7 +1928,9 @@ impl PoolInner {
             }
             SpillKind::Evict => {
                 // `release_slot`'s precondition holds: the state lock is
-                // held and `!freed` was observed under it.
+                // held, `!freed` was observed under it, and `readers` is zero
+                // because `spill_handoff` requires that and `read_in_place`
+                // declines a `WriteInFlight` chunk.
                 self.counters
                     .evictions_compress
                     .fetch_add(1, Ordering::Relaxed);
@@ -1954,8 +1974,9 @@ impl PoolInner {
     /// slot reuse faults no pages and skips the kernel's page zeroing.
     ///
     /// Precondition: the caller holds the chunk's state lock, and no
-    /// reference into the slot exists — copy-out reads borrow the slot only
-    /// under that same lock, and a `WriteInFlight` chunk's unlocked
+    /// reference into the slot exists. That takes `readers == 0`, since a
+    /// [`SlotRead`] borrows the slot without the lock. Copy-out reads borrow
+    /// it only under the lock, and a `WriteInFlight` chunk's unlocked
     /// compression read belongs to the spill thread, which is the only
     /// caller that releases the slot in that state. This is what makes the
     /// `dontneed` below sound, and what makes keeping a warm slot's stale
@@ -2209,7 +2230,11 @@ impl PoolInner {
                     Residency::BackedResident => {}
                 }
                 // A typed victim has no slot to hand over.
-                if state.touched || meta.class != Some(class) || state.slot.is_none() {
+                if state.touched
+                    || state.readers > 0
+                    || meta.class != Some(class)
+                    || state.slot.is_none()
+                {
                     self.queue(band).push_back(weak);
                     continue;
                 }
@@ -2860,6 +2885,7 @@ impl PoolInner {
         // the missing slot.
         if state.residency != Residency::UnbackedResident
             || state.freed
+            || state.readers > 0
             || (state.slot.is_none() && state.typed.is_none())
             || !self.spill_eligible()
         {
@@ -3191,6 +3217,88 @@ impl ChunkHandle {
         let _ = range;
         self.prefetch();
     }
+
+    /// Whether the chunk's contents sit resident in a slot, so that
+    /// [`ChunkHandle::read_in_place`] would borrow them. Advisory: a
+    /// concurrent eviction can change the answer as soon as it returns.
+    pub fn is_in_slot(&self) -> bool {
+        let state = self.meta.state();
+        Self::readable_in_place(&state).is_some()
+    }
+
+    /// Borrows the chunk's contents in place while they sit resident in a
+    /// slot, and returns `None` in every other state, where the caller copies
+    /// with [`ChunkHandle::read_into`]. Like the copy-out reads, it leaves
+    /// the chunk's residency and accounting untouched.
+    ///
+    /// The slot stays put until the borrow drops, so hold one only for a
+    /// bounded stretch of work. Its bytes count toward the budget but cannot
+    /// be evicted meanwhile.
+    ///
+    /// NOTE: a budget pass takes a borrowed chunk off the eviction queue,
+    /// and the last borrow to drop queues it again without enforcing the
+    /// budget. The overage waits for the next insert or budget shrink.
+    pub fn read_in_place(&self) -> Option<SlotRead<'_>> {
+        let mut state = self.meta.state();
+        let slot = Self::readable_in_place(&state)?;
+        // Checked because a wrapped count would let the slot go while a read lives, and
+        // `mem::forget` on reads can drive it there from safe code.
+        state.readers = state.readers.checked_add(1)?;
+        state.touched = true;
+        let start = self.meta.pool.region_of(&self.meta).slot_ptr(slot);
+        Some(SlotRead {
+            handle: self,
+            words: NonNull::new(start.cast::<u64>()).expect("slot pointers are non-null"),
+        })
+    }
+
+    /// The slot a [`SlotRead`] may borrow, if any. A `WriteInFlight` chunk
+    /// is excluded because an evicting spill thread releases its slot at
+    /// the commit without consulting `readers`.
+    fn readable_in_place(state: &ChunkState) -> Option<u32> {
+        match state.residency {
+            Residency::UnbackedResident | Residency::BackedResident => state.slot,
+            Residency::WriteInFlight | Residency::Evicted | Residency::Oversize => None,
+        }
+    }
+}
+
+/// A chunk's contents read in place from its slot, from
+/// [`ChunkHandle::read_in_place`]. The slot is not released while this
+/// lives, and the borrow of the handle keeps the chunk from being freed.
+#[derive(Debug)]
+pub struct SlotRead<'a> {
+    handle: &'a ChunkHandle,
+    /// The start of the handle's slot.
+    words: NonNull<u64>,
+}
+
+impl SlotRead<'_> {
+    /// The chunk's contents.
+    pub fn words(&self) -> &[u64] {
+        // SAFETY: `words` points at the slot `read_in_place` found under the
+        // state lock. The slot is not released while `readers` counts this
+        // read (every release path checks it, and `ChunkHandle::drop` cannot
+        // run while `handle` is borrowed), chunks are immutable after insert,
+        // and spill threads only read the slot, so it holds `len` words that
+        // nothing writes for as long as `self` lives.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr(), self.handle.meta.len) }
+    }
+}
+
+impl Drop for SlotRead<'_> {
+    fn drop(&mut self) {
+        let meta = &self.handle.meta;
+        let mut state = meta.state();
+        state.readers -= 1;
+        // Queued under the state lock, the order re-admission also takes.
+        // No queue holder blocks on a state lock, so this cannot deadlock.
+        if state.readers == 0 && std::mem::take(&mut state.parked) {
+            meta.pool
+                .queue(band(meta.depth))
+                .push_back(Arc::downgrade(meta));
+        }
+    }
 }
 
 impl Drop for ChunkHandle {
@@ -3204,8 +3312,9 @@ impl Drop for ChunkHandle {
         }
         let len_bytes = u64::cast_from(self.meta.len_bytes());
         // `release_slot`'s precondition holds in every arm below: the handle
-        // is being dropped, so no copy-out read (which borrows the handle)
-        // is in progress, and `freed` was set under the state lock held
+        // is being dropped, so no read (a copy-out or a `SlotRead`, both of
+        // which borrow the handle) is in progress, and `freed` was set under
+        // the state lock held
         // here, so concurrent queue visitors skip the chunk.
         match state.residency {
             Residency::UnbackedResident => {
@@ -3979,6 +4088,144 @@ mod tests {
         assert_eq!(stats.admissions_denied, 0);
         assert_eq!(stats.resident_bytes, 0);
         assert_eq!(stats.frees, 1);
+    }
+
+    #[mz_ore::test]
+    fn read_in_place_holds_the_slot_until_dropped() {
+        let pool = test_pool(256 << 20);
+        let orig = payload(SMALL, 90);
+        let handle = insert(&pool, &mut orig.clone());
+        let borrowed = handle
+            .read_in_place()
+            .expect("a resident chunk reads in place");
+        assert_eq!(borrowed.words(), &orig[..]);
+
+        pool.evict(&handle);
+        pool.set_budget(0);
+        assert_eq!(
+            handle.residency(),
+            Residency::UnbackedResident,
+            "a borrowed slot is not evicted",
+        );
+        assert_eq!(borrowed.words(), &orig[..]);
+
+        drop(borrowed);
+        pool.enforce_budget();
+        assert_eq!(handle.residency(), Residency::Evicted);
+        assert!(!handle.is_in_slot());
+        assert!(
+            handle.read_in_place().is_none(),
+            "an evicted chunk reads by copy"
+        );
+        assert_eq!(read(&handle), orig);
+    }
+
+    #[mz_ore::test]
+    fn a_borrowed_chunk_is_not_handed_to_spill_threads() {
+        let pool = test_pool(256 << 20);
+        pool.enable_spill_without_threads();
+        let orig = payload(SMALL, 92);
+        let handle = insert(&pool, &mut orig.clone());
+        let borrowed = handle
+            .read_in_place()
+            .expect("a resident chunk reads in place");
+        pool.evict(&handle);
+        assert_eq!(handle.residency(), Residency::UnbackedResident);
+        assert_eq!(pool.stats().spill_scheduled, 0);
+        assert_eq!(borrowed.words(), &orig[..]);
+
+        drop(borrowed);
+        pool.evict(&handle);
+        assert_eq!(handle.residency(), Residency::WriteInFlight);
+        assert!(pool.spill_step());
+        assert_eq!(handle.residency(), Residency::Evicted);
+        assert_eq!(read(&handle), orig);
+    }
+
+    #[mz_ore::test]
+    fn read_in_place_declines_at_the_reader_limit() {
+        let pool = test_pool(256 << 20);
+        let orig = payload(SMALL, 91);
+        let handle = insert(&pool, &mut orig.clone());
+        handle.meta.state().readers = u32::MAX;
+        assert!(
+            handle.read_in_place().is_none(),
+            "a saturated reader count falls back to a copy",
+        );
+        assert_eq!(handle.meta.state().readers, u32::MAX);
+        assert_eq!(read(&handle), orig);
+        handle.meta.state().readers = 0;
+    }
+
+    #[mz_ore::test]
+    fn a_borrowed_chunk_leaves_the_queue_until_its_last_read_drops() {
+        const N: usize = 8;
+        let pool = test_pool(256 << 20);
+        let handles: Vec<_> = (0..N)
+            .map(|i| insert(&pool, &mut payload(SMALL, 100 + u64::cast_from(i))))
+            .collect();
+        let queued = || pool.0.queue(band(0)).len();
+        assert_eq!(queued(), N);
+
+        let reads: Vec<_> = handles
+            .iter()
+            .map(|h| h.read_in_place().expect("a resident chunk reads in place"))
+            .collect();
+        let second = handles[0]
+            .read_in_place()
+            .expect("a chunk takes a second read");
+        pool.set_budget(0);
+        assert_eq!(
+            queued(),
+            0,
+            "an over-budget pass parks every borrowed chunk"
+        );
+        pool.0.enforce_budget();
+        assert_eq!(queued(), 0, "a later pass finds no borrowed chunk to visit");
+
+        drop(reads);
+        assert_eq!(queued(), N - 1, "a chunk with a live read stays parked");
+        drop(second);
+        assert_eq!(queued(), N);
+
+        drop(handles[0].read_in_place());
+        assert_eq!(queued(), N, "a read of a queued chunk adds no second entry");
+
+        pool.0.enforce_budget();
+        assert!(
+            handles.iter().all(|h| h.residency() == Residency::Evicted),
+            "requeued chunks are evictable again",
+        );
+        assert_eq!(queued(), 0);
+    }
+
+    #[mz_ore::test]
+    fn steal_skips_a_borrowed_victim() {
+        let pool = test_pool(256 << 20);
+        let victim_orig = payload(SMALL, 93);
+        let victim = insert(&pool, &mut victim_orig.clone());
+        assert!(pool.back_step(), "victim backs");
+        let orig = payload(SMALL / 2, 94);
+        let handle = insert(&pool, &mut orig.clone());
+        pool.evict(&handle);
+        pool.set_budget(64 << 10);
+
+        let borrowed = victim
+            .read_in_place()
+            .expect("a backed chunk reads in place");
+        // Clear the second-chance bit the borrow set, so that only the borrow
+        // keeps the victim from being stolen.
+        victim.meta.state().touched = false;
+        assert_eq!(read_admit(&handle), orig);
+        assert_eq!(pool.stats().admissions_steal, 0);
+        assert_eq!(victim.residency(), Residency::BackedResident);
+        assert_eq!(borrowed.words(), &victim_orig[..]);
+
+        drop(borrowed);
+        victim.meta.state().touched = false;
+        assert_eq!(read_admit(&handle), orig);
+        assert_eq!(pool.stats().admissions_steal, 1);
+        assert_eq!(victim.residency(), Residency::Evicted);
     }
 
     /// A steal settles the ledger with the payload difference: a shrinking
@@ -4968,6 +5215,68 @@ mod tests {
         for thread in threads {
             thread.join().expect("worker thread panicked");
         }
+        pool.quiesce_spill();
+        pool.join_spill_threads();
+        assert_eq!(pool.stats().resident_bytes, 0);
+    }
+
+    #[mz_ore::test]
+    fn read_in_place_races_eviction_and_slot_reuse() {
+        // In-place readers verify contents twice per borrow, with a yield
+        // between, while an enforcer evicts (the budget fits two of the four
+        // shared chunks), admitting reads steal slots back, spill threads
+        // back and evict, and a churner recycles freed slots. A slot released
+        // under a live borrow shows up as corruption on the second check.
+        let pool = test_pool(2 * SMALL * WORD_BYTES);
+        pool.set_spill_threads(2);
+        pool.set_eager_backing(true);
+        let shared: Arc<Vec<(Vec<u64>, ChunkHandle)>> = Arc::new(
+            (0..4u64)
+                .map(|seed| {
+                    let orig = payload(SMALL, 950 + seed);
+                    let handle = insert(&pool, &mut orig.clone());
+                    (orig, handle)
+                })
+                .collect(),
+        );
+        let churn = rounds(300, 6);
+        let mut threads = Vec::new();
+        for t in 0..2u64 {
+            let shared = Arc::clone(&shared);
+            threads.push(std::thread::spawn(move || {
+                for round in 0..churn {
+                    let (orig, handle) = &shared[usize::cast_from((t + round) % 4)];
+                    assert_eq!(&read_admit(handle), orig);
+                    if let Some(borrowed) = handle.read_in_place() {
+                        assert_eq!(borrowed.words(), &orig[..]);
+                        std::thread::yield_now();
+                        assert_eq!(borrowed.words(), &orig[..]);
+                    }
+                }
+            }));
+        }
+        {
+            let pool = pool.clone();
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..2 * churn {
+                    pool.enforce_budget();
+                }
+            }));
+        }
+        {
+            let pool = pool.clone();
+            threads.push(std::thread::spawn(move || {
+                for round in 0..churn {
+                    let orig = payload(SMALL, 1_000 + round);
+                    let handle = insert(&pool, &mut orig.clone());
+                    assert_eq!(read(&handle), orig);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("worker thread panicked");
+        }
+        drop(shared);
         pool.quiesce_spill();
         pool.join_spill_threads();
         assert_eq!(pool.stats().resident_bytes, 0);

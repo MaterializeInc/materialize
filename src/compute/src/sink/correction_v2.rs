@@ -148,17 +148,18 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{self, AtomicUsize};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use columnar::bytes::indexed;
 use columnar::{Columnar, Index, Len, Ref};
 use itertools::Itertools;
 use mz_ore::cast::CastLossy;
-use mz_ore::pool::ChunkHandle;
+use mz_ore::collections::HashMap;
+use mz_ore::pool::{ChunkHandle, SlotRead};
 use mz_ore::soft_assert_or_log;
 use mz_persist_client::metrics::{SinkMetrics, SinkWorkerMetrics, UpdateDelta};
 use mz_repr::{Diff, Row, Timestamp};
-use mz_timely_util::columnar::body::ColumnBody;
+use mz_timely_util::columnar::body::{ColumnBody, borrow_words};
 use mz_timely_util::columnar::chunk;
 use mz_timely_util::temporal::{Bucket, BucketChain};
 use timely::PartialOrder;
@@ -740,14 +741,20 @@ fn merge_2<D: Data>(cursor1: Cursor<D>, cursor2: Cursor<D>, depth: u8) -> Chain<
     let mut rest2 = Some(cursor2);
     let mut merged = ChainBuilder::at_depth(depth);
 
-    // One borrow per chunk pair, not per update: `Chunk::view` re-decodes the column header on
-    // every call. The inner loop runs until either cursor crosses into its next chunk, at which
-    // point the outer loop re-borrows both.
+    // One read per chunk pair, not per update: a view re-decodes the column header on every
+    // call. The inner loop runs until either cursor crosses into its next chunk, at which point
+    // the outer loop reads both again.
     while rest1.is_some() && rest2.is_some() {
         let chunk1 = rest1.as_ref().expect("checked above").chunk_handle();
         let chunk2 = rest2.as_ref().expect("checked above").chunk_handle();
-        let view1 = chunk1.view();
-        let view2 = chunk2.view();
+        // Cursors split from one chain can share a chunk, whose handle is locked once.
+        let shared = Rc::ptr_eq(&chunk1, &chunk2);
+        let mut pooled1 = chunk1.lock_pooled();
+        let mut pooled2 = (!shared).then(|| chunk2.lock_pooled());
+        let read1 = chunk1.read(&mut pooled1);
+        let read2 = pooled2.as_mut().map(|pooled| chunk2.read(pooled));
+        let view1 = read1.view();
+        let view2 = read2.as_ref().map_or(view1, ChunkRead::view);
 
         loop {
             let (Some(c1), Some(c2)) = (rest1.as_ref(), rest2.as_ref()) else {
@@ -795,17 +802,49 @@ fn merge_many<D: Data>(cursors: Vec<Cursor<D>>, depth: u8) -> Chain<D> {
     let mut cursors: Vec<Option<Cursor<D>>> = cursors.into_iter().map(Some).collect();
     let mut merged = ChainBuilder::at_depth(depth);
 
-    // One borrow per chunk, not per update, as in `merge_2`. Each round borrows the current chunk
+    // One read per chunk, not per update, as in `merge_2`. Each round reads the current chunk
     // of every live cursor, and merges until a cursor crosses into its next chunk, whose updates
-    // the round's heap cannot hold. The next round re-borrows.
+    // the round's heap cannot hold. The next round reads again.
     while cursors.iter().any(Option::is_some) {
         let chunks: Vec<Option<Rc<Chunk<D>>>> = cursors
             .iter()
             .map(|c| c.as_ref().map(Cursor::chunk_handle))
             .collect();
-        let views: Vec<Option<ChunkView<'_, D>>> = chunks
+        // Cursors split from one chain can share a chunk, whose handle is locked and read by the
+        // first cursor on it only. A round runs per chunk crossing over every live cursor, so the
+        // lookup is a hash map: a pairwise scan is quadratic in the cursor count per round.
+        let mut first_on: HashMap<*const Chunk<D>, usize> = HashMap::with_capacity(chunks.len());
+        let first: Vec<usize> = chunks
             .iter()
-            .map(|c| c.as_deref().map(Chunk::view))
+            .enumerate()
+            .map(|(i, chunk)| match chunk {
+                Some(chunk) => *first_on.entry(Rc::as_ptr(chunk)).or_insert(i),
+                None => i,
+            })
+            .collect();
+        let mut pooled: Vec<Option<MutexGuard<'_, Option<ChunkHandle>>>> = chunks
+            .iter()
+            .zip_eq(&first)
+            .enumerate()
+            .map(|(i, (chunk, first))| {
+                chunk
+                    .as_ref()
+                    .filter(|_| *first == i)
+                    .map(|chunk| chunk.lock_pooled())
+            })
+            .collect();
+        let reads: Vec<Option<ChunkRead<'_, D>>> = chunks
+            .iter()
+            .zip_eq(pooled.iter_mut())
+            .map(|(chunk, pooled)| Some(chunk.as_ref()?.read(pooled.as_mut()?)))
+            .collect();
+        let views: Vec<Option<ChunkView<'_, D>>> = first
+            .iter()
+            .map(|&j| reads[j].as_ref().map(ChunkRead::view))
+            .collect();
+        let pooled_read: Vec<bool> = first
+            .iter()
+            .map(|&j| matches!(reads[j], Some(ChunkRead::InPlace(_) | ChunkRead::Copied(_))))
             .collect();
 
         // Keyed by `(time, data)`, the merge order, with the cursor index as a tie breaker.
@@ -826,14 +865,21 @@ fn merge_many<D: Data>(cursors: Vec<Cursor<D>>, depth: u8) -> Chain<D> {
                 let cursor = cursors[i].take().expect("heap entries are live cursors");
                 diff += cursor.get_with(view).2;
                 cursors[i] = cursor.step();
-                if let Some(cursor) = &cursors[i] {
-                    let chunk = chunks[i].as_ref().expect("live cursors have a chunk");
-                    if cursor.reads_from(chunk) {
+                let chunk = chunks[i].as_ref().expect("live cursors have a chunk");
+                match &cursors[i] {
+                    Some(cursor) if cursor.reads_from(chunk) => {
                         let (d, t, _) = cursor.get_with(view);
                         heap.push(Reverse((t, d, i)));
-                    } else {
-                        crossed = true;
                     }
+                    Some(_) => crossed = true,
+                    // A consumed input whose chunk is pooled also ends the round. The round holds
+                    // that chunk until it ends, unevictable if read in place and freshly touched
+                    // if copied out, so budget enforcement for the chunks this merge writes would
+                    // evict those instead of making room by freeing the input. A consumed input
+                    // with a resident body holds no pool memory, and ending the round for it
+                    // would rebuild the round's state once per input, quadratic in the inputs.
+                    None if pooled_read[i] => crossed = true,
+                    None => {}
                 }
 
                 // Every cursor at the same update contributes to it before it is pushed, so a
@@ -1709,8 +1755,8 @@ struct Chunk<D: Data> {
     /// A `Mutex` (not `RefCell`) keeps the chunk `Sync`: cursors hold chunks behind a shared
     /// `Rc`, and the iterator returned by [`CorrectionV2::updates_before`] borrows them across
     /// the persist writer's `await`, so `&Chunk` must be `Send`. The lock is taken at
-    /// materialization and for scoped reads, and is otherwise uncontended (the sink runs
-    /// single-threaded per worker).
+    /// materialization, for scoped reads, and for a merge round's [`Chunk::read`], and is
+    /// otherwise uncontended (the sink runs single-threaded per worker).
     pooled: Mutex<Option<ChunkHandle>>,
     /// The materialized form, populated lazily by [`Chunk::body`] on first access.
     ///
@@ -1733,6 +1779,26 @@ struct Chunk<D: Data> {
     /// treats deeper chunks as colder, and compresses them past the floor set by
     /// [`chunk::set_sink_compress_min_depth`].
     depth: u8,
+}
+
+/// A chunk's body as one merge round reads it, from [`Chunk::read`].
+enum ChunkRead<'a, D: Data> {
+    /// In place in its pool slot, which stays put until the read drops.
+    InPlace(SlotRead<'a>),
+    /// A copy of a pooled body evicted between [`Chunk::read`]'s check and its read.
+    Copied(Vec<u64>),
+    /// The materialized body.
+    Resident(&'a ColumnBody<(D, Timestamp, Diff)>),
+}
+
+impl<D: Data> ChunkRead<'_, D> {
+    fn view(&self) -> ChunkView<'_, D> {
+        match self {
+            ChunkRead::InPlace(read) => borrow_words::<(D, Timestamp, Diff)>(read.words()),
+            ChunkRead::Copied(words) => borrow_words::<(D, Timestamp, Diff)>(words),
+            ChunkRead::Resident(body) => body.borrow(),
+        }
+    }
 }
 
 impl<D: Data> fmt::Debug for Chunk<D> {
@@ -1801,8 +1867,9 @@ impl<D: Data> Chunk<D> {
     /// cleared once populated, so its contents have a stable address. Taking the body frees the
     /// pool's copy, so the chunk holds exactly one.
     ///
-    /// For reads by merges and splits, whose output replaces the chunk. A read after which the
-    /// chunk survives uses [`Chunk::with_view`], which keeps the body spillable.
+    /// For reads by splits and drains, whose output replaces the chunk. A read after which the
+    /// chunk survives uses [`Chunk::with_view`], which keeps the body spillable, and a merge
+    /// round uses [`Chunk::read`].
     fn body(&self) -> &ColumnBody<(D, Timestamp, Diff)> {
         self.resident.get_or_init(|| {
             let handle = self
@@ -1811,10 +1878,43 @@ impl<D: Data> Chunk<D> {
                 .expect("pool handle mutex poisoned")
                 .take()
                 .expect("a chunk the pool declined is materialized at construction");
-            let mut words = Vec::new();
-            handle.take(&mut words);
-            ColumnBody::Words(words)
+            Self::take_body(handle)
         })
+    }
+
+    fn take_body(handle: ChunkHandle) -> ColumnBody<(D, Timestamp, Diff)> {
+        let mut words = Vec::new();
+        handle.take(&mut words);
+        ColumnBody::Words(words)
+    }
+
+    /// Lock the pool handle for [`Chunk::read`].
+    fn lock_pooled(&self) -> MutexGuard<'_, Option<ChunkHandle>> {
+        self.pooled.lock().expect("pool handle mutex poisoned")
+    }
+
+    /// Read the chunk for one merge round, given its locked pool handle.
+    ///
+    /// A body resident in its pool slot is read in place and stays pooled, so a chunk read over
+    /// several rounds is never copied. Any other body is materialized as by [`Chunk::body`]. The
+    /// slot cannot be evicted until the read drops, so a merge drops it at the end of the round.
+    fn read<'a>(&'a self, pooled: &'a mut Option<ChunkHandle>) -> ChunkRead<'a, D> {
+        if pooled.as_ref().is_some_and(|handle| !handle.is_in_slot()) {
+            let handle = pooled.take().expect("checked above");
+            self.resident.get_or_init(|| Self::take_body(handle));
+        }
+        let pooled: &'a Option<ChunkHandle> = pooled;
+        match pooled {
+            None => ChunkRead::Resident(self.resident.get().expect("a taken body is materialized")),
+            Some(handle) => match handle.read_in_place() {
+                Some(read) => ChunkRead::InPlace(read),
+                None => {
+                    let mut words = Vec::new();
+                    handle.read_into(&mut words);
+                    ChunkRead::Copied(words)
+                }
+            },
+        }
     }
 
     /// Call `f` with a view of the chunk's body, leaving the body where it is.
@@ -2437,6 +2537,62 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// Each of `K` pending chains holds an oversize update that cancels pairwise across chains,
+    /// then one distinct update filling a pooled second chunk. Consolidation merges all `K` chains
+    /// in one multiway merge whose output is one chunk per input. The budget fits `K + 1` of
+    /// those chunks: an output chunk is minted in the round that consumes its input, while that
+    /// input is still read.
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)]
+    fn merge_many_releases_consumed_inputs() {
+        const K: usize = 8;
+        const WIDTH: usize = 1_900_000;
+        let pool = mz_ore::pool::Pool::new().expect("pool reservation");
+        let mut probe = ChainBuilder::<String>::default();
+        probe.push_owned(&("b".repeat(WIDTH), Timestamp::new(1), Diff::ONE));
+        pool.set_budget((K + 1) * probe.finish().size);
+        chunk::set_spill_override(Some(pool.clone()));
+
+        let metrics = sink_metrics();
+        let mut v2 =
+            CorrectionV2::<String>::new(metrics.clone(), metrics.for_worker(0), None, 3., 2 << 20);
+        let upper = Antichain::from_elem(Timestamp::new(2));
+        v2.consolidate_before(&upper);
+        for i in 0..K {
+            let sign = if i % 2 == 0 { Diff::ONE } else { -Diff::ONE };
+            v2.insert(&mut vec![
+                ("a".repeat(8_400_000), Timestamp::new(0), sign),
+                (
+                    format!("{i:08}{}", "b".repeat(WIDTH - 8)),
+                    Timestamp::new(1),
+                    Diff::ONE,
+                ),
+            ]);
+        }
+        assert_eq!(v2.pending_low.len(), K);
+        assert_eq!(pool.stats().evictions_compress, 0);
+        assert!(v2.pending_low.iter().all(|chain| chain.chunks.len() == 2));
+
+        v2.consolidate_before(&upper);
+        assert_eq!(v2.emitted.chunks.len(), K);
+        let updates: Vec<_> = v2.consolidated_updates_before(&upper).collect();
+        assert_eq!(updates.len(), K);
+        for (i, (d, t, r)) in updates.into_iter().enumerate() {
+            assert_eq!(&d[..8], format!("{i:08}"));
+            assert_eq!((t, r), (Timestamp::new(1), Diff::ONE));
+        }
+        let stats = pool.stats();
+        assert_eq!(
+            (stats.evictions_compress, stats.direct_extent_inserts),
+            (0, 0),
+            "a merge whose output fits once its inputs are consumed evicted output",
+        );
+
+        drop(v2);
+        chunk::set_spill_override(None);
+        assert_eq!(pool.stats().resident_bytes, 0);
+    }
+
     fn sink_metrics() -> SinkMetrics {
         let registry = MetricsRegistry::new();
         let metrics = Metrics::new(&PersistConfig::new_for_tests(), &registry);
@@ -2951,6 +3107,125 @@ mod tests {
             // The read is scoped: every body is still in the pool and none was materialized.
             assert_all_spilled(&chain);
             assert!(chain.chunks.iter().all(|c| c.resident.get().is_none()));
+        });
+    }
+
+    /// Merges read pooled chunks in place. Only the chunks left in one input when the other runs
+    /// out, which `merge_2` hands to [`ChainBuilder::push_cursor`], are materialized. These inputs
+    /// end together, so that is at most one chunk. Cursors split by [`Cursor::advance_by`]
+    /// share chunks, which a round must lock once, and the split itself materializes the chunks
+    /// it inspects, so that case asserts only that the merge copies nothing more.
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // the pool's mapped regions are unsupported under miri
+    fn merges_read_pooled_chunks_in_place() {
+        let per_time = 40_000_i64;
+        let times = 0..10_u64;
+        let chain_of = |parity: i64| {
+            let mut builder = ChainBuilder::<i64>::default();
+            for t in times.clone() {
+                for d in (0..per_time).filter(|d| d % 2 == parity) {
+                    builder.push_owned(&(d, Timestamp::from(t), Diff::ONE));
+                }
+            }
+            let chain = builder.finish();
+            assert!(chain.chunks.len() > 1, "expected multiple minted chunks");
+            assert_all_spilled(&chain);
+            chain
+        };
+        let input_chunks = |cursors: &[Cursor<i64>]| -> Vec<Rc<Chunk<i64>>> {
+            cursors
+                .iter()
+                .flat_map(|c| c.chunks.iter().cloned())
+                .collect()
+        };
+        let materialized = |chunks: &[Rc<Chunk<i64>>]| {
+            chunks.iter().filter(|c| c.resident.get().is_some()).count()
+        };
+
+        with_spill_pool(|| {
+            let cursors: Vec<_> = [chain_of(0), chain_of(1)]
+                .into_iter()
+                .filter_map(Chain::into_cursor)
+                .collect();
+            let inputs = input_chunks(&cursors);
+            let merged = merge_cursors(cursors, 1);
+            let expected: Vec<_> = times
+                .clone()
+                .flat_map(|t| (0..per_time).map(move |d| (d, Timestamp::from(t), Diff::ONE)))
+                .collect();
+            assert_eq!(merged.iter().collect::<Vec<_>>(), expected);
+            assert!(materialized(&inputs) <= 1, "merge_2 copied its inputs");
+
+            let since_ts = Timestamp::from(5_u64);
+            let runs: Vec<_> = [chain_of(0), chain_of(1)]
+                .into_iter()
+                .filter_map(Chain::into_cursor)
+                .flat_map(|cursor| cursor.advance_by(since_ts))
+                .collect();
+            assert!(runs.len() > 2, "advance_by splits each cursor");
+            let inputs = input_chunks(&runs);
+            let distinct = inputs
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| !inputs[..*i].iter().any(|o| Rc::ptr_eq(o, c)))
+                .count();
+            assert!(distinct < inputs.len(), "split cursors share chunks");
+            let split_materialized = materialized(&inputs);
+            let merged = merge_cursors(runs, 0);
+            let mut expected: Vec<_> = times
+                .clone()
+                .flat_map(|t| {
+                    (0..per_time)
+                        .map(move |d| (d, std::cmp::max(Timestamp::from(t), since_ts), Diff::ONE))
+                })
+                .collect();
+            consolidate(&mut expected);
+            assert_eq!(merged.iter().collect::<Vec<_>>(), expected);
+            assert_eq!(
+                materialized(&inputs),
+                split_materialized,
+                "merge_many copied its inputs",
+            );
+        });
+    }
+
+    /// Splitting a chain with one stale time gives `merge_2` two cursors on the same chunk, whose
+    /// handle it must lock once: locking it twice deadlocks.
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // the pool's mapped regions are unsupported under miri
+    fn merge_2_reads_a_shared_chunk() {
+        let since_ts = Timestamp::from(1_u64);
+        with_spill_pool(|| {
+            let mut builder = ChainBuilder::<i64>::default();
+            for d in 0..100 {
+                builder.push_owned(&(d, Timestamp::from(0_u64), Diff::ONE));
+            }
+            for d in 50..200_000 {
+                builder.push_owned(&(d, since_ts, Diff::ONE));
+            }
+            let chain = builder.finish();
+            assert_all_spilled(&chain);
+
+            let runs = chain
+                .into_cursor()
+                .expect("nonempty chain")
+                .advance_by(since_ts);
+            let [stale, current] = &runs[..] else {
+                panic!("expected two runs, got {}", runs.len());
+            };
+            assert!(
+                Rc::ptr_eq(&stale.chunk_handle(), &current.chunk_handle()),
+                "both runs start on the first chunk",
+            );
+
+            let merged = merge_cursors(runs, 0);
+            let expected: Vec<_> = (0..200_000)
+                .map(|d| {
+                    let diff = if (50..100).contains(&d) { 2 } else { 1 };
+                    (d, since_ts, Diff::from(diff))
+                })
+                .collect();
+            assert_eq!(merged.iter().collect::<Vec<_>>(), expected);
         });
     }
 
