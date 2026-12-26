@@ -111,6 +111,8 @@ pub enum InternalStorageCommand {
         /// Description of the oneshot ingestion.
         request: OneshotIngestionRequest,
     },
+    /// Drop a oneshot ingestion dataflow.
+    DropOneshotIngestion(uuid::Uuid),
     /// Render a sink dataflow.
     RunSinkDataflow(
         GlobalId,
