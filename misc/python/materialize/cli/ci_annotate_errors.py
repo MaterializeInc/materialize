@@ -236,6 +236,10 @@ IGNORE_RE = re.compile(
     | cannot\ load\ unknown\ system\ parameter
     # Occurs in Orchestratord test when restarting
     | comm="containerd"\ exe="/usr/local/bin/containerd"\ sig=11
+    # Invariants cuts persist consensus and blob for tens of seconds on
+    # purpose, so a coordinator message blocked that long is the condition
+    # under test, not a symptom
+    | invariants-materialized-.* \| .* very\ slow\ coordinator\ message
     # Expected on AWS in RQG because of build
     | comm="check"\ exe="/usr/bin/qemu-
     # Handled by panic already
