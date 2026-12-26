@@ -882,6 +882,10 @@ impl<'w> Worker<'w> {
                     request,
                 );
             }
+            InternalStorageCommand::DropOneshotIngestion(ingestion_id) => {
+                let prev = self.storage_state.oneshot_ingestions.remove(&ingestion_id);
+                info!(%ingestion_id, existed = %prev.is_some(), "dropping oneshot ingestion");
+            }
             InternalStorageCommand::RunSinkDataflow(sink_id, sink_description) => {
                 info!(
                     "worker {}/{} trying to (re-)start sink {sink_id}",
@@ -1608,9 +1612,13 @@ impl StorageState {
         }
     }
 
-    /// Drop the identified oneshot ingestion from the storage state.
-    fn drop_oneshot_ingestion(&mut self, ingestion_id: uuid::Uuid) {
-        let prev = self.oneshot_ingestions.remove(&ingestion_id);
-        info!(%ingestion_id, existed = %prev.is_some(), "dropping oneshot ingestion");
+    /// Drop the identified oneshot ingestion on all workers.
+    fn drop_oneshot_ingestion(&self, ingestion_id: uuid::Uuid) {
+        // Sequenced with `RunOneshotIngestion`, so a worker that reconciles late can't drop an
+        // ingestion that worker 0 just started.
+        if self.timely_worker_index == 0 {
+            self.internal_cmd_tx
+                .send(InternalStorageCommand::DropOneshotIngestion(ingestion_id));
+        }
     }
 }

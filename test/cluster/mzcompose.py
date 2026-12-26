@@ -2576,6 +2576,58 @@ def workflow_test_drop_during_reconciliation(c: Composition) -> None:
                 """))
 
 
+def workflow_test_oneshot_ingestion_late_reconciliation(c: Composition) -> None:
+    """Test COPY FROM when a worker reconciles after worker 0 started the ingestion."""
+
+    with c.override(
+        Clusterd(name="clusterd1", workers=1, process_names=["clusterd1", "clusterd2"]),
+        Clusterd(
+            name="clusterd2",
+            workers=1,
+            process_names=["clusterd1", "clusterd2"],
+            # Disable GRPC host checking, we connect through a proxy.
+            environment_extra=["CLUSTERD_GRPC_HOST="],
+        ),
+        Minio(additional_directories=["copyfroms3"]),
+    ):
+        c.up(
+            "materialized",
+            "clusterd1",
+            "clusterd2",
+            "minio",
+            "toxiproxy",
+            Service("testdrive", idle=True),
+        )
+
+        # Delay clusterd2's reconciliation past the start of the ingestion.
+        c.testdrive(dedent("""
+                $ http-request method=POST url=http://toxiproxy:8474/proxies content-type=application/json
+                {"name": "clusterd2_storagectl", "listen": "0.0.0.0:2100", "upstream": "clusterd2:2100"}
+
+                $ http-request method=POST url=http://toxiproxy:8474/proxies/clusterd2_storagectl/toxics content-type=application/json
+                {"type": "latency", "stream": "upstream", "attributes": {"latency": 1000}}
+
+                $ s3-file-upload bucket=copyfroms3 key=data.csv
+                1
+
+                $ s3-set-presigned-url bucket=copyfroms3 key=data.csv var-name=url
+
+                > CREATE TABLE t (a int)
+
+                > CREATE CLUSTER cluster1 REPLICAS (replica1 (
+                    STORAGECTL ADDRESSES ['clusterd1:2100', 'toxiproxy:2100'],
+                    STORAGE ADDRESSES ['clusterd1:2103', 'clusterd2:2103'],
+                    COMPUTECTL ADDRESSES ['clusterd1:2101', 'clusterd2:2101'],
+                    COMPUTE ADDRESSES ['clusterd1:2102', 'clusterd2:2102'],
+                    WORKERS 1))
+
+                > COPY INTO t FROM '${url}' (FORMAT CSV)
+
+                > SELECT * FROM t
+                1
+                """))
+
+
 def workflow_test_mz_subscriptions(c: Composition) -> None:
     """
     Test that in-progress subscriptions are reflected in
