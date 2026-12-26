@@ -629,15 +629,15 @@ twine==7.0.0
     # via -r requirements.in
 ty==1.5.0
     # via -r requirements.in
-types-markdown==3.11.4.20261217
+types-markdown==3.11.4.20261223
     # via -r requirements.in
 types-prettytable==3.4.2.6
     # via -r requirements.in
-types-psutil==7.2.2.20261217
+types-psutil==7.2.2.20261223
     # via -r requirements.in
 types-pymysql==1.2.4.20261216
     # via -r requirements.in
-types-pyyaml==6.0.12.20261220
+types-pyyaml==6.0.12.20261223
     # via -r requirements.in
 types-requests==2.33.0.20261030
     # via -r requirements.in
