@@ -1195,8 +1195,8 @@ __metadata:
   linkType: hard
 
 "@hookform/resolvers@npm:^7.0.1":
-  version: 7.0.21
-  resolution: "@hookform/resolvers@npm:7.0.21"
+  version: 7.0.26
+  resolution: "@hookform/resolvers@npm:7.0.26"
   dependencies:
     "@standard-schema/utils": "npm:^0.3.0"
   peerDependencies:
@@ -1271,7 +1271,7 @@ __metadata:
       optional: true
     zod:
       optional: true
-  checksum: 10c0/f1ae1a2e66ad1563f82970a22bd2dfe88cdbc7bc7db82e7e0465d844323f4b52bfb50e37cb4155be0f027173e87a3acb1b63b588c1c26e2027381d4ec163f10d
+  checksum: 10c0/57646a57277d0a582f465a086279ce5ba952f46a66fbc5b1b0b7e3de66fc30134bb6474a81a4de7d6b3b412b28c332879e0d018b9d2196dd4e61f0e0c57db9cc
   languageName: node
   linkType: hard
 
@@ -10259,15 +10259,15 @@ __metadata:
   linkType: hard
 
 "react-hook-form@npm:^7.91.0":
-  version: 7.93.0
-  resolution: "react-hook-form@npm:7.93.0"
+  version: 7.94.0
+  resolution: "react-hook-form@npm:7.94.0"
   peerDependencies:
     "@types/react": "*"
     react: ^16.8.0 || ^17 || ^18 || ^19
   peerDependenciesMeta:
     "@types/react":
       optional: true
-  checksum: 10c0/488309377a88221a75395db38ee5068118323f45cd174aa2fe1d3bc298df150c5de7f5b565e3a91ac4992b17efc4d7d2ef1d38d134f0c0f55ca80a1fbde6b070
+  checksum: 10c0/766c6901b8fcacd2ef59c8756bc453ebbfb6d6e5db01bb3189a851d92c7873bb7c762e01501fd08a711e31eff834c6a3e0252740f325a37b336af0d57ed58cd5
   languageName: node
   linkType: hard
 
