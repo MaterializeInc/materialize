@@ -165,7 +165,9 @@ The following table lists the configurable parameters of the Materialize operato
 | `operator.cloudProvider.providers.aws.enabled` |  | ``false`` |
 | `operator.cloudProvider.providers.aws.iam.roles.connection` | ARN for CREATE CONNECTION feature | ``""`` |
 | `operator.cloudProvider.providers.aws.iam.roles.environment` | ARN of the IAM role for environmentd | ``""`` |
-| `operator.cloudProvider.providers.gcp` | GCP Configuration | ``{"enabled":false,"nodeUpgradeRolloutTrigger":{"clusterLocation":"","clusterName":"","enabled":false,"notificationSubscription":"","watchedNodePools":[]}}`` |
+| `operator.cloudProvider.providers.gcp` | GCP Configuration | ``{"enabled":false,"hostMaintenanceRolloutTrigger":{"enabled":false,"startMaintenance":false,"watchedNodePools":[]},"nodeUpgradeRolloutTrigger":{"clusterLocation":"","clusterName":"","enabled":false,"notificationSubscription":"","watchedNodePools":[]}}`` |
+| `operator.cloudProvider.providers.gcp.hostMaintenanceRolloutTrigger.startMaintenance` | Ask GKE to start the maintenance of a node as soon as its Materialize pods have been moved away, instead of leaving it cordoned until the scheduled time. Nodes are done one at a time. GKE evicts every other pod on the node when it starts. | ``false`` |
+| `operator.cloudProvider.providers.gcp.hostMaintenanceRolloutTrigger.watchedNodePools` | The node pools to watch. An empty list watches all node pools. | ``[]`` |
 | `operator.cloudProvider.providers.gcp.nodeUpgradeRolloutTrigger.clusterLocation` | The location (region or zone) of the GKE cluster. | ``""`` |
 | `operator.cloudProvider.providers.gcp.nodeUpgradeRolloutTrigger.clusterName` | The name of the GKE cluster. | ``""`` |
 | `operator.cloudProvider.providers.gcp.nodeUpgradeRolloutTrigger.notificationSubscription` | The Pub/Sub subscription receiving GKE cluster notifications for this cluster, in `projects/{project}/subscriptions/{subscription}` form. The cluster must be configured to publish upgrade notifications to the corresponding topic, and the operator's service account must be able to subscribe to it and to read the cluster's node pools. | ``""`` |
