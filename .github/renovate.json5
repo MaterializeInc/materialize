@@ -87,6 +87,16 @@
       "matchStrings": ["# renovate: datasource=github-digest depName=(?<depName>\\S+) currentValue=(?<currentValue>\\S+)[ \\t]*\\nARG [^=\\n]+=(?<currentDigest>[a-f0-9]{40})"],
       "datasourceTemplate": "github-digest",
       "versioningTemplate": "exact"
+    },
+    {
+      // helm-docs writes its version into the footer of the README that it
+      // generates, and check-helm-docs.sh diffs the README against a fresh
+      // run.
+      "customType": "regex",
+      "managerFilePatterns": ["/^misc/helm-charts/operator/README\\.md$/"],
+      "matchStrings": ["\\[helm-docs (?<currentValue>v[^\\]\\s]+)\\]\\(https://github\\.com/norwoodj/helm-docs/releases/v[^)\\s]+\\)"],
+      "depNameTemplate": "norwoodj/helm-docs",
+      "datasourceTemplate": "github-releases"
     }
   ],
   "ignorePaths": [
@@ -106,13 +116,18 @@
   },
   "labels": ["A-dependencies"],
   "timezone": "Etc/UTC",
-  // The Mend app runs this repo at irregular times. A 4-hour window once
-  // passed without a run, deferring every weekly group by a week.
-  "schedule": ["* * * * 6", "* 0-3 * * 0"],
-  "lockFileMaintenance": {"schedule": ["* * * * 6", "* 0-3 * * 0"]},
+  // One window per week. While it is open, each run creates the branches that
+  // are missing, so a group whose PR merges inside the window comes back on
+  // the next run with the releases that aged in since. Runs of this repo were
+  // 1.5 to 3.5 hours apart, with one gap of 7 hours in two weeks. A window
+  // that passes without a run defers every group by a week.
+  "schedule": ["* 0-4 * * 1"],
+  "lockFileMaintenance": {"schedule": ["* 0-4 * * 1"]},
   "internalChecksFilter": "strict",
   "prConcurrentLimit": 200,
-  "prHourlyLimit": 10,
+  // No hourly limit. A limit leaves the branches past it to a later run,
+  // which may come after the window has closed.
+  "prHourlyLimit": 0,
   "rebaseWhen": "conflicted",
   "packageRules": [
     {
@@ -323,7 +338,7 @@
     {
       // Keep every architecture's version and checksum in the same PR.
       "matchManagers": ["custom.regex"],
-      "matchFileNames": ["ci/builder/**", "misc/images/**", "misc/lean/**", "misc/scratch/**", "bin/bump-version", "ci/test/lint-main/checks/check-zizmor.sh"],
+      "matchFileNames": ["ci/builder/**", "misc/images/**", "misc/lean/**", "misc/scratch/**", "misc/helm-charts/**", "bin/bump-version", "ci/test/lint-main/checks/check-zizmor.sh"],
       "additionalBranchPrefix": "tools-",
       "groupName": "{{depName}}"
     },
