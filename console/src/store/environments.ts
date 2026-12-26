@@ -368,6 +368,18 @@ export const mergeEnvironmentsWithHealth = atom(
 // Interval used while bootstrapping, before any environment is healthy.
 const BOOTSTRAP_POLL_INTERVAL_MS = 5_000;
 
+// Interval used while an environment is being created or is booting. Every
+// tick waited here delays showing a new environment as ready.
+const SPIN_UP_POLL_INTERVAL_MS = 1_000;
+
+/** True while any environment is being created or has yet to boot. */
+const anyEnvironmentSpinningUp = (environments?: EnvironmentsWithHealth) =>
+  [...(environments?.values() ?? [])].some(
+    (env) =>
+      env.state === "creating" ||
+      (env.state === "enabled" && env.status.health === "booting"),
+  );
+
 /** True once every enabled environment is healthy. */
 const allEnvironmentsHealthy = (environments?: EnvironmentsWithHealth) => {
   const enabled = [...(environments?.values() ?? [])].filter(
@@ -407,9 +419,11 @@ export const usePollEnvironmentHealth = (options: {
     refetchInterval: (query) =>
       !canAccessDatabase
         ? false
-        : allEnvironmentsHealthy(query.state.data)
-          ? options.intervalMs
-          : BOOTSTRAP_POLL_INTERVAL_MS,
+        : anyEnvironmentSpinningUp(query.state.data)
+          ? SPIN_UP_POLL_INTERVAL_MS
+          : allEnvironmentsHealthy(query.state.data)
+            ? options.intervalMs
+            : BOOTSTRAP_POLL_INTERVAL_MS,
     queryFn: async () => {
       return Sentry.startSpan(
         {
