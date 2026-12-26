@@ -27,6 +27,12 @@
       "defaultRegistryUrlTemplate": "https://docs.aws.amazon.com/inspector/latest/user/sbom-generator-versions.html",
       "format": "html",
       "transformTemplates": ["{\"releases\": [releases[$contains(version, 'amazon-inspector-sbomgen.s3.amazonaws.com/') and $contains(version, '/linux/amd64/') and $not($contains(version, '/latest/'))].{\"version\": $split(version, '/')[3]}]}"]
+    },
+    // github-release-attachments pins the hash of sccache's .sha256 files
+    // instead of the archives, because those files don't name the archive.
+    "sccache": {
+      "defaultRegistryUrlTemplate": "https://api.github.com/repos/mozilla/sccache/releases",
+      "transformTemplates": ["{\"releases\": [$.assets[digest and $contains(name, /^sccache-v.*-{{packageName}}-unknown-linux-musl\\.tar\\.gz$/)].{\"version\": %.tag_name, \"releaseTimestamp\": %.published_at, \"digest\": $substringAfter(digest, 'sha256:')}]}"]
     }
   },
   "customManagers": [

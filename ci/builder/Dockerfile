@@ -490,10 +490,10 @@ RUN arch_zizmor=$(echo "$ARCH_GCC" | sed -e "s/amd64/x86_64/") \
     && mv zizmor /usr/local/bin \
     && rm zizmor.tar.gz
 
-# renovate: datasource=github-release-attachments depName=mozilla/sccache
-ARG SCCACHE_AMD64=v0.22.0@793062437fcaa7b495d1c0ea1f2317e69f04288d96afc06eab9ea57283b367c9
-# renovate: datasource=github-release-attachments depName=mozilla/sccache
-ARG SCCACHE_ARM64=v0.22.0@83efa5cf5be8dfe488028ec5cb831c8993c4134275fd233e2f4e62fad7307a75
+# renovate: datasource=custom.sccache depName=mozilla/sccache packageName=x86_64
+ARG SCCACHE_AMD64=v0.22.0@4b3f16ecc0fb2062961848ec79443fe1a925be80b9d1f9a6985a4fbd839e357c
+# renovate: datasource=custom.sccache depName=mozilla/sccache packageName=aarch64
+ARG SCCACHE_ARM64=v0.22.0@cacd62d3ca19167f6ab9a0aeb571bef7b1da368ef008817f3f40074ffa5aceb0
 
 RUN SCCACHE_VERSION=${SCCACHE_AMD64%@*} \
     && curl -fsSL https://github.com/mozilla/sccache/releases/download/${SCCACHE_VERSION}/sccache-${SCCACHE_VERSION}-$ARCH_GCC-unknown-linux-musl.tar.gz > sccache.tar.gz \
