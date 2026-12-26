@@ -371,7 +371,7 @@ encoding = "0.2.0"
 enum-iterator = "2.1.0"
 enum-kinds = "0.5.1"
 fail = { version = "0.5.1", features = ["failpoints"] }
-fancy-regex = "0.21.0"
+fancy-regex = "0.22.0"
 flate2 = "1.1.9"
 frontegg = { version = "0.9.0", default-features = false }
 futures = "0.3.32"
@@ -497,7 +497,7 @@ protobuf-native = "0.3.3"
 protobuf-src = "2.1.1"
 proxy-header = "0.1.2"
 qcell = "0.5"
-quick-xml = { version = "0.41.0", features = ["serialize"] }
+quick-xml = { version = "0.43.0", features = ["serialize"] }
 quote = "1.0.45"
 rand = "0.10.3"
 rand-8 = { package = "rand", version = "0.8.6", features = ["small_rng"] }
