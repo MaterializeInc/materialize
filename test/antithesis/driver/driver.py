@@ -822,13 +822,24 @@ def main() -> None:
     weights = DATA | {rule: weight * churn for rule, weight in CHURN.items()}
     if KUBERNETES:
         weights |= {write_to_candidate: 1, kill: 2, kill_after_ddl: churn}
-    # Some timelines run with a few system parameters at other values. This has
-    # no check of its own: every other check holds under each value.
+    # Some timelines run with a few system parameters at other values, and each
+    # draws its reader lease. This has no check of its own: every other check
+    # holds under each value.
     system = mz_session("mz_system", "")
-    for name in rnd.sample(
-        sorted(PARAMETERS), rnd.choice([0, 0, min(3, len(PARAMETERS))])
-    ):
-        statement = f"ALTER SYSTEM SET {name} = '{rnd.choice(PARAMETERS[name])}'"
+    parameters = [
+        (name, rnd.choice(PARAMETERS[name]))
+        for name in rnd.sample(
+            sorted(PARAMETERS), rnd.choice([0, 0, min(3, len(PARAMETERS))])
+        )
+    ]
+    # NOTE: a resumed ingestion holds a reader lease on its remap shard for a
+    # fixed 300 s (`deferred_expire`), and a lease shorter than that reverses
+    # the production order. Timelines rarely stall for 300 s, so without the
+    # short leases no lease would ever expire.
+    lease = ["30s", "60s"] if rnd.random() < 0.2 else ["900s", "600s", "360s", "301s"]
+    parameters.append(("persist_reader_lease_duration", rnd.choice(lease)))
+    for name, value in parameters:
+        statement = f"ALTER SYSTEM SET {name} = '{value}'"
         try:
             system(statement)
             log(statement)
