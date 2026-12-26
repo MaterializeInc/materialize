@@ -279,6 +279,7 @@ impl From<compiled::Project> for Project {
             tests,
             replacement_schemas: compiled_project.replacement_schemas,
             compile_dirty: BTreeSet::new(),
+            other_profile_objects: BTreeMap::new(),
         }
     }
 }

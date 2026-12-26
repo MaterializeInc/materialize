@@ -1315,6 +1315,7 @@ mod tests {
             tests: vec![],
             replacement_schemas,
             compile_dirty: BTreeSet::new(),
+            other_profile_objects: BTreeMap::new(),
         }
     }
 

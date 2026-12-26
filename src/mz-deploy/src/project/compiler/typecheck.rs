@@ -358,6 +358,49 @@ pub(crate) fn run(
     ))
 }
 
+/// Look up the output columns of `ids` after a successful [`run`].
+///
+/// Objects without a relation, such as connections, are absent from the result.
+/// So are tables created from a source that `external_types` does not cover.
+pub(crate) fn output_columns(
+    directory: &Path,
+    profile: &str,
+    profile_suffix: Option<&str>,
+    variables: &BTreeMap<String, String>,
+    project: &Project,
+    external_types: &Types,
+    ids: &BTreeSet<ObjectId>,
+) -> Result<BTreeMap<ObjectId, BTreeMap<String, ColumnType>>, TypeCheckError> {
+    let db = BuildArtifact::open(directory, profile, profile_suffix, variables)
+        .map_err(TypesError::from)?;
+    let mut views = db.load_typecheck_columns().map_err(TypesError::from)?;
+
+    let mut columns = BTreeMap::new();
+    let mut tables = BTreeSet::new();
+    for object in project.iter_objects().filter(|o| ids.contains(&o.id)) {
+        match &object.typed_object.stmt {
+            Statement::CreateView(_) | Statement::CreateMaterializedView(_) => {
+                if let Some(view) = views.remove(&object.id.to_string()) {
+                    columns.insert(object.id.clone(), view);
+                }
+            }
+            Statement::CreateTable(_) | Statement::CreateTableFromSource(_) => {
+                tables.insert(object.id.clone());
+            }
+            Statement::CreateSource(_)
+            | Statement::CreateSink(_)
+            | Statement::CreateSecret(_)
+            | Statement::CreateConnection(_) => {}
+        }
+    }
+    if !tables.is_empty() {
+        let (_, base_columns) =
+            bootstrap::bootstrap_catalog(project, external_types, Some(&tables))?;
+        columns.extend(base_columns);
+    }
+    Ok(columns)
+}
+
 /// Lock-free per-node decision counters aggregated across the parallel executor.
 #[derive(Default)]
 struct StatsCounter {

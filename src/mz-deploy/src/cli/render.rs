@@ -147,16 +147,16 @@ fn parse_to_positional(error: &ParseError) -> Vec<PositionalDiagnostic> {
 /// One [`PositionalDiagnostic`] per unresolved variable, pointed at its
 /// reference in the source. The hint footer differs based on whether a
 /// profile is active: with no profile, it directs the user to set one;
-/// otherwise, it points at the profile's `[variables]` table.
+/// otherwise, it points at the shared and per-profile `variables` tables.
 fn unresolved_variables_to_positional(
     error: &crate::project::syntax::variables::VariableError,
 ) -> Vec<PositionalDiagnostic> {
     let source = std::fs::read_to_string(&error.path).unwrap_or_default();
     let footer = if error.profile_set {
-        "define this variable in [<profile>.variables] in project.toml".to_string()
+        "define this variable in [variables] or [<profile>.variables] in project.toml".to_string()
     } else {
-        "no profile is selected; run `mz-deploy profile set <name>` and define \
-         this variable in [<profile>.variables] in project.toml"
+        "no profile is selected; run `mz-deploy profile set <name>`, or define \
+         this variable in [variables] in project.toml"
             .to_string()
     };
     error

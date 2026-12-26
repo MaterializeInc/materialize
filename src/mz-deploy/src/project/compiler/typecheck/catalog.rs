@@ -709,12 +709,15 @@ impl CatalogRuntime {
         &mut self,
         object_id: &ObjectId,
         columns: &BTreeMap<String, ColumnType>,
-    ) -> Result<(), TypeCheckError> {
+    ) -> Result<Option<RelationDesc>, TypeCheckError> {
+        let mut desc = None;
         for sql in stub_statements(object_id, columns)? {
-            self.create_item(object_id, &sql)
-                .map_err(|e| TypeCheckError::Multiple(vec![e]))?;
+            desc = Some(
+                self.create_item(object_id, &sql)
+                    .map_err(|e| TypeCheckError::Multiple(vec![e]))?,
+            );
         }
-        Ok(())
+        Ok(desc)
     }
 
     /// Parse, resolve, and type-check a SQL statement against the catalog.

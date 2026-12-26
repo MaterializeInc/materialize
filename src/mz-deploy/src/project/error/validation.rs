@@ -332,13 +332,6 @@ pub enum ValidationErrorKind {
         default_path: PathBuf,
         override_path: PathBuf,
     },
-    /// Views and materialized views cannot have profile-specific overrides
-    ProfileOverrideNotAllowed {
-        object_name: String,
-        object_type: String,
-        override_profile: String,
-        override_path: PathBuf,
-    },
 }
 
 impl ValidationErrorKind {
@@ -760,17 +753,6 @@ impl ValidationErrorKind {
                     object_name, default_type, override_profile, override_type
                 )
             }
-            Self::ProfileOverrideNotAllowed {
-                object_name,
-                object_type,
-                override_profile,
-                ..
-            } => {
-                format!(
-                    "{} '{}' cannot have profile-specific overrides (found '{}' override)",
-                    object_type, object_name, override_profile
-                )
-            }
         }
     }
 
@@ -953,9 +935,6 @@ impl ValidationErrorKind {
             }
             Self::ProfileObjectTypeMismatch { .. } => {
                 Some("all profile variants of an object must have the same primary statement type (e.g., all CREATE SECRET or all CREATE TABLE)".to_string())
-            }
-            Self::ProfileOverrideNotAllowed { .. } => {
-                Some("views and materialized views cannot have profile-specific overrides because their definitions should be consistent across environments".to_string())
             }
         }
     }

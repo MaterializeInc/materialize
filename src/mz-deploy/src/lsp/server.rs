@@ -171,10 +171,7 @@ impl Backend {
         match ProjectSettings::load(&root) {
             Ok(ps) => {
                 let name = resolve_lsp_profile_name(&root);
-                let config = match &name {
-                    Some(n) => ps.config_for_profile(n),
-                    None => Default::default(),
-                };
+                let config = ps.config_for_profile(name.as_deref());
                 *self.variables.write().await = config.variables.clone();
                 *self.profile_name.write().await = name;
                 *self.settings.write().await = Some(ps);
@@ -186,6 +183,12 @@ impl Backend {
                 *self.profile_name.write().await = None;
             }
         }
+    }
+
+    /// Load the active profile's lock file, or no types if there is none.
+    async fn load_types_lock(&self, root: &Path) -> types::Types {
+        let profile = self.profile_name.read().await;
+        types::load_types_lock(root, profile.as_deref()).unwrap_or_default()
     }
 
     /// Publish parse diagnostics for a single document.
@@ -342,10 +345,7 @@ impl Backend {
             match settings_guard.as_ref() {
                 Some(ps) => {
                     let profile = resolve_lsp_profile_name(&root);
-                    let config = match &profile {
-                        Some(name) => ps.config_for_profile(name),
-                        None => Default::default(),
-                    };
+                    let config = ps.config_for_profile(profile.as_deref());
                     (
                         profile,
                         config.profile_suffix.clone(),
@@ -483,7 +483,8 @@ impl Backend {
         variables: &BTreeMap<String, String>,
     ) -> Option<TypeCheckError> {
         let root = self.root.read().await.clone();
-        let types_lock = types::load_types_lock(&root).unwrap_or_default();
+        let active = Some(profile).filter(|name| !name.is_empty());
+        let types_lock = types::load_types_lock(&root, active).unwrap_or_default();
         match project::compiler::typecheck::run(
             &root,
             profile,
@@ -715,13 +716,12 @@ impl LanguageServer for Backend {
         };
 
         let root = self.root.read().await.clone();
+        let types_lock = self.load_types_lock(&root).await;
         let cache_guard = self.project_cache.lock().await;
         let cache = match cache_guard.as_ref() {
             Some(c) => c,
             None => return Ok(None),
         };
-
-        let types_lock = types::load_types_lock(&root).unwrap_or_default();
 
         Ok(hover::resolve_hover(
             &parts,
@@ -744,8 +744,8 @@ impl LanguageServer for Backend {
         let text = doc_text.as_deref().unwrap_or("");
         let prefix = completion::prefix_context(text, position);
 
+        let types_lock = self.load_types_lock(&root).await;
         let cache_guard = self.project_cache.lock().await;
-        let types_lock = types::load_types_lock(&root).unwrap_or_default();
         let items =
             completion::complete(cache_guard.as_ref(), &types_lock, &file_uri, &root, &prefix);
 

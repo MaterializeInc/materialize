@@ -98,18 +98,22 @@ Note that the suffix includes the delimiter — write `"_staging"`, not
 When you combine a profile suffix with the staging deploy suffix, the names
 stack: `foo` becomes `foo_staging`, then `foo_staging_a1b2c3d`.
 
-## Per-profile SQL variables
+## SQL variables
 
-Variables parameterize values that differ across profiles. Define them in
-`project.toml`:
+Variables parameterize values in your SQL files. Define them in `project.toml`.
+The top-level `[variables]` section applies to every profile, and a profile can
+override its values or add more:
 
 ```toml
-[profiles.staging.variables]
-compute_cluster = "staging_compute"
+[variables]
+compute_cluster = "compute"
+currency = "USD"
 
-[profiles.production.variables]
-compute_cluster = "production_compute"
+[staging.variables]
+compute_cluster = "staging_compute"
 ```
+
+Here `staging` uses its own `compute_cluster` and the shared `currency`.
 
 Reference variables in SQL using psql-compatible syntax:
 
@@ -127,17 +131,16 @@ Three substitution forms are available:
 - `:"var"` — double-quoted identifier with escaping.
 
 Variables resolve before SQL parsing. If a SQL file references a variable that is
-not defined for the active profile, compilation fails with an error.
+defined neither in `[variables]` nor for the active profile, compilation fails with an error.
 
 ## Per-profile file overrides
 
-For objects that differ structurally across environments (for example, connections
-pointing to different hosts), use file overrides. Name the variant file with a
-double-underscore suffix: `name__<profile>.sql`.
+For objects that differ structurally across environments, use file overrides.
+Name the variant file `name#<profile>.sql`.
 
 ```nofmt
 models/materialize/public/pg_conn.sql
-models/materialize/public/pg_conn__staging.sql
+models/materialize/public/pg_conn#staging.sql
 ```
 
 ```sql
@@ -152,7 +155,7 @@ CREATE CONNECTION pg_conn TO POSTGRES (
 ```
 
 ```sql
--- models/materialize/public/pg_conn__staging.sql
+-- models/materialize/public/pg_conn#staging.sql
 CREATE CONNECTION pg_conn TO POSTGRES (
     HOST 'staging-replica.internal',
     DATABASE 'app',
@@ -164,13 +167,26 @@ CREATE CONNECTION pg_conn TO POSTGRES (
 
 Resolution rules:
 
-- All variants are validated at compile time, not just the active one.
-- When the active profile matches a variant, that variant wins.
+- When the active profile matches a variant, that variant wins. Otherwise
+  `mz-deploy` uses the default file.
+- The variant replaces the entire file, including indexes, grants, comments,
+  and unit tests.
 - All variants must share the same primary statement type.
-- Views and materialized views cannot have overrides — use variables instead.
+- If no variant matches and there is no default file, the object does not exist
+  in that profile.
 
-File overrides apply to: `models/` (sources, sinks, tables, connections),
-`clusters/`, `roles/`, and `network-policies/`.
+File overrides apply to every object in `models/`, and to `clusters/`, `roles/`,
+and `network-policies/`.
+
+### Views with different logic per region
+
+Views and materialized views can have overrides too. Use them when the business
+rules behind an object differ by region but its consumers expect the same
+columns everywhere.
+
+[`mz-deploy compile`](/developer-tools/mz-deploy/local-development/#compile-and-validate)
+checks every profile and fails if the variants of an object differ in column names,
+types, or order. If a region lacks a column, select a typed `NULL` for it.
 
 ## Per-profile secret configuration
 
