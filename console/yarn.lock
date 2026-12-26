@@ -8257,10 +8257,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"kysely@npm:0.29.9":
-  version: 0.29.9
-  resolution: "kysely@npm:0.29.9"
-  checksum: 10c0/e8b3893bddf7035bb7db8b4e31f15cd1870551f525b4f69791e13ffc481e6f062cdb2f18c9c857da08f09277b62168a77e2d8b0f8e4388242adb4d1b88eae7ba
+"kysely@npm:0.29.10":
+  version: 0.29.10
+  resolution: "kysely@npm:0.29.10"
+  checksum: 10c0/626beaea5ef352ae9f08d582cc43b1a9ab0c41718f777a03bd7d62692531efce9e95f36ecbcd76c7a09ef4b6de0ec70fed87f91194dce53a89c70c0b5fd60d9f
   languageName: node
   linkType: hard
 
@@ -8721,7 +8721,7 @@ __metadata:
     jsdom: "npm:^31.0.0"
     jsonwebtoken: "npm:^9.0.3"
     jwt-decode: "npm:^4.0.0"
-    kysely: "npm:0.29.9"
+    kysely: "npm:0.29.10"
     kysely-codegen: "npm:^0.20.0"
     launchdarkly-js-client-sdk: "npm:^3.9.6"
     lint-staged: "npm:^17.0.0"

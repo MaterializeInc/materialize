@@ -89,7 +89,7 @@
     "jotai": "~3.0.0",
     "jotai-family": "^1.1.0",
     "jwt-decode": "^4.0.0",
-    "kysely": "0.29.9",
+    "kysely": "0.29.10",
     "launchdarkly-js-client-sdk": "^3.9.6",
     "lodash.debounce": "^4.0.8",
     "markdown-table": "^3.0.4",
