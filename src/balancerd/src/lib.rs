@@ -67,7 +67,7 @@ use mz_server_core::{
     ReloadingTlsConfig, ServeConfig, ServeDyncfg, TlsCertConfig, TlsMode, listen,
 };
 use openssl::error::ErrorStack;
-use openssl::ssl::{NameType, Ssl, SslConnector, SslMethod, SslVerifyMode};
+use openssl::ssl::{NameType, Ssl, SslConnector, SslMethod, SslOptions, SslVerifyMode};
 use prometheus::{Histogram, HistogramVec, IntCounterVec, IntGaugeVec};
 use proxy_header::{ProxiedAddress, ProxyHeader};
 use semver::Version;
@@ -520,6 +520,10 @@ fn internal_tls_connector() -> Result<SslConnector, ErrorStack> {
     let mut builder = SslConnector::builder(SslMethod::tls())?;
     // environmentd doesn't yet have a cert we trust, so for now disable verification.
     builder.set_verify(SslVerifyMode::NONE);
+    // A killed environmentd sends no TLS close_notify. Without this option that
+    // is a read error, on which proxying ends without a close_notify to the
+    // client.
+    builder.set_options(SslOptions::IGNORE_UNEXPECTED_EOF);
     Ok(builder.build())
 }
 
