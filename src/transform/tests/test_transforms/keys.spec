@@ -110,3 +110,41 @@ Join on=(#0 = #3 AND #1 = #4)
 Join on=(#0 = #3 AND #1 = #4) // { keys: "([0], [1])" }
   Get t0 // { keys: "([0], [1])" }
   Get t0 // { keys: "([0], [1])" }
+
+# The anti-join pattern that lowering builds for outer joins and scalar
+# subqueries: the matched rows of `a`, plus the rows of `b` that `a` does not
+# match. The union's keys are those of `b`. Those of `a` do not hold for it.
+define
+DefSource name=a keys=[[#0], [#1]]
+  - c0: bigint
+  - c1: bigint
+----
+Source defined as t2
+
+define
+DefSource name=b keys=[[#0, #1]]
+  - c0: bigint
+  - c1: bigint
+----
+Source defined as t3
+
+explain with=keys
+Union
+  Project (#0, #1, #0)
+    Get a
+  Map (0)
+    Union
+      Negate
+        Project (#0, #1)
+          Get a
+      Get b
+----
+Union // { keys: "([0, 1])" }
+  Project (#0, #1, #0) // { keys: "([0], [1])" }
+    Get a // { keys: "([0], [1])" }
+  Map (0) // { keys: "()" }
+    Union // { keys: "()" }
+      Negate // { keys: "()" }
+        Project (#0, #1) // { keys: "([0], [1])" }
+          Get a // { keys: "([0], [1])" }
+      Get b // { keys: "([0, 1])" }

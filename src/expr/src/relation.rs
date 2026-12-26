@@ -912,19 +912,21 @@ impl MirRelationExpr {
                                         } = input
                                         {
                                             if first_id == second_id {
+                                                // `B` is not a direct input, so its keys are
+                                                // not in `input_keys`. `A`'s keys would be
+                                                // wrong: a filter can make them stronger than
+                                                // `B`'s, and then they do not hold for the
+                                                // union.
                                                 result.extend(
-                                                    input_keys
-                                                        .next()
-                                                        .unwrap()
-                                                        .into_iter()
-                                                        .filter(|key| {
+                                                    inputs[0].typ().keys.into_iter().filter(
+                                                        |key| {
                                                             key.iter().all(|c| {
                                                                 outputs.get(*c) == Some(c)
                                                                     && base_projection.get(*c)
                                                                         == Some(c)
                                                             })
-                                                        })
-                                                        .cloned(),
+                                                        },
+                                                    ),
                                                 );
                                             }
                                         }
