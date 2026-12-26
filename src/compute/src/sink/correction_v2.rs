@@ -154,11 +154,11 @@ use columnar::bytes::indexed;
 use columnar::{Columnar, Index, Len, Ref};
 use itertools::Itertools;
 use mz_ore::cast::CastLossy;
-use mz_ore::pool::ChunkHandle;
+use mz_ore::pool::{ChunkHandle, PinnedChunk};
 use mz_ore::soft_assert_or_log;
 use mz_persist_client::metrics::{SinkMetrics, SinkWorkerMetrics, UpdateDelta};
 use mz_repr::{Diff, Row, Timestamp};
-use mz_timely_util::columnar::body::ColumnBody;
+use mz_timely_util::columnar::body::{ColumnBody, borrow_words};
 use mz_timely_util::columnar::chunk;
 use mz_timely_util::temporal::{Bucket, BucketChain};
 use timely::PartialOrder;
@@ -1701,10 +1701,8 @@ struct Chunk<D: Data> {
     ///
     /// Empty when the body stays on the heap, which is what
     /// [`mz_timely_util::columnar::chunk::try_spill_ref`] decides, and emptied again by
-    /// [`Chunk::body`]: a materialized chunk holds its body on the heap for the rest of its
-    /// life, so keeping the pool's copy alive would only double the footprint and hold budget
-    /// the pool could give to a chunk that still needs it. [`Chunk::with_view`] reads a copy and
-    /// leaves the body here.
+    /// [`Chunk::body`], which moves the body into `resident`. [`Chunk::with_view`] reads a copy
+    /// and leaves the body here.
     ///
     /// A `Mutex` (not `RefCell`) keeps the chunk `Sync`: cursors hold chunks behind a shared
     /// `Rc`, and the iterator returned by [`CorrectionV2::updates_before`] borrows them across
@@ -1718,7 +1716,7 @@ struct Chunk<D: Data> {
     /// cleared, so its address is stable and [`Chunk::index`] can hand out `Ref<'_>` borrows
     /// tied to `&self`. The allocation is freed when the chunk drops, which bounds resident
     /// memory to the chunks under an active merge front.
-    resident: OnceLock<ColumnBody<(D, Timestamp, Diff)>>,
+    resident: OnceLock<Materialized<D>>,
     /// Number of updates, cached so `len` and chain bookkeeping never page the chunk in.
     len: usize,
     /// Serialized size of the body in words, cached so size accounting never pages it in.
@@ -1733,6 +1731,23 @@ struct Chunk<D: Data> {
     /// treats deeper chunks as colder, and compresses them past the floor set by
     /// [`chunk::set_sink_compress_min_depth`].
     depth: u8,
+}
+
+/// A chunk's body once a merge or split has read it.
+enum Materialized<D: Data> {
+    /// On the heap: a body the pool declined, or one copied out of an evicted chunk.
+    Heap(ColumnBody<(D, Timestamp, Diff)>),
+    /// Read in place from the pool slot the body was written to.
+    Pinned(PinnedChunk),
+}
+
+impl<D: Data> Materialized<D> {
+    fn borrow(&self) -> ChunkView<'_, D> {
+        match self {
+            Materialized::Heap(body) => body.borrow(),
+            Materialized::Pinned(pinned) => borrow_words::<(D, Timestamp, Diff)>(pinned.words()),
+        }
+    }
 }
 
 impl<D: Data> fmt::Debug for Chunk<D> {
@@ -1778,7 +1793,10 @@ impl<D: Data> Chunk<D> {
                 indexed::encode(&mut words, &body.borrow());
                 body.clear();
                 let cell = OnceLock::new();
-                if cell.set(ColumnBody::Words(words)).is_err() {
+                if cell
+                    .set(Materialized::Heap(ColumnBody::Words(words)))
+                    .is_err()
+                {
                     unreachable!("cell is fresh");
                 }
                 (Mutex::new(None), cell)
@@ -1798,12 +1816,13 @@ impl<D: Data> Chunk<D> {
     /// Materialize the chunk's body, taking it out of the pool on first access.
     ///
     /// The returned reference is valid for as long as `&self`: the `OnceLock` slot is never
-    /// cleared once populated, so its contents have a stable address. Taking the body frees the
-    /// pool's copy, so the chunk holds exactly one.
+    /// cleared once populated, so its contents have a stable address. A body still in its pool
+    /// slot is pinned there and read in place, and an evicted one is copied out, so either way
+    /// the chunk holds exactly one copy.
     ///
     /// For reads by merges and splits, whose output replaces the chunk. A read after which the
     /// chunk survives uses [`Chunk::with_view`], which keeps the body spillable.
-    fn body(&self) -> &ColumnBody<(D, Timestamp, Diff)> {
+    fn body(&self) -> &Materialized<D> {
         self.resident.get_or_init(|| {
             let handle = self
                 .pooled
@@ -1811,9 +1830,14 @@ impl<D: Data> Chunk<D> {
                 .expect("pool handle mutex poisoned")
                 .take()
                 .expect("a chunk the pool declined is materialized at construction");
-            let mut words = Vec::new();
-            handle.take(&mut words);
-            ColumnBody::Words(words)
+            match handle.into_pinned() {
+                Ok(pinned) => Materialized::Pinned(pinned),
+                Err(handle) => {
+                    let mut words = Vec::new();
+                    handle.take(&mut words);
+                    Materialized::Heap(ColumnBody::Words(words))
+                }
+            }
         })
     }
 
