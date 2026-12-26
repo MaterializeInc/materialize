@@ -44,6 +44,7 @@ use mz_row_spine::{
     DatumContainer, DatumSeq, RowBatcher, RowBuilder, RowRowBatcher, RowRowBuilder, RowValBatcher,
     RowValBuilder,
 };
+use mz_timely_util::columnation::ColumnationStack;
 use mz_timely_util::operator::CollectionExt;
 use num_traits::Float;
 use serde::{Deserialize, Serialize};
@@ -1248,9 +1249,11 @@ impl<'scope, T: RenderTimestamp> Context<'scope, T> {
         let mfp_after2 = mfp_after.filter(|mfp| mfp.could_error());
 
         let partial: KeyCollection<_, _, _> = partial.into();
-        type MonoidSpine<T> = RowSpine<T, Vec<ReductionMonoid>>;
-        let arranged =
-            partial.mz_arrange::<RowBatcher<_, _>, MonoidSpine<_>>("ArrangeMonotonic [val: empty]");
+        type MonoidStack = ColumnationStack<Vec<ReductionMonoid>>;
+        type MonoidSpine<T> = RowSpine<T, Vec<ReductionMonoid>, MonoidStack>;
+        let arranged = partial.mz_arrange::<RowBatcher<_, _, MonoidStack>, MonoidSpine<_>>(
+            "ArrangeMonotonic [val: empty]",
+        );
         let output = arranged
             .clone()
             .mz_reduce_abelian::<_, RowRowBuilder<_, _>, RowRowSpine<_, _>, _>(
@@ -1438,10 +1441,10 @@ impl<'scope, T: RenderTimestamp> Context<'scope, T> {
             >("ArrangeAccumulable [val: empty]");
             self.reduce_accumulable(arranged, full_aggrs, mfp_after)
         } else {
-            let arranged = collection
-                .mz_arrange::<RowBatcher<_, _>, RowSpine<_, (Vec<Accum>, Diff)>>(
-                    "ArrangeAccumulable [val: empty]",
-                );
+            let arranged = collection.mz_arrange::<
+                RowBatcher<_, _, ColumnationStack<_>>,
+                RowSpine<_, (Vec<Accum>, Diff), ColumnationStack<_>>,
+            >("ArrangeAccumulable [val: empty]");
             self.reduce_accumulable(arranged, full_aggrs, mfp_after)
         }
     }
