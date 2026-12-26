@@ -280,3 +280,39 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 });
 </script>
+
+{{/* Copy button of the agent-setup-prompt shortcode */}}
+<script>
+document.addEventListener("click", function (e) {
+  const copy = e.target.closest(".agent-prompt__copy");
+  if (!copy) return;
+  const root = copy.closest(".agent-prompt");
+  const code = root.querySelector("code");
+  const label = copy.querySelector(".agent-prompt__copy-label");
+
+  const flash = (text, copied) => {
+    copy.classList.toggle("copied", copied);
+    label.textContent = text;
+    setTimeout(() => {
+      copy.classList.remove("copied");
+      label.textContent = "Copy prompt";
+    }, 2500);
+  };
+
+  // navigator.clipboard is undefined outside a secure context, and the
+  // write can be refused. Either way, select the prompt to copy by hand.
+  const write = navigator.clipboard
+    ? navigator.clipboard.writeText(code.textContent.trim())
+    : Promise.reject();
+  write.then(
+    () => {
+      flash("Copied", true);
+      window.analytics && window.analytics.track("Agent Prompt Copied");
+    },
+    () => {
+      window.getSelection().selectAllChildren(code);
+      flash("Copy failed, prompt selected", false);
+    },
+  );
+});
+</script>
