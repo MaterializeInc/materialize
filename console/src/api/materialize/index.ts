@@ -232,7 +232,7 @@ export function parseSearchPath(searchPath: string | undefined) {
 }
 
 /**
- * Builds a fully qualified object name for clusters, replicas or objects that exist in a schema
+ * Builds a fully qualified object name for clusters, replicas, schemas or objects that exist in a schema
  */
 export function buildFullyQualifiedObjectName(
   dbObject:
@@ -244,6 +244,9 @@ export function buildFullyQualifiedObjectName(
   }
   if ("clusterName" in dbObject) {
     return sql`${sql.id(dbObject.clusterName)}.${sql.id(dbObject.name)}`;
+  }
+  if ("databaseName" in dbObject && dbObject.databaseName) {
+    return sql.id(dbObject.databaseName, dbObject.name);
   }
   return sql.id(dbObject.name);
 }
