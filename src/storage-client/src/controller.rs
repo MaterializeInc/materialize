@@ -476,10 +476,13 @@ pub trait StorageController: Debug {
     /// Disconnects the storage instance from the specified replica.
     fn drop_replica(&mut self, instance_id: StorageInstanceId, replica_id: ReplicaId);
 
-    /// Across versions of Materialize the nullability of columns for some objects can change based
-    /// on updates to our optimizer.
+    /// Evolves the schema registered with Persist for each of the given collections to the given
+    /// [`RelationDesc`], during bootstrap.
     ///
-    /// During bootstrap we will register these new schemas with Persist.
+    /// Across versions of Materialize the nullability of columns and the keys of a relation can
+    /// change for some objects, based on updates to our optimizer or to source planning. Returns
+    /// an error if a given [`RelationDesc`] is not a backward compatible evolution of the latest
+    /// schema registered for its collection. Collections without a registered schema are skipped.
     ///
     /// See: <https://github.com/MaterializeInc/database-issues/issues/2488>
     async fn evolve_nullability_for_bootstrap(

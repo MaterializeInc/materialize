@@ -3129,11 +3129,32 @@ impl Coordinator {
             }
         };
 
-        let mut compute_collections = vec![];
+        // For an envelope where `SourceEnvelope::legacy_desc_declared_key` holds, a shard written
+        // by a version that declared the key has a keyed schema registered. Once a shard has a schema registered, a writer whose schema is not
+        // registered panics on its first append, in `WriteHandle::compare_and_append_batch`, so
+        // these shards are evolved to the current schema. The `KafkaIncludeKeyEnvelopeNone`
+        // platform check covers the upgrade.
+        //
+        // TODO: Remove this, and `SourceEnvelope::legacy_desc_declared_key` with it, once every
+        // version that an upgrade can start from is at least the first fixed version,
+        // `FIRST_FIXED_VERSION` in that check. Upgrades can start from any version of the
+        // previous major version.
+        let legacy_key = |data_source: &DataSourceDesc| match data_source {
+            DataSourceDesc::OldSyntaxIngestion { data_config, .. }
+            | DataSourceDesc::IngestionExport { data_config, .. } => {
+                data_config.envelope.legacy_desc_declared_key()
+            }
+            _ => false,
+        };
+
+        let mut evolve_collections = vec![];
         let mut collections = vec![];
         for entry in catalog.entries() {
             match entry.item() {
                 CatalogItem::Source(source) => {
+                    if legacy_key(&source.data_source) {
+                        evolve_collections.push((source.global_id(), source.desc.clone()));
+                    }
                     collections.push((
                         source.global_id(),
                         source_desc(
@@ -3169,6 +3190,10 @@ impl Coordinator {
                         } => {
                             // TODO(alter_table): Support versioning tables that read from sources.
                             soft_assert_eq_or_log!(table.collections.len(), 1);
+                            if legacy_key(data_source_desc) {
+                                evolve_collections
+                                    .push((table.global_id_writes(), table.desc.latest()));
+                            }
                             let collection_descs =
                                 table.collection_descs().map(|(gid, _version, desc)| {
                                     (
@@ -3205,7 +3230,7 @@ impl Coordinator {
                     });
 
                     collections.extend(collection_descs);
-                    compute_collections.push((mv.global_id_writes(), mv.desc.latest()));
+                    evolve_collections.push((mv.global_id_writes(), mv.desc.latest()));
                 }
                 CatalogItem::Sink(sink) => {
                     let storage_sink_from_entry = self.catalog().get_entry_by_global_id(&sink.from);
@@ -3270,13 +3295,11 @@ impl Coordinator {
             .flat_map(|item_id| self.catalog.get_entry(item_id).global_ids())
             .collect();
 
-        // Before possibly creating collections, make sure their schemas are correct.
-        //
-        // Across different versions of Materialize the nullability of columns can change based on
-        // updates to our optimizer.
+        // Before possibly creating collections, make sure their schemas are correct. See
+        // `StorageController::evolve_nullability_for_bootstrap`.
         self.controller
             .storage
-            .evolve_nullability_for_bootstrap(storage_metadata, compute_collections)
+            .evolve_nullability_for_bootstrap(storage_metadata, evolve_collections)
             .await
             .unwrap_or_terminate("cannot fail to evolve collections");
 

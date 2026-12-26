@@ -2015,6 +2015,20 @@ mod tests {
     }
 
     #[mz_ore::test]
+    fn backward_compatible_drop_relation_key() {
+        let new = RelationDesc::from_names_and_types([
+            ("k", SqlScalarType::Int64.nullable(true)),
+            ("v", SqlScalarType::Int64.nullable(false)),
+        ]);
+        let old = new.clone().with_key(vec![0]);
+        assert_ne!(old, new, "the descs differ in the key");
+
+        let migration = backward_compatible(&get_data_type(&old), &get_data_type(&new))
+            .expect("dropping a relation key is a compatible evolution");
+        assert!(!migration.contains_drop());
+    }
+
+    #[mz_ore::test]
     #[cfg_attr(miri, ignore)]
     fn backward_compatible_migrate() {
         let strat = (any::<RelationDesc>(), any::<RelationDesc>()).prop_flat_map(|(old, new)| {

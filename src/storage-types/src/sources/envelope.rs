@@ -39,6 +39,24 @@ pub enum SourceEnvelope {
     CdcV2,
 }
 
+impl SourceEnvelope {
+    /// Reports whether earlier versions declared a relation key for this envelope that
+    /// `UnplannedSourceEnvelope::desc` no longer declares.
+    ///
+    /// Those versions declared the columns of an unnamed key included under `ENVELOPE NONE` as
+    /// a unique key of the relation. Only `Coordinator::bootstrap_storage_collections` needs
+    /// this, and its TODO says when both can be removed.
+    pub fn legacy_desc_declared_key(&self) -> bool {
+        matches!(
+            self,
+            SourceEnvelope::None(NoneEnvelope {
+                key_envelope: KeyEnvelope::Flattened,
+                key_arity: 1..,
+            })
+        )
+    }
+}
+
 /// `UnplannedSourceEnvelope` is a `SourceEnvelope` missing some information. This information
 /// is obtained in `UnplannedSourceEnvelope::desc`, where
 /// `UnplannedSourceEnvelope::into_source_envelope`
@@ -174,12 +192,16 @@ impl UnplannedSourceEnvelope {
                 // Compute any key relation and key indices
                 let (key_desc, key) = match (key_desc, key_arity, key_envelope) {
                     (_, _, KeyEnvelope::None) => (None, None),
-                    (Some(key_desc), Some(key_arity), KeyEnvelope::Flattened) => {
-                        // Add the key columns as a key.
-                        let key_indices: Vec<usize> = (0..key_arity).collect();
-                        let key_desc = key_desc.with_key(key_indices.clone());
-                        (Some(key_desc), Some(key_indices))
-                    }
+                    (Some(key_desc), Some(key_arity), KeyEnvelope::Flattened) => match self {
+                        UnplannedSourceEnvelope::None(_) => (Some(key_desc), None),
+                        // If we're applying the upsert logic the key columns will be unique
+                        UnplannedSourceEnvelope::Upsert { .. } => {
+                            let key_indices: Vec<usize> = (0..key_arity).collect();
+                            let key_desc = key_desc.with_key(key_indices.clone());
+                            (Some(key_desc), Some(key_indices))
+                        }
+                        UnplannedSourceEnvelope::CdcV2 => unreachable!(),
+                    },
                     (Some(key_desc), Some(key_arity), KeyEnvelope::Named(key_name)) => {
                         let key_desc = {
                             // if the key has multiple objects, nest them as a record inside of a single name
@@ -334,5 +356,92 @@ fn compute_envelope_value_desc(
             RelationDesc::new(relation_type, names)
         }
         _ => value_desc,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desc_of(
+        envelope: UnplannedSourceEnvelope,
+        with_key: bool,
+    ) -> (SourceEnvelope, RelationDesc) {
+        let key_desc = RelationDesc::builder()
+            .with_column("k1", SqlScalarType::String.nullable(false))
+            .with_column("k2", SqlScalarType::Int64.nullable(false))
+            .finish();
+        let value_desc = RelationDesc::builder()
+            .with_column("v", SqlScalarType::String.nullable(false))
+            .finish();
+        envelope
+            .desc(
+                with_key.then_some(key_desc),
+                value_desc,
+                RelationDesc::empty(),
+            )
+            .expect("valid envelope")
+    }
+
+    #[mz_ore::test]
+    fn envelope_none_declares_no_key() {
+        for key_envelope in [KeyEnvelope::Flattened, KeyEnvelope::Named("key".into())] {
+            let (envelope, desc) =
+                desc_of(UnplannedSourceEnvelope::None(key_envelope.clone()), true);
+            assert_eq!(
+                desc.typ().keys,
+                Vec::<Vec<usize>>::new(),
+                "ENVELOPE NONE keeps one row per message, so {key_envelope:?} key columns \
+                 can repeat"
+            );
+            assert_eq!(
+                envelope.legacy_desc_declared_key(),
+                key_envelope == KeyEnvelope::Flattened
+            );
+            assert_eq!(
+                envelope,
+                SourceEnvelope::None(NoneEnvelope {
+                    key_envelope,
+                    key_arity: 2,
+                })
+            );
+        }
+
+        for key_envelope in [KeyEnvelope::Flattened, KeyEnvelope::None] {
+            let (envelope, _) = desc_of(UnplannedSourceEnvelope::None(key_envelope), false);
+            assert!(!envelope.legacy_desc_declared_key(), "{envelope:?}");
+        }
+    }
+
+    #[mz_ore::test]
+    fn envelope_upsert_declares_key() {
+        let cases = [
+            (UpsertStyle::Default(KeyEnvelope::Flattened), vec![0, 1]),
+            (
+                UpsertStyle::Default(KeyEnvelope::Named("key".into())),
+                vec![0],
+            ),
+            (
+                UpsertStyle::ValueErrInline {
+                    key_envelope: KeyEnvelope::Flattened,
+                    error_column: "error".into(),
+                },
+                vec![0, 1],
+            ),
+        ];
+        for (style, key) in cases {
+            let (envelope, desc) = desc_of(
+                UnplannedSourceEnvelope::Upsert {
+                    style: style.clone(),
+                },
+                true,
+            );
+            assert_eq!(desc.typ().keys, vec![key.clone()], "{style:?}");
+            assert!(!envelope.legacy_desc_declared_key(), "{style:?}");
+            let SourceEnvelope::Upsert(upsert) = envelope else {
+                panic!("expected an upsert envelope for {style:?}");
+            };
+            assert_eq!(upsert.key_indices, key, "{style:?}");
+        }
     }
 }
