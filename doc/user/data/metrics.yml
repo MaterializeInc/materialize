@@ -3572,8 +3572,14 @@ metrics:
   visibility: internal
 - name: mz_pinned_plan_fallbacks_total
   help: >-
-    The number of times a pinned plan could not be loaded, instantiated, pinned, or
-    stored since process start.
+    The number of times a pinned plan could not be loaded, instantiated, or pinned
+    since process start.
+  source: src/adapter/src/metrics.rs
+  visibility: internal
+- name: mz_pinned_plan_lost_writes_total
+  help: >-
+    Indexes and materialized views found at boot without the pinned plan record
+    their creation should have written.
   source: src/adapter/src/metrics.rs
   visibility: internal
 - name: mz_pinned_plan_store_oldest_pending_write_timestamp_seconds

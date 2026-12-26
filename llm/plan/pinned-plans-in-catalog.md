@@ -12,8 +12,8 @@ SQL-923 already wired the seams. `Coordinator::pinned_or_fresh_plan`
 (`src/adapter/src/coord/pinned_plans.rs`) runs at index and MV creation
 (`create_index.rs`, `create_materialized_view.rs`) and at boot (`coord.rs`,
 the index and MV arms of the bootstrap loop). `drop_pinned_plan` runs from
-`catalog_implications.rs`. Pins currently live in a test-only directory set by
-`--unsafe-pinned-plans-dir`. Only that storage is throwaway.
+`catalog_implications.rs`. Until `use-catalog-store-instead-of-files`, pins lived in a test-only
+directory set by `--unsafe-pinned-plans-dir`. Only that storage was throwaway.
 
 ## Decisions
 
@@ -147,11 +147,19 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
   bootstrap waited for it. Pass the catalog epoch for a writable process
   and register the store's metrics. Drop `OpenedPins` after bootstrap.
 - Do not await store writes on the DDL path.
-- Back `pinned_or_fresh_plan` and `drop_pinned_plan` with it, record
-  `Unpinnable` outcomes, and delete the file backend and
-  `--unsafe-pinned-plans-dir` plumbing.
-- Gate on a new dyncfg. Its production default is a product decision: ask,
-  and use the `mz-feature-flags` skill.
+- Back the coordinator with it, and delete the file backend and
+  `--unsafe-pinned-plans-dir` plumbing. Split `pinned_or_fresh_plan` by
+  reading and writing: `bootstrap_pinned_plan` only reads (take, instantiate
+  if on, count fallbacks and lost writes), and `write_pin` is the single
+  writer (pin or `Unpinnable(reason)`, not awaited, never when read-only),
+  which CREATE calls. Boot writes nothing, so pre-existing items stay
+  unpinned and unreadable or lost records are counted on every boot until
+  `backfill-pins-in-background`.
+- Gate on a new dyncfg, `enable_pinned_plans`, on by default: production
+  writes pins so the write path is exercised, but nothing runs them.
+  Running pins at boot sits behind `Config::instantiate_pinned_plans`, which
+  only the test harness sets (`with_pinned_plan_instantiation`), so the
+  existing end-to-end tests keep checking that pins run correctly.
 - Read the enable dyncfg once at boot. When enabled, set
   `pinned_plan_watermark` in the boot transaction if unset, pass it to the
   open, and count `Lookup::Lost` in the lost-write counter. When
@@ -163,14 +171,33 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
   its item its record.
 - Pass the persist client's `dyncfgs`, which receive system-variable updates,
   so `pinned_plan_write_retry_max_duration` can change at runtime.
-- Port `test_pinned_plans_dir`, `test_pinned_plans_read_only`, and
+- Port `test_pinned_plans_dir` (now `test_pinned_plans`),
+  `test_pinned_plans_read_only`, and
   `test_pinned_plans_survive_apply_replacement` in
-  `src/environmentd/tests/server.rs` to the dyncfg. Add a test per ALTER that
-  touches an index or MV, asserting whether its pin survives, and a test that
-  a simulated lost write is counted at boot. Records land after the DDL
+  `src/environmentd/tests/server.rs` to the store.
+  `test_pinned_plans_survive_alters` runs every ALTER that reaches an index or
+  MV (renames of the item, its inputs, schema, and cluster, schema and
+  cluster swaps, RETAIN HISTORY, OWNER) and checks the pins stay unchanged
+  and run after a restart. `test_pinned_plans_count_lost_writes` removes a
+  record and checks the boot counts it and repins. Records land after the DDL
   returns, so tests wait for them. The read-only test compares the shard's
   upper across the read-only boot, which shows it wrote nothing at all.
 - Port `lir_corpus_covers_lir` the same way.
+
+### `backfill-pins-in-background` (SQL-719)
+
+- `bootstrap_pinned_plan` queues the ids that need a pin: `Unrecorded`,
+  `Unreadable`, `Lost`, `NewerOnly`, and failed instantiations.
+- After bootstrap, a self-sent coordinator message pins up to 100 queued ids
+  from the catalog's physical plans through `write_pin`, skipping dropped
+  items, and re-sends itself until the queue is empty. Boot no longer pays
+  for a clone and pin per item; each batch delays the commands queued
+  behind it.
+- Tests: a boot with an empty store backfills every existing item. Restore
+  the assertions this PR's predecessor dropped: `test_pinned_plans` checks
+  the control's corrupt record is repinned with its fresh plan (reading
+  `t1_a`), and `test_pinned_plans_count_lost_writes` checks the lost record
+  is written again.
 
 ### `catalog-open-turmoil-harness` (on hold)
 
@@ -201,12 +228,6 @@ Catalog-open scenarios for pins:
 3. A read-only boot racing a writable leader leaves the pin shard's upper
    where it was.
 
-### `platform-check-lir-corpus` (SQL-923 follow-up)
-
-Platform check that replays `test/sqllogictest/lir-corpus` as MVs across an
-upgrade with pinning enabled, asserting zero fallbacks. Nightly plus a
-path-triggered PR step on execution-side paths. Depends on #41555.
-
 ### `write-pins-at-promotion` (SQL-720)
 
 - On promotion, write the pins for the plans actually running under the
@@ -216,11 +237,23 @@ path-triggered PR step on execution-side paths. Depends on #41555.
 
 ### `read-pins-at-boot` (SQL-720)
 
+Turn `Config::instantiate_pinned_plans` into a dyncfg; its production default
+is a product decision.
+
 Consult the pin before optimizing at boot. Today boot optimizes fully and then
 substitutes the pinned LIR, so there is no boot-time win and the catalog's MIR
 and metainfo describe the fresh plan. Needs decisions on what `optimized_plan`
 and metainfo hold on a pin hit, `EXPLAIN OPTIMIZED PLAN`, and ordering against
 the expression cache (pin first). Write a short design-doc addendum first.
+
+### `platform-check-lir-corpus` (SQL-923 follow-up)
+
+Platform check that replays `test/sqllogictest/lir-corpus` as MVs across an
+upgrade with pinning enabled, asserting zero fallbacks. Nightly plus a
+path-triggered PR step on execution-side paths. Depends on #41555.
+Comes after `read-pins-at-boot`: mzcompose runs the real binary, which can
+only run pins once instantiation is a dyncfg. Before that, the check would
+pass without running any pin.
 
 ### `pin-introspection-and-notices` (SQL-720)
 

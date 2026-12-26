@@ -71,7 +71,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::num::NonZeroI64;
 use std::ops::Neg;
-use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
@@ -106,6 +105,7 @@ use mz_catalog::memory::objects::{
     CatalogEntry, CatalogItem, ClusterReplicaProcessStatus, DataSourceDesc, ReconfigurationTarget,
     Table, TableDataSource,
 };
+use mz_catalog::pinned_plans::PinnedPlanStoreMetrics;
 use mz_cloud_resources::{CloudResourceController, VpcEndpointConfig, VpcEndpointEvent};
 use mz_compute_client::as_of_selection;
 use mz_compute_client::controller::error::{
@@ -185,7 +185,7 @@ use uuid::Uuid;
 
 use crate::active_compute_sink::{ActiveComputeSink, ActiveCopyFrom};
 use crate::catalog::consistency::CheckedCreateSql;
-use crate::catalog::{BuiltinTableUpdate, Catalog, OpenCatalogResult};
+use crate::catalog::{BuiltinTableUpdate, Catalog, OpenCatalogResult, OpeningPins};
 use crate::client::{Client, Handle, truncate_sql_for_logging};
 use crate::command::{Command, ExecuteResponse};
 use crate::config::{
@@ -1099,9 +1099,9 @@ pub struct Config {
     pub license_key: ValidatedLicenseKey,
     pub external_login_password_mz_system: Option<Password>,
     pub force_builtin_schema_migration: Option<String>,
-    /// A directory of pinned plans keyed by `GlobalId`, for tests that run
-    /// stored plans across restarts and upgrades. See `coord::pinned_plans`.
-    pub pinned_plans_dir: Option<PathBuf>,
+    /// Run stored pinned plans at boot in place of freshly optimized ones.
+    /// Testing only: production stores pins but does not run them yet.
+    pub instantiate_pinned_plans: bool,
 }
 
 /// Metadata about an active connection.
@@ -1826,8 +1826,9 @@ pub struct Coordinator {
 
     /// A generator for transient [`GlobalId`]s, shareable with other threads.
     transient_id_gen: Arc<TransientIdGen>,
-    /// Set by `--unsafe-pinned-plans-dir`.
-    pinned_plans: Option<pinned_plans::PinnedPlanFiles>,
+    /// `None` when pinning is disabled or the store's open failed, and until
+    /// bootstrap has awaited the open.
+    pinned_plans: Option<pinned_plans::PinnedPlans>,
     /// A map from connection ID to metadata about that connection for all
     /// active connections.
     active_conns: BTreeMap<ConnectionId, ConnMeta>,
@@ -2275,6 +2276,8 @@ impl Coordinator {
         mut builtin_table_updates: Vec<BuiltinTableUpdate>,
         cached_global_exprs: BTreeMap<GlobalId, GlobalExpressions>,
         uncached_local_exprs: BTreeMap<GlobalId, LocalExpressions>,
+        pinned_plans: Option<OpeningPins>,
+        instantiate_pinned_plans: bool,
     ) -> Result<(), AdapterError> {
         let bootstrap_start = Instant::now();
         info!("startup: coordinator init: bootstrap beginning");
@@ -2428,9 +2431,26 @@ impl Coordinator {
             sorting_start.elapsed()
         );
 
+        // The store's open has run since catalog open. Its records are needed
+        // from the first global optimization on.
+        if let Some(opening) = pinned_plans {
+            let wait_start = Instant::now();
+            let opened = opening.await;
+            info!(
+                "startup: coordinator init: bootstrap: waited {:?} for the pinned plan store",
+                wait_start.elapsed()
+            );
+            self.pinned_plans = opened.map(|(handle, opened)| {
+                pinned_plans::PinnedPlans::new(handle, opened, instantiate_pinned_plans)
+            });
+        }
+
         let optimize_dataflows_start = Instant::now();
         info!("startup: coordinator init: bootstrap: optimize dataflow plans beginning");
         let uncached_global_exps = self.bootstrap_dataflow_plans(&entries, cached_global_exprs)?;
+        if let Some(pinned_plans) = &mut self.pinned_plans {
+            pinned_plans.bootstrap_complete();
+        }
         info!(
             "startup: coordinator init: bootstrap: optimize dataflow plans complete in {:?}",
             optimize_dataflows_start.elapsed()
@@ -3550,7 +3570,7 @@ impl Coordinator {
                             }
                         };
 
-                    let physical_plan = self.pinned_or_fresh_plan(global_id, physical_plan);
+                    let physical_plan = self.bootstrap_pinned_plan(global_id, physical_plan);
                     let catalog = self.catalog_mut();
                     catalog.set_optimized_plan(idx.global_id(), optimized_plan);
                     catalog.set_physical_plan(idx.global_id(), physical_plan);
@@ -3650,7 +3670,7 @@ impl Coordinator {
                         }
                     };
 
-                    let physical_plan = self.pinned_or_fresh_plan(global_id, physical_plan);
+                    let physical_plan = self.bootstrap_pinned_plan(global_id, physical_plan);
                     let catalog = self.catalog_mut();
                     catalog.set_optimized_plan(mv.global_id_writes(), optimized_plan);
                     catalog.set_physical_plan(mv.global_id_writes(), physical_plan);
@@ -4716,7 +4736,7 @@ pub fn serve(
         license_key,
         external_login_password_mz_system,
         force_builtin_schema_migration,
-        pinned_plans_dir,
+        instantiate_pinned_plans,
     }: Config,
 ) -> BoxFuture<'static, Result<(Handle, Client), AdapterError>> {
     async move {
@@ -4850,6 +4870,7 @@ pub fn serve(
             builtin_table_updates,
             cached_global_exprs,
             uncached_local_exprs,
+            pinned_plans,
         } = Catalog::open(mz_catalog::config::Config {
             storage,
             metrics_registry: &metrics_registry,
@@ -4879,6 +4900,7 @@ pub fn serve(
                 builtin_item_migration_config,
                 persist_client: persist_client.clone(),
                 enable_expression_cache_override: None,
+                pinned_plan_metrics: Some(PinnedPlanStoreMetrics::register(&metrics_registry)),
                 helm_chart_version,
                 external_login_password_mz_system,
                 license_key: license_key.clone(),
@@ -5078,7 +5100,7 @@ pub fn serve(
                     linearize_reads_notify: Arc::new(Notify::new()),
                     global_timelines: timestamp_oracles,
                     transient_id_gen: Arc::new(TransientIdGen::new()),
-                    pinned_plans: pinned_plans_dir.map(pinned_plans::PinnedPlanFiles::new),
+                    pinned_plans: None,
                     active_conns: BTreeMap::new(),
                     txn_read_holds: Default::default(),
                     peek_registry: Arc::default(),
@@ -5144,6 +5166,8 @@ pub fn serve(
                             builtin_table_updates,
                             cached_global_exprs,
                             uncached_local_exprs,
+                            pinned_plans,
+                            instantiate_pinned_plans,
                         )
                         .await?;
                     coord

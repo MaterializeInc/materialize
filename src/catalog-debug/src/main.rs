@@ -676,6 +676,7 @@ async fn upgrade_check(
         expr_cache_handle: _,
         cached_global_exprs: _,
         uncached_local_exprs: _,
+        pinned_plans: _,
     } = Catalog::initialize_state(
         StateConfig {
             unsafe_mode: true,
@@ -731,6 +732,7 @@ async fn upgrade_check(
             },
             persist_client: persist_client.clone(),
             enable_expression_cache_override: None,
+            pinned_plan_metrics: None,
             helm_chart_version: None,
             external_login_password_mz_system: None,
             license_key: ValidatedLicenseKey::for_tests(),

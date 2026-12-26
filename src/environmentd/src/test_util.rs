@@ -139,7 +139,7 @@ pub struct TestHarness {
     metrics_registry: Option<MetricsRegistry>,
     code_version: semver::Version,
     force_builtin_schema_migration: Option<String>,
-    pinned_plans_dir: Option<PathBuf>,
+    instantiate_pinned_plans: bool,
     capture: Option<SharedStorage>,
     pub environment_id: EnvironmentId,
 }
@@ -246,7 +246,7 @@ impl Default for TestHarness {
             },
             code_version: crate::BUILD_INFO.semver_version(),
             force_builtin_schema_migration: None,
-            pinned_plans_dir: None,
+            instantiate_pinned_plans: false,
             environment_id: EnvironmentId::for_tests(),
             capture: None,
         }
@@ -724,9 +724,9 @@ impl TestHarness {
         self
     }
 
-    /// See [`mz_adapter::Config::pinned_plans_dir`].
-    pub fn with_pinned_plans_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.pinned_plans_dir = Some(dir.into());
+    /// See [`mz_adapter::Config::instantiate_pinned_plans`].
+    pub fn with_pinned_plan_instantiation(mut self) -> Self {
+        self.instantiate_pinned_plans = true;
         self
     }
 
@@ -989,7 +989,7 @@ impl Listeners {
                 external_login_password_mz_system: config.external_login_password_mz_system,
                 force_builtin_schema_migration: config.force_builtin_schema_migration,
                 force_catalog_migration: false,
-                pinned_plans_dir: config.pinned_plans_dir,
+                instantiate_pinned_plans: config.instantiate_pinned_plans,
             })
             .await?;
 
