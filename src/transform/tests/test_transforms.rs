@@ -303,6 +303,12 @@ fn apply_transforms(
     if args.contains_key("enable_will_distinct_propagation") {
         features.enable_will_distinct_propagation = true;
     }
+    if args.contains_key("enable_flat_map_equality_rewrite") {
+        features.enable_flat_map_equality_rewrite = true;
+    }
+    if args.contains_key("enable_redundant_join_through_filters") {
+        features.enable_redundant_join_through_filters = true;
+    }
     let typecheck_ctx = mz_transform::typecheck::empty_typechecking_context();
     let mut df_meta = DataflowMetainfo::default();
     let mut transform_ctx = TransformCtx::local(
