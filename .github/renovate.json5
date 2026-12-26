@@ -216,6 +216,24 @@
       "allowedVersions": "<0.17.10"
     },
     {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["google-cloud-auth"],
+      "allowedVersions": "<1.20"
+    },
+    {
+      // OpenSSL 4.1.0 lacks CVE fixes that 4.0.4 and 4.1.1 have.
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["openssl-src"],
+      "allowedVersions": "!/^400\\.1\\.0$/"
+    },
+    {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["quick-xml"],
+      "allowedVersions": "<0.42"
+    },
+    {
       "matchManagers": ["cargo"],
       "matchPackageNames": ["tungstenite"],
       "allowedVersions": "<0.30"
@@ -527,6 +545,15 @@
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": "{{replace '-$' '' additionalBranchPrefix}} simple",
       "groupSlug": "{{additionalBranchPrefix}}simple"
+    },
+    {
+      // A new OpenSSL minor version can change TLS behavior.
+      "matchManagers": ["cargo"],
+      "matchFileNames": ["Cargo.toml"],
+      "matchPackageNames": ["openssl-src"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "{{replace '-$' '' additionalBranchPrefix}} openssl",
+      "groupSlug": "{{additionalBranchPrefix}}openssl"
     },
     {
       "matchManagers": ["cargo"],

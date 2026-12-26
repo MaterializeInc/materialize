@@ -382,7 +382,8 @@ futures-util = "0.3.32"
 gcp_auth = { version = "0.12.6", default-features = false, features = ["aws-lc-rs"] }
 glob = "0.3.3"
 globset = "0.4.18"
-google-cloud-auth = { version = "1.19.0", default-features = false }
+# Held back: 1.20 requires jiff 1.x and base16ct 1.x, see google-cloud-storage.
+google-cloud-auth = { version = "~1.19.0", default-features = false }
 google-cloud-gax = "1.4.0"
 # Held back: 1.23 requires jiff 1.x and base16ct 1.x. Most other crates still
 # require jiff 0.2 and base16ct 0.2.
@@ -458,9 +459,14 @@ openssh = { version = "0.11.6", default-features = false, features = ["native-mu
 # openssh-mux-client 0.17.10 requires typed-builder 0.24, whose derive emits
 # `type X = !`. That fails to compile with "the `!` type is experimental".
 openssh-mux-client = "=0.17.9"
-openssl = { version = "0.10.80", features = ["vendored"] }
+openssl = { version = "0.10.83", features = ["vendored"] }
 openssl-probe = "0.2.1"
-openssl-sys = { version = "0.9.108", features = ["vendored"] }
+# Listed so that lock file maintenance can't move to a new OpenSSL minor version.
+# TODO: Move to 4.1 once openssl-src packages 4.1.1. OpenSSL 4.1 no longer matches
+# host names against the certificate's CN, so decide whether to keep accepting
+# CN-only certificates, for example in Postgres sources with sslmode=verify-full.
+openssl-src = "~400.0.3"
+openssl-sys = { version = "0.9.119", features = ["vendored"] }
 opentelemetry = { version = "0.33.0", features = ["trace"] }
 opentelemetry-otlp = { version = "0.33.0", features = ["grpc-tonic"] }
 opentelemetry_sdk = { version = "0.33.0", features = ["experimental_trace_batch_span_processor_with_async_runtime", "rt-tokio"] }
@@ -497,7 +503,8 @@ protobuf-native = "0.3.3"
 protobuf-src = "2.1.1"
 proxy-header = "0.1.2"
 qcell = "0.5"
-quick-xml = { version = "0.43.0", features = ["serialize"] }
+# Held back: opendal, reqsign, typespec and junit-report still require 0.41.
+quick-xml = { version = "0.41.0", features = ["serialize"] }
 quote = "1.0.45"
 rand = "0.10.3"
 rand-8 = { package = "rand", version = "0.8.6", features = ["small_rng"] }

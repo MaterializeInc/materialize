@@ -1478,12 +1478,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c7f02d4ea65f2c1853089ffd8d2787bdbc63de2f0d29dedbcf8ccdfa0ccd4cf"
 
 [[package]]
-name = "base16ct"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
-
-[[package]]
 name = "base64"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3245,7 +3239,7 @@ version = "0.13.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5e6043086bf7973472e0c7dff2142ea0b680d30e18d9cc40f267efbf222bd47"
 dependencies = [
- "base16ct 0.2.0",
+ "base16ct",
  "crypto-bigint",
  "digest 0.10.7",
  "ff",
@@ -4059,18 +4053,18 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-auth"
-version = "1.20.0"
+version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ef43ddb4282a429a9fc5b7da70f24448325577cc3e4c69a1e629c656178d9ea"
+checksum = "76c32ec5fc751fadaad12f9d135ac1e2672d28fa84190319d654c99075699b22"
 dependencies = [
  "async-trait",
- "base16ct 1.0.0",
  "base64 0.23.1",
  "bytes",
  "google-cloud-gax",
+ "hex",
  "hmac 0.13.0",
  "http",
- "jiff 1.1.1",
+ "jiff",
  "reqwest 0.13.5",
  "rustc_version",
  "rustls",
@@ -4232,7 +4226,7 @@ dependencies = [
  "hex",
  "http",
  "http-body",
- "jiff 0.2.38",
+ "jiff",
  "md5",
  "percent-encoding",
  "prost",
@@ -5203,7 +5197,7 @@ dependencies = [
  "base64 0.22.1",
  "bstr",
  "jaq-core",
- "jiff 0.2.38",
+ "jiff",
  "libm",
  "log",
  "regex-bites",
@@ -5233,8 +5227,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2b005715dcbeb0089a3c0dab99f2ff1cc3b2525323552703d648585d342a383"
 dependencies = [
  "defmt",
- "jiff-core 0.1.1",
- "jiff-static 0.2.38",
+ "jiff-core",
+ "jiff-static",
  "jiff-tzdb-platform",
  "js-sys",
  "log",
@@ -5243,20 +5237,6 @@ dependencies = [
  "serde_core",
  "wasm-bindgen",
  "windows-link",
-]
-
-[[package]]
-name = "jiff"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
-dependencies = [
- "jiff-core 1.1.1",
- "jiff-static 1.1.1",
- "log",
- "portable-atomic",
- "portable-atomic-util",
- "serde_core",
 ]
 
 [[package]]
@@ -5270,36 +5250,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "jiff-core"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
-dependencies = [
- "log",
-]
-
-[[package]]
 name = "jiff-static"
 version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cc9817253cf7c7ee4684451bd327e88d6f3658014e54a29198625590650695c"
 dependencies = [
- "jiff-core 0.1.1",
+ "jiff-core",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "jiff-static"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
-dependencies = [
- "jiff-core 1.1.1",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -5447,7 +5406,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb201fc2964416320139f702d888df6a39685e648f68e3c910a77cfda99ce44d"
 dependencies = [
  "derive-getters",
- "quick-xml 0.41.0",
+ "quick-xml",
  "time",
 ]
 
@@ -5479,7 +5438,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab0d13801242174b1f3966907c3f32039f2d6b36c7ce82c61225d66ed5d1eb70"
 dependencies = [
  "base64 0.22.1",
- "jiff 0.2.38",
+ "jiff",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -5524,7 +5483,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-timeout",
  "hyper-util",
- "jiff 0.2.38",
+ "jiff",
  "jsonpath-rust",
  "k8s-openapi",
  "kube-core",
@@ -5553,7 +5512,7 @@ dependencies = [
  "derive_more",
  "form_urlencoded",
  "http",
- "jiff 0.2.38",
+ "jiff",
  "json-patch",
  "k8s-openapi",
  "schemars 1.2.3",
@@ -5660,7 +5619,7 @@ version = "2.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2053cf4f8cb49a823b08c4bfa711359762d7fde80fb1dbd1fe223dcb37975488"
 dependencies = [
- "base16ct 0.2.0",
+ "base16ct",
  "chrono",
  "itertools 0.14.0",
  "lazy_static",
@@ -7383,6 +7342,7 @@ dependencies = [
  "nix 0.31.4",
  "num_cpus",
  "openssl",
+ "openssl-src",
  "openssl-sys",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -8093,7 +8053,7 @@ dependencies = [
  "proptest-derive",
  "prost",
  "prost-build",
- "quick-xml 0.43.0",
+ "quick-xml",
  "rand 0.10.5",
  "reqwest 0.13.5",
  "serde",
@@ -9975,11 +9935,11 @@ dependencies = [
  "bytes",
  "futures",
  "http",
- "jiff 0.2.38",
+ "jiff",
  "log",
  "md-5",
  "percent-encoding",
- "quick-xml 0.41.0",
+ "quick-xml",
  "reqsign-core",
  "serde",
  "serde_json",
@@ -10037,7 +9997,7 @@ dependencies = [
  "log",
  "opendal-core",
  "opendal-service-azure-common",
- "quick-xml 0.41.0",
+ "quick-xml",
  "reqsign-azure-storage",
  "reqsign-core",
  "reqsign-file-read-tokio",
@@ -10067,7 +10027,7 @@ dependencies = [
  "log",
  "opendal-core",
  "percent-encoding",
- "quick-xml 0.41.0",
+ "quick-xml",
  "reqsign-core",
  "reqsign-file-read-tokio",
  "reqsign-google",
@@ -10090,7 +10050,7 @@ dependencies = [
  "log",
  "md-5",
  "opendal-core",
- "quick-xml 0.41.0",
+ "quick-xml",
  "reqsign-aws-v4",
  "reqsign-core",
  "reqsign-file-read-tokio",
@@ -10174,9 +10134,9 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "openssl-src"
-version = "400.1.0+4.1.0"
+version = "400.0.3+4.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "beb32669a3bd9a4c093f25e7a91a39e6ccc8cf66f60e5acc3c6e1dbd5140ee0e"
+checksum = "1c59cda7f5c8b0b2ed21d1e9619d9d0d5ef7437ff055948936a744eadb3703a4"
 dependencies = [
  "cc",
 ]
@@ -10385,7 +10345,7 @@ version = "0.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fc9e2161f1f215afdfce23677034ae137bbd45016a880c2eb3ba8eb95f085b2"
 dependencies = [
- "base16ct 0.2.0",
+ "base16ct",
  "ecdsa",
  "elliptic-curve",
  "primeorder",
@@ -11431,16 +11391,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quick-xml"
-version = "0.43.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
-dependencies = [
- "memchr",
- "serde",
-]
-
-[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11820,7 +11770,7 @@ dependencies = [
  "http",
  "log",
  "percent-encoding",
- "quick-xml 0.41.0",
+ "quick-xml",
  "reqsign-core",
  "rust-ini",
  "serde",
@@ -11838,7 +11788,7 @@ dependencies = [
  "bytes",
  "http",
  "log",
- "quick-xml 0.41.0",
+ "quick-xml",
  "reqsign-aws-core",
  "reqsign-core",
  "serde",
@@ -11879,7 +11829,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "http",
- "jiff 0.2.38",
+ "jiff",
  "log",
  "percent-encoding",
  "rsa",
@@ -12469,7 +12419,7 @@ version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3e97a565f76233a6003f9f5c54be1d9c5bdfa3eccfb189469f11ec4901c47dc"
 dependencies = [
- "base16ct 0.2.0",
+ "base16ct",
  "der 0.7.10",
  "generic-array",
  "pkcs8",
@@ -12869,7 +12819,7 @@ dependencies = [
  "hex",
  "indexmap 1.9.3",
  "indexmap 2.15.0",
- "jiff 0.2.38",
+ "jiff",
  "schemars 0.9.0",
  "schemars 1.2.3",
  "serde_core",
@@ -14485,7 +14435,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures",
- "quick-xml 0.41.0",
+ "quick-xml",
  "serde",
  "serde_json",
  "url",
