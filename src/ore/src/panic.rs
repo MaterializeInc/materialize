@@ -238,14 +238,10 @@ pub fn install_enhanced_handler() {
         );
 
         // Antithesis fails a run for every process that dies from a signal, as
-        // on abort. These panics are designed exits (a fenced catalog epoch, an
-        // expired reader lease), so its build flavor exits like a halt instead.
-        #[cfg(feature = "antithesis")]
-        let designed = msg.contains("Fence(Epoch {")
-            || (msg.contains("current catalog epoch")
-                && msg.contains("fenced by new catalog epoch"))
-            || (msg.contains("could not fetch batch part")
-                && msg.contains("has been expired out of state"));
+        // on abort. Its build flavor exits a designed panic like a halt instead.
+        // The report must happen before the abort below.
+        #[cfg_attr(not(feature = "antithesis"), allow(unused_variables))]
+        let designed = crate::antithesis::report_panic(&location, msg);
         let abort = move || -> ! {
             #[cfg(feature = "antithesis")]
             if designed {

@@ -288,6 +288,7 @@ aho-corasick = "1.1.4"
 allocation-counter = "0"
 annotate-snippets = "0.12.15"
 antithesis-instrumentation = "0.1.1"
+antithesis_sdk = { version = "0.4.0", default-features = false }
 anyhow = "1.0.102"
 array-concat = "0.5.5"
 arrayvec = "0.7.6"
