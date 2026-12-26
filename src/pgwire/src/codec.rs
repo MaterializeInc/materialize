@@ -18,7 +18,7 @@ use std::net::IpAddr;
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, BytesMut};
-use futures::{SinkExt, TryStreamExt, sink};
+use futures::{SinkExt, TryStreamExt};
 use itertools::Itertools;
 use mz_adapter_types::connection::ConnectionId;
 use mz_ore::future::OreSinkExt;
@@ -51,7 +51,7 @@ fn release_if_large(buf: &mut BytesMut, capacity: usize) {
 pub struct FramedConn<A> {
     conn_id: ConnectionId,
     peer_addr: Option<IpAddr>,
-    inner: sink::Buffer<Framed<Conn<A>, Codec>, BackendMessage>,
+    inner: Framed<Conn<A>, Codec>,
     initial_buffer_capacity: usize,
 }
 
@@ -73,7 +73,7 @@ where
             conn_id,
             peer_addr,
             initial_buffer_capacity: framed.read_buffer().capacity(),
-            inner: framed.buffer(32),
+            inner: framed,
         }
     }
 
@@ -153,7 +153,7 @@ where
     /// row regrow the write buffer.
     pub fn release_large_buffers(&mut self) {
         let capacity = self.initial_buffer_capacity;
-        let framed = self.inner.get_mut();
+        let framed = &mut self.inner;
         // The decoder consumes a frame's header and reserves its body before the body arrives.
         if matches!(framed.codec().decode_state, DecodeState::Head) {
             release_if_large(framed.read_buffer_mut(), capacity);
@@ -174,7 +174,7 @@ where
         encode_state: Vec<(mz_pgrepr::Type, mz_pgwire_common::Format)>,
         text_settings: mz_pgrepr::TextEncodeSettings,
     ) {
-        let codec = self.inner.get_mut().codec_mut();
+        let codec = self.inner.codec_mut();
         codec.encode_state = encode_state;
         codec.text_settings = text_settings;
     }
@@ -186,7 +186,7 @@ where
     /// Must not be called before authentication succeeds, since that is what
     /// keeps the two phases on their own ceilings.
     pub fn allow_post_auth_frames(&mut self) {
-        self.inner.get_mut().codec_mut().max_frame_len = mz_ore::netio::MAX_FRAME_SIZE;
+        self.inner.codec_mut().max_frame_len = mz_ore::netio::MAX_FRAME_SIZE;
     }
 
     /// Waits for the connection to be closed.
@@ -235,7 +235,7 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
 {
     pub fn inner(&self) -> &Conn<A> {
-        self.inner.get_ref().get_ref()
+        self.inner.get_ref()
     }
 }
 
@@ -245,7 +245,7 @@ where
     A: AsyncRead + AsyncWrite + AsyncReady + Send + Sync + Unpin,
 {
     async fn ready(&self, interest: Interest) -> io::Result<Ready> {
-        self.inner.get_ref().get_ref().ready(interest).await
+        self.inner.get_ref().ready(interest).await
     }
 }
 
@@ -997,7 +997,7 @@ mod test {
     /// NOTE: The probe reclaims both buffers, which would hide a release that fails to. Call it
     /// only after the release under test.
     fn large_allocations(conn: &mut FramedConn<DuplexStream>) -> (bool, bool) {
-        let framed = conn.inner.get_mut();
+        let framed = &mut conn.inner;
         (
             framed.read_buffer_mut().try_reclaim(LARGE_BUFFER_CAPACITY),
             framed.write_buffer_mut().try_reclaim(LARGE_BUFFER_CAPACITY),
@@ -1076,7 +1076,6 @@ mod test {
         while let Some(n) = client.read(&mut sink).now_or_never() {
             assert!(n.unwrap() > 0);
         }
-        // Queueing the second message encodes the first into the write buffer.
         conn.send(BackendMessage::ParseComplete).await.unwrap();
         conn.send(BackendMessage::BindComplete).await.unwrap();
         conn.release_large_buffers();
