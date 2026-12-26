@@ -21,6 +21,23 @@ import { executeSqlV2, queryBuilder } from "..";
 
 export const COLLECTION_INTERVAL_MS = 60_000;
 
+// Rows whose snapshot is committed or whose `offset_committed` is set. A
+// snapshotting row still at 0 would make the lag the whole upstream position.
+const countedExportsMax = (column: "offset_known" | "offset_committed") =>
+  sql`max(${sql.ref(column)}) FILTER (WHERE "snapshot_committed" OR "offset_committed" > 0)`;
+
+const offsetDelta = sql<number | null>`
+  CASE
+    WHEN ${countedExportsMax("offset_known")} IS NULL
+      OR ${countedExportsMax("offset_committed")} IS NULL
+    THEN NULL
+    ELSE greatest(
+      ${countedExportsMax("offset_known")}::numeric
+        - ${countedExportsMax("offset_committed")}::numeric,
+      0
+    )
+  END`;
+
 type SourceStatisticsArgs = {
   sourceId: string;
 };
@@ -70,20 +87,7 @@ const sourceStatisticsQueryWithReplicaId = ({
       eb.fn.sum<number>("updates_committed").as("updatesCommitted"),
       eb.fn.sum<number>("snapshot_records_known").as("snapshotRecordsKnown"),
       eb.fn.sum<number>("snapshot_records_staged").as("snapshotRecordsStaged"),
-      eb
-        .case()
-        .when(
-          eb.or([
-            eb(eb.fn.max("offset_known"), "is", null),
-            eb(eb.fn.max("offset_committed"), "is", null),
-          ]),
-        )
-        .then(null)
-        .else(
-          sql<number>`greatest(max("offset_known")::numeric - max("offset_committed")::numeric, 0)`,
-        )
-        .end()
-        .as("offsetDelta"),
+      offsetDelta.as("offsetDelta"),
       eb
         .case()
         .when(sql`bool_or("rehydration_latency" IS NULL)`)
@@ -129,20 +133,7 @@ const legacySourceStatisticsQuery = ({ sourceId }: SourceStatisticsArgs) =>
       eb.fn.sum<number>("updates_committed").as("updatesCommitted"),
       eb.fn.sum<number>("snapshot_records_known").as("snapshotRecordsKnown"),
       eb.fn.sum<number>("snapshot_records_staged").as("snapshotRecordsStaged"),
-      eb
-        .case()
-        .when(
-          eb.or([
-            eb(eb.fn.max("offset_known"), "is", null),
-            eb(eb.fn.max("offset_committed"), "is", null),
-          ]),
-        )
-        .then(null)
-        .else(
-          sql<number>`greatest(max("offset_known")::numeric - max("offset_committed")::numeric, 0)`,
-        )
-        .end()
-        .as("offsetDelta"),
+      offsetDelta.as("offsetDelta"),
       eb
         .case()
         .when(sql`bool_or("rehydration_latency" IS NULL)`)
