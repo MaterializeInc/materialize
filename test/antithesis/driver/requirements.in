@@ -3,3 +3,19 @@
 
 antithesis==0.4.1
 psycopg[binary]==3.3.10
+
+# What `materialize.parallel_workload` imports, at the versions that
+# ci/builder/requirements.in pins.
+colored==2.3.2
+confluent-kafka[schema-registry]==2.16.2
+fastavro==1.14.0
+pg8000==1.31.8
+PyMySQL==1.2.4
+pyyaml==6.0.5
+requests==2.34.2
+semver==3.2.2
+sqlparse==0.6.1
+toml==0.10.2
+websocket-client==1.9.2
+xxhash==4.1.0
+zstandard==0.26.0

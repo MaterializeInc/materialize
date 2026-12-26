@@ -57,7 +57,7 @@ from materialize.parallel_workload.column import (
 )
 from materialize.parallel_workload.executor import Executor
 from materialize.parallel_workload.expression import ExprKind, expression
-from materialize.parallel_workload.settings import Complexity, Scenario
+from materialize.parallel_workload.settings import Complexity, Scenario, Upstream
 
 MAX_COLUMNS = 50
 MAX_INCLUDE_HEADERS = 5
@@ -1515,6 +1515,7 @@ class Database:
     sqlsmith_state: str
     flags: dict[str, str]
     num_threads: int
+    upstreams: frozenset[Upstream]
 
     def __init__(
         self,
@@ -1526,6 +1527,7 @@ class Database:
         scenario: Scenario,
         naughty_identifiers: bool,
         num_threads: int,
+        upstreams: frozenset[Upstream] = frozenset(Upstream),
     ):
         self.host = host
         self.ports = ports
@@ -1533,6 +1535,7 @@ class Database:
         self.scenario = scenario
         self.seed = seed
         self.num_threads = num_threads
+        self.upstreams = upstreams
         set_naughty_identifiers(naughty_identifiers)
 
         self.s3_path = 0
@@ -1739,7 +1742,9 @@ class Database:
                 self.ports,
                 exe.rng,
             )
-            for i in range(MAX_INITIAL_KAFKA_SOURCES)
+            for i in range(
+                MAX_INITIAL_KAFKA_SOURCES if Upstream.Kafka in self.upstreams else 0
+            )
         ]
         self.kafka_source_id = len(self.kafka_sources)
         self.postgres_sources = [
@@ -1756,6 +1761,7 @@ class Database:
             for i in range(
                 0
                 if self.scenario == Scenario.BackupRestore
+                or Upstream.Postgres not in self.upstreams
                 else exe.rng.randint(0, MAX_INITIAL_POSTGRES_SOURCES)
             )
         ]
@@ -1768,7 +1774,11 @@ class Database:
                 self.ports,
                 exe.rng,
             )
-            for i in range(exe.rng.randint(0, MAX_INITIAL_MYSQL_SOURCES))
+            for i in range(
+                exe.rng.randint(0, MAX_INITIAL_MYSQL_SOURCES)
+                if Upstream.MySql in self.upstreams
+                else 0
+            )
         ]
         self.mysql_source_id = len(self.mysql_sources)
         # MAX_INITIAL_SQL_SERVER_SOURCES stays unused: a SQL Server source
@@ -1776,12 +1786,14 @@ class Database:
         # starved whole runs, and one in every run's initial database would put
         # that back for good.
 
-    def create(self, exe: Executor, composition: Composition) -> None:
+    def create(self, exe: Executor, composition: Composition | None) -> None:
         for db in self.dbs:
             db.drop(exe)
             db.create(exe)
 
-        exe.execute("SELECT name FROM mz_clusters WHERE name LIKE 'c%'")
+        # Only the workload's own clusters, the caller may have clusters of its
+        # own beside them.
+        exe.execute("SELECT name FROM mz_clusters WHERE name LIKE 'cluster-%'")
         for row in exe.cur.fetchall():
             exe.execute(f"DROP CLUSTER {identifier(row[0])} CASCADE")
 
@@ -1803,43 +1815,50 @@ class Database:
 
         print("Creating connections")
 
-        exe.execute(
-            "CREATE CONNECTION IF NOT EXISTS kafka_conn FOR KAFKA BROKER 'kafka:9092', SECURITY PROTOCOL PLAINTEXT"
-        )
-        exe.execute(
-            "CREATE CONNECTION IF NOT EXISTS csr_conn FOR CONFLUENT SCHEMA REGISTRY URL 'http://schema-registry:8081'"
-        )
+        if Upstream.Kafka in self.upstreams:
+            exe.execute(
+                "CREATE CONNECTION IF NOT EXISTS kafka_conn FOR KAFKA BROKER 'kafka:9092', SECURITY PROTOCOL PLAINTEXT"
+            )
+            exe.execute(
+                "CREATE CONNECTION IF NOT EXISTS csr_conn FOR CONFLUENT SCHEMA REGISTRY URL 'http://schema-registry:8081'"
+            )
 
-        iceberg_credentials = setup_polaris_for_iceberg(composition)
-        exe.execute(f"CREATE SECRET iceberg_secret AS '{iceberg_credentials[1]}'")
-        exe.execute(
-            f"CREATE CONNECTION aws_conn TO AWS (ACCESS KEY ID = '{iceberg_credentials[0]}', SECRET ACCESS KEY = SECRET iceberg_secret, ENDPOINT = 'http://minio:9000/', REGION = 'us-east-1');"
-        )
-        exe.execute(
-            "CREATE CONNECTION polaris_conn TO ICEBERG CATALOG (CATALOG TYPE = 'REST', URL = 'http://polaris:8181/api/catalog', CREDENTIAL = 'root:root', WAREHOUSE = 'default_catalog', SCOPE = 'PRINCIPAL_ROLE:ALL');"
-        )
+        if Upstream.Iceberg in self.upstreams:
+            assert composition, "Polaris is set up through the composition"
+            iceberg_credentials = setup_polaris_for_iceberg(composition)
+            exe.execute(f"CREATE SECRET iceberg_secret AS '{iceberg_credentials[1]}'")
+            exe.execute(
+                f"CREATE CONNECTION aws_conn TO AWS (ACCESS KEY ID = '{iceberg_credentials[0]}', SECRET ACCESS KEY = SECRET iceberg_secret, ENDPOINT = 'http://minio:9000/', REGION = 'us-east-1');"
+            )
+            exe.execute(
+                "CREATE CONNECTION polaris_conn TO ICEBERG CATALOG (CATALOG TYPE = 'REST', URL = 'http://polaris:8181/api/catalog', CREDENTIAL = 'root:root', WAREHOUSE = 'default_catalog', SCOPE = 'PRINCIPAL_ROLE:ALL');"
+            )
 
-        exe.execute("CREATE SECRET pgpass AS 'postgres'")
-        exe.execute(
-            "CREATE CONNECTION postgres_conn FOR POSTGRES HOST 'postgres', DATABASE postgres, USER postgres, PASSWORD SECRET pgpass"
-        )
+        if Upstream.Postgres in self.upstreams:
+            exe.execute("CREATE SECRET pgpass AS 'postgres'")
+            exe.execute(
+                "CREATE CONNECTION postgres_conn FOR POSTGRES HOST 'postgres', DATABASE postgres, USER postgres, PASSWORD SECRET pgpass"
+            )
 
-        exe.execute(f"CREATE SECRET mypass AS '{MySql.DEFAULT_ROOT_PASSWORD}'")
-        exe.execute(
-            "CREATE CONNECTION mysql_conn FOR MYSQL HOST 'mysql', USER root, PASSWORD SECRET mypass"
-        )
+        if Upstream.MySql in self.upstreams:
+            exe.execute(f"CREATE SECRET mypass AS '{MySql.DEFAULT_ROOT_PASSWORD}'")
+            exe.execute(
+                "CREATE CONNECTION mysql_conn FOR MYSQL HOST 'mysql', USER root, PASSWORD SECRET mypass"
+            )
 
-        exe.execute(
-            f"CREATE SECRET sql_server_pass AS '{SqlServer.DEFAULT_SA_PASSWORD}'"
-        )
-        exe.execute(
-            f"CREATE CONNECTION sql_server_conn FOR SQL SERVER HOST 'sql-server', DATABASE test, USER {SqlServer.DEFAULT_USER}, PASSWORD SECRET sql_server_pass"
-        )
+        if Upstream.SqlServer in self.upstreams:
+            exe.execute(
+                f"CREATE SECRET sql_server_pass AS '{SqlServer.DEFAULT_SA_PASSWORD}'"
+            )
+            exe.execute(
+                f"CREATE CONNECTION sql_server_conn FOR SQL SERVER HOST 'sql-server', DATABASE test, USER {SqlServer.DEFAULT_USER}, PASSWORD SECRET sql_server_pass"
+            )
 
-        exe.execute("CREATE SECRET IF NOT EXISTS minio AS 'minioadmin'")
-        exe.execute(
-            "CREATE CONNECTION IF NOT EXISTS aws_conn TO AWS (ENDPOINT 'http://minio:9000/', REGION 'minio', ACCESS KEY ID 'minioadmin', SECRET ACCESS KEY SECRET minio)"
-        )
+        if Upstream.S3 in self.upstreams:
+            exe.execute("CREATE SECRET IF NOT EXISTS minio AS 'minioadmin'")
+            exe.execute(
+                "CREATE CONNECTION IF NOT EXISTS aws_conn TO AWS (ENDPOINT 'http://minio:9000/', REGION 'minio', ACCESS KEY ID 'minioadmin', SECRET ACCESS KEY SECRET minio)"
+            )
 
         if self.scenario == Scenario.RepeatRow:
             # Hardcoded helper table for the table-driven `repeat_row(diff)`

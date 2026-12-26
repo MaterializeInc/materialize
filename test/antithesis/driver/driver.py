@@ -22,11 +22,15 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlparse
 
+import parallel_workload
 import psycopg
 from antithesis.assertions import always, reachable, unreachable
 from antithesis.lifecycle import setup_complete
 from antithesis.random import AntithesisRandom
 from persist_audit import audit, sample
+
+from materialize.mz_version import MzVersion
+from materialize.mzcompose import get_minimal_system_parameters
 
 KUBERNETES = "KUBERNETES_SERVICE_HOST" in os.environ
 NAMESPACE = "materialize-environment"
@@ -189,6 +193,19 @@ def extra_env() -> list[dict[str, str]]:
     the generation running it can be asked for."""
     env = {"MZ_SOFT_ASSERTIONS": "1", "ROLLOUT": str(serial)}
     return [{"name": name, "value": value} for name, value in env.items()]
+
+
+def extra_args() -> list[str]:
+    """environmentd's extra arguments: the system parameters that mzcompose
+    starts every environmentd with. They are defaults because the parallel
+    workload resets parameters, and a reset of one that `ALTER SYSTEM` set
+    would bring back the compiled-in value."""
+    tag = os.environ["ENVIRONMENTD_IMAGE"].rsplit(":", 1)[1]
+    version = MzVersion.parse_mz(tag.split("--")[0])
+    return [
+        f"--system-parameter-default={name}={value}"
+        for name, value in get_minimal_system_parameters(version).items()
+    ]
 
 
 def request_rollout(strategy: str = "") -> None:
@@ -535,6 +552,7 @@ def create_environment() -> str:
             "backendSecretName": "materialize-backend",
             "authenticatorKind": "None",
             "environmentdExtraEnv": extra_env(),
+            "environmentdExtraArgs": extra_args(),
         },
     }
     retry("the resource", lambda: kubectl("apply", "-f", "-", stdin=json.dumps(cr)))
@@ -569,7 +587,12 @@ def setup() -> None:
         "ALTER SYSTEM SET with_0dt_deployment_ddl_check_interval = '30s'",
         "ALTER SYSTEM SET with_0dt_caught_up_check_stability_period = '30s'",
         "ALTER SYSTEM SET controller_past_generation_replica_cleanup_retry_interval = '30s'",
-        "GRANT CREATECLUSTER ON SYSTEM TO materialize",
+        # What mzcompose's `--bootstrap-role` gives the role, which RBAC checks
+        # require. orchestratord creates the role at its first login instead.
+        "GRANT ALL PRIVILEGES ON SYSTEM TO materialize",
+        "GRANT ALL PRIVILEGES ON DATABASE materialize TO materialize",
+        "GRANT ALL PRIVILEGES ON SCHEMA materialize.public TO materialize",
+        "GRANT ALL PRIVILEGES ON CLUSTER quickstart TO materialize",
     ]
     user = [
         f"CREATE CLUSTER c (SIZE '{SIZES[0]}', REPLICATION FACTOR 1)",
@@ -640,6 +663,7 @@ def persist_backends() -> tuple[str, str]:
 def recover(workers: list[threading.Thread], backends: tuple[str, str]) -> None:
     """Stops the faults and asserts that everything recovers."""
     quiesced.set()
+    parallel_workload.stop()
     log("stopping faults")
     if "ANTITHESIS_STOP_FAULTS" in os.environ:
         subprocess.run([os.environ["ANTITHESIS_STOP_FAULTS"], "86400"], check=False)
@@ -771,6 +795,7 @@ def main() -> None:
     if KUBERNETES:
         mz_host = create_environment()
     setup()
+    database = parallel_workload.create(mz_host, rnd)
     if KUBERNETES:
         # A rollout takes a minute to get here, longer than most timelines
         # last, so every timeline starts with a generation ready to promote.
@@ -826,6 +851,9 @@ def main() -> None:
     ]
     for worker in workers:
         worker.start()
+    # The parallel workload's DDL counts as churn, which holds rollouts back.
+    if churn or not KUBERNETES:
+        workers += parallel_workload.start(database)
 
     # Under Antithesis the moment at which faults stop is drawn, so that a run
     # recovers from many different states. A local run stops after DURATION.
@@ -841,7 +869,12 @@ def main() -> None:
     asserts = [
         json.loads(line).get("antithesis_assert") for line in output.splitlines()
     ]
-    failed = [a for a in asserts if a and not a["condition"]]
+    # A `sometimes` may be false as long as it also holds once.
+    failed = [
+        a
+        for a in asserts
+        if a and not a["condition"] and a["assert_type"] != "sometimes"
+    ]
     for a in failed:
         log(f"FAILED: {a['message']}: {a['details']}")
     # Not a clean exit of the interpreter: a worker may still be blocked.
