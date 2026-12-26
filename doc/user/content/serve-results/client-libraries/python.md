@@ -25,7 +25,24 @@ import sys
 
 dsn = "user=MATERIALIZE_USERNAME password=MATERIALIZE_PASSWORD host=MATERIALIZE_HOST port=6875 dbname=materialize sslmode=require"
 conn = psycopg2.connect(dsn)
+conn.autocommit = True
 ```
+
+{{< warning >}}
+
+Turn on autocommit, as the examples on this page do. With autocommit on,
+`psycopg2` doesn't wrap what you execute in `BEGIN` and `COMMIT`. With
+autocommit off, `psycopg2` (like `psycopg3`) sends `BEGIN` before your first
+statement and keeps the transaction block open until you call `conn.commit()` or
+`conn.rollback()`. In Materialize, queries in a transaction block have costs
+that a query sent on its own doesn't have, for example lower query throughput.
+For details, see [Avoid unnecessary transaction
+blocks](/serve-results/transactions/).
+
+Start a transaction block yourself only where you need one, as the
+[Stream](#stream) example does with `BEGIN`.
+
+{{< /warning >}}
 
 ## Create tables
 
@@ -41,6 +58,7 @@ import sys
 
 dsn = "user=MATERIALIZE_USERNAME password=MATERIALIZE_PASSWORD host=MATERIALIZE_HOST port=6875 dbname=materialize sslmode=require"
 conn = psycopg2.connect(dsn)
+conn.autocommit = True
 
 with conn.cursor() as cur:
     cur.execute("CREATE TABLE IF NOT EXISTS countries (code CHAR(2), name TEXT);")
@@ -62,13 +80,13 @@ import sys
 
 dsn = "user=MATERIALIZE_USERNAME password=MATERIALIZE_PASSWORD host=MATERIALIZE_HOST port=6875 dbname=materialize sslmode=require"
 conn = psycopg2.connect(dsn)
+conn.autocommit = True
 
 cur = conn.cursor()
 cur.execute("INSERT INTO countries (name, code) VALUES (%s, %s)", ('United States', 'US'))
 cur.execute("INSERT INTO countries (name, code) VALUES (%s, %s)", ('Canada', 'CA'))
 cur.execute("INSERT INTO countries (name, code) VALUES (%s, %s)", ('Mexico', 'MX'))
 cur.execute("INSERT INTO countries (name, code) VALUES (%s, %s)", ('Germany', 'DE'))
-conn.commit()
 cur.close()
 
 with conn.cursor() as cur:
@@ -94,6 +112,7 @@ import sys
 
 dsn = "user=MATERIALIZE_USERNAME password=MATERIALIZE_PASSWORD host=MATERIALIZE_HOST port=6875 dbname=materialize sslmode=require"
 conn = psycopg2.connect(dsn)
+conn.autocommit = True
 
 with conn.cursor() as cur:
     cur.execute("SELECT * FROM countries;")
@@ -167,8 +186,10 @@ import sys
 
 dsn = "user=MATERIALIZE_USERNAME password=MATERIALIZE_PASSWORD host=MATERIALIZE_HOST port=6875 dbname=materialize sslmode=require"
 conn = psycopg2.connect(dsn)
+conn.autocommit = True
 
 with conn.cursor() as cur:
+    cur.execute("BEGIN")
     cur.execute("DECLARE c CURSOR FOR SUBSCRIBE amount_sum")
     while True:
         cur.execute("FETCH ALL c")
@@ -202,7 +223,7 @@ import psycopg
 import sys
 
 dsn = "user=MATERIALIZE_USERNAME password=MATERIALIZE_PASSWORD host=MATERIALIZE_HOST port=6875 dbname=materialize sslmode=require"
-conn = psycopg.connect(dsn)
+conn = psycopg.connect(dsn, autocommit=True)
 
 with conn.cursor() as cur:
     for row in cur.stream("SUBSCRIBE amount_sum"):
@@ -229,7 +250,7 @@ For other tools that work with Materialize, see [Tools and integrations](/develo
 
 ### SQLAlchemy
 
-To connect with [SQLAlchemy](https://www.sqlalchemy.org/), specify the `psycopg2` driver in the connection URL (`postgresql+psycopg2://`):
+To connect with [SQLAlchemy](https://www.sqlalchemy.org/), specify the `psycopg2` driver in the connection URL (`postgresql+psycopg2://`) and turn on autocommit:
 
 ```python
 #!/usr/bin/env python3
@@ -237,7 +258,8 @@ To connect with [SQLAlchemy](https://www.sqlalchemy.org/), specify the `psycopg2
 import sqlalchemy
 
 engine = sqlalchemy.create_engine(
-    "postgresql+psycopg2://MATERIALIZE_USERNAME:MATERIALIZE_PASSWORD@MATERIALIZE_HOST:6875/materialize?sslmode=require"
+    "postgresql+psycopg2://MATERIALIZE_USERNAME:MATERIALIZE_PASSWORD@MATERIALIZE_HOST:6875/materialize?sslmode=require",
+    isolation_level="AUTOCOMMIT",
 )
 
 with engine.connect() as conn:
@@ -245,3 +267,8 @@ with engine.connect() as conn:
 ```
 
 The URL names the `psycopg2` driver explicitly because SQLAlchemy 2.1 and later use `psycopg3` for plain `postgresql://` URLs, and connecting to Materialize through `psycopg3` fails. The error is `Explicit rollback() forbidden within a Transaction context`, caused by `Expected a keyword at the beginning of a statement, found identifier "savepoint"`. (If you need `psycopg3`, for example for SQLAlchemy's `asyncio` support, pass `use_native_hstore=False` to `create_engine` or `create_async_engine`.)
+
+`isolation_level="AUTOCOMMIT"` turns on [autocommit](#connect) for the engine's
+connections. Without it, SQLAlchemy runs the statements of each connection in a
+transaction. The setting doesn't change the [isolation
+level](/serve-results/isolation-level/) of your Materialize session.
