@@ -36,7 +36,7 @@ use crate::logging::compute::{
     ArrangementHeapSizeOperator, ComputeEvent, ComputeEventBuilder,
 };
 use crate::typedefs::{
-    KeyAgent, KeyValAgent, MzArrangeData, MzData, MzTimestamp, RowAgent, RowRowAgent, RowValAgent,
+    KeyAgent, MzArrangeData, MzData, MzTimestamp, RowAgent, RowRowAgent, RowValAgent,
 };
 
 /// Which merge batcher an arrange site should instantiate.
@@ -357,32 +357,6 @@ where
     Arranged {
         trace: arranged.trace,
         stream,
-    }
-}
-
-impl<'scope, T, K, V, R> ArrangementSize for Arranged<'scope, KeyValAgent<K, V, T, R>>
-where
-    T: MzTimestamp,
-    K: Data + MzData,
-    V: Data + MzData,
-    R: Semigroup + Ord + MzData + 'static,
-{
-    fn log_arrangement_size(self) -> Self {
-        log_arrangement_size_inner(self, |batch| {
-            let (mut size, mut capacity, mut allocations) = (0, 0, 0);
-            let mut callback = |siz, cap| {
-                size += siz;
-                capacity += cap;
-                allocations += usize::from(cap > 0);
-            };
-            batch.storage.keys.heap_size(&mut callback);
-            batch.storage.vals.offs.heap_size(&mut callback);
-            batch.storage.vals.vals.heap_size(&mut callback);
-            batch.storage.upds.offs.heap_size(&mut callback);
-            batch.storage.upds.times.heap_size(&mut callback);
-            batch.storage.upds.diffs.heap_size(&mut callback);
-            (size, capacity, allocations)
-        })
     }
 }
 
