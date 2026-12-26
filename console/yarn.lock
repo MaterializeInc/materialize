@@ -1143,16 +1143,20 @@ __metadata:
   linkType: hard
 
 "@frontegg/react@npm:^7.2.0":
-  version: 7.21.1
-  resolution: "@frontegg/react@npm:7.21.1"
+  version: 7.21.2
+  resolution: "@frontegg/react@npm:7.21.2"
   dependencies:
     "@frontegg/js": "npm:7.140.0"
     "@frontegg/react-hooks": "npm:7.140.0"
   peerDependencies:
     react: ">16.9.0"
     react-dom: ">16.9.0"
+    react-router: ">=5.0.0"
     react-router-dom: ">5.0.0"
-  checksum: 10c0/9e5c84827d8176dcc3f0762407c8b3bb8d54fa07c991fa088b5b0d7e84543a8c5325ead3e436c2a53138664aaa08a01bea7bf45fd7165ed88c770da332fa060e
+  peerDependenciesMeta:
+    react-router:
+      optional: true
+  checksum: 10c0/81f19a16f5252fe89c4064b06c1afb27526c7642b10974990fa4f24ef4b3023f2808b6a3c0ccdb1a7566c9245e750bc904da3709a2f54a9e8aa4b4bddf0c7bd1
   languageName: node
   linkType: hard
 
@@ -9193,8 +9197,8 @@ __metadata:
   linkType: hard
 
 "msw@npm:^3.0.2":
-  version: 3.0.11
-  resolution: "msw@npm:3.0.11"
+  version: 3.0.13
+  resolution: "msw@npm:3.0.13"
   dependencies:
     "@inquirer/confirm": "npm:^6.4.1"
     "@msw/url": "npm:^0.1.3"
@@ -9221,7 +9225,7 @@ __metadata:
       optional: true
   bin:
     msw: cli/index.js
-  checksum: 10c0/e86cf87ef4370a0beddc9c1e605a09b09e8cf753a5b3c23b90bf39813e53f09e47a855f826d9b3096e347ea2bedf388a5b0ab5c15b185ae13f3249c663a67f99
+  checksum: 10c0/7e81ba3935db39f8d27588e3568ab5c240313d6822c5769399ea2a25fbd37a918dd947473de56d4537a87d0a537bf2dac8fe0cd96d2f1a9d086f6f962261c13d
   languageName: node
   linkType: hard
 
