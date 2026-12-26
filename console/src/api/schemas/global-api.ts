@@ -701,6 +701,8 @@ export interface components {
         DailyCostBreakdownResponse: {
             days: components["schemas"]["CostBreakdownDay"][];
         };
+        /** @enum {string} */
+        DeploymentPhase: "provisioning" | "starting" | "promoting" | "configuring-network" | "ready";
         DetachPaymentMethodRequest: {
             paymentMethodId: string;
         };
@@ -1036,6 +1038,7 @@ export interface components {
             regionInfo?: components["schemas"]["RegionInfo"] | null;
             /** @description This field was introduced with API Version 1 */
             regionState: components["schemas"]["RegionState"];
+            deploymentPhase?: components["schemas"]["DeploymentPhase"] | null;
         };
         /** @description Connection details for an active region */
         RegionInfo: {

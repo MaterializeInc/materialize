@@ -24,6 +24,7 @@ import {
   useRegionSlug,
 } from "~/store/environments";
 
+import { CreatingEnvironment } from "./CreatingEnvironment";
 import EnableRegion from "./EnableRegion";
 import { OnboardingSteps } from "./OnboardingSteps";
 
@@ -95,13 +96,32 @@ const RegionReadyToast = () => {
 export const EnvironmentNotReadyRoutes = ({ user }: { user: User }) => {
   return (
     // The welcome dialog is suppressed here because this flow has its own
-    // region-ready affordances (the toast and the tutorial's "Open console"
-    // button), which the dialog would cover.
+    // region-ready affordances (the toast and the "Open console" button), which
+    // the dialog would cover.
     <BaseLayout hideWelcomeDialog accountOnlyNav>
-      <RegionReadyToast />
       <SentryRoutes>
         <Route path="enable-region" element={<EnableRegion user={user} />} />
-        <Route path=":step" element={<OnboardingSteps user={user} />} />
+        <Route
+          path="creating-environment"
+          element={
+            <>
+              {/* On its own, so the page behind never holds up the dialog. */}
+              <React.Suspense fallback={null}>
+                <EnableRegion user={user} isBackdrop />
+              </React.Suspense>
+              <CreatingEnvironment user={user} />
+            </>
+          }
+        />
+        <Route
+          path=":step"
+          element={
+            <>
+              <RegionReadyToast />
+              <OnboardingSteps />
+            </>
+          }
+        />
         <Route path="*" element={<Navigate to="../enable-region" replace />} />
       </SentryRoutes>
     </BaseLayout>

@@ -7,7 +7,8 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import React from "react";
 
 import server from "~/api/mocks/server";
@@ -17,6 +18,7 @@ import {
   User,
 } from "~/external-library-wrappers/frontegg";
 import {
+  creatingEnvironment,
   disabledEnvironment,
   healthyEnvironment,
   InitializeStateFn,
@@ -60,6 +62,7 @@ describe("EnvironmentNotReadyRoutes", () => {
         "Where would you like to run your Materialize environment?",
       ),
     ).toBeVisible();
+    expect(screen.getByText("Privacy Policy")).toBeInTheDocument();
   });
 
   it("hides region setup from a region admin without database access", async () => {
@@ -152,27 +155,46 @@ describe("EnvironmentNotReadyRoutes", () => {
     expect(screen.queryByText("Create New")).not.toBeInTheDocument();
   });
 
-  it("keeps the nav account-only once the region is healthy", async () => {
-    // The nav in this flow is gated on the route, not on health state, so a
-    // healthy region does not reveal region-scoped items until the user leaves.
+  it("shows setup in a dialog over the region page, with the profile menu in it", async () => {
     await renderRoutes(["/creating-environment"], ({ set }) =>
       setFakeEnvironment(set, "aws/us-east-1", healthyEnvironment),
     );
-    expect(await screen.findByText("Admin")).toBeInTheDocument();
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByText("Your environment is ready."),
+    ).toBeVisible();
+    expect(
+      within(dialog).getByRole("button", { name: "Profile" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("link", { name: "app password" }),
+    ).toHaveAttribute("href", "/access/app-passwords");
+    // The page behind is the one the region was enabled from. It is still
+    // drawn, and out of reach while the dialog is open.
+    const page = screen.getByTestId("enable-region");
+    expect(page).toHaveTextContent("Welcome to Materialize");
+    expect(page.closest("[aria-hidden=true]")).not.toBeNull();
     expect(screen.queryByText("Clusters")).not.toBeInTheDocument();
-    expect(screen.queryByText("Create New")).not.toBeInTheDocument();
     expect(screen.queryByTestId("connect-menu-button")).not.toBeInTheDocument();
+  });
+
+  it("stays open: Escape does not close the setup dialog", async () => {
+    const user = userEvent.setup();
+    await renderRoutes(["/creating-environment"], ({ set }) =>
+      setFakeEnvironment(set, "aws/us-east-1", creatingEnvironment),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await user.keyboard("{Escape}");
+    expect(dialog).toBeInTheDocument();
   });
 
   it("does not show the welcome dialog when a region becomes ready", async () => {
     // The dialog would cover the flow's own region-ready affordances (the
-    // toast and the tutorial's "Open console" button).
+    // toast and the "Open console" button).
     await renderRoutes(["/creating-environment"], ({ set }) =>
       setFakeEnvironment(set, "aws/us-east-1", healthyEnvironment),
     );
-    expect(
-      await screen.findByText("We’re creating your environment"),
-    ).toBeVisible();
+    expect(await screen.findByText("Your environment is ready.")).toBeVisible();
     // The dialog mounts asynchronously, so poll for it rather than checking
     // synchronously, which would pass before it had a chance to appear. The
     // explicit timeout overrides the suite-wide asyncUtilTimeout, which would

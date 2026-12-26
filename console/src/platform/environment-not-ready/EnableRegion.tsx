@@ -39,11 +39,25 @@ const LoadingState = () => (
   </HStack>
 );
 
-const EnableRegionContent = ({ user }: { user: User }) => {
+const EnableRegionContent = ({
+  user,
+  isBackdrop,
+}: {
+  user: User;
+  isBackdrop?: boolean;
+}) => {
   const { colors } = useTheme<MaterializeTheme>();
-  const environments = useEnvironmentsWithHealth();
+  const loadedEnvironments = useEnvironmentsWithHealth();
   const { creatingRegionId, createRegion } = useCreateEnvironment();
   const [currentRegionId] = useAtom(currentRegionIdAtom);
+  // Behind the setup dialog the page stays as it was when the region was
+  // enabled, so the current region is still drawn as disabled.
+  const environments = isBackdrop
+    ? new Map(loadedEnvironments).set(currentRegionId, {
+        state: "disabled",
+        errors: [],
+      })
+    : loadedEnvironments;
   const [cloudRegions] = useAtom(cloudRegionsSelector);
   const isOrganizationBlocked = useAtomValue(isCurrentOrganizationBlockedAtom);
   const flags = useFlags();
@@ -205,7 +219,14 @@ const EnableRegionContent = ({ user }: { user: User }) => {
   }
 };
 
-const EnableRegion = ({ user }: { user: User }) => {
+const EnableRegion = ({
+  user,
+  isBackdrop,
+}: {
+  user: User;
+  /** Drawn behind the setup dialog, where it cannot be used. */
+  isBackdrop?: boolean;
+}) => {
   return (
     <VStack
       spacing={6}
@@ -215,7 +236,7 @@ const EnableRegion = ({ user }: { user: User }) => {
       justifyContent="center"
       data-testid="enable-region"
     >
-      <EnableRegionContent user={user} />
+      <EnableRegionContent user={user} isBackdrop={isBackdrop} />
     </VStack>
   );
 };

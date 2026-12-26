@@ -403,6 +403,38 @@ describe("store/environments", () => {
       });
     });
 
+    it("carries the rollout phase the region API reports", async () => {
+      server.use(
+        http.get("*/api/region/:cloudProvider/:region", () =>
+          HttpResponse.json(
+            { regionState: "enablement-pending", deploymentPhase: "starting" },
+            { status: 202 },
+          ),
+        ),
+      );
+      const store = getStore();
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 5000,
+            canAccessDatabase: true,
+          }),
+        {
+          wrapper: Wrapper,
+        },
+      );
+      let environments: EnvironmentsWithHealth | undefined;
+      await waitFor(() => {
+        environments = store.get(environmentsWithHealth);
+        expect(environments).toBeTruthy();
+      });
+      expect(environments?.get("aws/us-east-1")).toEqual({
+        state: "creating",
+        deploymentPhase: "starting",
+        errors: [],
+      });
+    });
+
     it("correctly reports environments that are pending deletion as disabled", async () => {
       server.use(buildPendingRegionResponse("deletion-pending"));
       const store = getStore();
