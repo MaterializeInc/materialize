@@ -136,6 +136,10 @@ A Google account with permission to:
 
 {{< yaml-table data="self_managed/license_key" >}}
 
+## Reference the modules in your own Terraform
+
+{{% self-managed/terraform-module-source "gcp/modules/gke" %}}
+
 ## Getting started: Simple example
 
 {{< note >}}
