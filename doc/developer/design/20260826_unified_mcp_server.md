@@ -43,9 +43,9 @@ admin has no way to see that, and we have no way to explain it in one sentence.
   self-managed apart from the host.
 - An admin can find out what a role is allowed to do without reading our source
   code.
-- Clients pointed at the old URLs keep working with no change on their side
-  through the deprecation window, and old routes are retired on evidence of
-  disuse rather than on a date.
+- Clients pointed at the old URLs keep working with no change on their side.
+  The old URLs stay as aliases of `/api/mcp`, and the old tool names are
+  retired on evidence of disuse rather than on a date.
 - Nothing the system catalog guard protects against today becomes reachable.
 - We do not add a second permission system. Access stays governed by the grants
   and role settings a customer already has.
@@ -74,7 +74,8 @@ Ship one route, `/api/mcp`, backed by one implementation, exposing three tools.
 Point the two old routes at that same implementation, with a small per-route
 list of which tools they may show. Keep the old tool names working as aliases.
 Deprecate the tools that do not carry over and age them out over several
-releases. Do not filter the tool list by role.
+releases. After that the old routes serve exactly what `/api/mcp` serves, and
+stay as aliases. Do not filter the tool list by role.
 
 ### One route, one implementation
 
@@ -90,18 +91,21 @@ tool list until we delete one.
 
 ### A per-route tool list
 
-If the old routes simply forwarded to the new code, a client connected to
-`/api/mcp/agent` would suddenly see tools it never saw before. That is a
-surprise we do not need to create.
+If the old routes simply forwarded to the new code at launch, a client
+connected to `/api/mcp/agent` would suddenly see tools it never saw before.
+That is a surprise we do not need to create.
 
 So each route carries a short list of the tools it may show, and the name each
 one is advertised under. The new route shows the new names. The old routes show
-what they show today, under the names they use today. The list is a small piece
-of config on top of one implementation, not a fork of the logic.
+what they show today, under the names they use today. When the deprecation
+notice goes out, the old routes also list the three new tools, so an agent on an
+old URL can move to them without a config change. The list is a small piece of
+config on top of one implementation, not a fork of the logic.
 
 Both MCP endpoints are generally available, so their tool lists are a stable
-interface. The per-route list is what keeps that promise on one implementation,
-until a route is retired as described in
+interface. Adding a tool keeps that promise and removing one breaks it. The
+per-route list is what keeps it on one implementation, until the old tool names
+are retired as described in
 [What changes for existing users](#what-changes-for-existing-users).
 
 ### Tool names
@@ -168,12 +172,12 @@ honors it. Replica pinning is what `EXPLAIN ANALYZE` needs on a cluster with
 more than one replica, so `query` on `/api/mcp` honors it. Honoring it is not a
 way around RBAC, because the role still needs USAGE on the cluster. The agent
 route keeps dropping it, through the same per-route config that holds its tool
-list, so clients there see no change.
+list, so clients there see no change until the old tool names are retired.
 
 **`initialize` instructions.** Each endpoint returns its own text, and that text
 already varies by feature flag. `/api/mcp` needs its own version covering the
-full tool list. The old routes keep theirs. This makes the instructions another
-per-route value, not a new mechanism.
+full tool list. The old routes keep theirs until they become aliases. This
+makes the instructions another per-route value, not a new mechanism.
 
 Session tagging and metrics also key off the endpoint. MCP sessions set
 `application_name` to `mz_mcp_agents` or `mz_mcp_developer`, and the request
@@ -257,8 +261,9 @@ each endpoint, and each optional tool on it, on or off. They apply to everyone,
 not to a role. `/api/mcp` gets its own flag on the same pattern,
 `enable_mcp_unified`, so the three routes roll out independently. A bare
 `enable_mcp` would read as a master switch over all three while only gating one,
-which is worse than a slightly long name. Once the old routes are gone their
-flags go with them, and the survivor can be renamed then.
+which is worse than a slightly long name. Once the old routes are aliases,
+their flags either stay as off switches for those URLs or go, and the survivor
+can be renamed then.
 
 **The admin, per role.**
 `ALTER ROLE analyst SET restrict_to_user_objects = true` confines that role to
@@ -322,20 +327,26 @@ on the old URLs keep working.
 - Clients that move to `/api/mcp` see three tools under the new names.
 - `read_data_product` is deprecated and goes away under DEX-65.
 
-The old routes should not live forever. Both are generally available, so they
-are retired through a deprecation window, not removed outright. The path:
+The old URLs stay for good. What goes away is the old tool names, so a client
+config never has to change. Both routes are generally available, so the old
+tools are retired through a deprecation window, not removed outright. The path:
 
-1. Measure. The request metric is already labelled by endpoint, so usage of each
-   old route is visible without new instrumentation.
+1. Measure. The tool call metric is already labelled by endpoint and tool name,
+   so calls to each old tool are visible without new instrumentation.
 2. Announce. Say it in release notes, add a line to the instructions the old
    routes return from `initialize` and `server/discover`, and mark each
-   deprecated tool in its `tools/list` description. A 2026-07-28 client can
-   skip `server/discover`, so the tool description is the one place every
-   client reads.
-3. Remove, once the metric shows the route is quiet and a release has passed
-   with the notice in place.
+   deprecated tool in its `tools/list` description, naming its replacement. A
+   2026-07-28 client can skip `server/discover`, so the tool description is the
+   one place every client reads. The old routes start listing the three new
+   tools at the same time. MCP has no deprecated flag for tools, so the
+   description is the only signal an agent gets.
+3. Remove the old tool names, once the metric shows they are no longer called
+   and a release has passed with the notice in place. The old routes then serve
+   `/api/mcp` as is. On the agent route that means discovery through
+   `mz_mcp_data_product_reads` and a `query` that honors `cluster_replica`, so
+   the release note names both.
 
-No date here. The point is that a route is retired on evidence that nobody is
+No date here. The point is that a tool is retired on evidence that nobody is
 using it, not on a guess, and the metric is what supplies the evidence.
 
 ## Minimal Viable Prototype
@@ -418,9 +429,10 @@ would be a second permission system next to the grants customers already use.
    back to DCR, but it builds the new story on the mechanism the spec is moving
    away from. This sits with whoever owns those two servers rather than with this
    project.
-3. **Do the old routes really need their own tool list?** If the prototype shows
-   agents handle unexpected tools well, we could point the old routes at the full
-   list and drop the per-route config.
+3. **Do the old routes really need their own tool list?** Answered by GA: yes,
+   until the old tool names are retired. The old routes keep their current
+   tools, gain the new ones with the deprecation notice, and drop the per-route
+   config once the old names are gone.
 4. **Can tool access be made per role?** Today it cannot, as the section above
    describes. One option raised in review is to make each tool a builtin catalog
    object and grant `USAGE` on it, which reuses the grant machinery rather than
