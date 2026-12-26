@@ -82,9 +82,7 @@ def check_images_public(deps: mzbuild.DependencySet) -> None:
 
     Repositories must be made public manually, so a new (or silently-regressed)
     image would otherwise only surface when an unauthenticated consumer fails to
-    pull it. `is_public()` is tri-state: a registry that we genuinely couldn't
-    reach (None) is reported as a non-fatal warning rather than masquerading as a
-    private repo, so a registry blip doesn't turn into a misleading red build.
+    pull it. Inconclusive checks produce a non-fatal warning.
 
     Only ever invoked from this CI build step; running it elsewhere would fire
     one anonymous registry request per image.
@@ -115,10 +113,12 @@ def check_images_public(deps: mzbuild.DependencySet) -> None:
                 f"Image {dep.name} is not public on {' and '.join(bad)}, "
                 "ask @team-testing to make it public"
             )
-        if unknown := [r for r, ok in registries if ok is None]:
+        if unknown := [
+            f"{r} ({error})" for r, error in registries if isinstance(error, str)
+        ]:
             undetermined.append(
                 f"Could not determine whether image {dep.name} is public on "
-                f"{' and '.join(unknown)} (registry error); will recheck next build"
+                f"{' and '.join(unknown)}. Will recheck next build."
             )
 
     for message in undetermined + private:
