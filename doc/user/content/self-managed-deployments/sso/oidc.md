@@ -491,13 +491,16 @@ is established, it persists until disconnected, regardless of token expiry.
 *OAuth sign-in for MCP clients is available starting in v26.31.*
 
 Materialize provides built-in [MCP servers](/developer-tools/mcp-server/) at
-`/api/mcp/agent` and `/api/mcp/developer`. When SSO is enabled, MCP clients
-can authenticate with OAuth instead of an [MCP
-token](/developer-tools/mcp-server/mcp-agent/#method-2-token-based-authentication).
+`/api/mcp`, `/api/mcp/agent`, and `/api/mcp/developer`. When SSO is enabled,
+MCP clients can authenticate with OAuth instead of an [MCP
+token](/developer-tools/mcp-server/materialize-mcp/#step-2-get-your-mcp-token).
 Materialize publishes OAuth 2.0 Protected Resource Metadata ([RFC
 9728](https://datatracker.ietf.org/doc/html/rfc9728)) at
-`/.well-known/oauth-protected-resource`, which MCP-aware clients use to
-discover your identity provider automatically.
+`/.well-known/oauth-protected-resource`. It also publishes the metadata for
+each MCP server at `/.well-known/oauth-protected-resource/api/mcp`,
+`/.well-known/oauth-protected-resource/api/mcp/agent`, and
+`/.well-known/oauth-protected-resource/api/mcp/developer`. MCP-aware clients
+read this metadata to discover your identity provider automatically.
 
 Unlike the Console, which authenticates with an ID token, MCP clients present an
 OAuth **access token**. Access tokens have additional configuration
@@ -562,11 +565,12 @@ requirements:
 ### Configure your MCP client
 
 1. **Connect.** For example, to connect Claude Code to the
-   `materialize-agent` MCP server with a pre-registered client:
+   [`materialize-mcp` MCP server](/developer-tools/mcp-server/materialize-mcp/)
+   with a pre-registered client:
 
    ```shell
-   claude mcp add --transport http materialize-agent \
-     https://<host>:6876/api/mcp/agent \
+   claude mcp add --transport http materialize \
+     https://<host>:6876/api/mcp \
      --client-id <YOUR_CLIENT_ID> --callback-port 8080
    ```
 
