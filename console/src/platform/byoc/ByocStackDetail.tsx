@@ -13,17 +13,21 @@ import {
   HStack,
   Spinner,
   Text,
+  useDisclosure,
   useTheme,
   VStack,
 } from "@chakra-ui/react";
-import React, { PropsWithChildren } from "react";
+import React, { PropsWithChildren, useState } from "react";
 import { Link, Navigate, useParams } from "react-router-dom";
 
-import { ByocStack } from "~/api/cloudGlobalApi";
+import { hasEnvironmentWritePermission } from "~/api/auth";
+import { ByocOidcProvider, ByocStack } from "~/api/cloudGlobalApi";
 import Alert from "~/components/Alert";
+import DangerActionModal from "~/components/DangerActionModal";
 import ErrorBox from "~/components/ErrorBox";
 import { LoadingContainer } from "~/components/LoadingContainer";
 import { SupportButton } from "~/components/SupportLink";
+import { useAuthUser } from "~/external-library-wrappers/frontegg";
 import { useNow } from "~/hooks/useNow";
 import { useToast } from "~/hooks/useToast";
 import {
@@ -46,10 +50,13 @@ import {
   ByocEnvironmentStatusPill,
   ByocStackStatusPill,
 } from "./ByocStatusPill";
+import { changeProvider, oidcProviderErrorMessage } from "./oidcProviderForm";
+import { OidcProviderModal } from "./OidcProviderModal";
 import {
   useByocEnvironment,
   useByocStack,
   useCreateByocEnvironment,
+  useSetByocStackOidcProviders,
 } from "./queries";
 import {
   ByocStackStatus,
@@ -364,6 +371,136 @@ const EnvironmentCard = ({
   );
 };
 
+const OidcProviderRow = ({
+  provider,
+  canEdit,
+  onEdit,
+  onRemove,
+}: {
+  provider: ByocOidcProvider;
+  canEdit: boolean;
+  onEdit: () => void;
+  onRemove: () => Promise<void>;
+}) => {
+  const { colors } = useTheme<MaterializeTheme>();
+  const name = provider.label ?? provider.id;
+  return (
+    <HStack
+      as="li"
+      spacing={4}
+      py={3}
+      borderTop="1px"
+      borderColor={colors.border.primary}
+    >
+      <VStack align="stretch" spacing={0.5} flex={1} minW={0}>
+        <Text textStyle="text-ui-med">{name}</Text>
+        <Text textStyle="text-small" color={colors.foreground.secondary}>
+          <Mono>{provider.issuerUrl}</Mono> ·{" "}
+          {provider.allowedEmailDomains.join(", ")}
+        </Text>
+      </VStack>
+      {canEdit && (
+        <>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={onEdit}
+            aria-label={`Edit ${name}`}
+          >
+            Edit
+          </Button>
+          <DangerActionModal
+            title={`Remove ${name}`}
+            actionText="Remove"
+            aria-label={`Remove ${name}`}
+            confirmText={provider.id}
+            colorScheme="red"
+            size="sm"
+            variant="secondary"
+            onConfirm={onRemove}
+          >
+            <Text textStyle="text-base">
+              Materialize will delete the stored client secret. People can no
+              longer sign in with {name} once the stack applies the change.
+            </Text>
+          </DangerActionModal>
+        </>
+      )}
+    </HStack>
+  );
+};
+
+const SignInCard = ({ stack }: { stack: ByocStack }) => {
+  const canEdit = hasEnvironmentWritePermission(useAuthUser());
+  const toast = useToast();
+  const { isOpen, onOpen, onClose } = useDisclosure();
+  const [editing, setEditing] = useState<ByocOidcProvider>();
+  const { mutateAsync: setProviders } = useSetByocStackOidcProviders(
+    stack.name,
+  );
+  const providers = stack.oidcProviders;
+  if (!providers) return null;
+
+  const openForm = (provider?: ByocOidcProvider) => {
+    setEditing(provider);
+    onOpen();
+  };
+
+  const removeProvider = async (provider: ByocOidcProvider) => {
+    try {
+      await setProviders((current) =>
+        changeProvider(current, { action: "remove", original: provider }),
+      );
+      toast({
+        description: `${provider.label ?? provider.id} will be removed when the stack applies the change.`,
+      });
+    } catch (error) {
+      toast({ status: "error", description: oidcProviderErrorMessage(error) });
+    }
+  };
+
+  return (
+    <StatusCard title="Single sign-on" pill={null}>
+      <CardNote>
+        {providers.length === 0
+          ? "No identity providers configured."
+          : "Changes to sign-in take effect after the stack applies them."}
+      </CardNote>
+      {providers.length > 0 && (
+        <VStack as="ul" align="stretch" spacing={0} listStyleType="none">
+          {providers.map((provider) => (
+            <OidcProviderRow
+              key={provider.id}
+              provider={provider}
+              canEdit={canEdit}
+              onEdit={() => openForm(provider)}
+              onRemove={() => removeProvider(provider)}
+            />
+          ))}
+        </VStack>
+      )}
+      {canEdit && (
+        <>
+          <Button
+            variant="secondary"
+            size="sm"
+            alignSelf="flex-start"
+            onClick={() => openForm()}
+          >
+            Add identity provider
+          </Button>
+          <OidcProviderModal
+            stack={stack}
+            provider={editing}
+            isOpen={isOpen}
+            onClose={onClose}
+          />
+        </>
+      )}
+    </StatusCard>
+  );
+};
+
 const StackProgress = ({
   stack,
   status,
@@ -393,6 +530,7 @@ const StackProgress = ({
       <StackHeadline stack={stack} status={status} />
       <StackCard stack={stack} status={status} />
       <EnvironmentCard stack={stack} stackStatus={status} />
+      {status !== "deleting" && <SignInCard stack={stack} />}
       {IN_PROGRESS_STATUSES.has(status) && (
         <Alert
           variant="info"
