@@ -9,3 +9,9 @@
 
 name: antithesis-driver
 publish: false
+pre-image:
+  # The driver imports `materialize.parallel_workload`.
+  - type: copy
+    source: misc/python
+    destination: .
+    matching: materialize/**

@@ -20,8 +20,11 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
 COPY --from=registry.k8s.io/kubectl:v1.38.0@sha256:7e9c684fa950b451d3e0a1a70f58ed5896873280819abdf83987bddbac65e9c5 /bin/kubectl /usr/local/bin/
 
+COPY materialize /opt/materialize/misc/python/materialize
+ENV MZ_ROOT=/opt/materialize PYTHONPATH=/opt/materialize/misc/python
+
 # Antithesis catalogs the assertions of the Python sources in this directory.
-COPY driver.py persist_audit.py /opt/antithesis/catalog/
+COPY driver.py parallel_workload.py persist_audit.py /opt/antithesis/catalog/
 COPY first_start /opt/antithesis/test/v1/driver/
 
 CMD ["python3", "-u", "/opt/antithesis/catalog/driver.py"]

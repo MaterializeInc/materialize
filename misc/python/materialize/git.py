@@ -34,7 +34,8 @@ def _org_repos(git_command: list[str]) -> set[str]:
     if not urls:
         try:
             urls = spawn.capture(git_command, stderr=subprocess.DEVNULL)
-        except subprocess.CalledProcessError:
+        # FileNotFoundError: an image that imports this package without git.
+        except (subprocess.CalledProcessError, FileNotFoundError):
             urls = ""
     owner = DEFAULT_GITHUB_REPO.split("/")[0].lower()
     repos = set()

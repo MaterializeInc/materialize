@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from collections import Counter, defaultdict
+from collections.abc import Callable
 
 import psycopg
 
@@ -92,6 +93,114 @@ def run_final_sealed_check(
         sealed_check.run(exe)
 
 
+def prepare_system(system_exe: Executor, num_threads: int) -> None:
+    """Raises the catalog limits above what the workload creates and grants
+    PUBLIC the default privileges that most statements need. `system_exe` runs
+    as mz_system."""
+    system_exe.execute(
+        f"ALTER SYSTEM SET max_schemas_per_database = {MAX_SCHEMAS * 40 + num_threads}"
+    )
+    # The presence of ALTER TABLE RENAME can cause the total number of tables to exceed MAX_TABLES
+    system_exe.execute(f"ALTER SYSTEM SET max_tables = {MAX_TABLES * 40 + num_threads}")
+    system_exe.execute(
+        f"ALTER SYSTEM SET max_materialized_views = {MAX_VIEWS * 40 + num_threads}"
+    )
+    system_exe.execute(
+        f"ALTER SYSTEM SET max_sources = {(MAX_WEBHOOK_SOURCES + MAX_KAFKA_SOURCES + MAX_POSTGRES_SOURCES + MAX_MYSQL_SOURCES + MAX_SQL_SERVER_SOURCES) * 40 + num_threads}"
+    )
+    system_exe.execute(
+        f"ALTER SYSTEM SET max_sinks = {MAX_KAFKA_SINKS * 40 + num_threads}"
+    )
+    system_exe.execute(f"ALTER SYSTEM SET max_roles = {MAX_ROLES * 1000 + num_threads}")
+    system_exe.execute(
+        f"ALTER SYSTEM SET max_network_policies = {MAX_NETWORK_POLICIES + num_threads}"
+    )
+    system_exe.execute(
+        f"ALTER SYSTEM SET max_clusters = {MAX_CLUSTERS * 40 + num_threads}"
+    )
+    system_exe.execute(
+        f"ALTER SYSTEM SET max_replicas_per_cluster = {MAX_CLUSTER_REPLICAS * 40 + num_threads}"
+    )
+    system_exe.execute("ALTER SYSTEM SET max_secrets = 1000000")
+    # Per-source secrets and connections accumulate in the public schema
+    # over a run, faster than drops reclaim them, so raise the per-schema
+    # object cap alongside max_secrets. The per-connection-type caps
+    # (region-wide) accumulate the same way as pg/mysql/sql_server sources
+    # churn, so raise them too.
+    system_exe.execute("ALTER SYSTEM SET max_objects_per_schema = 1000000")
+    system_exe.execute("ALTER SYSTEM SET max_postgres_connections = 1000000")
+    system_exe.execute("ALTER SYSTEM SET max_mysql_connections = 1000000")
+    system_exe.execute("ALTER SYSTEM SET max_sql_server_connections = 1000000")
+    system_exe.execute("ALTER SYSTEM SET max_kafka_connections = 1000000")
+    system_exe.execute("ALTER SYSTEM SET idle_in_transaction_session_timeout = 0")
+    # Most queries should not fail because of privileges
+    for object_type in [
+        "TABLES",
+        "TYPES",
+        "SECRETS",
+        "CONNECTIONS",
+        "DATABASES",
+        "SCHEMAS",
+        "CLUSTERS",
+    ]:
+        system_exe.execute(
+            f"ALTER DEFAULT PRIVILEGES FOR ALL ROLES GRANT ALL PRIVILEGES ON {object_type} TO PUBLIC"
+        )
+
+
+def assign_action_lists(
+    rng: random.Random,
+    complexity: Complexity,
+    num_threads: int,
+    worker_rng: Callable[[], random.Random],
+) -> list[tuple[random.Random, ActionList]]:
+    """Draws each worker thread's random generator, from `worker_rng`, and the
+    action list it runs."""
+    weights: list[float]
+    if complexity == Complexity.DDL:
+        weights = [60, 30, 30, 30, 100]
+    elif complexity == Complexity.DML:
+        weights = [60, 30, 30, 30, 0]
+    elif complexity == Complexity.Read:
+        weights = [60, 30, 0, 0, 0]
+    elif complexity == Complexity.DDLOnly:
+        weights = [0, 0, 0, 0, 100]
+    else:
+        raise ValueError(f"Unknown complexity {complexity}")
+    candidate_lists = [
+        read_action_list,
+        fetch_action_list,
+        write_action_list,
+        dml_nontrans_action_list,
+        ddl_action_list,
+    ]
+    # Cover every list the complexity enables before sampling the rest. Drawing
+    # each worker independently leaves a list unmanned surprisingly often: at 8
+    # threads the fetch, write and dml lists each go empty in ~36% of runs and
+    # the DDL list in ~2%, and an unmanned list is silent, the run just reports
+    # zero attempts for its actions. That is how nightly 17774's
+    # `--scenario=rename` run ended up with no DDL worker, so it renamed
+    # nothing, created no source (leaving HttpPostAction and SourceInsertAction
+    # with nothing to write to for 100k attempts each), and never dropped the
+    # initial cross-product view that then OOM-killed its replica.
+    # Heaviest-first so a thread count below the number of enabled lists still
+    # covers the ones the complexity cares about most, with the seed breaking
+    # ties among equal weights.
+    covered = [lst for lst, weight in zip(candidate_lists, weights) if weight]
+    rng.shuffle(covered)
+    covered.sort(key=lambda lst: -weights[candidate_lists.index(lst)])
+
+    assigned = []
+    for i in range(num_threads):
+        thread_rng = worker_rng()
+        if i < len(covered):
+            action_list = covered[i]
+        else:
+            action_list = thread_rng.choices(candidate_lists, weights)[0]
+        assigned.append((thread_rng, action_list))
+    return assigned
+
+
 def run(
     host: str,
     ports: dict[str, int],
@@ -129,59 +238,7 @@ def run(
     system_conn.autocommit = True
     with system_conn.cursor() as system_cur:
         system_exe = Executor(rng, system_cur, None, database)
-        system_exe.execute(
-            f"ALTER SYSTEM SET max_schemas_per_database = {MAX_SCHEMAS * 40 + num_threads}"
-        )
-        # The presence of ALTER TABLE RENAME can cause the total number of tables to exceed MAX_TABLES
-        system_exe.execute(
-            f"ALTER SYSTEM SET max_tables = {MAX_TABLES * 40 + num_threads}"
-        )
-        system_exe.execute(
-            f"ALTER SYSTEM SET max_materialized_views = {MAX_VIEWS * 40 + num_threads}"
-        )
-        system_exe.execute(
-            f"ALTER SYSTEM SET max_sources = {(MAX_WEBHOOK_SOURCES + MAX_KAFKA_SOURCES + MAX_POSTGRES_SOURCES + MAX_MYSQL_SOURCES + MAX_SQL_SERVER_SOURCES) * 40 + num_threads}"
-        )
-        system_exe.execute(
-            f"ALTER SYSTEM SET max_sinks = {MAX_KAFKA_SINKS * 40 + num_threads}"
-        )
-        system_exe.execute(
-            f"ALTER SYSTEM SET max_roles = {MAX_ROLES * 1000 + num_threads}"
-        )
-        system_exe.execute(
-            f"ALTER SYSTEM SET max_network_policies = {MAX_NETWORK_POLICIES + num_threads}"
-        )
-        system_exe.execute(
-            f"ALTER SYSTEM SET max_clusters = {MAX_CLUSTERS * 40 + num_threads}"
-        )
-        system_exe.execute(
-            f"ALTER SYSTEM SET max_replicas_per_cluster = {MAX_CLUSTER_REPLICAS * 40 + num_threads}"
-        )
-        system_exe.execute("ALTER SYSTEM SET max_secrets = 1000000")
-        # Per-source secrets and connections accumulate in the public schema
-        # over a run, faster than drops reclaim them, so raise the per-schema
-        # object cap alongside max_secrets. The per-connection-type caps
-        # (region-wide) accumulate the same way as pg/mysql/sql_server sources
-        # churn, so raise them too.
-        system_exe.execute("ALTER SYSTEM SET max_objects_per_schema = 1000000")
-        system_exe.execute("ALTER SYSTEM SET max_postgres_connections = 1000000")
-        system_exe.execute("ALTER SYSTEM SET max_mysql_connections = 1000000")
-        system_exe.execute("ALTER SYSTEM SET max_sql_server_connections = 1000000")
-        system_exe.execute("ALTER SYSTEM SET max_kafka_connections = 1000000")
-        system_exe.execute("ALTER SYSTEM SET idle_in_transaction_session_timeout = 0")
-        # Most queries should not fail because of privileges
-        for object_type in [
-            "TABLES",
-            "TYPES",
-            "SECRETS",
-            "CONNECTIONS",
-            "DATABASES",
-            "SCHEMAS",
-            "CLUSTERS",
-        ]:
-            system_exe.execute(
-                f"ALTER DEFAULT PRIVILEGES FOR ALL ROLES GRANT ALL PRIVILEGES ON {object_type} TO PUBLIC"
-            )
+        prepare_system(system_exe, num_threads)
 
         if replicas > 1:
             system_exe.execute("DROP CLUSTER quickstart CASCADE")
@@ -207,48 +264,16 @@ def run(
             database.create(Executor(rng, cur, None, database), composition)
         conn.close()
 
-    weights: list[float]
-    if complexity == Complexity.DDL:
-        weights = [60, 30, 30, 30, 100]
-    elif complexity == Complexity.DML:
-        weights = [60, 30, 30, 30, 0]
-    elif complexity == Complexity.Read:
-        weights = [60, 30, 0, 0, 0]
-    elif complexity == Complexity.DDLOnly:
-        weights = [0, 0, 0, 0, 100]
-    else:
-        raise ValueError(f"Unknown complexity {complexity}")
-    candidate_lists = [
-        read_action_list,
-        fetch_action_list,
-        write_action_list,
-        dml_nontrans_action_list,
-        ddl_action_list,
-    ]
-    # Cover every list the complexity enables before sampling the rest. Drawing
-    # each worker independently leaves a list unmanned surprisingly often: at 8
-    # threads the fetch, write and dml lists each go empty in ~36% of runs and
-    # the DDL list in ~2%, and an unmanned list is silent, the run just reports
-    # zero attempts for its actions. That is how nightly 17774's
-    # `--scenario=rename` run ended up with no DDL worker, so it renamed
-    # nothing, created no source (leaving HttpPostAction and SourceInsertAction
-    # with nothing to write to for 100k attempts each), and never dropped the
-    # initial cross-product view that then OOM-killed its replica.
-    # Heaviest-first so a thread count below the number of enabled lists still
-    # covers the ones the complexity cares about most, with the seed breaking
-    # ties among equal weights.
-    covered = [lst for lst, weight in zip(candidate_lists, weights) if weight]
-    rng.shuffle(covered)
-    covered.sort(key=lambda lst: -weights[candidate_lists.index(lst)])
-
     workers = []
     threads = []
-    for i in range(num_threads):
-        worker_rng = random.Random(rng.randrange(SEED_RANGE))
-        if i < len(covered):
-            action_list = covered[i]
-        else:
-            action_list = worker_rng.choices(candidate_lists, weights)[0]
+    for i, (worker_rng, action_list) in enumerate(
+        assign_action_lists(
+            rng,
+            complexity,
+            num_threads,
+            lambda: random.Random(rng.randrange(SEED_RANGE)),
+        )
+    ):
         actions = [
             action_class(worker_rng, composition)
             for action_class in action_list.action_classes

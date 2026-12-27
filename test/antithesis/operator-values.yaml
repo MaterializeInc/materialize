@@ -11,6 +11,9 @@
 # all pods sum to less than 1 CPU and their memory requests to less than 10 GiB.
 
 operator:
+  args:
+    # The chart defaults to turning network policies off, mzcompose does not.
+    enableDatabaseNetworkPolicies: true
   clusters:
     # With swap, clusterd pods select nodes labeled `materialize.cloud/swap`.
     swap_enabled: false
@@ -19,6 +22,11 @@ operator:
     sizes:
       antithesis-1: {workers: 1, scale: 1, credits_per_hour: "0"}
       antithesis-2: {workers: 2, scale: 1, credits_per_hour: "0"}
+      # The sizes that the parallel workload creates replicas of.
+      "scale=1,workers=1": {workers: 1, scale: 1, credits_per_hour: "0"}
+      "scale=1,workers=2": {workers: 2, scale: 1, credits_per_hour: "0"}
+      "scale=1,workers=4": {workers: 4, scale: 1, credits_per_hour: "0"}
+      "scale=2,workers=2": {workers: 2, scale: 2, credits_per_hour: "0"}
     defaultSizes:
       default: antithesis-1
       catalogServer: antithesis-1

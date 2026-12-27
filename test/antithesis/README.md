@@ -34,11 +34,16 @@ acknowledged writes.
 | `pg_write`, `pg_read` | Upstream transactions move an amount between two tables of a Postgres source, and their sum in Materialize never changes |
 | `kafka_read` | A Kafka sink of the materialized view, read back through a Kafka source, never shows a state ahead of the view |
 | `ddl`, `ddl_read` | Views, indexes and tables are created and dropped and the cluster is resized while everything else runs. A view created this way equals its query |
+| Parallel workload | In timelines with churn, five more threads run the random DDL, DML and reads of `materialize.parallel_workload` on databases, roles and clusters of their own, limited to the actions that need no system besides Materialize. A statement fails only with an error that the workload's own races or a fault explain, and the workload raises no exception of its own |
 | `kill`, `kill_after_ddl` | Deletes environmentd, clusterd and orchestratord pods, also a fraction of a second after a DDL statement was sent |
 | `roll` | Requests 0dt rollouts to a new generation, promotes the manual ones, and deletes pods in their phases. The active generation never decreases, and an up-to-date resource runs its spec |
 | `write_to_candidate` | A generation that orchestratord has not told to promote acknowledges no write sent straight to its pod |
 | Persist shard audits | Read-only `persistcli inspect` checks sample live and unmapped shards for missing blobs. A live collection must retain its shard. Each source export with data must hold its remap since below its upper |
 | after faults stop | Every check above passes again, the Postgres source and the Kafka round trip catch up, every replica is online, and the Materialize resource is up to date |
+
+The driver gives environmentd the system parameter defaults that mzcompose
+starts every environmentd with (`get_minimal_system_parameters`), so that
+Kubernetes and local runs test the same configuration.
 
 A timeline draws how much DDL and how many pod deletions it gets, including
 none, because a rollout completes only after about two minutes without either.

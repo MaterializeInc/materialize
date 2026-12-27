@@ -38,6 +38,18 @@ class Scenario(Enum):
             return cls(random.choice([elem.value for elem in cls]))
 
 
+class Upstream(Enum):
+    """A system outside Materialize that some actions connect to. An action
+    that needs one the run lacks is never attempted."""
+
+    Kafka = "kafka"
+    Postgres = "postgres"
+    MySql = "mysql"
+    SqlServer = "sql-server"
+    Iceberg = "iceberg"
+    S3 = "s3"
+
+
 # Scenarios that need durable state across restarts/promotions and therefore run
 # against an external CockroachDB metadata and consensus backend. Every other
 # scenario uses the in-process Postgres metadata store. This drives both the

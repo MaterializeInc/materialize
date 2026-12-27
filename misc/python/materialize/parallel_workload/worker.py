@@ -122,7 +122,9 @@ class Worker:
 
         while time.time() < self.end_time:
             action = self.rng.choices(self.actions, self.weights)[0]
-            if not action.applicable(self.exe):
+            if not action.upstreams <= database.upstreams or not action.applicable(
+                self.exe
+            ):
                 continue
             if self.exe.rollback_next:
                 try:
