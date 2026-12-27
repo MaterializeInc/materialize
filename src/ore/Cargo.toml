@@ -19,6 +19,7 @@ anyhow = { workspace = true, optional = true }
 # Exceptions: `either` (zero deps, quasi-stdlib) and `zeroize` (zero runtime
 # deps, security-critical — must be available unconditionally so that
 # `ore::secure` types are always accessible without feature-flag opt-in).
+antithesis_sdk = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
@@ -114,8 +115,9 @@ tracing-subscriber.workspace = true
 [features]
 default = ["tokio-console"]
 # For the Antithesis build flavor only. Links the coverage instrumentation
-# runtime and makes designed process exits acceptable to the platform.
-antithesis = ["dep:antithesis-instrumentation", "process"]
+# runtime and the SDK, which reports panics, halts and soft assertions as
+# properties, and makes designed process exits acceptable to the platform.
+antithesis = ["dep:antithesis-instrumentation", "dep:antithesis_sdk", "antithesis_sdk/full", "process"]
 async = [
     "async-trait",
     "futures",
@@ -162,6 +164,10 @@ assert = ["assert-no-tracing", "ctor", "tracing"]
 proptest = ["dep:proptest", "proptest-derive"]
 overflowing = ["assert"]
 pool = ["dep:bytemuck", "dep:crc32fast", "libc", "dep:tracing"]
+
+[[test]]
+name = "antithesis"
+required-features = ["antithesis", "assert"]
 
 [[test]]
 name = "future"
