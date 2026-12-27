@@ -2276,12 +2276,13 @@ class SealedCollectionCheckAction(Action):
     A shard's upper only becomes empty when the shard is sealed. That is
     legitimate when the writing dataflow completed (a constant plan, inputs
     that all sealed, a REFRESH AT view past its last refresh, a bounded load
-    generator that finished) and destructive when shard finalization ran
-    against a live collection. Incident 1136 is the known destructive
-    trigger: dropping a replacement after an envd restart finalizes the
-    target's shard because bootstrap dropped the replacement collection's
-    primary link. Tables are covered too because versioned tables
-    (ALTER TABLE ADD COLUMN) carry the same primary ownership chain.
+    generator that finished, a source table that hit a definite error) and
+    destructive when shard finalization ran against a live collection.
+    Incident 1136 is the known destructive trigger: dropping a replacement
+    after an envd restart finalizes the target's shard because bootstrap
+    dropped the replacement collection's primary link. Tables are covered
+    too because versioned tables (ALTER TABLE ADD COLUMN) carry the same
+    primary ownership chain.
 
     A live user table or materialized view with an empty write frontier and
     at least one live plan input has no legitimate explanation and is
@@ -2335,6 +2336,33 @@ class SealedCollectionCheckAction(Action):
         )
         return exe.cur.fetchall()[0][0] == 0
 
+    def failed_definitely(
+        self, exe: Executor, database: str, schema: str, name: str
+    ) -> bool:
+        """Whether a sealed table's source sealed it after a definite error,
+        such as a truncated upstream table. The error is in the shard, so the
+        table's reads return it. The source's status can miss it, if the
+        ingestion died before reporting."""
+        # The transaction so far reads the catalog, whose timedomain excludes the
+        # table.
+        exe.rollback(http=Http.NO)
+        try:
+            exe.execute(
+                "SELECT count(*) FROM"
+                f" {identifier(database)}.{identifier(schema)}.{identifier(name)}",
+                http=Http.NO,
+            )
+            exe.cur.fetchall()
+        except QueryError as e:
+            exe.rollback(http=Http.NO)
+            if "source must be dropped and recreated" in str(e):
+                return True
+            if "unknown catalog item" in str(e) or "does not exist" in str(e):
+                # Dropped concurrently, so its shard is allowed to seal.
+                return True
+            raise
+        return False
+
     def run(self, exe: Executor) -> bool:
         # Sealing is transitive: a view reading from a REFRESH AT view seals
         # once that input seals, even though its own refresh strategy is not
@@ -2347,8 +2375,8 @@ class SealedCollectionCheckAction(Action):
         # constant views also seal transitively but are not marked in the
         # catalog, which is why this oracle is disabled in the RepeatRow
         # scenario, see applicable. Plain user tables never seal and need no
-        # exclusions, and source-fed tables are covered by the walk through
-        # their source.
+        # exclusions. Source-fed tables are covered by the walk through their
+        # source and by failed_definitely.
         def sealed_collections() -> list:
             exe.execute(
                 "WITH MUTUALLY RECURSIVE"
@@ -2394,6 +2422,10 @@ class SealedCollectionCheckAction(Action):
             and not (
                 row[4] == "materialized-view"
                 and self.completed_legitimately(exe, row[1], row[2], row[3])
+            )
+            and not (
+                row[4] == "table"
+                and self.failed_definitely(exe, row[1], row[2], row[3])
             )
         ]
         if damaged:
