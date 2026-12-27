@@ -1642,16 +1642,16 @@ __metadata:
   linkType: hard
 
 "@materializeinc/sql-lexer@npm:^26.48.2":
-  version: 26.55.0
-  resolution: "@materializeinc/sql-lexer@npm:26.55.0"
-  checksum: 10c0/19aa20e964d2b637a3dbf8695ec85c2909848d789fee8856030d9d846691232b5e529202ebdd2284e2943d24c9adc663d95155c84d56f4ed65ed4b0e6d58b778
+  version: 26.56.0
+  resolution: "@materializeinc/sql-lexer@npm:26.56.0"
+  checksum: 10c0/d04bb17ed9a75b06f5acc414e17d2628b2dbb3502891367e617e66c122bd524539a7bd0fb207bcb3a1b0180584d75ebd3692a9f53cc4b97b69a113120a6e1bed
   languageName: node
   linkType: hard
 
 "@materializeinc/sql-pretty@npm:^26.48.2":
-  version: 26.55.0
-  resolution: "@materializeinc/sql-pretty@npm:26.55.0"
-  checksum: 10c0/c9a8fa9c8fb19bdfe5ab18bee68ab4de667fcbc31d88223bc0cc1ee2cd4fbdbf8e40f3090fb2b2859817a982d48edfef9ec7c8d16ce08d5900ea9fd1d1342e16
+  version: 26.56.0
+  resolution: "@materializeinc/sql-pretty@npm:26.56.0"
+  checksum: 10c0/bad36fd45d2b98182b70ba921c1cbcc4c6c2996610f56b9ad284c837491c1548e203c9ee9cb1e3f44d55d2d8b7a9ecc10ec1b73df04b7293ac1507e3b40e57d6
   languageName: node
   linkType: hard
 
@@ -11471,9 +11471,9 @@ __metadata:
   linkType: hard
 
 "tar@npm:^8.0.0":
-  version: 8.1.12
-  resolution: "tar@npm:8.1.12"
-  checksum: 10c0/1468caaa2414da3e98290f83872dc4c45823a0c930a8509938ef5a836e43f2f267488ad319f5dc641615c555b93970fc77ad6dd23710d92238e1df0bf011febf
+  version: 8.2.0
+  resolution: "tar@npm:8.2.0"
+  checksum: 10c0/3889ebf129a4fdddc324007fa6e4414dfb859f29b54970f523adc5c96cd72052a14d8bf541adbbf7347e467ab101f6e6e6eaa6bf662338cd5586c200514d50d6
   languageName: node
   linkType: hard
 
