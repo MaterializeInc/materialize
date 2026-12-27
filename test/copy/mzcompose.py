@@ -56,7 +56,7 @@ SERVICES = [
         name="redirect-server",
         config={
             # renovate: datasource=docker depName=python versioning=docker
-            "image": "python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f",
+            "image": "python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a",
             "volumes": ["./redirect_server.py:/app/redirect_server.py"],
             "command": ["python3", "-u", "/app/redirect_server.py"],
             "ports": [8080],

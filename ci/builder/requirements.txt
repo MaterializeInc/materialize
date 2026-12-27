@@ -51,11 +51,11 @@ black==26.12.0
     # via
     #   -r requirements.in
     #   jupyter-black
-boto3==1.45.7
+boto3==1.45.8
     # via -r requirements.in
-boto3-stubs==1.45.7
+boto3-stubs==1.45.8
     # via -r requirements.in
-botocore==1.45.7
+botocore==1.45.8
     # via
     #   boto3
     #   ec2instanceconnectcli
@@ -425,9 +425,9 @@ psutil==7.2.2
     # via
     #   -r requirements.in
     #   ipython
-psycopg==3.3.10
+psycopg==3.3.11
     # via -r requirements.in
-psycopg-binary==3.3.10
+psycopg-binary==3.3.11
     # via -r requirements.in
 ptyprocess==0.7.0 ; os_name != 'nt' or (sys_platform != 'emscripten' and sys_platform != 'win32')
     # via
@@ -439,7 +439,7 @@ pyarrow==27.0.0
     # via
     #   -r requirements.in
     #   pyarrow-stubs
-pyarrow-stubs==26.0.1.20261223
+pyarrow-stubs==26.0.1.20261224
     # via -r requirements.in
 pycparser==3.12 ; implementation_name != 'PyPy'
     # via cffi

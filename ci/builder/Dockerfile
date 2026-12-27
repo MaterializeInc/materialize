@@ -333,7 +333,7 @@ RUN curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$ARCH_GCC-$AWS_CLI
 # Install the gcloud CLI.
 
 # renovate: datasource=custom.gcloud depName=gcloud
-ARG GCLOUD_VERSION=596.0.1
+ARG GCLOUD_VERSION=596.0.2
 RUN arch_gcloud=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm/" -e "s/amd64/x86_64/") \
     && curl -fsSL "https://storage.googleapis.com/cloud-sdk-release/google-cloud-cli-$GCLOUD_VERSION-linux-$arch_gcloud.tar.gz" > gcloud.tar.gz \
     && tar -xzf gcloud.tar.gz -C /opt \
@@ -491,9 +491,9 @@ RUN arch_zizmor=$(echo "$ARCH_GCC" | sed -e "s/amd64/x86_64/") \
     && rm zizmor.tar.gz
 
 # renovate: datasource=custom.sccache depName=mozilla/sccache packageName=x86_64
-ARG SCCACHE_AMD64=v0.22.0@4b3f16ecc0fb2062961848ec79443fe1a925be80b9d1f9a6985a4fbd839e357c
+ARG SCCACHE_AMD64=v0.23.0@14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb
 # renovate: datasource=custom.sccache depName=mozilla/sccache packageName=aarch64
-ARG SCCACHE_ARM64=v0.22.0@cacd62d3ca19167f6ab9a0aeb571bef7b1da368ef008817f3f40074ffa5aceb0
+ARG SCCACHE_ARM64=v0.23.0@1fbb6f1e11cd2ffff123b448c45d4b436f79f308a7134a9f1bfb3f1138109007
 
 RUN SCCACHE_VERSION=${SCCACHE_AMD64%@*} \
     && curl -fsSL https://github.com/mozilla/sccache/releases/download/${SCCACHE_VERSION}/sccache-${SCCACHE_VERSION}-$ARCH_GCC-unknown-linux-musl.tar.gz > sccache.tar.gz \
