@@ -17,6 +17,19 @@ export const bytes = (s: string) => `list(${encoder.encode(s)})`;
 export const pair = (key: number, value: number | string) =>
   `${key} val=${value}`;
 
+export function routeSegments(pathname: string) {
+  const path = pathname.replace(/\/+$/, "") || "/";
+  const segments = [pair(0, bytes(path))];
+  for (
+    let end = path.lastIndexOf("/");
+    end > 0;
+    end = path.lastIndexOf("/", end - 1)
+  ) {
+    segments.push(pair(segments.length, bytes(path.slice(0, end))));
+  }
+  return segments;
+}
+
 /** Holds opaque host values while the dataflow chooses their current row handles. */
 export class Keyed<T> {
   private engine = new Runtime(wasm, upsert);
@@ -90,7 +103,10 @@ export class Relations {
     return this.outputs.get(name)?.values() ?? [];
   }
   update(input: Record<string, Iterable<string>>) {
-    const inputs = this.inputs.diff(input);
+    return this.advance(this.inputs.diff(input));
+  }
+  /** Supply signed changes only for input names that are never passed to update. */
+  advance(inputs: Inputs) {
     const changed = new Set<string>();
     if (!inputs.length) return changed;
     for (const [name, k, v, diff] of this.engine.advance(inputs)) {

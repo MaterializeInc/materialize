@@ -17,9 +17,9 @@ import type {
   TabularSqlResult,
 } from "~/api/materialize/types";
 
-import type { Delta } from "./bag";
+import { type Delta, type RowUpdate, WeightedRows } from "./bag";
 import ownership from "./ownership.ddp?raw";
-import { pair, Relations } from "./relations";
+import { type Inputs, pair, Relations } from "./relations";
 
 type Read = {
   queryKey: QueryKey;
@@ -33,7 +33,7 @@ type Feed = {
   id: number;
   key: string;
   owners: Set<Query>;
-  publish: (rows: unknown[][]) => void;
+  publish: (updates: RowUpdate[]) => void;
   close: () => void;
   fail: () => void;
   snapshot: () => Promise<TabularSqlResult | undefined>;
@@ -176,7 +176,7 @@ class Reads {
         worker.onerror?.(new ErrorEvent("error"));
         return;
       }
-      if (data.rows) this.byId.get(data.id)?.publish(data.rows);
+      if (data.updates) this.byId.get(data.id)?.publish(data.updates);
     };
     worker.onerror = () => {
       for (const feed of this.feeds.values()) feed.fail();
@@ -208,15 +208,15 @@ class Reads {
     let unsubscribeOwners: (() => void) | undefined;
     let join: Relations | undefined;
     let ownerColumn = -1;
-    let raw: unknown[][] | undefined;
+    const mirror = new WeightedRows();
     function annotate() {
-      if (!raw || !join) return;
-      const owned = new Set(Array.from(join.read("owned"), ([i]) => i));
+      if (!join) return;
+      const owned = new Set(Array.from(join.read("owned"), ([rowId]) => rowId));
       const field = columns.findIndex((c) => c.name === "isOwner");
       publish(
-        raw.map((row, i) => {
+        mirror.snapshot((row, rowId) => {
           const result = row.filter((_, j) => j !== ownerColumn);
-          result[field] = owned.has(i);
+          result[field] = owned.has(rowId);
           return result;
         }),
       );
@@ -296,14 +296,23 @@ class Reads {
       key,
       owners,
       snapshot: () => (current ? Promise.resolve(current) : ready),
-      publish: (rows) => {
-        if (!join) return publish(rows);
-        const { id: intern } = join;
-        raw = rows;
-        join.update({
-          rows: rows.map((row, i) => pair(i, intern(String(row[ownerColumn])))),
-        });
-        annotate();
+      publish: (updates) => {
+        if (join) {
+          const inputs: Inputs = [];
+          for (const [rowId, count, inserted] of updates) {
+            const row = inserted ?? (!count && mirror.row(rowId));
+            if (row)
+              inputs.push([
+                "rows",
+                pair(rowId, join.id(String(row[ownerColumn]))),
+                count ? 1 : -1,
+              ]);
+          }
+          join.advance(inputs);
+        }
+        mirror.applyUpdates(updates);
+        if (join) annotate();
+        else publish(mirror.snapshot());
       },
       close: () => {
         clearTimeout(timer);

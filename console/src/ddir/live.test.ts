@@ -9,7 +9,7 @@
 
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 
-import { Bag, Delta } from "./bag";
+import { Counts, Delta } from "./bag";
 import { startReads, subscribeRead } from "./live";
 import { wasm } from "./module";
 
@@ -31,14 +31,14 @@ class TestSocket extends EventTarget {
 }
 
 class TestWorker {
-  bags = new Map<number, Bag>();
+  bags = new Map<number, Counts>();
   onmessage?: (msg: { data: unknown }) => void;
   postMessage({ id, batch }: { id: number; batch?: Delta[] }) {
     if (!batch) return this.bags.delete(id);
-    const bag = this.bags.get(id) ?? new Bag(wasm);
+    const bag = this.bags.get(id) ?? new Counts(wasm);
     this.bags.set(id, bag);
-    if (batch.length) bag.apply(batch);
-    this.onmessage?.({ data: { id, rows: bag.snapshot() } });
+    const updates = bag.advance(batch);
+    this.onmessage?.({ data: { id, updates } });
   }
   terminate() {
     this.bags.clear();

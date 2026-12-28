@@ -7,11 +7,11 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { Bag, Delta } from "./bag";
+import { Counts, Delta } from "./bag";
 import { serve } from "./worker";
 
 serve<{ id: number; batch?: Delta[] }>((module) => {
-  const bags = new Map<number, Bag>();
+  const bags = new Map<number, Counts>();
   return {
     advance({ id, batch }) {
       if (!batch) {
@@ -19,10 +19,10 @@ serve<{ id: number; batch?: Delta[] }>((module) => {
         return { id };
       }
       const first = !bags.has(id);
-      const bag = bags.get(id) ?? new Bag(module);
+      const bag = bags.get(id) ?? new Counts(module);
       bags.set(id, bag);
-      const changed = batch.length > 0 && bag.apply(batch);
-      return { id, rows: first || changed ? bag.snapshot() : undefined };
+      const updates = bag.advance(batch);
+      return { id, updates: first || updates.length ? updates : undefined };
     },
   };
 });
