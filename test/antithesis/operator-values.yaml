@@ -12,8 +12,6 @@
 
 operator:
   clusters:
-    # With swap, clusterd pods select nodes labeled `materialize.cloud/swap`.
-    swap_enabled: false
     # A replica requests the `cpu_limit` and `memory_limit` of its size, so
     # these sizes have neither.
     sizes:
@@ -22,6 +20,12 @@ operator:
     defaultSizes:
       default: antithesis-1
       catalogServer: antithesis-1
+
+clusterd:
+  # With swap, the chart's default, clusterd pods select nodes with this label,
+  # which no node has. Without swap, replicas would run upsert v1 instead of v2.
+  swapNodeSelector:
+    materialize.cloud/swap: null
 
 environmentd:
   defaultResources:
