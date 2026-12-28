@@ -498,7 +498,7 @@ export const usePollEnvironmentHealth = (options: {
       const earliest = Math.min(...nextPollAt.values());
       return Math.max(earliest - Date.now(), SPIN_UP_POLL_INTERVAL_MS);
     },
-    queryFn: async ({ client }): Promise<EnvironmentsPoll> => {
+    queryFn: async ({ client, signal }): Promise<EnvironmentsPoll> => {
       return Sentry.startSpan(
         {
           name: "poll-environment-health",
@@ -522,11 +522,20 @@ export const usePollEnvironmentHealth = (options: {
 
           // A region fetched in this poll takes the fresh result and a new
           // schedule. A skipped region keeps its previous result and schedule.
-          const environments: EnvironmentsWithHealth = new Map(polled);
-          for (const [regionId, environment] of previous?.environments ?? []) {
-            if (!polled.has(regionId) && !isDue(regionId)) {
-              environments.set(regionId, environment);
-            }
+          // The map keeps `cloudRegions` order because `defaultRegionSelector`
+          // picks the first enabled region, so a frequently polled region
+          // listed first would flip the user's default region.
+          const environments: EnvironmentsWithHealth = new Map();
+          for (const regionId of new Set([
+            ...cloudRegions.keys(),
+            ...polled.keys(),
+          ])) {
+            const environment =
+              polled.get(regionId) ??
+              (isDue(regionId)
+                ? undefined
+                : previous?.environments.get(regionId));
+            if (environment) environments.set(regionId, environment);
           }
 
           const creatingSince = new Map<string, string>();
@@ -557,7 +566,9 @@ export const usePollEnvironmentHealth = (options: {
             );
           }
 
-          mergeEnvironments(environments);
+          // Returning to the tab cancels a running poll, but its requests still
+          // finish. A late result written here would overwrite the newer one.
+          if (!signal.aborted) mergeEnvironments(environments);
           return { environments, nextPollAt, creatingSince };
         },
       );

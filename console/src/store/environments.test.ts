@@ -27,6 +27,7 @@ import {
 } from "~/api/mocks/materializeHandlers";
 import { SelfManagedAppConfig } from "~/config/AppConfig";
 import { appConfigAtom } from "~/config/store";
+import { useSetInitialRegion } from "~/hooks/useSetInitialRegion";
 import { getStore, resetStore } from "~/jotai";
 import {
   createProviderWrapper,
@@ -37,6 +38,7 @@ import {
 import { parseDbVersion } from "~/version/api";
 
 import server from "../api/mocks/server";
+import { SELECTED_REGION_KEY } from "./cloudRegions";
 import {
   currentEnvironmentState,
   currentRegionIdAtom,
@@ -607,6 +609,44 @@ describe("store/environments", () => {
       expect(requests["us-east-1"]).toBe(1);
     });
 
+    it("keeps a user without a saved region in the first region while another boots", async () => {
+      resetStore();
+      window.localStorage.removeItem(SELECTED_REGION_KEY);
+      const requests = countRegionRequests((region) =>
+        region === "us-east-1"
+          ? healthyRegionResponse()
+          : HttpResponse.json({
+              regionState: "enabled",
+              regionInfo: {
+                sqlAddress: enabledEnvironment.sqlAddress,
+                httpAddress: enabledEnvironment.httpAddress,
+                resolvable: false,
+                upToDate: "True",
+                enabledAt: new Date().toISOString(),
+              },
+            }),
+      );
+      const store = getStore();
+      renderHook(
+        () => {
+          usePollEnvironmentHealth({
+            intervalMs: 30_000,
+            canAccessDatabase: true,
+          });
+          useSetInitialRegion();
+        },
+        { wrapper: await createProviderWrapper({ store }) },
+      );
+      await waitFor(async () => {
+        expect(await store.get(currentRegionIdAtom)).toBe(defaultRegionId);
+      });
+
+      await act(() => delay(1_500));
+
+      expect(requests["eu-west-1"]).toBeGreaterThanOrEqual(2);
+      expect(await store.get(currentRegionIdAtom)).toBe(defaultRegionId);
+    });
+
     it("polls an environment booting for longer than the spin-up window at the bootstrap interval", async () => {
       const threeMinutesAgo = new Date(Date.now() - 3 * 60_000).toISOString();
       const requests = countRegionRequests(() =>
@@ -662,6 +702,56 @@ describe("store/environments", () => {
       } finally {
         focusManager.setFocused(undefined);
       }
+    });
+
+    it("ignores a poll's late result after returning to the tab", async () => {
+      countRegionRequests(() => healthyRegionResponse());
+      await pollFor(0);
+      const store = getStore();
+      const euWest = () =>
+        store.get(environmentsWithHealth)?.get("aws/eu-west-1");
+      expect(euWest()).toEqual(
+        expect.objectContaining({
+          status: expect.objectContaining({ health: "healthy" }),
+        }),
+      );
+
+      // The next request about eu-west-1 answers late with an older state.
+      // It is the last region a poll checks, so the poll writes right after.
+      let slowRequestStarted = false;
+      let slowRequestAnswered = false;
+      server.use(
+        http.get(
+          "*/api/region/:cloudProvider/eu-west-1",
+          async () => {
+            slowRequestStarted = true;
+            await delay(500);
+            slowRequestAnswered = true;
+            return HttpResponse.json({ regionState: "enablement-pending" });
+          },
+          { once: true },
+        ),
+      );
+
+      try {
+        act(() => focusManager.setFocused(false));
+        act(() => focusManager.setFocused(true));
+        await waitFor(() => expect(slowRequestStarted).toBe(true));
+        // Returning again while that request is pending starts a new poll.
+        act(() => focusManager.setFocused(false));
+        act(() => focusManager.setFocused(true));
+        await waitFor(() => expect(slowRequestAnswered).toBe(true));
+        await act(() => delay(100));
+      } finally {
+        focusManager.setFocused(undefined);
+      }
+
+      expect(euWest()).toEqual(
+        expect.objectContaining({
+          state: "enabled",
+          status: expect.objectContaining({ health: "healthy" }),
+        }),
+      );
     });
 
     it("uses a self-managed health check that runs before its scheduled time", async () => {
