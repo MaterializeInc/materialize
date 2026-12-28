@@ -43,12 +43,20 @@ const EnvironmentSelectField = ({ user }: { user: User }) => {
       option: SingleValueType<EnvOptionType> | MultiValue<EnvOptionType> | null,
     ) => {
       const regionSlug = regionIdToSlug((option as EnvOptionType).id);
-      setCurrentRegionId((option as EnvOptionType).id);
-      const matches = environmentSlugRegex.exec(location.pathname);
-      if (matches) {
-        const newPath = location.pathname.replace(matches[1], `${regionSlug}`);
-        navigate(newPath + location.search + location.hash);
-      }
+      // The router applies URL changes in a transition. Without one here, the
+      // region update commits first and region pages render the new region
+      // against the old URL, so relative links resolve to the old region.
+      React.startTransition(() => {
+        setCurrentRegionId((option as EnvOptionType).id);
+        const matches = environmentSlugRegex.exec(location.pathname);
+        if (matches) {
+          const newPath = location.pathname.replace(
+            matches[1],
+            `${regionSlug}`,
+          );
+          navigate(newPath + location.search + location.hash);
+        }
+      });
     },
     [navigate, setCurrentRegionId],
   );
