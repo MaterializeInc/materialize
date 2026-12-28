@@ -607,6 +607,7 @@ so it is executed.""",
     increase_agents_timeouts(pipeline, args.sanitizer, args.coverage)
     permit_rerunning_successful_steps(pipeline)
     set_retry_on_agent_lost(pipeline)
+    set_git_checkout_timeout(pipeline)
     unparallelize(pipeline)
     expand_parallel_concurrency_groups(pipeline)
     set_parallelism_name(pipeline)
@@ -1061,6 +1062,13 @@ def set_retry_on_agent_lost(pipeline: Any) -> None:
             for rule in SHARED_AUTOMATIC_RETRIES
             if (rule.get("exit_status"), rule.get("signal_reason")) not in declared
         )
+
+
+def set_git_checkout_timeout(pipeline: Any) -> None:
+    # Without this, a stalled clone runs until the step's own timeout, and
+    # `SHARED_AUTOMATIC_RETRIES` doesn't cover timeouts. The agent retries a
+    # checkout that exceeds this limit.
+    pipeline.setdefault("env", {}).setdefault("BUILDKITE_GIT_CHECKOUT_TIMEOUT", "180")
 
 
 def set_default_agents_queue(pipeline: Any) -> None:
