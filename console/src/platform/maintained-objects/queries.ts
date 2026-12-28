@@ -43,6 +43,9 @@ import {
   buildSubscribeQuery,
   useSubscribe,
 } from "~/api/materialize/useSubscribe";
+import { pollUnlessLive } from "~/ddir/live";
+import maintained from "~/ddir/maintained.ddp?raw";
+import { bytes, pair, Relations } from "~/ddir/relations";
 import { sourceQueryKeys } from "~/platform/sources/queries";
 import { useAllObjects } from "~/store/allObjects";
 import { sumPostgresIntervalMs } from "~/util";
@@ -115,10 +118,6 @@ export const isSourceCollection = (item: MaintainedObjectListItem) =>
   item.objectType === "subsource" ||
   item.objectType === "table";
 
-const MAINTAINED_OBJECT_TYPE_SET: ReadonlySet<string> = new Set(
-  MAINTAINED_OBJECT_TYPES,
-);
-
 const bigintToNumber = (v: bigint | null | undefined): number =>
   v ? Number(v) : 0;
 
@@ -160,54 +159,51 @@ const useSubscribeToHydrationAggregate = () => {
  * Joins object metadata with the lag and hydration aggregates into the list's
  * rows, sorted by name.
  */
-export const buildMaintainedObjectsList = ({
-  objects,
-  lagRows,
-  hydrationRows,
-}: {
-  objects: DatabaseObject[];
-  lagRows: LagAggregateRow[];
-  hydrationRows: HydrationAggregateRow[];
-}): MaintainedObjectListItem[] => {
-  const lagById = new Map(lagRows.map((r) => [r.object_id, r.lag]));
-  const hydrationById = new Map(hydrationRows.map((r) => [r.object_id, r]));
-  const metadataById = new Map(objects.map((o) => [o.id, o]));
-
-  const objectsById = new Map<string, MaintainedObjectListItem>();
-  for (const obj of objects) {
-    if (isSystemId(obj.id)) continue;
-    if (!obj.schemaName || !obj.databaseName) continue;
-    const hydrationRow = hydrationById.get(obj.id);
-    const parent = hydrationRow?.parentSourceId
-      ? metadataById.get(hydrationRow.parentSourceId)
-      : undefined;
-
-    // `mz_objects` reports subsources and progress collections as sources.
-    // A progress collection's freshness is its source's, so it is hidden.
-    let objectType: MaintainedObjectListType;
-    if (obj.sourceType === "progress") {
-      continue;
-    } else if (obj.sourceType === "subsource") {
-      objectType = "subsource";
-    } else if (obj.objectType === "table") {
-      // Only source-fed tables are maintained. One is indistinguishable from
-      // a table written with INSERT until the hydration snapshot names its
-      // source.
-      if (!parent) continue;
-      objectType = "table";
-    } else if (MAINTAINED_OBJECT_TYPE_SET.has(obj.objectType)) {
-      objectType = obj.objectType as MaintainedObjectListType;
-    } else {
-      continue;
-    }
-
+export const buildMaintainedObjectsList = (
+  {
+    objects,
+    lagRows,
+    hydrationRows,
+  }: {
+    objects: DatabaseObject[];
+    lagRows: LagAggregateRow[];
+    hydrationRows: HydrationAggregateRow[];
+  },
+  plan = new Relations(maintained),
+): MaintainedObjectListItem[] => {
+  const { id } = plan;
+  plan.update({
+    kinds: MAINTAINED_OBJECT_TYPES.map((t) => pair(id(t), 1)),
+    objects: objects.map((o, i) =>
+      pair(
+        id(o.id),
+        `tuple(${i},${Number(isSystemId(o.id))},${Number(!!(o.schemaName && o.databaseName))},${o.objectType === "table" ? 0 : id(o.objectType)},${o.sourceType === "progress" ? 1 : o.sourceType === "subsource" ? 2 : 0},${bytes(o.name.toLowerCase())})`,
+      ),
+    ),
+    hydration: hydrationRows.map((row, i) =>
+      pair(id(row.object_id), `tuple(${i},${id(row.parentSourceId)})`),
+    ),
+    lags: lagRows.map((row, i) => pair(id(row.object_id), i)),
+  });
+  const parents = new Map(plan.read("source"));
+  const readings = new Map(plan.read("readings"));
+  const states = new Map(plan.read("state"));
+  const subsources = new Map(plan.read("subsource"));
+  const result: MaintainedObjectListItem[] = [];
+  for (const [rank, i] of plan.read("rank")) {
+    const obj = objects[i];
+    const hydrationRow = hydrationRows[states.get(i) ?? -1];
+    const parent = objects[parents.get(i) ?? -1];
+    const objectType = subsources.has(i)
+      ? "subsource"
+      : (obj.objectType as MaintainedObjectListType);
     const clusterOwner = parent ?? obj;
-    const lagInterval = lagById.get(obj.id);
-    objectsById.set(obj.id, {
+    const lagInterval = lagRows[readings.get(i) ?? -1]?.lag;
+    result[rank] = {
       id: obj.id,
       name: obj.name,
-      schemaName: obj.schemaName,
-      databaseName: obj.databaseName,
+      schemaName: obj.schemaName!,
+      databaseName: obj.databaseName!,
       objectType,
       sourceType: parent ? parent.sourceType : obj.sourceType,
       parentSource: parent ? { id: parent.id, name: parent.name } : null,
@@ -227,9 +223,9 @@ export const buildMaintainedObjectsList = ({
             snapshotCommitted: hydrationRow.snapshotCommitted,
           }
         : null,
-    });
+    };
   }
-  return [...objectsById.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return result;
 };
 
 export interface UseMaintainedObjectsListResult {
@@ -257,14 +253,18 @@ export const useMaintainedObjectsList = ({
   const lag = useSubscribeToLagAggregate({ lookbackMinutes });
   const hydration = useSubscribeToHydrationAggregate();
 
+  const plan = React.useMemo(() => new Relations(maintained), []);
   const data = React.useMemo(
     () =>
-      buildMaintainedObjectsList({
-        objects: allObjects.data,
-        lagRows: lag.data,
-        hydrationRows: hydration.data,
-      }),
-    [allObjects.data, lag.data, hydration.data],
+      buildMaintainedObjectsList(
+        {
+          objects: allObjects.data,
+          lagRows: lag.data,
+          hydrationRows: hydration.data,
+        },
+        plan,
+      ),
+    [allObjects.data, lag.data, hydration.data, plan],
   );
 
   return {
@@ -288,7 +288,7 @@ export function useObjectSourceStatistics(sourceId: string) {
     queryKey: sourceQueryKeys.statistics({ sourceId }),
     queryFn: ({ queryKey, signal }) =>
       fetchSourceStatistics(queryKey, { sourceId }, { signal }),
-    refetchInterval: 5_000,
+    refetchInterval: pollUnlessLive(5_000),
     select: (data): ObjectSourceStatistics | null => {
       const row = data.rows.at(0);
       if (!row) return null;
@@ -339,7 +339,7 @@ export function useObjectFreshnessHistory({
     },
     select,
     staleTime: 30_000,
-    refetchInterval: 60_000,
+    refetchInterval: pollUnlessLive(60_000),
   });
 }
 
@@ -405,7 +405,7 @@ export function useCriticalPath({
       }),
     enabled: !!objectId,
     staleTime: isLive ? 30_000 : Infinity,
-    refetchInterval: isLive ? 30_000 : false,
+    refetchInterval: isLive ? pollUnlessLive(30_000) : false,
   });
 }
 
@@ -469,7 +469,7 @@ export function useObjectsLagHistory({
     },
     enabled: objectIds.length > 0,
     staleTime: 30_000,
-    refetchInterval: 60_000,
+    refetchInterval: pollUnlessLive(60_000),
   });
 }
 

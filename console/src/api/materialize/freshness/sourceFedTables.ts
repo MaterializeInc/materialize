@@ -34,6 +34,7 @@ export async function fetchSourceFedTableIds({
   requestOptions?: RequestInit;
 }) {
   return executeSqlV2({
+    live: true,
     queries: buildSourceFedTableIdsQuery().compile(),
     queryKey,
     requestOptions,

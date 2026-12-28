@@ -56,6 +56,7 @@ export async function fetchRolesList({
 }) {
   const compiledQuery = buildRolesListQuery().compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey,
     requestOptions,

@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+revision=59d36012da39e766784fe46dbcc34739ab9b8074
+asset=src/ddir/ddir.wasm
+stamp="$revision-$(cksum <bin/ddir.lock)"
+mkdir -p src/ddir
+if [ -f "$asset" ] && [ -f "$asset.rev" ] && [ "$(cat "$asset.rev")" = "$stamp" ]; then
+    exit 0
+fi
+
+source_dir="$PWD/node_modules/.cache/ddir/$revision"
+if [ ! -d "$source_dir/interactive" ]; then
+    git init -q "$source_dir"
+    git -C "$source_dir" fetch --depth=1 "${DDIR_SOURCE:-https://github.com/TimelyDataflow/differential-dataflow.git}" "$revision"
+    git -C "$source_dir" checkout --detach FETCH_HEAD
+fi
+if [ "$(git -C "$source_dir" rev-parse HEAD)" != "$revision" ]; then
+    echo "Expected a DDIR checkout at $revision" >&2
+    exit 1
+fi
+# The upstream workspace omits its lockfile. Keep the tutorial's dependency
+# resolution isolated from the server workspace.
+cp bin/ddir.lock "$source_dir/Cargo.lock"
+export CARGO_TARGET_DIR="$source_dir/target"
+(cd "$source_dir" && cargo build --locked --profile wasm --target wasm32-unknown-unknown -p ddir-tutorial)
+cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/wasm/ddir_tutorial.wasm" "$asset.tmp"
+mv "$asset.tmp" "$asset"
+echo "$stamp" > "$asset.rev"

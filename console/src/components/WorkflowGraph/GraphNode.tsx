@@ -7,182 +7,114 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import {
-  Box,
-  BoxProps,
-  Flex,
-  FlexProps,
-  HStack,
-  Text,
-  TextProps,
-  useTheme,
-} from "@chakra-ui/react";
-import React from "react";
+import "./workflow.css";
+
+import React, { useLayoutEffect, useRef } from "react";
 
 import { formatFullyQualifiedObjectName } from "~/api/materialize";
-import { LagInfo } from "~/api/materialize/cluster/materializationLag";
-import { WorkflowGraphCanvasNode } from "~/api/materialize/workflowGraphNodes";
+import type { LagMap } from "~/api/materialize/cluster/materializationLag";
+import type { WorkflowGraphCanvasNode } from "~/api/materialize/workflowGraphNodes";
 import type { DagreGraph } from "~/components/Graph/dagreGraphHelpers";
-import { WORKFLOW_GRAPH_NODE_Z_INDEX } from "~/layouts/zIndex";
+import { DomView } from "~/ddir/dom";
+import { bytes, pair } from "~/ddir/relations";
+import workflow from "~/ddir/workflow.ddp?raw";
 import {
   formatLagInfoSimple,
-  getLagInfoColorScheme,
+  formatObjectType,
 } from "~/platform/clusters/format";
-import { MaterializeTheme } from "~/theme";
 
-import { nodeIcon } from "./icons";
-
-// Dagre needs to know the height and width of the nodes up front, so these constants
-// must reflect the height of the nodes
-
-/** Width of a node, 280px plus 2px for borders */
 export const NODE_WIDTH = 282;
-/** Base height of a node, 58px plus 2px for borders */
 export const BASE_NODE_HEIGHT = 60;
-/** Max height of a node, 98px plus 2px for borders */
 export const NODE_HEIGHT_WITH_STATUS = 100;
 
-export const NodeStatusContainer = (props: BoxProps) => {
-  return (
-    <HStack
-      py="2"
-      px="4"
-      justifyContent="space-between"
-      borderRadius="0 0 7px 7px"
-      {...props}
-    />
-  );
-};
+function mount(root: HTMLElement) {
+  const keys = new Map<string, number>();
+  const names = new Map<number, string>();
+  function id(name: string) {
+    if (!keys.has(name)) {
+      const n = (keys.size + 1) * 8;
+      keys.set(name, n);
+      names.set(n, name);
+    }
+    return keys.get(name)!;
+  }
+  return { view: new DomView(root, workflow), seq: 0, id, names };
+}
 
-export const NodeStatusText = (props: TextProps) => {
-  const { colors } = useTheme<MaterializeTheme>();
-
-  return (
-    <Text
-      textStyle="text-small"
-      fontWeight="500"
-      color={colors.white}
-      {...props}
-    />
-  );
-};
-
-export const NodeStatus = ({
-  nodeLagInfo,
-}: {
-  nodeLagInfo: LagInfo | undefined;
-}) => {
-  if (!nodeLagInfo) return <NodeStatusContainer height="8" />;
-  const nodeStatusInfo = getLagInfoColorScheme(nodeLagInfo);
-
-  const lag = formatLagInfoSimple(nodeLagInfo);
-
-  return (
-    <NodeStatusContainer background={nodeStatusInfo.nodeColor}>
-      <NodeStatusText>Freshness</NodeStatusText>
-      <NodeStatusText title={lag}>{lag}</NodeStatusText>
-    </NodeStatusContainer>
-  );
-};
-
-export const GraphNode = ({
+// The existing camera and SVG edge layer share Dagre's layout coordinates.
+export const WorkflowNodes = ({
   graph,
-  node,
-  nodeLagInfo,
-  isSelected,
-  ...flexProps
+  nodeMap,
+  lagMap,
+  selected,
+  select,
 }: {
   graph: DagreGraph;
-  node: WorkflowGraphCanvasNode | undefined;
-  nodeLagInfo: LagInfo | undefined;
-  isSelected: boolean;
-} & FlexProps) => {
-  const { colors, shadows } = useTheme<MaterializeTheme>();
-
-  if (!node) return null;
-
-  const namespace = node.databaseName
-    ? `${node.databaseName}.${node.schemaName}`
-    : node.schemaName;
-  const fullyQualifiedName = formatFullyQualifiedObjectName(node);
-
-  return (
-    <Flex direction="column" position="absolute" {...flexProps}>
-      {node.clusterName && (
-        <Box
-          zIndex={WORKFLOW_GRAPH_NODE_Z_INDEX}
-          backgroundColor={
-            isSelected
-              ? colors.accent.brightPurple
-              : colors.background.secondary
-          }
-          position="absolute"
-          top="-24px"
-          px="2"
-          py="2px"
-          textStyle="text-small"
-          fontWeight="500"
-          color={isSelected ? colors.white : colors.foreground.primary}
-          borderRadius="8px"
-          border={isSelected ? "none" : "1px solid"}
-          borderColor={isSelected ? "" : colors.border.secondary}
-        >
-          {node.clusterName}
-        </Box>
-      )}
-      <Box
-        as="button"
-        backgroundColor={colors.background.secondary}
-        border="1px solid"
-        borderColor={
-          isSelected ? colors.accent.brightPurple : colors.border.secondary
-        }
-        borderRadius="8px"
-        boxShadow={
-          isSelected
-            ? shadows.input.focus
-            : "0px 0.5px 2.5px 0 rgba(0, 0, 0, 0.08)"
-        }
-      >
-        <Flex
-          px="4"
-          py="3"
-          gap="4"
-          alignItems="center"
-          title={fullyQualifiedName}
-        >
-          {nodeIcon(node)}
-
-          <Flex
-            flexDirection="column"
-            justifyContent="center"
-            gap="2px"
-            textAlign="left"
-            overflowX="hidden"
-          >
-            <Text
-              textStyle="text-small"
-              fontWeight="500"
-              color={colors.foreground.secondary}
-            >
-              {namespace}
-            </Text>
-            <Text
-              width="100%"
-              textStyle="text-ui-med"
-              overflow="hidden"
-              textOverflow="ellipsis"
-              whiteSpace="nowrap"
-              css={{
-                direction: "rtl",
-              }}
-            >
-              {node.name}
-            </Text>
-          </Flex>
-        </Flex>
-        <NodeStatus nodeLagInfo={nodeLagInfo} />
-      </Box>
-    </Flex>
-  );
+  nodeMap: Map<string, WorkflowGraphCanvasNode>;
+  lagMap?: LagMap;
+  selected: string;
+  select: (id: string) => void;
+}) => {
+  const root = useRef<HTMLDivElement>(null);
+  const session = useRef<ReturnType<typeof mount> | null>(null);
+  useLayoutEffect(() => {
+    const el = root.current!;
+    session.current = mount(el);
+    return () => {
+      session.current = null;
+      el.replaceChildren();
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const { id, view } = session.current!;
+    view.update({
+      details: Array.from(nodeMap, ([key, n]) => {
+        const namespace = n.databaseName
+          ? n.databaseName + "." + n.schemaName
+          : n.schemaName;
+        const labels = [
+          namespace,
+          n.name,
+          formatFullyQualifiedObjectName(n),
+          formatObjectType(n),
+          n.clusterName ?? "",
+          n.sourceStatus ?? "",
+        ];
+        return pair(id(key), "tuple(" + labels.map(bytes).join(",") + ")");
+      }),
+      lag: Array.from(lagMap ?? [], ([key, value]) =>
+        pair(
+          id(key),
+          `tuple(${Number(value.hydrated !== false)},${Number(!!value.isOutdated)},${bytes(formatLagInfoSimple(value))})`,
+        ),
+      ),
+      placement: graph.nodes().map((key) => {
+        const n = graph.node(key);
+        return pair(
+          id(key),
+          `tuple(${Math.round(n.x)},${Math.round(n.y)},${NODE_WIDTH},${NODE_HEIGHT_WITH_STATUS})`,
+        );
+      }),
+      link: graph.edges().map(({ v, w }) => pair(id(v), id(w))),
+      click: [],
+    });
+  }, [nodeMap, graph, lagMap]);
+  useLayoutEffect(() => {
+    const el = root.current!;
+    const state = session.current!;
+    state.view.update({ selected: [pair(state.id(selected), 1)], click: [] });
+    function choose(event: MouseEvent) {
+      const button =
+        event.target instanceof Element ? event.target.closest("button") : null;
+      if (!button) return;
+      const changes = state.view.update({
+        click: [pair(Number(button.dataset.node), ++state.seq)],
+      });
+      for (const [name, n] of changes)
+        if (name === "pick") select(state.names.get(n)!);
+    }
+    el.addEventListener("click", choose);
+    return () => el.removeEventListener("click", choose);
+  }, [selected, select]);
+  return <div ref={root} className="ddir-workflow" />;
 };

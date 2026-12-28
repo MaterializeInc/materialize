@@ -1,0 +1,133 @@
+-- Each entity gets 128 IDs. Each group uses a block of four for its
+-- containing element, label and disclosure control.
+input namespace : (int, (int, Text, Text, Text, Text));
+input item : (int, (int, int, int, Text, Text, Text));
+input kind : (int, (Text, Text, int));
+input route : (int, Text);
+input query : (int, (Text, Text));
+input filterKind : (int, int);
+input click : (int, int);
+input status : (int, int);
+
+let once = status | map((i, _) -> (i, 1));
+let databases = namespace(_, (d, name, path, _, _)) * @ne(d,0) |- (d,(name,path)) | distinct;
+let schemas = namespace(s,(d,_,_,name,path)) * @ne(s,0) |- (s,(d,name,path));
+let filtering = filterKind | map(_ -> (0,1)) | distinct;
+let byType = kind | map(pair -> (0,pair));
+let enabled = (kind(t,v) * filterKind(t,_) |- (t,v)) +
+              (byType(k,(t,v)) * !filtering(k,_) |- (t,v));
+let groups = schemas | map((s,(d,_,_)) -> (0,(s,d)))
+    | join(enabled | map(pair -> (0,pair)))
+    | filter((_, ((_,d),(_,(_,_,system)))) -> ((d,0) ne,system) any)
+    | map((_, ((s,_),(t,(name,_,_)))) -> ((s,t),((s,(t,4) mul) add,name)));
+
+let terms = query | filter((_,(_,term)) -> (term len,0) gt) | map((k,(_,term))->(k,term));
+let names = item(i,(_,_,0,_,text,_)) |- (0,(i,text));
+let hits = names | join(terms)
+    | filter((_,((_,text),term)) ->
+        let last = ((text len, term len) sub, 1) add in
+        let offsets = (0, (0, last) max) range in
+        let ranges = (term len, offsets) cap_list map ((n, i) -> (i, (i, n) add)) in
+        let windows = (ranges, text) slices in
+        (0, (term, windows) cap_list map ((a, b) -> (a, b) eq)) fold ((a, b) -> (a, b) max))
+    | map((_,((i,_),_))->(i,1));
+let matches = hits + (names(k, (i,_)) * !terms(k,_) |- (i,1));
+let leaves = item(i,(s,t,_,name,_,path)) * matches(i,_) * groups((s,t),(g,_)) |- (i,(g,name,path));
+
+let folders = (databases(d,(name,_)) |- (d,(-3,name,1)))
+    + (once(_,_) |- (64,(-3,"System catalog",2)))
+    + (schemas(s,(d,name,_)) |- (s,(((d,0) eq,64,d) select,name,3)))
+    + (groups((s,_),(g,name)) |- (g,(s,name,4)));
+let tree = folders + (leaves(i,(g,name,_)) |- (i,(g,name,5)));
+let links = (databases(i,(_,p)) |- (i,p)) + (schemas(i,(_,_,p)) |- (i,p))
+          + (leaves(i,(_,_,p)) |- (i,p));
+let chosen = route(_,p) |- (p,1);
+let paths = links(i,p) |- (p,i);
+let selected = paths(p,i) * chosen(p,_) |- (i,1);
+func ancestors {
+  input parent : (int,int);
+  input start : (int,int);
+  let walk = loop {
+    var seen : (int,int);
+    let step = parent(i,p) * seen(i,_) |- (p,1);
+    set seen = start + step | distinct;
+  };
+  output chain = walk::seen;
+}
+let parent = tree(i,(p,_,_)) |- (i,p);
+let focus = call ancestors {parent=parent,start=selected};
+let results = call ancestors {parent=parent,start=(leaves(i,_) |- (i,1))};
+let byTree = tree(i,_) |- (0,i);
+let chain = results::chain | map((i,_)->(0,i));
+let eligible = (byTree(k,i) * !terms(k,_) |- (i,1)) + (chain(k,i) * terms(k,_) |- (i,1));
+let ancestorsOfFocus = focus::chain;
+
+var previous : (int,int);
+var expanded : (int,int);
+let reveal = ancestorsOfFocus(i,_) * !previous(i,_) * folders(i,_) |- (i,1);
+set previous = focus::chain;
+let controls = (folders(i,_) |- ((i,2) add,i)) + (folders(i,(_,_,k)) * @ne(k,1) * @ne(k,3) |- ((i,1) add,i));
+let toggled = controls(n,i) * click(n,_) |- (i,1);
+let kept = expanded(i,_) * !toggled(i,_) * folders(i,_) |- (i,1);
+let opened = toggled(i,_) * !expanded(i,_) |- (i,1);
+let active = kept + opened + reveal | distinct;
+set expanded = active;
+let byFolder = folders(i,_) |- (0,i);
+let shown = active + (byFolder(k,i) * terms(k,_) |- (i,1)) | distinct;
+let collapsed = toggled(i,_) * expanded(i,_) * ancestorsOfFocus(i,_) |- (i,1);
+output navigate = (collapsed(i,_) * links(i,_) |- (i,1))
+                + (collapsed(i,_) * !links(i,_) * parent(i,p) * links(p,_) |- (p,1));
+
+let visibility = loop {
+  var visible : (int,int);
+  let roots = status(0,1) |- (-3,1);
+  let descend = visible(i,_) * shown(i,_) |- (i,1);
+  let openParents = roots + descend;
+  let children = parent(i,p) * eligible(i,_) * openParents(p,_) |- (i,1);
+  set visible = children | distinct;
+};
+let visible = visibility::visible;
+let rows = visible(i,_) * tree(i,v) |- (i,v);
+let order = rows | map((i,(p,name,k))->(p,(k,name,i))) | collect
+    | flatmap((p,list) -> (p, ((0,list len) range,list) zip) cap_list)
+    | map((p,(j,(_,_,i)))->(i,(p,(j,3) add)));
+let branches = rows(i,_) * folders(i,_) |- (i,1);
+let buttons = branches(i,_) * !links(i,_) |- (i,1);
+let nodes = (order(i,(p,j)) |- (i,(p,j,"div")))
+    + (rows(i,_) * links(i,_) |- ((i,1) add,(i,1,"a")))
+    + (buttons(i,_) |- ((i,1) add,(i,1,"button")))
+    + (branches(i,_) |- ((i,2) add,(i,0,"button")));
+let words = rows(i,(_,name,_)) |- ((i,1) add,name);
+let disclosure = (branches(i,_) * shown(i,_) |- (i,("true","Collapse ")))
+    + (branches(i,_) * !shown(i,_) |- (i,("false","Expand ")));
+let attrs = (rows(i,(_,_,k)) |- ((i,"class"),(k,["","database","system","schema","group","object"]) get))
+    + (rows(i,_) * links(i,path) |- (((i,1) add,"href"),path))
+    + (rows(i,_) * selected(i,_) |- (((i,1) add,"aria-current"),"page"))
+    + (disclosure(i,(v,_)) |- (((i,2) add,"aria-expanded"),v))
+    + (disclosure(i,(_,prefix)) * rows(i,(_,name,_)) |- (((i,2) add,"aria-label"),(prefix,name) append))
+    + (branches(i,_) |- (((i,2) add,"class"),"caret"));
+
+var menu : (int,int);
+let switch = click(-2,_) |- (0,1);
+let openedMenu = (menu(k,_) * !switch(k,_) |- (k,1)) + (switch(k,_) * !menu(k,_) |- (k,1));
+set menu = openedMenu;
+let options = byType(k,(t,(_,label,_))) * openedMenu(k,_) |- ((-100,t) sub,(t,label));
+output toggle = options(n,(t,_)) * click(n,seq) |- (t,seq);
+let frame = once | flatmap(_ -> [(-4,(0,0,"div")),(-1,(-4,0,"input")),(-2,(-4,1,"button")),(-3,(0,2,"nav"))])
+    + (openedMenu(0,_) |- (-5,(0,1,"section")))
+    + (options(n,(t,_)) |- (n,(-5,t,"button")));
+let fixed = once | flatmap(_ -> [((-1,"placeholder"),"Search"),((-1,"aria-label"),"Search"),
+    ((-1,"type"),"search"),((-2,"aria-label"),"Filter"),((-3,"aria-label"),"Object explorer")])
+    + (options(n,(_,label)) |- ((n,"aria-label"),label))
+    + (options(n,(t,_)) * filterKind(t,_) |- ((n,"aria-pressed"),"true"))
+    + (options(n,(t,_)) * !filterKind(t,_) |- ((n,"aria-pressed"),"false"))
+    + (filtering(0,_) |- ((-2,"aria-pressed"),"true"));
+let anyHits = hits | map(_ -> (0,1)) | distinct;
+let labels = (query(0,(s,_)) |- (-1,s)) + (once(_,_) |- (-2,"Filter"))
+    + (options(n,(_,label)) |- (n,label))
+    + (status(0,0) |- (-3,"Loading catalog..."))
+    + (status(0,2) |- (-3,"Unable to load the catalog"))
+    + (status(k,1) * terms(k,_) * !anyHits(k,_) |- (-3,"No matching objects"));
+output html = (nodes + frame | map((i,n)->(i,n inject Node)))
+    + (attrs + fixed | map(((i,k),v)->(i,(k,v) inject Attribute)))
+    + (words + labels | map((i,v)->(i,v inject Label)));

@@ -1,0 +1,2 @@
+input change : (int, int);
+output weights = change | map((row, _) -> row) | count;

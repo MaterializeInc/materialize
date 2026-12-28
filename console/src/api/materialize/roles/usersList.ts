@@ -57,6 +57,7 @@ export async function fetchUsersList({
 }) {
   const compiledQuery = buildUsersListQuery().compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey,
     requestOptions,

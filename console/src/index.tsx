@@ -22,6 +22,7 @@ import "~/sentry";
 import React from "react";
 import { createRoot } from "react-dom/client";
 
+import { prepareReads } from "~/ddir/live";
 import { restoreMicrosoftCodeVerifier } from "~/fronteggSocialLogin";
 import { App } from "~/platform/App";
 
@@ -34,6 +35,7 @@ restoreMicrosoftCodeVerifier();
 const rootEl = document.createElement("div");
 document.body.appendChild(rootEl);
 const root = createRoot(rootEl);
+prepareReads();
 root.render(<App />);
 
 addChunkLoadErrorListener();

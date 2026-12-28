@@ -86,6 +86,7 @@ export function fetchObjectDetails({
 }) {
   const compiledQuery = buildObjectDetailsQuery(parameters).compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

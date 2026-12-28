@@ -1,0 +1,96 @@
+input settings : (int,(int,int,int));
+input column : (int,Text);
+input cell : (int,(int,int,Text,Text));
+input term : (int,Text);
+input streaming : (int,int);
+input click : (int,int);
+var sort : (int,(int,int));
+var page : (int,int);
+var paused : (int,int);
+
+-- Row and cell handles are positive. Header cells and their buttons use
+-- consecutive negative pairs below the toolbar.
+let headers = column(c,_) |- ((-100,(c,2) mul) sub,c);
+let pick = headers(n,c) * click(n,_) |- (0,c);
+let again = pick(k,c) * sort(k,(c,_)) |- (k,c);
+let ascending = pick(k,c) * !again(k,_) |- (k,(c,0));
+let descending = again(k,c) * sort(k,(_,0)) |- (k,(c,1));
+let ordering = ascending + descending + (sort(k,v) * !pick(k,_) |- (k,v));
+set sort = ordering;
+
+let rows = cell | map((i,_) -> (0,i)) | distinct;
+let search = term | filter((_,s)->(s len,0) gt);
+let hits = cell | map((i,(_,_,_,text))->(0,(i,text))) | join(search)
+    | filter((_,((_,text),s)) ->
+        let offsets = (0,(0,((text len,s len) sub,1) add) max) range in
+        let ranges = (s len,offsets) cap_list map ((n,i)->(i,(i,n) add)) in
+        let windows = (ranges,text) slices in
+        (0,(s,windows) cap_list map ((a,b)->(a,b) eq)) fold ((a,b)->(a,b) max))
+    | map((_,((i,_),_))->(0,i)) | distinct;
+let matches = hits + (rows(k,i) * !search(k,_) |- (k,i));
+let included = matches(_,i) |- (i,1);
+let counts = matches | map((k,_) -> k) | count;
+let totals = counts + (settings(k,_) * !counts(k,_) |- (k,0));
+let last = totals(k,n) * settings(k,(size,_,_)) |- (k,(((n,1) sub,0) max,size) div);
+let requested = (click(-6,_) |- (0,-1)) + (click(-7,_) |- (0,1));
+let pause = click(-8,_) |- (0,1);
+let stopped = (paused(k,_) * !pause(k,_) |- (k,1)) + (pause(k,_) * !paused(k,_) |- (k,1)) + (requested(k,_) |- (k,1)) | distinct;
+set paused = stopped;
+let following = settings(k,(_,1,_)) * !stopped(k,_) |- (k,1);
+let paging = requested + (settings(k,_) * !requested(k,_) |- (k,0));
+let prior = page + (settings(k,_) * !page(k,_) |- (k,0));
+let manual = prior(k,n) * paging(k,d) * last(k,end) * !following(k,_) |- (k,(((n,d) add,0) max,end) min);
+let current = manual + (following(k,_) * last(k,n) |- (k,n));
+set page = current;
+let limits = current(k,n) * settings(k,(size,_,_)) * totals(k,total)
+    |- (k,((n,size) mul,(((n,1) add,size) mul,total) min,total));
+
+-- Preserve server order until a column header is activated.
+let keyed = cell(i,(c,_,v,_)) * included(i,_) |- (c,(v,i));
+let byColumn = ordering(_, (c,_)) * keyed(c,v) |- (0,v);
+let unsorted = matches(k,i) * !ordering(k,_) |- (k,("",i));
+let ranks = byColumn + unsorted | collect
+    | flatmap((k,list) -> (k,((0,list len) range,list) zip) cap_list);
+let reversed = ordering(k,(_,1)) |- (k,1);
+let forward = ranks(k,(j,(_,i))) * !reversed(k,_) |- (k,(j,i));
+let backward = ranks(k,(j,(_,i))) * reversed(k,_) * totals(k,n) |- (k,(((n,j) sub,1) sub,i));
+let ranked = forward + backward;
+let visible = ranked(k,(j,i)) * limits(k,(lo,hi,_)) * @ge(j,lo) * @lt(j,hi) |- (i,j);
+let values = visible(i,_) * cell(i,(c,id,v,_)) |- (id,(i,c,v));
+let frame = settings | flatmap(_ -> [
+    (-1,(0,0,"div")),(-2,(-1,0,"input")),(-3,(0,1,"div")),(-4,(-3,0,"table")),
+    (-5,(0,2,"footer")),(-6,(-5,6,"button")),(-7,(-5,7,"button")),
+    (-9,(-4,0,"thead")),(-10,(-9,0,"tr")),(-11,(-4,1,"tbody")),
+    (-12,(-5,0,"span")),(-13,(-5,1,"span")),(-14,(-5,2,"span")),
+    (-15,(-5,3,"span")),(-16,(-5,4,"span"))]);
+let controls = (streaming(_,_) |- (-22,(-1,3,"button"))) + (settings(0,(_,1,_)) |- (-8,(-5,5,"button")))
+    + (settings(0,(_,_,1)) |- (-20,(-1,1,"button")))
+    + (settings(0,(_,_,1)) |- (-21,(-1,2,"button")));
+let nodes = frame + controls
+    + (headers(n,c) |- ((n,1) sub,(-10,c,"th")))
+    + (headers(n,_) |- (n,((n,1) sub,0,"button")))
+    + (visible(i,j) |- (i,(-11,j,"tr")))
+    + (values(id,(i,c,_)) |- (id,(i,c,"td")));
+let fixed = settings | flatmap(_ -> [
+    ((-2,"type"),"search"),((-2,"placeholder"),"Filter results"),((-2,"aria-label"),"Filter results"),
+    ((-6,"aria-label"),"Previous page"),((-7,"aria-label"),"Next page")]);
+let sorted = ordering(_, (c,d)) |- (c,d);
+let attrs = fixed + (headers(n,c) * column(c,name) |- ((n,"aria-label"),name)) + (streaming(_,v) |- ((-22,"aria-pressed"),(v,"true","false") select))
+    + (current(_,0) |- ((-6,"disabled"),""))
+    + (current(k,n) * last(k,n) |- ((-7,"disabled"),""))
+    + (headers(n,c) * sorted(c,d) |- ((n,"data-kind"),(d,"desc","asc") select));
+let labels = (streaming(_,_) |- (-22,"Show diffs")) + (headers(n,c) * column(c,name) |- (n,name))
+    + (values(id,(_,_,v)) |- (id,v))
+    + (settings | flatmap(_ -> [(-6,"Previous"),(-7,"Next"),(-13,"-"),(-15," of ")]))
+    + (following(_,_) |- (-8,"Unfollow"))
+    + (settings(k,(_,1,_)) * !following(k,_) |- (-8,"Follow"))
+    + (settings(0,(_,_,1)) |- (-20,"Copy as Markdown"))
+    + (settings(0,(_,_,1)) |- (-21,"Download as CSV"))
+    + (totals(_,0) |- (-3,"No results"));
+let numbers = (limits(_,(lo,_,total)) |- (-12,((lo,1) add,total) min))
+    + (limits(_,(_,hi,_)) |- (-14,hi))
+    + (totals(_,n) |- (-16,n));
+output html = (nodes | map((i,n)->(i,n inject Node)))
+    + (attrs | map(((i,k),v)->(i,(k,v) inject Attribute)))
+    + (labels | map((i,v)->(i,v inject Label)))
+    + (numbers | map((i,n)->(i,n to_float inject Decimal)));

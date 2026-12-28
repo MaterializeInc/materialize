@@ -66,6 +66,7 @@ export async function fetchReplicaStatusHistory({
   requestOptions?: RequestInit;
 }) {
   const res = await executeSqlV2({
+    live: true,
     queries: buildReplicaStatusHistoryQuery(params).compile(),
     queryKey,
     requestOptions,
@@ -101,6 +102,7 @@ export async function fetchUnhydratedComputeObjects({
   requestOptions?: RequestInit;
 }) {
   const res = await executeSqlV2({
+    live: true,
     queries: buildUnhydratedComputeObjectsQuery(params).compile(),
     queryKey,
     requestOptions,
@@ -175,9 +177,11 @@ export async function fetchObjectHydrationTimes({
 export function buildReplicaHydrationEpisodesQuery({
   replicaIds,
   startDate,
+  lookbackMinutes,
 }: {
   replicaIds: string[];
   startDate: string;
+  lookbackMinutes?: number;
 }) {
   return (
     queryBuilder
@@ -192,7 +196,11 @@ export function buildReplicaHydrationEpisodesQuery({
       .where((eb) =>
         eb.or([eb("process_id", "is", null), eb("process_id", "=", "0")]),
       )
-      .where("finished_at", ">=", sql<Date>`${sql.lit(startDate)}::timestamptz`)
+      .where(
+        lookbackMinutes === undefined
+          ? sql<boolean>`finished_at >= ${sql.lit(startDate)}::timestamptz`
+          : sql<boolean>`finished_at + INTERVAL ${sql.lit(lookbackMinutes + " minutes")} >= mz_now()`,
+      )
   );
 }
 
@@ -206,6 +214,7 @@ export async function fetchReplicaHydrationEpisodes({
   requestOptions?: RequestInit;
 }) {
   const res = await executeSqlV2({
+    live: true,
     queries: buildReplicaHydrationEpisodesQuery(params).compile(),
     queryKey,
     requestOptions,

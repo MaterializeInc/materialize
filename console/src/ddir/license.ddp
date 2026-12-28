@@ -1,0 +1,19 @@
+input license : (int,(int,int));
+input clock : (int,int);
+input preference : (int,(int,int));
+input admin : (int,int);
+input support : (int,Text);
+let eligible = license(i,(expiration,kind)) * admin(i,1) * clock(i,t) * @gt(t,expiration)
+    * preference(i,(dismissed,duration)) * @add(dismissed,duration,until) * @ge(t,until) |- (i,kind);
+let nodes = eligible | flatmap(_ -> [(1,(0,0,"section")),(2,(1,0,"span")),(3,(1,1,"a")),(4,(1,2,"button"))]);
+let labels = (eligible(_,1) |- (2,"Your Materialize Community license has expired. Generate a new key on the"))
+    + (eligible(_,1) |- (3,"license page"))
+    + (eligible(_,0) |- (2,"Your Materialize Enterprise license has expired."))
+    + (eligible(_,0) |- (3,"Contact support"))
+    + (eligible(_,_) |- (4,"Close"));
+let attrs = (eligible | flatmap(_ -> [((1,"data-testid"),"license-expired-alert"),((1,"role"),"alert"),((4,"data-action"),"dismiss")]))
+    + (eligible(_,1) |- ((3,"href"),"/license"))
+    + (eligible(i,0) * support(i,url) |- ((3,"href"),url));
+output html = (nodes | map((i,n)->(i,n inject Node)))
+    + (attrs | map(((i,k),v)->(i,(k,v) inject Attribute)))
+    + (labels | map((i,v)->(i,v inject Label)));

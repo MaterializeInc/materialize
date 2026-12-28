@@ -1,0 +1,70 @@
+.ddir-workflow button {
+  width: 282px;
+  top: 0;
+  left: 0;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 8px;
+  background: var(--chakra-colors-background-secondary, Canvas);
+  text-align: left;
+  z-index: 4;
+  box-shadow: 0 1px 4px #0001;
+}
+.ddir-workflow .related {
+  border-color: #9477ce;
+}
+.ddir-workflow button[aria-pressed="true"],
+.ddir-workflow button:hover {
+  box-shadow: 0 0 0 2px #805ad5;
+}
+.ddir-workflow button > * {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-inline: 14px;
+}
+.ddir-workflow small {
+  font-size: 12px;
+  opacity: 0.8;
+  height: 26px;
+  padding-top: 8px;
+}
+.ddir-workflow strong {
+  font-size: 14px;
+  font-weight: 500;
+  height: 32px;
+}
+.ddir-workflow span {
+  position: absolute;
+  top: -25px;
+  left: -1px;
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  max-width: 100%;
+  background: var(--chakra-colors-background-secondary, Canvas);
+}
+.ddir-workflow button[aria-pressed="true"] span {
+  background: #6841b7;
+  color: white;
+}
+.ddir-workflow button div {
+  height: 40px;
+  line-height: 40px;
+  border-radius: 0 0 7px 7px;
+  font-size: 12px;
+  background: #536079;
+  color: white;
+}
+.ddir-workflow button .fresh {
+  background: #187552;
+}
+.ddir-workflow button .pending,
+.ddir-workflow button .late {
+  background: #99480a;
+}
+.ddir-workflow button div:not(.source)::before {
+  content: "Freshness";
+  float: left;
+  margin-right: 16px;
+}

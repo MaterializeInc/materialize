@@ -2,6 +2,8 @@
 
 - Associated: MaterializeInc/materialize#38231, MaterializeInc/materialize#38631
 
+> This document describes the original sync engine. The [DDIR spike](../../src/ddir/README.md) replaces the TanStack DB layer and changes how views render.
+
 ## Overview
 
 The console keeps a live, client-side replica of parts of the Materialize

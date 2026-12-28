@@ -15,7 +15,6 @@ import {
   Text,
   Tooltip,
   useTheme,
-  VStack,
 } from "@chakra-ui/react";
 import { useAtomCallback } from "jotai/utils";
 import React from "react";
@@ -27,7 +26,7 @@ import { MaterializeTheme } from "~/theme";
 import { capitalizeSentence } from "~/util";
 
 import CommandResultNotice from "./CommandResultNotice";
-import { ERROR_NOTICE_OUTPUT_MAX_WIDTH, TABLE_PAGE_SIZE } from "./constants";
+import { ERROR_NOTICE_OUTPUT_MAX_WIDTH } from "./constants";
 import ErrorOutput from "./ErrorOutput";
 import {
   describeExecutionTime,
@@ -35,7 +34,7 @@ import {
   formatExecutionTime,
 } from "./executionTime";
 import formatRows from "./formatRows";
-import SqlSelectTable, { TablePagination } from "./SqlSelectTable";
+import SqlSelectTable from "./SqlSelectTable";
 import {
   CommandOutput,
   CommandResult as CommandResultType,
@@ -46,7 +45,6 @@ import {
   formatCommandDuration,
   getCommandResultStartTime,
 } from "./timings";
-import useCommandOutputPagination from "./useCommandOutputPagination";
 
 const ROUND_TRIP_HELP =
   "The time until the Shell had received the whole result, including the network and your browser's processing, measured from sending the input.";
@@ -110,59 +108,27 @@ const CommandResult = ({
 
   const { colors, shadows } = useTheme<MaterializeTheme>();
 
-  const paginationState = useCommandOutputPagination({
-    historyId: commandOutput.historyId,
-    commandIndex: commandResultIndex,
-    pageSize: TABLE_PAGE_SIZE,
-    totalNumRows: rows?.length ?? 0,
-  });
-
   const updateDisplayState = useAtomCallback(updateDisplayStateAtomCallback);
 
-  const setCommandResultRawFormat = (
-    e: React.ChangeEvent<HTMLInputElement>,
-  ) => {
+  const setCommandResultRawFormat = () => {
     updateDisplayState(commandOutput.historyId, commandResultIndex, (prev) => ({
       ...prev,
-      isSubscribeManager: e.target.checked,
+      isSubscribeManager: !prev.isSubscribeManager,
     }));
   };
 
-  let table = null;
-  if (hasRows && cols && rows) {
-    const colNames = cols.map(({ name }) => name);
-
-    const paginatedRows = paginationState
-      ? rows.slice(paginationState.startIndex, paginationState.endIndex)
-      : rows;
-
-    const formattedRows = formatRows(cols, paginatedRows ?? []);
-
-    table = (
-      <VStack width="100%" alignItems="flex-start">
-        <SqlSelectTable
-          paginatedRows={formattedRows}
-          cols={cols}
-          colNames={colNames}
-          rows={rows}
-          onSubscribeChange={setCommandResultRawFormat}
-          isStreamingResult={isStreamingResult}
-          isSubscribeManager={isSubscribeManager}
-          width="100%"
-        />
-        {/* We check for empty columns instead of empty rows since a statement like
-        'SELECT;' will set rows to [[]] with length 1 */}
-        {paginationState && cols.length > 0 && (
-          <TablePagination
-            {...paginationState}
-            totalNumRows={rows?.length ?? 0}
-            pageSize={TABLE_PAGE_SIZE}
-            width="100%"
-          />
-        )}
-      </VStack>
-    );
-  }
+  const table =
+    hasRows && cols && rows ? (
+      <SqlSelectTable
+        key={String(isSubscribeManager)}
+        values={formatRows(cols, rows)}
+        colNames={cols.map(({ name }) => name)}
+        onSubscribeChange={
+          isStreamingResult ? setCommandResultRawFormat : undefined
+        }
+        showDiffs={isSubscribeManager}
+      />
+    ) : null;
 
   const timeTaken = calculateCommandDuration(commandResultIndex, commandOutput);
   const executionTime = findExecutionTime(notices);

@@ -17,6 +17,7 @@ import {
   ClusterReplicaMetricsParameters,
   fetchClusterReplicaMetrics,
 } from "~/api/materialize/cluster/clusterReplicaMetrics";
+import { pollUnlessLive } from "~/ddir/live";
 
 export const queryKeys = {
   clusterMetrics: (params: ClusterReplicaMetricsParameters) =>
@@ -38,7 +39,7 @@ export function useClusterReplicaMetrics(
   params: ClusterReplicaMetricsParameters,
 ) {
   return useSuspenseQuery({
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryKey: clusterMetricsQueryKey({ ...params }),
     queryFn: async ({ queryKey, signal }) => {
       const [, , queryKeyParameters] = queryKey;

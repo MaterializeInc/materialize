@@ -1,0 +1,8 @@
+-- A pulse lasts one tick. The highest sequence within the tick wins.
+input write : (int, (int, int));
+var rows : (int, int);
+let latest = write | map((k,(seq,v)) -> (k,(seq neg,v))) | min;
+let held = rows(k,r) * !latest(k,_) |- (k,r);
+let changed = latest(k,(_,r)) * @ne(r,0) |- (k,r);
+output current = held + changed;
+set rows = current;

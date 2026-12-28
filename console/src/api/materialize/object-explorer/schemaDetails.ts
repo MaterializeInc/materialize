@@ -21,7 +21,10 @@ export type SchemaDetailsParameters = {
   name: string;
 };
 
-export function buildSchemaDetailsQuery(params: SchemaDetailsParameters) {
+export function buildSchemaDetailsQuery(
+  params: SchemaDetailsParameters,
+  stream = false,
+) {
   let query = queryBuilder
     .selectFrom("mz_schemas as s")
     // System schemas don't have a database
@@ -34,7 +37,8 @@ export function buildSchemaDetailsQuery(params: SchemaDetailsParameters) {
         .on("ol.event_type", "=", "create"),
     )
     .innerJoin("mz_roles as r", "r.id", "s.owner_id")
-    .innerJoin(getOwners().as("owners"), "owners.id", "s.owner_id")
+    .innerJoin(getOwners(stream).as("owners"), "owners.id", "s.owner_id")
+    .$if(stream, (q) => q.select("owners.id as __ddir_owner"))
     .select([
       "s.id",
       "s.name",
@@ -64,6 +68,7 @@ export function fetchSchemaDetails({
 }) {
   const compiledQuery = buildSchemaDetailsQuery(parameters).compile();
   return executeSqlV2({
+    live: () => buildSchemaDetailsQuery(parameters, true).compile(),
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

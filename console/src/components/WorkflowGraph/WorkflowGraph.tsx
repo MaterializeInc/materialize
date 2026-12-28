@@ -41,9 +41,9 @@ import { LoadingContainer } from "../LoadingContainer";
 import { getDownstreamNodes, getUpstreamNodes } from "./graph";
 import {
   BASE_NODE_HEIGHT,
-  GraphNode,
   NODE_HEIGHT_WITH_STATUS,
   NODE_WIDTH,
+  WorkflowNodes,
 } from "./GraphNode";
 import {
   useWorkflowGraph,
@@ -391,27 +391,13 @@ const WorkflowGraphView = ({
         rightOffset={SIDEBAR_WIDTH}
         controlsZIndex={WORKFLOW_GRAPH_CANVAS_Z_INDEX}
       >
-        {graph.nodes().map((id: string) => {
-          const node = graph.node(id);
-          const nodePosition = nodePositionMap.get(id);
-          if (!node || !nodePosition) return null;
-
-          return (
-            <GraphNode
-              key={id}
-              graph={graph}
-              nodeLagInfo={lagMap?.get(id)}
-              node={nodeMap.get(id)}
-              isSelected={id === selectedNodeId}
-              left={nodePosition.left}
-              top={nodePosition.top}
-              width={node.width}
-              onClick={() => {
-                selectNode(id);
-              }}
-            />
-          );
-        })}
+        <WorkflowNodes
+          graph={graph}
+          nodeMap={nodeMap}
+          lagMap={lagMap}
+          selected={selectedNodeId}
+          select={selectNode}
+        />
         <GraphEdgeContainer width={width} height={height}>
           {orderedGraphEdges.map((e) => {
             const edge = graph.edge(e);

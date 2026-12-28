@@ -73,6 +73,7 @@ export function fetchObjectIndexes({
 }) {
   const compiledQuery = buildObjectIndexesQuery(parameters).compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

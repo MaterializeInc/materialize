@@ -34,6 +34,7 @@ export async function fetchDatabaseList({
 }) {
   const compiledQuery = buildDatabaseListQuery().compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

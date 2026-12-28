@@ -2766,13 +2766,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@standard-schema/spec@npm:^1.1.0":
-  version: 1.1.0
-  resolution: "@standard-schema/spec@npm:1.1.0"
-  checksum: 10c0/d90f55acde4b2deb983529c87e8025fa693de1a5e8b49ecc6eb84d1fd96328add0e03d7d551442156c7432fd78165b2c26ff561b970a9a881f046abb78d6a526
-  languageName: node
-  linkType: hard
-
 "@standard-schema/utils@npm:^0.3.0":
   version: 0.3.0
   resolution: "@standard-schema/utils@npm:0.3.0"
@@ -3011,30 +3004,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@tanstack/db-ivm@npm:0.2.0":
-  version: 0.2.0
-  resolution: "@tanstack/db-ivm@npm:0.2.0"
-  dependencies:
-    fractional-indexing: "npm:^3.2.0"
-  peerDependencies:
-    typescript: ">=4.7"
-  checksum: 10c0/bc8cb435b741c37b3fabd83d2f138c0ebe4ca551ed24f355e634399c2fb2a5d66efef80c66fc0cc5cf29de5689320b4cbe4a87b07328601fba230641b56ab5cd
-  languageName: node
-  linkType: hard
-
-"@tanstack/db@npm:0.15.2":
-  version: 0.15.2
-  resolution: "@tanstack/db@npm:0.15.2"
-  dependencies:
-    "@standard-schema/spec": "npm:^1.1.0"
-    "@tanstack/db-ivm": "npm:0.2.0"
-    "@tanstack/pacer-lite": "npm:^0.2.1"
-  peerDependencies:
-    typescript: ">=4.7"
-  checksum: 10c0/ad34721e796bd7b87e2dc1e57de14edfb4004b815de643109fafb4f58ee9c4e0c91c04e78f8a0643d3ff8e903f6167a52015d7249f90ae5ce4efd8934352bb45
-  languageName: node
-  linkType: hard
-
 "@tanstack/eslint-plugin-query@npm:^5.105.2":
   version: 5.108.9
   resolution: "@tanstack/eslint-plugin-query@npm:5.108.9"
@@ -3056,13 +3025,6 @@ __metadata:
   dependencies:
     remove-accents: "npm:0.5.0"
   checksum: 10c0/99ed1aa1e3cdedc626501008b7eca42b04454c792dd42e41b10172355798fbffd740b36d3d558b2f959636d26823cb43010e2f3b6a679e2c7209ce5e2e495fd8
-  languageName: node
-  linkType: hard
-
-"@tanstack/pacer-lite@npm:^0.2.1":
-  version: 0.2.2
-  resolution: "@tanstack/pacer-lite@npm:0.2.2"
-  checksum: 10c0/fc442c25af3403e1be3d95f6c67b8d044ca5a655f2d0c0219030d75f990ae6a0d599fb496a355b0985056cdd032037c96711c7ed6f736d8d8ca1154a357457dd
   languageName: node
   linkType: hard
 
@@ -3088,17 +3050,6 @@ __metadata:
     solid-transition-group: "npm:^0.2.3"
     superjson: "npm:^2.2.6"
   checksum: 10c0/31c1ba0358591c888ef700aaed93a9c9592052d0ddc86050c4b92d31a2f968f0f3dc4f36c0fabd6c2c4aed4e95231c3835ab919b075ebd13e33d44305b999201
-  languageName: node
-  linkType: hard
-
-"@tanstack/react-db@npm:0.5.12":
-  version: 0.5.12
-  resolution: "@tanstack/react-db@npm:0.5.12"
-  dependencies:
-    "@tanstack/db": "npm:0.15.2"
-  peerDependencies:
-    react: ">=18.0.0"
-  checksum: 10c0/50902e9076bb962bae98a02f321abd57b43f7d528bb6dc4190cc5e8756107334af8036c184f9fb7849b0689cdbf72eb71e7cb0ae6dd2aa0c36eef2a83ab5455f
   languageName: node
   linkType: hard
 
@@ -7005,13 +6956,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"fractional-indexing@npm:^3.2.0":
-  version: 3.4.0
-  resolution: "fractional-indexing@npm:3.4.0"
-  checksum: 10c0/43c6fd9babc4a387da60a1fc1f3fbdb5a61f6237b8e93150772e269e58e053571b2d5e073dfae89c4facaa28edaa16548f74b6d25ae24f6c4f50ba7ba6099f4c
-  languageName: node
-  linkType: hard
-
 "framer-motion@npm:15.0.3":
   version: 15.0.3
   resolution: "framer-motion@npm:15.0.3"
@@ -8660,9 +8604,7 @@ __metadata:
     "@stripe/react-stripe-js": "npm:^8.0.0"
     "@stripe/stripe-js": "npm:^10.2.1"
     "@svgr/babel-plugin-transform-svg-component": "npm:^8.0.0"
-    "@tanstack/db": "npm:0.15.2"
     "@tanstack/eslint-plugin-query": "npm:^5.105.2"
-    "@tanstack/react-db": "npm:0.5.12"
     "@tanstack/react-query": "npm:^5.105.2"
     "@tanstack/react-query-devtools": "npm:^5.105.2"
     "@tanstack/react-table": "npm:^8.21.3"

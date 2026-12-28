@@ -1,0 +1,3 @@
+input rows : (int,int);
+input allowed : (int,int);
+output owned = rows(i,role) * allowed(role,_) |- (i,1);

@@ -77,6 +77,7 @@ export async function fetchArrangmentMemoryUsage({
     replicaHeapLimit,
   }).compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

@@ -11,6 +11,7 @@ import * as Sentry from "@sentry/react";
 import { hashKey, QueryKey } from "@tanstack/react-query";
 import { CompiledQuery, InferResult } from "kysely";
 
+import { subscribeRead } from "~/ddir/live";
 import { getStore } from "~/jotai";
 import { currentEnvironmentState } from "~/store/environments";
 import { assert } from "~/util";
@@ -205,6 +206,9 @@ export interface ExecuteSqlRequest<
   requestOptions?: RequestInit;
   sessionVariables?: SessionVariables;
   requestTimeoutMs?: number;
+  /** Subscribe to a Console read. Supply a separate projection for session-dependent columns. */
+  live?: true | (() => CompiledQuery);
+  /** Overrides the configured environment in tests. */
   httpAddress?: string;
 }
 
@@ -237,20 +241,34 @@ async function getHttpAddress<Q extends CompiledQuery | CompiledQueryList>(
  * Deprecate the old executeSql methods when the migration is finished.
  * https://github.com/MaterializeInc/console/issues/1176
  */
-export async function executeSqlV2<
-  Q extends CompiledQuery | CompiledQueryList,
->(request: {
-  queries: Q;
-  queryKey: QueryKey;
-  requestOptions?: RequestInit;
-  sessionVariables?: SessionVariables;
-  requestTimeoutMs?: number;
-  /** Overrides the currently configured environment, only used in test */
-  httpAddress?: string;
-}): Promise<ExecuteSqlReturnType<Q>> {
+export async function executeSqlV2<Q extends CompiledQuery | CompiledQueryList>(
+  request: ExecuteSqlRequest<Q>,
+): Promise<ExecuteSqlReturnType<Q>> {
   const label = queryKeyLabel(request.queryKey);
   const sqlRequest = buildExtendedSqlRequest(request.queries, label);
   const httpAddress = await getHttpAddress(request);
+  const statement = sqlRequest.queries[0];
+  if (
+    request.live &&
+    !request.httpAddress &&
+    isCompiledQuery(request.queries) &&
+    /^\s*\(*\s*(select|with)\b/i.test(statement.query)
+  ) {
+    const signal = request.requestOptions?.signal;
+    signal?.throwIfAborted();
+    const snapshot = await subscribeRead({
+      statement:
+        request.live === true
+          ? statement
+          : buildExtendedRequestQuery(request.live(), label),
+      httpAddress,
+      queryKey: request.queryKey,
+      sessionVariables: buildSessionVariables(request.sessionVariables),
+      timeout: request.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT,
+    });
+    signal?.throwIfAborted();
+    if (snapshot) return mapToTypedSqlResults(request.queries, [snapshot]);
+  }
   // The span starts only under an existing one, such as a page load, so a
   // query that polls in the background never starts a trace of its own.
   // NOTE: `Sentry.startSpan` with an async callback keeps its scope pushed

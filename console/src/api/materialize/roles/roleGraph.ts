@@ -34,6 +34,7 @@ export async function fetchRoleGraphEdges({
 }) {
   const compiledQuery = buildRoleGraphEdgesQuery().compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey,
     requestOptions,

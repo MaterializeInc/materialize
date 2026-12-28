@@ -52,6 +52,7 @@ export async function fetchHydrationCounts({
   requestOptions?: RequestInit;
 }) {
   return executeSqlV2({
+    live: true,
     queries: buildHydrationCountsQuery(objectIds).compile(),
     queryKey,
     requestOptions,

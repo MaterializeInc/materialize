@@ -7,7 +7,6 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { useLiveQuery } from "@tanstack/react-db";
 import { useAtomValue } from "jotai";
 import { useMemo } from "react";
 
@@ -16,7 +15,10 @@ import {
   AllNamespaceItem,
   buildAllNamespacesQuery,
 } from "~/api/materialize/schemaList";
-import { createSubscribeCollection } from "~/api/materialize/subscribeCollection";
+import {
+  createSubscribeCollection,
+  useRows,
+} from "~/api/materialize/subscribeCollection";
 import { SubscribeRow } from "~/api/materialize/SubscribeManager";
 import { useGlobalSubscribeCollection } from "~/api/materialize/useSubscribe";
 import { syncEngineCacheScopeLoadableAtom } from "~/store/syncEngineCache";
@@ -60,9 +62,7 @@ export function useSubscribeToAllNamespacesCollection() {
 
 /** Returns the namespace items for the object explorer tree, from the collection. */
 export function useAllNamespacesLive() {
-  const { data } = useLiveQuery((q) =>
-    q.from({ namespaces: allNamespacesCollection.collection }),
-  );
+  const data = useRows(allNamespacesCollection);
   const status = useAtomValue(allNamespacesCollection.statusAtom);
   return useMemo(
     () => ({

@@ -8,27 +8,23 @@
 // by the Apache License, Version 2.0.
 
 import {
-  Box,
   Card,
-  Flex,
   HStack,
   Spinner,
   Text,
-  Tooltip,
   useTheme,
   VStack,
 } from "@chakra-ui/react";
 import React from "react";
-import { Link as RouterLink } from "react-router-dom";
 
 import { Cluster, Replica } from "~/api/materialize/cluster/clusterList";
 import Alert from "~/components/Alert";
-import { TooltipColorSwatch } from "~/components/graphComponents";
 import { LoadingContainer } from "~/components/LoadingContainer";
-import TextLink from "~/components/TextLink";
 import { generateRainbowPalette } from "~/components/ThresholdLineGraph/thresholdLineGraphHelpers";
+import memory from "~/ddir/memory.ddp?raw";
+import { Mount } from "~/ddir/Mount";
+import { bytes, pair } from "~/ddir/relations";
 import { useLastDefined } from "~/hooks/useLastDefined";
-import { InfoIcon } from "~/icons";
 import {
   LargestReplica,
   LargestReplicaBoundary,
@@ -304,7 +300,6 @@ const MemoryByObjectFrame = ({
 };
 
 interface Segment {
-  key: string;
   label: string;
   usage: string;
   color: string;
@@ -365,7 +360,6 @@ const MemoryByObjectCard = ({
   );
   const segments: Segment[] = objects.map((object, index) => {
     return {
-      key: object.id ?? object.dataflowId ?? String(index),
       label: object.name ?? object.dataflowName ?? "-",
       usage: formatMemoryUsage(hasHeapLimit ? object : { size: object.size }),
       color: palette[index],
@@ -375,7 +369,6 @@ const MemoryByObjectCard = ({
   });
   if (other) {
     segments.push({
-      key: "other-memory",
       label: "Other memory",
       usage: formatMemoryUsage(other),
       color: colors.foreground.tertiary,
@@ -401,99 +394,39 @@ const MemoryByObjectCard = ({
       isRefreshing={isRefreshing}
       isStale={isStale}
     >
-      {hasHeapLimit && (
-        <Box>
-          <Flex
-            role="img"
-            aria-label="Memory by object"
-            height="6"
-            borderRadius="sm"
-            overflow="hidden"
-            background={colors.background.secondary}
-          >
-            {segments.map(
-              (segment) =>
-                segment.widthPercent > 0 && (
-                  <Tooltip
-                    key={segment.key}
-                    label={
-                      <>
-                        <Text>{`${segment.label} · ${segment.usage}`}</Text>
-                        {segment.description && (
-                          <Text>{segment.description}</Text>
-                        )}
-                      </>
-                    }
-                  >
-                    <Box
-                      width={`${segment.widthPercent}%`}
-                      background={segment.color}
-                      borderRightWidth="1px"
-                      borderColor={colors.background.primary}
-                    />
-                  </Tooltip>
-                ),
-            )}
-          </Flex>
-          <Box position="relative" height="4" mt={1}>
-            {PERCENT_TICKS.map((tick) => (
-              <Text
-                key={tick}
-                position="absolute"
-                left={`${tick}%`}
-                transform={
-                  tick === 0
-                    ? undefined
-                    : tick === 100
-                      ? "translateX(-100%)"
-                      : "translateX(-50%)"
-                }
-                textStyle="text-small"
-                color={colors.foreground.secondary}
-              >
-                {tick}%
-              </Text>
-            ))}
-          </Box>
-        </Box>
-      )}
-      <Flex
-        as="ul"
-        aria-label="Objects"
-        flexWrap="wrap"
-        columnGap={6}
-        rowGap={2}
-        listStyleType="none"
-      >
-        {segments.map((segment) => (
-          <HStack as="li" key={segment.key} spacing={1.5}>
-            <TooltipColorSwatch color={segment.color} />
-            {segment.path ? (
-              <TextLink
-                as={RouterLink}
-                to={segment.path}
-                textStyle="text-small"
-              >
-                {segment.label}
-              </TextLink>
-            ) : (
-              <Text textStyle="text-small">{segment.label}</Text>
-            )}
-            <Text
-              textStyle="text-small"
-              color={colors.foreground.secondary}
-              whiteSpace="nowrap"
-            >
-              {segment.usage}
-            </Text>
-            {segment.description && (
-              <Tooltip label={segment.description}>
-                <InfoIcon aria-label={segment.description} />
-              </Tooltip>
-            )}
-          </HStack>
-        ))}
-      </Flex>
+      <Mount
+        className="ddir-memory"
+        program={memory}
+        inputs={{
+          heap: [pair(0, Number(hasHeapLimit))],
+          segment: segments.map((segment, i) =>
+            pair(
+              (i + 1) * 8,
+              "tuple(" +
+                [
+                  segment.label,
+                  segment.usage,
+                  segment.color,
+                  segment.description ?? "",
+                ]
+                  .map(bytes)
+                  .join(",") +
+                ")",
+            ),
+          ),
+          path: segments.flatMap(({ path }, i) =>
+            path ? [pair((i + 1) * 8, bytes(path))] : [],
+          ),
+          width: segments.flatMap(({ widthPercent }, i) =>
+            hasHeapLimit && widthPercent > 0
+              ? [pair((i + 1) * 8, bytes(String(widthPercent)))]
+              : [],
+          ),
+          tick: hasHeapLimit
+            ? PERCENT_TICKS.map((tick, i) => pair(i - 100, bytes(tick + "%")))
+            : [],
+        }}
+      />
     </MemoryByObjectFrame>
   );
 };

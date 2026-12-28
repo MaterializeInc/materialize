@@ -91,6 +91,7 @@ export async function fetchDroppedObjectLifetimes({
   requestOptions?: RequestInit;
 }) {
   const res = await executeSqlV2({
+    live: true,
     queries: buildDroppedObjectLifetimesQuery(params).compile(),
     queryKey,
     requestOptions,
@@ -109,6 +110,7 @@ export async function fetchObjectCreationTimes({
   requestOptions?: RequestInit;
 }) {
   const res = await executeSqlV2({
+    live: true,
     queries: buildObjectCreationTimesQuery(params).compile(),
     queryKey,
     requestOptions,

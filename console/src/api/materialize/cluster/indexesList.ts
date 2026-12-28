@@ -84,6 +84,7 @@ export async function fetchIndexesList({
     clusterId: filters.clusterId,
   }).compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

@@ -63,6 +63,7 @@ export async function fetchSourceTables({
   const compiledQuery = buildSourceTablesQuery(params.sourceId).compile();
 
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

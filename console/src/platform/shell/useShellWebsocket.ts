@@ -77,9 +77,6 @@ export function commandResultDisplayStateReducer(historyItem: HistoryItem) {
         ) {
           displayStates.push({
             isSubscribeManager: false,
-            isFollowingSubscribeManager: true,
-            currentTablePage: 0,
-            currentSubscribeManagerTablePage: 0,
           });
         }
       }

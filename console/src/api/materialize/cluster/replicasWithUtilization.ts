@@ -20,10 +20,12 @@ import {
 export function buildClusterReplicasWithUtilizationQuery(
   clusterId: string,
   environmentVersion?: string,
+  stream = false,
 ) {
   return queryBuilder
     .selectFrom("mz_cluster_replicas as cr")
-    .innerJoin(getOwners().as("owners"), "owners.id", "cr.owner_id")
+    .innerJoin(getOwners(stream).as("owners"), "owners.id", "cr.owner_id")
+    .$if(stream, (q) => q.select("owners.id as __ddir_owner"))
     .innerJoin("mz_clusters as c", "c.id", "cr.cluster_id")
     .innerJoin("mz_cluster_replica_sizes as crs", "crs.size", "cr.size")
     .innerJoin(
@@ -72,6 +74,12 @@ export async function fetchClusterReplicasWithUtilization(
     extractEnvironmentVersion(queryKey),
   ).compile();
   return executeSqlV2({
+    live: () =>
+      buildClusterReplicasWithUtilizationQuery(
+        params.clusterId,
+        extractEnvironmentVersion(queryKey),
+        true,
+      ).compile(),
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

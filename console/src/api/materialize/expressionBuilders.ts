@@ -18,21 +18,23 @@ import {
 
 export { semverParseGte };
 
-export function getOwners() {
+export function getOwners(stream = false) {
   return queryBuilder.selectFrom("mz_roles as r").select((eb) => [
     "r.id",
     "r.name",
-    eb
-      .or([
-        sql<boolean>`(${hasSuperUserPrivileges()})`,
-        eb.fn<boolean>("has_role", [
-          sql.id("current_user"),
-          "r.oid",
-          sql.lit("USAGE"),
-        ]),
-      ])
-      .$castTo<boolean>()
-      .as("isOwner"),
+    stream
+      ? sql<boolean>`false`.as("isOwner")
+      : eb
+          .or([
+            sql<boolean>`(${hasSuperUserPrivileges()})`,
+            eb.fn<boolean>("has_role", [
+              sql.id("current_user"),
+              "r.oid",
+              sql.lit("USAGE"),
+            ]),
+          ])
+          .$castTo<boolean>()
+          .as("isOwner"),
   ]);
 }
 

@@ -7,7 +7,6 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { useLiveQuery } from "@tanstack/react-db";
 import { subMinutes } from "date-fns";
 import React from "react";
 
@@ -24,6 +23,7 @@ import {
   buildConsoleClusterUtilizationOverview24hSubscribe,
   buildConsoleClusterUtilizationUnbinned3hSubscribe,
 } from "~/api/materialize/cluster/replicaUtilizationHistory";
+import { useRows } from "~/api/materialize/subscribeCollection";
 import { createScopedSubscribeCollections } from "~/api/materialize/subscribeCollection";
 import { useScopedSubscribeCollection } from "~/api/materialize/useScopedSubscribeCollection";
 import {
@@ -92,7 +92,7 @@ const bucketsByCluster = createScopedSubscribeCollections<BinnedSubscribeRow>({
 
 /**
  * Live utilization for a cluster over windows of 24h or less, streamed from the
- * indexed 3h or 24h view into a per-cluster TanStack DB collection. Each
+ * indexed 3h or 24h view into a per-cluster DDIR relation. Each
  * subscribe covers its view's whole retention, so switching between windows
  * that one view serves reuses the rows instead of resubscribing. Returns the
  * same shape as `useReplicaUtilizationHistory`.
@@ -152,10 +152,7 @@ export function useLiveClusterUtilization({
         ? buckets
         : undefined;
   const collection = active?.collection;
-  const { data: rows } = useLiveQuery(
-    (q) => (collection ? q.from({ row: collection.collection }) : undefined),
-    [collection],
-  );
+  const rows = useRows<StoredSample | BinnedSubscribeRow>(collection);
   const snapshotComplete = active?.status.snapshotComplete ?? false;
   const isRefreshing = active?.status.isRefreshing ?? false;
 

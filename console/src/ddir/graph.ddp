@@ -1,0 +1,21 @@
+input edge : (int, int);
+input root : (int, int);
+input objects : (int, int);
+func walk {
+  input links : (int, int);
+  input start : (int, int);
+  let closure = loop {
+    var seen : (int, int);
+    let step = seen(i, _) * links(i, j) |- (j, 1);
+    set seen = start + step | distinct;
+  };
+  output nodes = closure::seen;
+  output edges = nodes(i, _) * links(i, j) |- (i, j);
+}
+let up = call walk {links=edge, start=root};
+let down = call walk {links=(edge | map((i,j) -> (j,i))), start=root};
+output edges = up::edges + (down::edges | map((i,j) -> (j,i))) | distinct;
+output nodes = up::nodes + down::nodes | distinct;
+output metadata = nodes(i,_) * objects(i,r) |- (i,r);
+output upstream = up::nodes;
+output downstream = down::nodes;

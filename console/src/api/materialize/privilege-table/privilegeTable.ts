@@ -84,6 +84,7 @@ export async function fetchPrivilegeTable({
   const privilegeTableQuery = buildPrivilegeTableQuery().compile(queryBuilder);
 
   return executeSqlV2({
+    live: true,
     queries: [isSuperUserQuery, privilegeTableQuery] as const,
     queryKey: queryKey,
     requestOptions,

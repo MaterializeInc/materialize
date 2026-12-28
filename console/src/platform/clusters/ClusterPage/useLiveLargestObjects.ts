@@ -7,7 +7,6 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { eq, useLiveQuery } from "@tanstack/react-db";
 import { useAtomValue } from "jotai";
 import React from "react";
 
@@ -15,15 +14,17 @@ import {
   buildReplicaObjectSizesSubscribe,
   ReplicaObjectSize,
 } from "~/api/materialize/cluster/largestMaintainedQueries";
+import { useRows } from "~/api/materialize/subscribeCollection";
 import {
   createScopedSubscribeCollections,
   idleCollectionStatusAtom,
   SubscribeCollection,
 } from "~/api/materialize/subscribeCollection";
 import { useScopedSubscribeCollection } from "~/api/materialize/useScopedSubscribeCollection";
+import { useReplicaNames } from "~/ddir/replicas";
 import { allObjectsCollection } from "~/store/allObjectsCollection";
 
-import { LargestObject, TOP_OBJECT_COUNT } from "./memoryByObjectModel";
+import { LargestObject } from "./memoryByObjectModel";
 
 /** Each replica's streamed object sizes. */
 export const sizesByReplica =
@@ -40,25 +41,7 @@ export function useLargestObjects(
   sizes: SubscribeCollection<ReplicaObjectSize> | undefined,
   heapLimit: number | null,
 ) {
-  const { data: rows } = useLiveQuery(
-    (q) =>
-      sizes
-        ? q
-            .from({ size: sizes.collection })
-            .leftJoin(
-              { object: allObjectsCollection.collection },
-              ({ size, object }) => eq(size.objectId, object.id),
-            )
-            .orderBy(({ size }) => size.size, {
-              direction: "desc",
-              nulls: "last",
-            })
-            // Sizes are 10 MiB-quantized, so ties are common.
-            .orderBy(({ size }) => size.objectId)
-            .limit(TOP_OBJECT_COUNT)
-        : undefined,
-    [sizes],
-  );
+  const { sizes: rows } = useReplicaNames(useRows(sizes));
   const status = useAtomValue(sizes?.statusAtom ?? idleCollectionStatusAtom);
   const objectsStatus = useAtomValue(allObjectsCollection.statusAtom);
   const objects = (rows ?? []).map(({ size, object }): LargestObject => ({

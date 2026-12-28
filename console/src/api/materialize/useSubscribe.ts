@@ -141,7 +141,7 @@ export function useGlobalUpsertSubscribe<T extends object, R = SubscribeRow<T>>(
 }
 
 /**
- * Runs an app-session subscribe that feeds a TanStack DB collection, for as
+ * Runs an app-session subscribe that feeds a DDIR-backed collection, for as
  * long as the calling component is mounted. Mirrors useGlobalUpsertSubscribe
  * with createCollectionSubscribeSession owning the wiring. No subscribe runs
  * while `subscribe` or `target` is undefined.

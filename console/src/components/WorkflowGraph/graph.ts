@@ -8,41 +8,31 @@
 // by the Apache License, Version 2.0.
 
 import type { DagreGraph } from "~/components/Graph/dagreGraphHelpers";
-import { assert } from "~/util";
+import graphProgram from "~/ddir/graph.ddp?raw";
+import { pair, Relations } from "~/ddir/relations";
 
-export type GraphlibRelations = (id: string) => string[] | undefined;
+const plans = new WeakMap<DagreGraph, Relations>();
 
-/**
- * Given a starting node and a function for finding connected nodes, walks the graph and
- * finds all connected nodes.
- */
-function walkGraph(startingId: string, walkFn: GraphlibRelations) {
-  const results = new Set<string>();
-  const visited = new Set<string>();
-  const toVisit = [startingId];
-  // We iterate until we don't find any more nodes, then return
-  while (toVisit.length > 0) {
-    const next = toVisit.pop();
-    // we know this will be defined because of the length check in the while condition
-    assert(next);
-    // because there might be mutliple edges that lead to the same node, we guard against
-    // walking the same node more than once.
-    if (visited.has(next)) continue;
-    visited.add(next);
-
-    const found = walkFn(next);
-    if (!found) continue;
-
-    for (const id of found) {
-      toVisit.push(id);
-      results.add(id);
-    }
+function relatives(
+  root: string,
+  graph: DagreGraph,
+  direction: "upstream" | "downstream",
+) {
+  let plan = plans.get(graph);
+  if (!plan) {
+    plan = new Relations(graphProgram);
+    const { id } = plan;
+    plan.update({ edge: graph.edges().map(({ v, w }) => pair(id(w), id(v))) });
+    plans.set(graph, plan);
   }
-  return Array.from(results.values());
+  const { id, label } = plan;
+  plan.update({ root: [pair(id(root), 1)] });
+  return Array.from(plan.read(direction), ([n]) => label(n)).filter(
+    (name) => name !== root,
+  );
 }
 
 export const getUpstreamNodes = (id: string, graph: DagreGraph) =>
-  walkGraph(id, graph.predecessors.bind(graph));
-
+  relatives(id, graph, "upstream");
 export const getDownstreamNodes = (id: string, graph: DagreGraph) =>
-  walkGraph(id, graph.successors.bind(graph));
+  relatives(id, graph, "downstream");

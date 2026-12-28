@@ -7,49 +7,37 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import {
-  chakra,
-  HStack,
-  StackProps,
-  Tooltip,
-  useTheme,
-  VStack,
-} from "@chakra-ui/react";
-import debounce from "lodash.debounce";
-import React, { useCallback, useEffect, useMemo, useRef } from "react";
+import "./explorer.css";
+
+import { chakra, HStack, StackProps, useTheme, VStack } from "@chakra-ui/react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import {
   useLocation,
   useNavigate,
-  useParams,
+  useResolvedPath,
   useSearchParams,
 } from "react-router-dom";
 
-import Alert from "~/components/Alert";
-import { LoadingContainer } from "~/components/LoadingContainer";
-import { SetNodeExpanded, Tree, TreeNode } from "~/components/Tree";
+import { DomView } from "~/ddir/dom";
+import explorer from "~/ddir/explorer.ddp?raw";
+import { bytes, pair } from "~/ddir/relations";
 import { DraggableEvent, useDrag } from "~/hooks/useDrag";
-import { useSyncObjectToSearchParams } from "~/hooks/useSyncObjectToSearchParams";
-import { InfoIcon } from "~/icons";
 import { useAllObjectsLive } from "~/store/allObjectsCollection";
 import { MaterializeTheme } from "~/theme";
+import { kebabToTitleCase } from "~/util";
 
 import { useAllNamespacesLive } from "./allNamespacesCollection";
-import { Filters } from "./Filters";
-import { objectIcon } from "./icons";
 import {
-  NodeKey,
-  ObjectExplorerNode,
-  selectedNodeKey,
+  OBJECT_TYPE_TO_LABEL,
+  SUPPORTED_OBJECT_TYPES,
+  SUPPORTED_SYSTEM_OBJECT_TYPES,
+  SupportedObjectType,
 } from "./ObjectExplorerNode";
 import {
-  buildUrlParamsObject,
-  decodeUrlSearchParams,
-  ObjectExplorerParams,
-  objectExplorerReducer,
-  ObjectTypeFilterUpdateFn,
-} from "./objectExplorerState";
-
-const OBJECT_EXPLORER_DEBOUNCE_MS = 250;
+  relativeDatabasePath,
+  relativeObjectPath,
+  relativeSchemaPath,
+} from "./routerHelpers";
 
 export const ObjectExplorerNav = (props: StackProps) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -125,210 +113,157 @@ export const ObjectExplorerNav = (props: StackProps) => {
   );
 };
 
+const kindId = (type: string) =>
+  1 + SUPPORTED_OBJECT_TYPES.indexOf(type as SupportedObjectType);
+const kinds = SUPPORTED_OBJECT_TYPES.map((type) =>
+  pair(
+    kindId(type),
+    `tuple(${bytes(OBJECT_TYPE_TO_LABEL[type])},${bytes(kebabToTitleCase(type))},${Number(SUPPORTED_SYSTEM_OBJECT_TYPES.includes(type))})`,
+  ),
+);
+
+function mount(el: HTMLElement) {
+  const ids = new Map<string, number>();
+  function id(group: string, key: string | null) {
+    if (!key) return 0;
+    const symbol = group + ":" + key;
+    if (!ids.has(symbol)) ids.set(symbol, (ids.size + 1) * 128);
+    return ids.get(symbol)!;
+  }
+  return { view: new DomView(el, explorer), id, sequence: 0 };
+}
+
+// React owns the resizable panel, router and existing scoped subscription lifetimes.
+// The subtree inside the mount belongs exclusively to DDIR.
 export const ObjectExplorer = () => {
-  const [searchParams] = useSearchParams();
-  const intitialFilters = decodeUrlSearchParams(searchParams);
-  const {
-    data: schemas,
-    snapshotComplete: schemaSnapshotComplete,
-    isError: isSchemaError,
-  } = useAllNamespacesLive();
-  const {
-    data: objects,
-    snapshotComplete: objectSnapshotComplete,
-    isError: isObjectError,
-  } = useAllObjectsLive();
+  const root = useRef<HTMLDivElement>(null);
+  const session = useRef<ReturnType<typeof mount> | null>(null);
+  const schemas = useAllNamespacesLive();
+  const objects = useAllObjectsLive();
   const location = useLocation();
-  const { colors } = useTheme<MaterializeTheme>();
-  const params = useParams<ObjectExplorerParams>();
+  const base = useResolvedPath("..").pathname.replace(/\/$/, "") + "/";
   const navigate = useNavigate();
-  const [state, dispatch] = React.useReducer(objectExplorerReducer, {
-    nameFilter: intitialFilters.name,
-    objectTypeFilter: intitialFilters.objectType,
-    expandedNodes: new Set<NodeKey>(),
-    filteredObjectMap: new Map(),
-    databases: [],
-    colors,
-    objects,
-    schemas,
-    navigateTo: undefined,
-  });
-
-  // We need to use a separate state variable for the search input because each keystroke
-  // triggers a re-render of the tree, causing reflow issues. Thus per keystroke,
-  // we call a debounced version of the dispatch to avoid this.
-  const [searchInput, setSearchInput] = React.useState(state.nameFilter);
-  const debouncedDispatch = useMemo(
-    () => debounce(dispatch, OBJECT_EXPLORER_DEBOUNCE_MS),
-    [dispatch],
-  );
-
-  const handleNameFilterChange = React.useCallback(
-    (value: string) => {
-      setSearchInput(value);
-      debouncedDispatch({
-        type: "updateState",
-        payload: { nameFilter: value },
-      });
-    },
-    [debouncedDispatch],
-  );
-
-  const selectedKey = React.useMemo(() => selectedNodeKey(params), [params]);
-  const urlParamObject = React.useMemo(
-    () => buildUrlParamsObject(state.nameFilter, state.objectTypeFilter),
-    [state.nameFilter, state.objectTypeFilter],
-  );
-  useSyncObjectToSearchParams(urlParamObject);
-
-  React.useEffect(() => {
-    dispatch({ type: "updateState", payload: { schemas, objects, colors } });
-  }, [colors, objects, schemas]);
-
-  React.useEffect(() => {
-    if (state.navigateTo) {
-      navigate(
-        { pathname: state.navigateTo, search: location.search },
-        { state: { noExpand: true } },
-      );
-      dispatch({ type: "clearNavigateTo" });
-    }
-  }, [location.search, navigate, state.navigateTo]);
-
-  const toggleExpandNode = React.useCallback(
-    (key: NodeKey) => {
-      dispatch({
-        type: "setNodeExpanded",
-        key,
-        selectedKey,
-        setCallback: (prev) => !prev,
-      });
-    },
-    [selectedKey],
-  );
-
-  React.useEffect(() => {
-    if (!selectedKey) return;
-    if (location.state?.noExpand) return;
-
-    dispatch({
-      type: "setNodeExpanded",
-      key: selectedKey,
-      selectedKey,
-      setCallback: () => true,
+  const [params, setParams] = useSearchParams();
+  useLayoutEffect(() => {
+    const el = root.current!;
+    session.current = mount(el);
+    return () => {
+      session.current = null;
+      el.replaceChildren();
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const { view, id } = session.current!;
+    view.update({
+      kind: kinds,
+      namespace: schemas.data.map((s) =>
+        pair(
+          id("schema", s.schemaId),
+          `tuple(${id("db", s.databaseId)},${bytes(s.databaseName ?? "")},${bytes(base + relativeDatabasePath(s))},${bytes(s.schemaName ?? "")},${bytes(base + relativeSchemaPath({ ...s, schemaName: s.schemaName ?? "" }))})`,
+        ),
+      ),
+      item: objects.data.map((o) =>
+        pair(
+          id("object", o.id),
+          `tuple(${id("schema", o.schemaId)},${kindId(o.objectType)},${Number(o.sourceType === "progress")},${bytes(o.name)},${bytes(o.name.toLowerCase())},${bytes(base + relativeObjectPath({ ...o, objectName: o.name }))})`,
+        ),
+      ),
+      status: [
+        pair(
+          0,
+          schemas.isError || objects.isError
+            ? 2
+            : Number(schemas.snapshotComplete && objects.snapshotComplete),
+        ),
+      ],
+      click: [],
     });
-    // state.objects needs to be in this dependency array because on initial load, this
-    // effect fires before the nodes are populated. One the tree is built, it will
-    // re-run and expand the selected node.
-  }, [state.objects, location.pathname, location.state, selectedKey]);
-
+  }, [
+    base,
+    objects.data,
+    objects.isError,
+    objects.snapshotComplete,
+    schemas.data,
+    schemas.isError,
+    schemas.snapshotComplete,
+  ]);
+  useLayoutEffect(() => {
+    const name = params.get("name") ?? "";
+    session.current!.view.update({
+      route: [pair(0, bytes(location.pathname))],
+      query: [pair(0, `tuple(${bytes(name)},${bytes(name.toLowerCase())})`)],
+      filterKind: params
+        .getAll("object_type[]")
+        .map(kindId)
+        .filter(Boolean)
+        .map((k) => pair(k, 1)),
+      click: [],
+    });
+  }, [location.pathname, params]);
+  useLayoutEffect(() => {
+    const el = root.current!;
+    const state = session.current!;
+    const follow = (path: string) =>
+      navigate({ pathname: path, search: location.search });
+    function click(event: MouseEvent) {
+      const target =
+        event.target instanceof Element
+          ? event.target.closest("button,a")
+          : null;
+      if (
+        !target ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        event.altKey ||
+        event.button !== 0
+      )
+        return;
+      event.preventDefault();
+      if (target instanceof HTMLAnchorElement) {
+        follow(target.pathname);
+        return;
+      }
+      const changes = state.view.update({
+        click: [
+          pair(Number(target.getAttribute("data-node")), ++state.sequence),
+        ],
+      });
+      for (const [action, key] of changes) {
+        if (action === "navigate") {
+          const path = state.view.element(key + 1)?.getAttribute("href");
+          if (path) follow(path);
+        }
+        if (action === "toggle") {
+          const next = new URLSearchParams(params);
+          const type = SUPPORTED_OBJECT_TYPES[key - 1];
+          if (next.getAll("object_type[]").includes(type))
+            next.delete("object_type[]", type);
+          else next.append("object_type[]", type);
+          setParams(next, { replace: true });
+        }
+      }
+    }
+    function search(event: Event) {
+      if (
+        !(event.target instanceof HTMLInputElement) ||
+        (event instanceof InputEvent && event.isComposing)
+      )
+        return;
+      const next = new URLSearchParams(params);
+      next.set("name", event.target.value);
+      setParams(next, { replace: true });
+    }
+    el.addEventListener("click", click);
+    el.addEventListener("input", search);
+    return () => {
+      el.removeEventListener("click", click);
+      el.removeEventListener("input", search);
+    };
+  }, [location.search, navigate, params, setParams]);
   return (
     <ObjectExplorerNav>
-      <Filters
-        nameFilter={searchInput}
-        objectTypeFilter={state.objectTypeFilter}
-        setNameFilter={handleNameFilterChange}
-        setObjectTypeFilter={(updater: ObjectTypeFilterUpdateFn) => {
-          dispatch({
-            type: "updateObjectTypeFilter",
-            updater,
-          });
-        }}
-      />
-      {isSchemaError || isObjectError ? (
-        <Alert variant="error" message="An unexpected error has occurred" />
-      ) : !schemaSnapshotComplete || !objectSnapshotComplete ? (
-        <LoadingContainer />
-      ) : (
-        <VStack
-          alignItems="flex-start"
-          overflowY="auto"
-          overflowX="clip"
-          width="100%"
-        >
-          <Tree>
-            {state.databases.map((child) => (
-              <ObjectExplorerSubtree
-                expandAllNodes={state.nameFilter.length > 0}
-                expandedNodes={state.expandedNodes}
-                node={child}
-                key={child.key}
-                toggleExpandNode={toggleExpandNode}
-                setNodeExpanded={(key, setCallback) => {
-                  dispatch({
-                    type: "setNodeExpanded",
-                    key,
-                    selectedKey,
-                    setCallback,
-                  });
-                }}
-              />
-            ))}
-            {state.systemCatalogNode && (
-              <ObjectExplorerSubtree
-                expandAllNodes={state.nameFilter.length > 0}
-                expandedNodes={state.expandedNodes}
-                node={state.systemCatalogNode}
-                key={state.systemCatalogNode.key}
-                toggleExpandNode={toggleExpandNode}
-                setNodeExpanded={(key, setCallback) => {
-                  dispatch({
-                    type: "setNodeExpanded",
-                    key,
-                    selectedKey,
-                    setCallback,
-                  });
-                }}
-              />
-            )}
-          </Tree>
-        </VStack>
-      )}
+      <div ref={root} className="ddir-explorer" />
     </ObjectExplorerNav>
-  );
-};
-
-export const ObjectExplorerSubtree = ({
-  node,
-  ...props
-}: {
-  expandedNodes: Set<NodeKey>;
-  expandAllNodes: boolean;
-  node: ObjectExplorerNode;
-  toggleExpandNode: (key: NodeKey) => void;
-  setNodeExpanded: SetNodeExpanded;
-}) => {
-  const params = useParams<ObjectExplorerParams>();
-
-  return (
-    <TreeNode
-      childNodeIndent={node.childNodeIndent}
-      data={Array.from(node.children.values())}
-      href={node.href}
-      icon={objectIcon(node.type, node.sourceType)}
-      iconRight={
-        node.infoTooltip && (
-          <Tooltip label="System schemas contain metadata about your Materialize region.">
-            <InfoIcon />
-          </Tooltip>
-        )
-      }
-      isExpanded={props.expandAllNodes || props.expandedNodes.has(node.key)}
-      isSelected={node.isSelected?.(params) ?? false}
-      label={node.label}
-      nodeKey={node.key}
-      setNodeExpanded={props.setNodeExpanded}
-      textProps={node.textProps}
-      toggleExpandNode={props.toggleExpandNode}
-      key={node.key}
-    >
-      {(children) => (
-        <Tree>
-          {children.map((child) => (
-            <ObjectExplorerSubtree {...props} key={child.key} node={child} />
-          ))}
-        </Tree>
-      )}
-    </TreeNode>
   );
 };

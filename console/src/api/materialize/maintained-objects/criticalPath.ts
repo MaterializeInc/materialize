@@ -303,6 +303,7 @@ export const fetchCriticalPathLive = ({
   requestOptions?: RequestInit;
 }) =>
   executeSqlV2({
+    live: true,
     queries: buildCriticalPathLiveQuery(
       objectId,
       lookbackMinutes,

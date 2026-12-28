@@ -108,6 +108,7 @@ export async function fetchMaterializationLag(
 
   const compiledQuery = buildMaterializationLagQuery({ objectIds }).compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

@@ -25,7 +25,8 @@ const LocalCommandOutput = ({
       <CommandBlockOutputContainer command={command}>
         <SqlSelectTable
           colNames={["Command", "Description"]}
-          paginatedRows={commandResults}
+          values={commandResults}
+          local
         />
       </CommandBlockOutputContainer>
     </VStack>

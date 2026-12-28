@@ -50,6 +50,7 @@ export function fetchDatabaseDetails({
 }) {
   const compiledQuery = buildDatabaseDetailsQuery(parameters).compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

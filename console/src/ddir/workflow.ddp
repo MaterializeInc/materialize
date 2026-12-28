@@ -1,0 +1,33 @@
+input placement : (int,(int,int,int,int));
+input details : (int,(Text,Text,Text,Text,Text,Text));
+input lag : (int,(int,int,Text));
+input selected : (int,int);
+input click : (int,int);
+input link : (int,int);
+
+let cards = placement(i,_) * details(i,data) |- (i,data);
+let cluster = cards(i,(_,_,_,_,c,_)) |- (i,c) | filter((_,s)->(s len,0) gt);
+let metrics = cards(i,_) * lag(i,(ready,late,text))
+    |- (i,((ready,(late,"late","fresh") select,"pending") select,text));
+let status = metrics + (cards(i,(_,_,_,_,_,s)) * !lag(i,_) |- (i,("source",s)) | filter((_,(_,s))->(s len,0) gt));
+let related = (link(i,j) * selected(i,_) |- (j,1)) + (link(i,j) * selected(j,_) |- (i,1)) | distinct;
+let nodes = (cards(i,_) |- (i,(0,i,"button")))
+    + (cards(i,_) |- ((i,1) add,(i,1,"small")))
+    + (cards(i,_) |- ((i,2) add,(i,2,"strong")))
+    + (cluster(i,_) |- ((i,3) add,(i,0,"span")))
+    + (status(i,_) |- ((i,4) add,(i,3,"div")));
+let labels = (cards(i,(namespace,_,_,kind,_,_)) |- ((i,1) add,((kind," / ") append,namespace) append))
+    + (cards(i,(_,name,_,_,_,_)) |- ((i,2) add,name))
+    + (cluster(i,name) |- ((i,3) add,name))
+    + (status(i,(_,text)) |- ((i,4) add,text));
+let attrs = (cards(i,(_,_,path,_,_,_)) |- ((i,"title"),path))
+    + (cards(i,_) * selected(i,_) |- ((i,"aria-pressed"),"true"))
+    + (cards(i,_) * related(i,_) |- ((i,"class"),"related"))
+    + (status(i,(kind,_)) |- (((i,4) add,"class"),kind));
+let positions = cards(i,_) * placement(i,(x,y,w,h))
+    |- (i,((x,(w,2) div) sub,(y,(h,2) div) sub));
+output html = (nodes | map((i,n)->(i,n inject Node)))
+    + (attrs | map(((i,k),v)->(i,(k,v) inject Attribute)))
+    + (labels | map((i,v)->(i,v inject Label)))
+    + (positions | map((i,p)->(i,p inject Position)));
+output pick = cards(i,_) * click(i,seq) |- (i,seq);

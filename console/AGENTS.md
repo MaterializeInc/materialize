@@ -3,12 +3,28 @@
 This file provides guidance to coding agents working with code in this
 directory. These instructions apply in addition to the repo root `AGENTS.md`.
 
+## DDIR spike
+
+Generate HTML in DDIR by default. Feed subscriptions, interactions, route
+state and preferences into the program. Derive state and the keyed `html`
+collection there. Let the shared renderer apply DOM insertions and retractions.
+See [the rendering guide](src/ddir/README.md) for the contract and examples.
+
+For any new React code, document why the host needs it and what would let us
+remove it. A mount point can bridge an existing route or external widget.
+Keep view state and rendering decisions in DDIR. The React conventions below
+apply to those bridges and to existing components.
+
+Prefer shared `SUBSCRIBE` inputs for Console-owned reads. Document the reason
+for a new one-shot read or polling timer. Keep user SQL and writes explicit.
+
 ## Build and Development Commands
 
 ```bash
 # Install dependencies
 corepack enable
 yarn install
+rustup target add wasm32-unknown-unknown
 
 # Start local dev server (points to staging cloud)
 yarn start
@@ -57,7 +73,7 @@ ln -s ../../console/misc/githooks/pre-commit .git/hooks/pre-commit
 
 ## Architecture Overview
 
-**Client-only React app** hosted on Vercel, communicating with Materialize Cloud APIs and Materialize database endpoints.
+The client runs DDIR programs in WebAssembly inside the existing React application.
 
 ### Path Aliases
 
@@ -65,13 +81,9 @@ Use `~/` for imports from src: `import { foo } from "~/api/materialize"`
 
 ### State Management
 
-- **Jotai** for global state (sparingly used - prefer component state)
-- **React Query** for polled/one-shot server state (`useQuery` / `useMutation`, see API & Data Fetching)
-- **Sync engine** for live catalog data: SUBSCRIBE-fed sessions reduce into
-  jotai atoms and TanStack DB collections (`useLiveQuery` consumers, scoped
-  instant-load cache). See `doc/design/20260902_sync_engine.md`. Wiring between
-  the engine's singletons belongs in session objects on the jotai store
-  (`store.sub`), not in React effects.
+- **DDIR** owns live relations, interaction state and DOM output for migrated views.
+- **Jotai** retains shared session wiring and the existing scoped catalog cache.
+- **React Query** supplies observers for existing pages, HTTP fallback and mutations.
 - **Kysely** as query builder (NOT as database driver) for type-safe SQL against Materialize system catalog
 
 ### Stacks
@@ -189,7 +201,8 @@ export const buildClustersQuery = () => {
 
 ### React Query
 
-- Reads use `useQuery` with a key from a feature's query key factory (built on `buildRegionQueryKey`) and a `queryFn` that calls a fetch function from `src/api/materialize/`. See `useMaxReplicasPerCluster` in `src/platform/clusters/queries.ts`.
+- For existing `executeSqlV2` consumers, opt eligible reads into `live: true` and wrap fallback intervals with `pollUnlessLive`.
+- React Query reads use `useQuery` with a key from a feature's query key factory (built on `buildRegionQueryKey`) and a `queryFn` that calls a fetch function from `src/api/materialize/`. See `useMaxReplicasPerCluster` in `src/platform/clusters/queries.ts`.
 - Writes use `useMutation` and invalidate the affected query keys in `onSuccess`. See `useAlterCluster` in the same file.
 - `useSqlTyped`, `useSqlLazy`, `useSqlMany`, and `useSqlManyTyped` are legacy. Do not use them in new code.
 

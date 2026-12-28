@@ -7,7 +7,6 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { eq, useLiveQuery } from "@tanstack/react-db";
 import { useAtomValue } from "jotai";
 import React from "react";
 
@@ -18,8 +17,10 @@ import {
   ReplicaObjectHydrationState,
   replicaObjectHydrationStateKey,
 } from "~/api/materialize/cluster/hydrationHistory";
+import { useRows } from "~/api/materialize/subscribeCollection";
 import { createScopedSubscribeCollections } from "~/api/materialize/subscribeCollection";
 import { useScopedSubscribeCollection } from "~/api/materialize/useScopedSubscribeCollection";
+import { useHydrationCounts, useReplicaNames } from "~/ddir/replicas";
 import { OBJECT_HYDRATION_TIMES_MIN_VERSION } from "~/platform/clusters/queries";
 import { allObjectsCollection } from "~/store/allObjectsCollection";
 import { useEnvironmentGate } from "~/store/environments";
@@ -74,30 +75,10 @@ export function useLiveHydrationProgress({
     clusterId,
     subscribe,
   );
-  const { data: rows } = useLiveQuery(
-    (q) => (collection ? q.from({ state: collection.collection }) : undefined),
-    [collection],
+  const progressByReplicaId = useHydrationCounts(
+    useRows(collection),
+    replicaIdsKey,
   );
-  const progressByReplicaId = React.useMemo(() => {
-    const progress = new Map<string, ReplicaHydrationProgress>(
-      replicaIdsKey
-        .split(",")
-        .filter(Boolean)
-        .map((id) => [
-          id,
-          { objectCount: 0, hydratedCount: 0, unhydratedObjectIds: [] },
-        ]),
-    );
-    for (const { replicaId, objectId, isHydrated } of rows ?? []) {
-      // The collection can briefly hold a replica no longer in the cluster.
-      const counts = progress.get(replicaId);
-      if (!counts) continue;
-      counts.objectCount += 1;
-      if (isHydrated) counts.hydratedCount += 1;
-      else counts.unhydratedObjectIds.push(objectId);
-    }
-    return progress;
-  }, [rows, replicaIdsKey]);
   return {
     progressByReplicaId,
     // With no replicas there's nothing to subscribe to, so nothing to wait for.
@@ -139,20 +120,7 @@ export function useLiveObjectHydrations({
     hasHydrationTimes ? LIVE_OBJECT_HYDRATIONS_SUBSCRIBE : undefined,
     { clusterName, clusterReplicaName: replicaName },
   );
-  const { data: rows } = useLiveQuery(
-    (q) =>
-      collection
-        ? q
-            .from({ hydration: collection.collection })
-            .leftJoin(
-              { object: allObjectsCollection.collection },
-              ({ hydration, object }) => eq(hydration.objectId, object.id),
-            )
-            .orderBy(({ hydration }) => hydration.installedAt)
-            .orderBy(({ hydration }) => hydration.globalId)
-        : undefined,
-    [collection],
-  );
+  const { hydrations: rows } = useReplicaNames(undefined, useRows(collection));
   const objectsStatus = useAtomValue(allObjectsCollection.statusAtom);
   const objects = (rows ?? []).map(({ hydration, object }): LiveObject => ({
     globalId: hydration.globalId,

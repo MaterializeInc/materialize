@@ -35,7 +35,7 @@ import {
   VStack,
 } from "@chakra-ui/react";
 import React from "react";
-import { Link } from "react-router-dom";
+import { createPath, resolvePath, useHref } from "react-router-dom";
 import { NavLink, NavLinkProps } from "react-router-dom";
 
 import { AppErrorBoundary } from "~/components/AppErrorBoundary";
@@ -43,10 +43,12 @@ import ImpersonationAlert from "~/components/ImpersonationAlert";
 import { LicenseExpiredBanner } from "~/components/LicenseExpiredBanner";
 import { MfaAlert } from "~/components/MfaAlert";
 import WelcomeDialog from "~/components/WelcomeDialog/WelcomeDialog";
+import breadcrumbs from "~/ddir/breadcrumbs.ddp?raw";
+import { Mount } from "~/ddir/Mount";
+import { bytes, pair } from "~/ddir/relations";
 import { NavBar } from "~/layouts/NavBar";
 import PageFooter from "~/layouts/PageFooter";
 import { useTrackPageHeaderHeight } from "~/store/stickyHeader";
-import SlashIcon from "~/svg/SlashIcon";
 import { MaterializeTheme } from "~/theme";
 
 import { OrgTag } from "./footerTagComponents";
@@ -277,8 +279,15 @@ export const PageBreadcrumbs = ({
   contextMenuChildren,
 }: PageBreadcrumbsProps) => {
   const { colors } = useTheme<MaterializeTheme>();
-  // Render a space if no children so that we take up the right amount of space
-  // on pages that don't have breadcrumbs.
+  const current = useHref(".");
+  const parent = useHref("..");
+  const grandparent = useHref("../..");
+  const resolve = (path: string) =>
+    path === ".."
+      ? parent
+      : path === "../.."
+        ? grandparent
+        : createPath(resolvePath(path, current));
   return (
     <HStack
       borderBottom="solid 1px"
@@ -288,36 +297,16 @@ export const PageBreadcrumbs = ({
       px="5"
     >
       <HStack my="2" width="100%" spacing="0" height="8" alignItems="center">
-        {crumbs.map((crumb, i: number) => {
-          const isLast = i === crumbs.length - 1;
-          return (
-            <React.Fragment key={crumb.title}>
-              <Flex
-                borderRadius="4"
-                alignItems="center"
-                textStyle="text-ui-med"
-                color={isLast ? "default" : colors.foreground.secondary}
-                fontWeight={500}
-                px={2}
-                py={1}
-                _hover={{
-                  ...(crumb.href
-                    ? {
-                        background: colors.background.secondary,
-                      }
-                    : undefined),
-                }}
-              >
-                {crumb.href ? (
-                  <Link to={crumb.href}>{crumb.title}</Link>
-                ) : (
-                  crumb.title
-                )}
-              </Flex>
-              {isLast ? null : <SlashIcon height="100%" />}
-            </React.Fragment>
-          );
-        })}
+        <Mount
+          program={breadcrumbs}
+          className="ddir-crumbs"
+          inputs={{
+            crumb: crumbs.map((crumb, i) => pair(i + 1, bytes(crumb.title))),
+            path: crumbs.flatMap((crumb, i) =>
+              crumb.href ? [pair(i + 1, bytes(resolve(crumb.href)))] : [],
+            ),
+          }}
+        />
         {contextMenuChildren && (
           <Flex alignItems="center">
             <ContextMenu>{contextMenuChildren}</ContextMenu>

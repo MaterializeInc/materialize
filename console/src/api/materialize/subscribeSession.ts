@@ -171,7 +171,7 @@ export function createAtomSubscribeSession<
   });
 }
 
-/** A subscribe session that feeds a TanStack DB collection (namespaces et al.).
+/** A subscribe session that feeds a DDIR-backed collection (namespaces et al.).
  * The region change clears the collection synchronously; hydrate is
  * responsible only for cache seeding. */
 export function createCollectionSubscribeSession<
@@ -184,9 +184,6 @@ export function createCollectionSubscribeSession<
   },
 ): SubscribeSession<T, R> {
   const { store, target, scopeAtom } = options;
-  // Hold a subscriber for the session so the collection doesn't pause/GC
-  // while no component is querying it.
-  const keepAlive = target.collection.subscribeChanges(() => {});
   const session = createSubscribeSession(options, {
     apply: (snapshot) => target.applySnapshot(snapshot),
     onRegionChange: () => target.reset(),
@@ -200,7 +197,6 @@ export function createCollectionSubscribeSession<
     manager: session.manager,
     destroy() {
       unsubscribeScope?.();
-      keepAlive.unsubscribe();
       session.destroy();
       // No subscribe backs the held rows any more, so they read as refreshing
       // until a later session's snapshot lands, as behind a new subscribe's

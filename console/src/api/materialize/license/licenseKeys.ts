@@ -31,6 +31,7 @@ export async function fetchLicenseKeys({
 }) {
   const compiledQuery = buildLicenseKeysQuery().compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

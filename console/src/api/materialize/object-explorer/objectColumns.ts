@@ -68,6 +68,7 @@ export function fetchObjectColumns({
 }) {
   const compiledQuery = buildObjectColumnsQuery(parameters).compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

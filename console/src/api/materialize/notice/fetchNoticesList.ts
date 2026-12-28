@@ -68,6 +68,7 @@ export async function fetchNoticesList({
   requestOptions?: RequestInit;
 }) {
   return executeSqlV2({
+    live: true,
     queries: buildNoticesListQuery(filters).compile(),
     queryKey: queryKey,
     requestOptions,

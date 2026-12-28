@@ -109,6 +109,7 @@ export async function fetchLargestMaintainedQueries({
 }) {
   const query = buildLargestMaintainedQueriesQuery(params);
   return executeSqlV2({
+    live: true,
     sessionVariables: buildSessionVariables({
       cluster: params.clusterName,
       cluster_replica: params.replicaName,
@@ -201,6 +202,7 @@ export async function fetchLargestMaintainedObjectSizes({
 }) {
   const query = buildLargestMaintainedObjectSizesQuery(params);
   return executeSqlV2({
+    live: true,
     queries: query.compile(),
     queryKey: queryKey,
     requestOptions,
@@ -237,6 +239,7 @@ export async function fetchMaintainedObjectNames({
 }) {
   const query = buildMaintainedObjectNamesQuery(objectIds);
   return executeSqlV2({
+    live: true,
     queries: query.compile(),
     queryKey: queryKey,
     requestOptions,

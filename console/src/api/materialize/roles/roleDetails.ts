@@ -81,6 +81,7 @@ export function fetchRoleDetails({
 }) {
   const compiledQuery = buildRoleDetailsQuery(parameters).compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey,
     requestOptions,

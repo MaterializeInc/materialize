@@ -51,16 +51,16 @@ export type ConnectionsQueryFilter = {
   nameFilter?: string;
 };
 
-function buildConnectionsQuery({
-  databaseId,
-  schemaId,
-  nameFilter,
-}: ConnectionsQueryFilter = {}) {
+function buildConnectionsQuery(
+  { databaseId, schemaId, nameFilter }: ConnectionsQueryFilter = {},
+  stream = false,
+) {
   let qb = queryBuilder
     .selectFrom("mz_connections as c")
     .innerJoin("mz_schemas as sc", "sc.id", "c.schema_id")
     .innerJoin("mz_databases as d", "d.id", "sc.database_id")
-    .innerJoin(getOwners().as("owners"), "owners.id", "c.owner_id")
+    .innerJoin(getOwners(stream).as("owners"), "owners.id", "c.owner_id")
+    .$if(stream, (q) => q.select("owners.id as __ddir_owner"))
     .select((eb) => [
       "c.id",
       "c.name",
@@ -104,6 +104,7 @@ export function fetchConnections({
 }) {
   const compiledQuery = buildConnectionsQuery(filters).compile();
   return executeSqlV2({
+    live: () => buildConnectionsQuery(filters, true).compile(),
     queries: compiledQuery,
     queryKey,
     requestOptions,
