@@ -122,6 +122,7 @@ const CommandResult = ({
       <SqlSelectTable
         key={String(isSubscribeManager)}
         values={formatRows(cols, rows)}
+        rawRows={isStreamingResult && !isSubscribeManager ? rows : undefined}
         colNames={cols.map(({ name }) => name)}
         onSubscribeChange={
           isStreamingResult ? setCommandResultRawFormat : undefined

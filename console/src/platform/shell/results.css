@@ -65,3 +65,27 @@
 .ddir-results th {
   padding-left: 4px;
 }
+.ddir-results .insertions,
+.ddir-results .retractions {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 4px;
+  padding: 3px 6px;
+  font-weight: 500;
+}
+.ddir-results .insertions,
+.ddir-results tr[data-kind="added"] {
+  background: color-mix(in srgb, #25b891 16%, transparent);
+}
+.ddir-results .retractions,
+.ddir-results tr[data-kind="removed"] {
+  background: color-mix(in srgb, #ef5850 14%, transparent);
+}
+.ddir-results .insertions::before,
+.ddir-results tr[data-kind="added"] td:first-child::before {
+  content: "+ ";
+}
+.ddir-results .retractions::before,
+.ddir-results tr[data-kind="removed"] td:first-child::before {
+  content: "− ";
+}

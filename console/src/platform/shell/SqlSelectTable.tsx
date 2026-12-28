@@ -28,12 +28,14 @@ import { TABLE_PAGE_SIZE } from "./constants";
 const SqlSelectTable = ({
   colNames,
   values,
+  rawRows,
   local,
   showDiffs,
   onSubscribeChange,
 }: {
   colNames: string[];
   values: string[][];
+  rawRows?: unknown[][];
   local?: boolean;
   showDiffs?: boolean;
   onSubscribeChange?: () => void;
@@ -56,6 +58,10 @@ const SqlSelectTable = ({
     const stride = colNames.length + 1;
     view.update({
       column: colNames.map((name, c) => pair(c, bytes(name))),
+      identity:
+        rawRows?.map((row, r) =>
+          pair(1 + r * stride, bytes(JSON.stringify(row))),
+        ) ?? [],
       cell: values.flatMap((row, r) => {
         const id = 1 + r * stride;
         return row.map((v, c) =>
@@ -106,7 +112,7 @@ const SqlSelectTable = ({
       el.removeEventListener("click", click);
       el.removeEventListener("input", search);
     };
-  }, [colNames, values, local, showDiffs, onSubscribeChange, toast]);
+  }, [colNames, values, rawRows, local, showDiffs, onSubscribeChange, toast]);
   return <div className="ddir-results" ref={root} />;
 };
 export default SqlSelectTable;
