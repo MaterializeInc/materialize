@@ -38,11 +38,13 @@ import {
   currentEnvironmentState,
   currentRegionIdAtom,
   EnabledEnvironment,
+  Environment,
   EnvironmentError,
   environmentMeetsVersion,
   EnvironmentsWithHealth,
   environmentsWithHealth,
   fetchEnvironmentHealth,
+  regionPollIntervalMs,
   usePollEnvironmentHealth,
 } from "./environments";
 import { isFocusedState } from "./focus";
@@ -294,6 +296,52 @@ describe("store/environments", () => {
     });
   });
 
+  describe("regionPollIntervalMs", () => {
+    const now = new Date().toISOString();
+    const threeMinutesAgo = new Date(Date.now() - 3 * 60_000).toISOString();
+    const withHealth = (
+      health: "healthy" | "booting" | "crashed",
+      enabledAt = now,
+    ): EnabledEnvironment => ({
+      ...enabledEnvironment,
+      enabledAt,
+      status:
+        health === "healthy"
+          ? { health, version: parseDbVersion("v0.99.0 (abc123)"), errors: [] }
+          : { health, errors: [] },
+    });
+
+    it.each<[string, Environment, string | undefined, number]>([
+      ["healthy", withHealth("healthy"), undefined, 30_000],
+      ["creating, just seen", { state: "creating", errors: [] }, now, 1_000],
+      [
+        "creating, seen 3 minutes ago",
+        { state: "creating", errors: [] },
+        threeMinutesAgo,
+        5_000,
+      ],
+      ["booting, just enabled", withHealth("booting"), undefined, 1_000],
+      [
+        "booting, enabled 3 minutes ago",
+        withHealth("booting", threeMinutesAgo),
+        undefined,
+        5_000,
+      ],
+      ["crashed", withHealth("crashed"), undefined, 5_000],
+      ["disabled", { state: "disabled", errors: [] }, undefined, 12_345],
+      ["unknown", { state: "unknown", errors: [] }, undefined, 12_345],
+    ])("%s", (_name, environment, creatingSince, expected) => {
+      expect(
+        regionPollIntervalMs({
+          environment,
+          creatingSince,
+          steadyIntervalMs: 30_000,
+          accountIntervalMs: 12_345,
+        }),
+      ).toBe(expected);
+    });
+  });
+
   describe("usePollEnvironmentHealth", () => {
     beforeEach(async () => {
       Wrapper = await createProviderWrapper();
@@ -447,6 +495,204 @@ describe("store/environments", () => {
         );
       },
     );
+
+    it("keeps polling a healthy region at the steady interval while another is created", async () => {
+      const requests = { "us-east-1": 0, "eu-west-1": 0 };
+      server.use(
+        http.get("*/api/region/:cloudProvider/:region", ({ params }) => {
+          const region = params.region as keyof typeof requests;
+          requests[region] += 1;
+          return region === "us-east-1"
+            ? HttpResponse.json({
+                regionState: "enabled",
+                regionInfo: {
+                  sqlAddress: enabledEnvironment.sqlAddress,
+                  httpAddress: enabledEnvironment.httpAddress,
+                  resolvable: true,
+                  upToDate: "True",
+                  enabledAt: "2022-11-11T00:20:14Z",
+                },
+              })
+            : HttpResponse.json({ regionState: "enablement-pending" });
+        }),
+        successfulHealthCheckResponse,
+      );
+      const store = getStore();
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 30_000,
+            canAccessDatabase: true,
+          }),
+        { wrapper: Wrapper },
+      );
+      await waitFor(() => {
+        expect(store.get(environmentsWithHealth)).toBeTruthy();
+      });
+      await act(() => new Promise((resolve) => setTimeout(resolve, 2_500)));
+
+      expect(requests["eu-west-1"]).toBeGreaterThanOrEqual(2);
+      expect(requests["us-east-1"]).toBe(1);
+      expect(store.get(environmentsWithHealth)?.get("aws/us-east-1")).toEqual(
+        expect.objectContaining({
+          status: expect.objectContaining({ health: "healthy" }),
+        }),
+      );
+    });
+
+    const healthyRegionResponse = (enabledAt = "2022-11-11T00:20:14Z") =>
+      HttpResponse.json({
+        regionState: "enabled",
+        regionInfo: {
+          sqlAddress: enabledEnvironment.sqlAddress,
+          httpAddress: enabledEnvironment.httpAddress,
+          resolvable: true,
+          upToDate: "True",
+          enabledAt,
+        },
+      });
+
+    /** Serves each region from `respond` and counts requests per region. */
+    const countRegionRequests = (respond: (region: string) => Response) => {
+      const requests: Record<string, number> = {};
+      server.use(
+        http.get("*/api/region/:cloudProvider/:region", ({ params }) => {
+          const region = params.region as string;
+          requests[region] = (requests[region] ?? 0) + 1;
+          return respond(region);
+        }),
+        successfulHealthCheckResponse,
+      );
+      return requests;
+    };
+
+    const pollFor = async (ms: number) => {
+      const store = getStore();
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 30_000,
+            canAccessDatabase: true,
+          }),
+        { wrapper: Wrapper },
+      );
+      await waitFor(() => {
+        expect(store.get(environmentsWithHealth)).toBeTruthy();
+      });
+      await act(() => new Promise((resolve) => setTimeout(resolve, ms)));
+    };
+
+    it("keeps polling a healthy region at the steady interval while another boots", async () => {
+      const requests = countRegionRequests((region) =>
+        region === "us-east-1"
+          ? healthyRegionResponse()
+          : HttpResponse.json({
+              regionState: "enabled",
+              regionInfo: {
+                sqlAddress: enabledEnvironment.sqlAddress,
+                httpAddress: enabledEnvironment.httpAddress,
+                resolvable: false,
+                upToDate: "True",
+                enabledAt: new Date().toISOString(),
+              },
+            }),
+      );
+
+      await pollFor(2_500);
+
+      expect(requests["eu-west-1"]).toBeGreaterThanOrEqual(2);
+      expect(requests["us-east-1"]).toBe(1);
+    });
+
+    it("polls an environment booting for longer than the spin-up window at the bootstrap interval", async () => {
+      const threeMinutesAgo = new Date(Date.now() - 3 * 60_000).toISOString();
+      const requests = countRegionRequests(() =>
+        HttpResponse.json({
+          regionState: "enabled",
+          regionInfo: {
+            sqlAddress: enabledEnvironment.sqlAddress,
+            httpAddress: enabledEnvironment.httpAddress,
+            resolvable: false,
+            upToDate: "True",
+            enabledAt: threeMinutesAgo,
+          },
+        }),
+      );
+
+      await pollFor(2_500);
+
+      expect(requests["us-east-1"]).toBe(1);
+      expect(requests["eu-west-1"]).toBe(1);
+    });
+
+    it("polls a region without connection details at the steady interval next to a healthy one", async () => {
+      const requests = countRegionRequests((region) =>
+        region === "us-east-1"
+          ? healthyRegionResponse()
+          : HttpResponse.json({
+              regionState: "enabled",
+              regionInfo: { resolvable: true, upToDate: "True" },
+            }),
+      );
+
+      // Longer than the 5 second bootstrap interval.
+      await pollFor(6_000);
+
+      expect(
+        getStore().get(environmentsWithHealth)?.get("aws/eu-west-1"),
+      ).toEqual(expect.objectContaining({ state: "unknown" }));
+      expect(requests["eu-west-1"]).toBe(1);
+      expect(requests["us-east-1"]).toBe(1);
+    });
+
+    it("slows down once a new environment is healthy", async () => {
+      server.use(buildPendingRegionResponse("enablement-pending"));
+      const store = getStore();
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 30_000,
+            canAccessDatabase: true,
+          }),
+        { wrapper: Wrapper },
+      );
+      await waitFor(() => {
+        expect(store.get(environmentsWithHealth)).toBeTruthy();
+      });
+      let requests = 0;
+      server.use(
+        http.get("*/api/region/:cloudProvider/:region", () => {
+          requests += 1;
+          return HttpResponse.json({
+            regionState: "enabled",
+            regionInfo: {
+              sqlAddress: enabledEnvironment.sqlAddress,
+              httpAddress: enabledEnvironment.httpAddress,
+              resolvable: true,
+              upToDate: "True",
+              enabledAt: "2022-11-11T00:20:14Z",
+            },
+          });
+        }),
+        successfulHealthCheckResponse,
+      );
+      await waitFor(
+        () => {
+          expect(
+            store.get(environmentsWithHealth)?.get("aws/us-east-1"),
+          ).toEqual(
+            expect.objectContaining({
+              status: expect.objectContaining({ health: "healthy" }),
+            }),
+          );
+        },
+        { timeout: 3_000 },
+      );
+      const requestsWhenHealthy = requests;
+      await act(() => new Promise((resolve) => setTimeout(resolve, 2_500)));
+
+      expect(requests).toBe(requestsWhenHealthy);
+    });
 
     it("correctly reports environments that are pending deletion as disabled", async () => {
       server.use(buildPendingRegionResponse("deletion-pending"));

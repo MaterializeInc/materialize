@@ -159,10 +159,13 @@ export const fetchEnvironmentsWithHealth = async ({
   cloudRegions,
   appConfig,
   canAccessDatabase,
+  isDue = () => true,
 }: {
   cloudRegions: Map<string, CloudRegion>;
   appConfig: AppConfig;
   canAccessDatabase: boolean;
+  /** Cloud regions it returns false for are skipped and absent from the result. */
+  isDue?: (regionId: string) => boolean;
 }) => {
   const result = new Map<string, Environment>();
 
@@ -207,6 +210,7 @@ export const fetchEnvironmentsWithHealth = async ({
       result.set(regionId, { state: "disabled", errors: [] });
       continue;
     }
+    if (!isDue(regionId)) continue;
     await Sentry.startSpan(
       {
         name: "fetch-environment-health",
@@ -365,20 +369,20 @@ export const mergeEnvironmentsWithHealth = atom(
   },
 );
 
-// Interval used while bootstrapping, before any environment is healthy.
-const BOOTSTRAP_POLL_INTERVAL_MS = 5_000;
-
-// Interval used while an environment is being created or is booting. Every
-// tick waited here delays showing a new environment as ready.
+// Interval used while a region's environment is being created or is booting.
+// Every tick waited here delays showing a new environment as ready. It is also
+// the shortest wait between polls.
 const SPIN_UP_POLL_INTERVAL_MS = 1_000;
 
-/** True while any environment is being created or has yet to boot. */
-const anyEnvironmentSpinningUp = (environments?: EnvironmentsWithHealth) =>
-  [...(environments?.values() ?? [])].some(
-    (env) =>
-      env.state === "creating" ||
-      (env.state === "enabled" && env.status.health === "booting"),
-  );
+// How long a region keeps the spin-up interval. A normal start takes well under
+// this (the target is 15 seconds). An environment still starting after it is
+// likely stuck, and polling it every second adds load to a backend that may be
+// what's failing.
+const SPIN_UP_POLL_WINDOW: Duration = { minutes: 2 };
+
+// Interval used before any environment is healthy, and for an environment that
+// is crashed, blocked, or past the spin-up window.
+const BOOTSTRAP_POLL_INTERVAL_MS = 5_000;
 
 /** True once every enabled environment is healthy. */
 const allEnvironmentsHealthy = (environments?: EnvironmentsWithHealth) => {
@@ -391,7 +395,54 @@ const allEnvironmentsHealthy = (environments?: EnvironmentsWithHealth) => {
 };
 
 /**
- * Polls for region information and environment health.
+ * How long to wait before polling a region again.
+ *
+ * A region without an environment of its own (disabled, or unknown because the
+ * region API failed) follows `accountIntervalMs`, the interval for the account
+ * as a whole. Until some environment is healthy that is the bootstrap interval,
+ * so a signup's region is seen as creating within seconds of being created.
+ */
+export const regionPollIntervalMs = ({
+  environment,
+  creatingSince,
+  steadyIntervalMs,
+  accountIntervalMs,
+}: {
+  environment: Environment | undefined;
+  /** When this tab first saw the region as creating. */
+  creatingSince: string | undefined;
+  steadyIntervalMs: number;
+  accountIntervalMs: number;
+}): number => {
+  if (environment?.state === "creating") {
+    return creatingSince && withinBootWindow(creatingSince, SPIN_UP_POLL_WINDOW)
+      ? SPIN_UP_POLL_INTERVAL_MS
+      : BOOTSTRAP_POLL_INTERVAL_MS;
+  }
+  if (environment?.state !== "enabled") return accountIntervalMs;
+  if (environment.status.health === "healthy") return steadyIntervalMs;
+  if (
+    environment.status.health === "booting" &&
+    withinBootWindow(environment.enabledAt, SPIN_UP_POLL_WINDOW)
+  ) {
+    return SPIN_UP_POLL_INTERVAL_MS;
+  }
+  return BOOTSTRAP_POLL_INTERVAL_MS;
+};
+
+/** The latest poll result for every region, and when each is next due. */
+interface EnvironmentsPoll {
+  environments: EnvironmentsWithHealth;
+  /** Epoch milliseconds at which each region is next due to be polled. */
+  nextPollAt: Map<string, number>;
+  creatingSince: Map<string, string>;
+}
+
+/**
+ * Polls for region information and environment health. Each region is polled
+ * on its own interval (see regionPollIntervalMs). The query fires when the
+ * earliest region is due and polls only the regions that are due, keeping the
+ * previous result for the rest.
  */
 export const usePollEnvironmentHealth = (options: {
   intervalMs: number;
@@ -408,23 +459,19 @@ export const usePollEnvironmentHealth = (options: {
   // useSuspenseQuery to re-throw. mergeEnvironments is a stable useSetAtom
   // reference.
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
-  useSuspenseQuery({
+  useSuspenseQuery<EnvironmentsPoll>({
     queryKey: [
       ...environmentQueryKeys.environmentHealth(cloudRegions),
       canAccessDatabase,
     ],
-    // Back off to the slower interval once healthy; a steady environment is
-    // already proven reachable, so frequent health checks just burn connection
-    // slots. Poll fast until then so bootstrap transitions surface promptly.
-    refetchInterval: (query) =>
-      !canAccessDatabase
-        ? false
-        : anyEnvironmentSpinningUp(query.state.data)
-          ? SPIN_UP_POLL_INTERVAL_MS
-          : allEnvironmentsHealthy(query.state.data)
-            ? options.intervalMs
-            : BOOTSTRAP_POLL_INTERVAL_MS,
-    queryFn: async () => {
+    refetchInterval: (query) => {
+      if (!canAccessDatabase) return false;
+      const nextPollAt = query.state.data?.nextPollAt;
+      if (!nextPollAt?.size) return BOOTSTRAP_POLL_INTERVAL_MS;
+      const earliest = Math.min(...nextPollAt.values());
+      return Math.max(earliest - Date.now(), SPIN_UP_POLL_INTERVAL_MS);
+    },
+    queryFn: async ({ client, queryKey }): Promise<EnvironmentsPoll> => {
       return Sentry.startSpan(
         {
           name: "poll-environment-health",
@@ -432,13 +479,62 @@ export const usePollEnvironmentHealth = (options: {
           attributes: { polled: true },
         },
         async () => {
-          const result = await fetchEnvironmentsWithHealth({
+          const previous = client.getQueryData<EnvironmentsPoll>(queryKey);
+          const startedAt = Date.now();
+          const isDue = (regionId: string) =>
+            (previous?.nextPollAt.get(regionId) ?? 0) <= startedAt;
+          const polled = await fetchEnvironmentsWithHealth({
             cloudRegions,
             appConfig,
             canAccessDatabase,
+            isDue,
           });
-          mergeEnvironments(result);
-          return result;
+
+          const environments: EnvironmentsWithHealth = new Map();
+          for (const regionId of cloudRegions.keys()) {
+            const environment = isDue(regionId)
+              ? polled.get(regionId)
+              : previous?.environments.get(regionId);
+            if (environment) environments.set(regionId, environment);
+          }
+          // Self-managed and impersonation fetch one environment outside
+          // cloudRegions.
+          for (const [regionId, environment] of polled) {
+            if (!environments.has(regionId)) {
+              environments.set(regionId, environment);
+            }
+          }
+
+          const creatingSince = new Map<string, string>();
+          const nextPollAt = new Map<string, number>();
+          const accountIntervalMs = allEnvironmentsHealthy(environments)
+            ? options.intervalMs
+            : BOOTSTRAP_POLL_INTERVAL_MS;
+          for (const [regionId, environment] of environments) {
+            if (environment.state === "creating") {
+              creatingSince.set(
+                regionId,
+                previous?.creatingSince.get(regionId) ??
+                  new Date(startedAt).toISOString(),
+              );
+            }
+            const previousNextPollAt = previous?.nextPollAt.get(regionId);
+            nextPollAt.set(
+              regionId,
+              !isDue(regionId) && previousNextPollAt !== undefined
+                ? previousNextPollAt
+                : startedAt +
+                    regionPollIntervalMs({
+                      environment,
+                      creatingSince: creatingSince.get(regionId),
+                      steadyIntervalMs: options.intervalMs,
+                      accountIntervalMs,
+                    }),
+            );
+          }
+
+          mergeEnvironments(environments);
+          return { environments, nextPollAt, creatingSince };
         },
       );
     },
