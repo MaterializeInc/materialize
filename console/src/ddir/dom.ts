@@ -14,13 +14,14 @@ import { wasm } from "./module";
 import { InputSets } from "./relations";
 import { Runtime } from "./runtime";
 
+const svg = new Set(["svg", "path"]);
 const tags = new Set(
   "section aside nav div h1 h2 h3 footer small b strong span input i code p table thead tbody tr th td button ul ol li label a".split(
     " ",
   ),
 );
 const attrs = new Set(
-  "class title type disabled placeholder aria-label aria-selected aria-expanded aria-pressed aria-current aria-live data-action data-width data-color data-testid data-kind data-path href role".split(
+  "class title type disabled placeholder aria-label aria-selected aria-expanded aria-pressed aria-current aria-live data-action data-width data-color data-testid data-kind data-path href role d aria-hidden".split(
     " ",
   ),
 );
@@ -38,7 +39,8 @@ function decode(id: number, raw: string, diff: number): Change {
   );
   if (node) {
     const tag = text(node[3]);
-    if (!tags.has(tag)) throw Error("Unsupported DDIR element");
+    if (!tags.has(tag) && !svg.has(tag))
+      throw Error("Unsupported DDIR element");
     return {
       id,
       name: "node",
@@ -78,7 +80,7 @@ function decode(id: number, raw: string, diff: number): Change {
   throw Error("Unknown HTML fact");
 }
 
-type ElementRecord = { el: HTMLElement; order: number };
+type ElementRecord = { el: HTMLElement | SVGElement; order: number };
 export class DomView {
   private runtime: Runtime;
   private inputs = new InputSets();
@@ -86,6 +88,7 @@ export class DomView {
   constructor(
     private root: HTMLElement,
     program: string,
+    private outlets: ReadonlyMap<number, HTMLElement> = new Map(),
   ) {
     this.runtime = new Runtime(wasm, html + "\n" + program);
   }
@@ -119,7 +122,11 @@ export class DomView {
       if (!moved.has(id)) this.nodes.delete(id);
     }
     for (const [id, { order, tag }] of moved) {
-      const el = this.element(id) ?? document.createElement(tag);
+      const el =
+        this.element(id) ??
+        (svg.has(tag)
+          ? document.createElementNS("http://www.w3.org/2000/svg", tag)
+          : document.createElement(tag));
       if (el.localName !== tag) throw Error("Inconsistent DDIR element");
       el.dataset.node = String(id);
       this.nodes.set(id, { el, order });
@@ -127,7 +134,9 @@ export class DomView {
     for (const [id, { parent, order }] of [...moved].sort(
       (a, b) => a[1].order - b[1].order,
     )) {
-      const container = parent ? this.element(parent) : this.root;
+      const container = parent
+        ? (this.outlets.get(parent) ?? this.element(parent))
+        : this.root;
       if (!container) throw Error("Missing DDIR parent " + parent);
       let before: Element | null = null;
       let prev = container.lastElementChild as HTMLElement | null;

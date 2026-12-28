@@ -68,3 +68,124 @@
   float: left;
   margin-right: 16px;
 }
+
+.ddir-workflow svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  fill: none;
+  stroke: color-mix(in srgb, currentColor 38%, transparent);
+  stroke-width: 2;
+}
+.ddir-workflow path.selected {
+  stroke: #9252e6;
+  stroke-dasharray: 8 6;
+}
+.ddir-workflow path.blocked {
+  stroke: #d97713;
+  stroke-dasharray: 5 3;
+  stroke-width: 3;
+}
+.ddir-workflow button[data-kind] {
+  border-color: #d97713;
+}
+.ddir-workflow button b {
+  position: absolute;
+  right: 6px;
+  top: -22px;
+  color: white;
+  background: #945304;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 20px;
+  padding: 0 6px;
+}
+.ddir-workflow [data-kind="offline"] b {
+  background: #ae3640;
+}
+.ddir-workflow [data-kind="shared"] b {
+  background: #8b411e;
+}
+.ddir-workflow [data-kind] > span {
+  max-width: 50%;
+}
+.ddir-impact {
+  padding: 12px 20px;
+  font-size: 13px;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+}
+.ddir-impact section,
+.ddir-impact > div:not(:empty) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ddir-impact > div:not(:empty) {
+  margin-top: 10px;
+  max-height: 90px;
+  overflow: auto;
+}
+.ddir-impact section b {
+  font-size: 14px;
+  margin-right: 6px;
+}
+.ddir-impact button {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+  font-weight: 500;
+  max-width: min(100%, 340px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ddir-impact section button:first-of-type {
+  background: #6540bd;
+  color: white;
+}
+.ddir-impact section > span {
+  margin-right: auto;
+}
+.ddir-impact section strong {
+  margin-left: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.ddir-impact button:hover {
+  box-shadow: 0 0 0 1px #9262e5;
+}
+.ddir-impact button strong {
+  margin-left: 8px;
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, #3eb394 18%, transparent);
+}
+.ddir-impact button strong::after {
+  content: " freed";
+  font-weight: 400;
+}
+.ddir-impact .removed,
+.ddir-impact .added {
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+.ddir-impact .removed {
+  background: color-mix(in srgb, #3eb394 20%, transparent);
+}
+.ddir-impact .added {
+  background: color-mix(in srgb, #f28824 20%, transparent);
+}
+
+.ddir-workflow path.recovery {
+  stroke: #178466;
+  stroke-width: 3;
+}
+.ddir-workflow [data-kind="recovering"] b {
+  background: #137257;
+}
+.ddir-workflow button[data-kind="recovering"] {
+  border-color: #178466;
+}
