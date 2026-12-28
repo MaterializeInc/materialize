@@ -10,7 +10,7 @@
 import "./mount.css";
 
 import React, { useLayoutEffect, useRef } from "react";
-import { useNavigate } from "react-router-dom";
+import { useHref, useNavigate } from "react-router-dom";
 
 import { DomView } from "./dom";
 
@@ -28,6 +28,7 @@ export const Mount = ({
   const root = useRef<HTMLDivElement>(null);
   const engine = useRef<DomView | null>(null);
   const navigate = useNavigate();
+  const base = useHref("/").replace(/\/$/, "");
   useLayoutEffect(() => {
     const el = root.current!;
     engine.current = new DomView(el, program);
@@ -65,7 +66,11 @@ export const Mount = ({
           el.origin === location.origin
         ) {
           event.preventDefault();
-          navigate(el.pathname + el.search + el.hash);
+          const path =
+            base && el.pathname.startsWith(base + "/")
+              ? el.pathname.slice(base.length)
+              : el.pathname;
+          navigate(path + el.search + el.hash);
         }
       }}
     />

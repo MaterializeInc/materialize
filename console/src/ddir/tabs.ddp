@@ -1,0 +1,15 @@
+input tab : (int,(Text,Text,Text,int));
+input route : (int,Text);
+let byPath = tab(i,(_,_,path,exact)) |- (path,(i,exact));
+let segments = route(depth,path) |- (path,depth);
+let active = byPath(p,(i,exact)) * segments(p,depth)
+    |- (i,(exact,depth) mul) | filter((_,n)->(n,0) eq);
+let nodes = (tab | map(_ -> (-1,(0,0,"nav"))) | distinct)
+    + (tab(i,_) |- (i,(-1,i,"a")));
+let attrs = (tab | map(_ -> ((-1,"aria-label"),"Page sections")) | distinct)
+    + (tab(i,(_,href,_,_)) |- ((i,"href"),href))
+    + (active(i,_) |- ((i,"aria-current"),"page"));
+let labels = tab(i,(label,_,_,_)) |- (i,label);
+output html = (nodes | map((i,n)->(i,n inject Node)))
+    + (attrs | map(((i,k),v)->(i,(k,v) inject Attribute)))
+    + (labels | map((i,v)->(i,v inject Label)));

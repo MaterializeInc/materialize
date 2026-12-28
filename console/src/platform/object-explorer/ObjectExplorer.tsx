@@ -20,7 +20,7 @@ import {
 
 import { DomView } from "~/ddir/dom";
 import explorer from "~/ddir/explorer.ddp?raw";
-import { bytes, pair } from "~/ddir/relations";
+import { bytes, pair, routeSegments } from "~/ddir/relations";
 import { DraggableEvent, useDrag } from "~/hooks/useDrag";
 import { useAllObjectsLive } from "~/store/allObjectsCollection";
 import { MaterializeTheme } from "~/theme";
@@ -190,7 +190,7 @@ export const ObjectExplorer = () => {
   useLayoutEffect(() => {
     const name = params.get("name") ?? "";
     session.current!.view.update({
-      route: [pair(0, bytes(location.pathname))],
+      route: routeSegments(location.pathname),
       query: [pair(0, `tuple(${bytes(name)},${bytes(name.toLowerCase())})`)],
       filterKind: params
         .getAll("object_type[]")

@@ -29,14 +29,13 @@ import {
   MenuList,
   Portal,
   Spinner,
-  StyleProps,
   useMenuButton,
   useTheme,
   VStack,
 } from "@chakra-ui/react";
 import React from "react";
 import { createPath, resolvePath, useHref } from "react-router-dom";
-import { NavLink, NavLinkProps } from "react-router-dom";
+import { parsePath, useLocation, useResolvedPath } from "react-router-dom";
 
 import { AppErrorBoundary } from "~/components/AppErrorBoundary";
 import ImpersonationAlert from "~/components/ImpersonationAlert";
@@ -45,7 +44,8 @@ import { MfaAlert } from "~/components/MfaAlert";
 import WelcomeDialog from "~/components/WelcomeDialog/WelcomeDialog";
 import breadcrumbs from "~/ddir/breadcrumbs.ddp?raw";
 import { Mount } from "~/ddir/Mount";
-import { bytes, pair } from "~/ddir/relations";
+import { bytes, pair, routeSegments } from "~/ddir/relations";
+import tabs from "~/ddir/tabs.ddp?raw";
 import { NavBar } from "~/layouts/NavBar";
 import PageFooter from "~/layouts/PageFooter";
 import { useTrackPageHeaderHeight } from "~/store/stickyHeader";
@@ -372,133 +372,39 @@ export interface PageTabStripProps {
   tabData: Tab[];
 }
 
+// Resolve against route boundaries so a splat with several path components
+// still has the same parent as the router's ".." link.
 export const PageTabStrip = ({ tabData }: PageTabStripProps) => {
-  const { colors } = useTheme<MaterializeTheme>();
-
-  const [tabBoundingBox, setTabBoundingBox] = React.useState<DOMRect | null>(
-    null,
-  );
-  const [wrapperBoundingBox, setWrapperBoundingBox] =
-    React.useState<DOMRect | null>(null);
-  const [highlightedTab, setHighlightedTab] = React.useState<Tab | null>(null);
-  const [isHoveredFromNull, setIsHoveredFromNull] = React.useState(true);
-
-  const wrapperRef = React.useRef<HTMLDivElement>(null);
-  const highlightRef = React.useRef(null);
-
-  const repositionHighlight = (
-    e: React.MouseEvent<HTMLAnchorElement, MouseEvent>,
-    tab: Tab,
-  ) => {
-    setTabBoundingBox((e.target as HTMLElement).getBoundingClientRect());
-    setWrapperBoundingBox(wrapperRef.current!.getBoundingClientRect());
-    setIsHoveredFromNull(!highlightedTab);
-    setHighlightedTab(tab);
-  };
-
-  const resetHighlight = () => setHighlightedTab(null);
-
-  const highlightStyles = {} as StyleProps;
-
-  if (tabBoundingBox && wrapperBoundingBox) {
-    highlightStyles.transitionDuration = isHoveredFromNull ? "0ms" : "150ms";
-    highlightStyles.opacity = highlightedTab ? 1 : 0;
-    highlightStyles.width = `${tabBoundingBox.width}px`;
-    highlightStyles.transform = `translate(${
-      tabBoundingBox.left - wrapperBoundingBox.left
-    }px)`;
-  }
-
+  const { pathname } = useLocation();
+  const here = useResolvedPath(".").pathname;
+  const parent = useResolvedPath("..").pathname;
+  const base = useHref("/").replace(/\/$/, "");
+  const normalize = (path: string) =>
+    path.replace(/\/+$/, "").toLowerCase() || "/";
   return (
-    <Box
-      width="100%"
-      boxSizing="border-box"
-      boxShadow={`inset 0px -1px 0px 0px ${colors.border.primary}`}
-      px={4}
-      overflowX="scroll"
-      overflowY="visible"
-      sx={{
-        scrollbarWidth: "none",
-        "&::-webkit-scrollbar": {
-          display: "none",
-        },
+    <Mount
+      program={tabs}
+      className="ddir-tabs"
+      inputs={{
+        route: routeSegments(normalize(pathname)),
+        tab: tabData.map(({ href, label, end }, i) => {
+          const parsed = parsePath(href);
+          const up =
+            parsed.pathname === ".." || parsed.pathname?.startsWith("../");
+          const resolved = resolvePath(
+            {
+              ...parsed,
+              pathname: up ? parsed.pathname?.slice(3) || "." : parsed.pathname,
+            },
+            up ? parent : here,
+          );
+          return pair(
+            i + 1,
+            `tuple(${bytes(label)},${bytes(base + createPath(resolved))},${bytes(normalize(resolved.pathname))},${Number(!!end)})`,
+          );
+        }),
       }}
-    >
-      <Flex
-        ref={wrapperRef}
-        onMouseLeave={resetHighlight}
-        position="relative"
-        gap={2}
-        width="fit-content"
-      >
-        <Box
-          ref={highlightRef}
-          background={colors.background.secondary}
-          position="absolute"
-          top={2}
-          left={0}
-          borderRadius="4px"
-          height="32px"
-          transition="0.15ms ease"
-          transitionProperty="opacity, width, transform"
-          {...highlightStyles}
-        />
-        {tabData.map((tab) => (
-          <PageTab
-            to={tab.href}
-            end={tab.end}
-            key={tab.label}
-            onMouseOver={(e) => repositionHighlight(e, tab)}
-          >
-            {tab.label}
-          </PageTab>
-        ))}
-      </Flex>
-    </Box>
-  );
-};
-
-export type PageTabProps = NavLinkProps & {
-  children: React.ReactNode;
-  tabProps?: BoxProps;
-};
-export const PageTab = (props: PageTabProps) => {
-  const { colors } = useTheme<MaterializeTheme>();
-  const { children, tabProps, ...navLinkProps } = props;
-
-  return (
-    <NavLink
-      style={({ isActive }) =>
-        isActive
-          ? {
-              boxSizing: "border-box",
-              borderBottom: `solid 1px ${colors.accent.purple}`,
-            }
-          : undefined
-      }
-      {...navLinkProps}
-    >
-      {({ isActive }) => (
-        <Box
-          {...tabProps}
-          color={
-            isActive ? colors.foreground.primary : colors.foreground.secondary
-          }
-          py={3}
-          px={3}
-          display="inline-block"
-          position="relative"
-          cursor="pointer"
-          transition="color 250ms"
-          textStyle="text-ui-med"
-          width="fit-content"
-          boxSizing="border-box"
-          whiteSpace="nowrap"
-        >
-          {children}
-        </Box>
-      )}
-    </NavLink>
+    />
   );
 };
 

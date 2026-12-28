@@ -83,3 +83,34 @@
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+.ddir-tabs {
+  width: 100%;
+  min-width: 0;
+}
+.ddir-tabs nav {
+  display: flex;
+  gap: 8px;
+  padding-inline: 16px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  box-shadow: inset 0 -1px color-mix(in srgb, currentColor 16%, transparent);
+}
+.ddir-tabs a {
+  padding: 13px 12px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 21px;
+  white-space: nowrap;
+  opacity: 0.72;
+  border-bottom: 1px solid transparent;
+}
+.ddir-tabs a:hover,
+.ddir-tabs a:focus-visible {
+  background: color-mix(in srgb, currentColor 6%, transparent);
+  opacity: 1;
+  outline-offset: -3px;
+}
+.ddir-tabs [aria-current] {
+  border-color: #8661e5;
+  opacity: 1;
+}

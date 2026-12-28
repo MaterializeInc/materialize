@@ -41,9 +41,10 @@ let folders = (databases(d,(name,_)) |- (d,(-3,name,1)))
 let tree = folders + (leaves(i,(g,name,_)) |- (i,(g,name,5)));
 let links = (databases(i,(_,p)) |- (i,p)) + (schemas(i,(_,_,p)) |- (i,p))
           + (leaves(i,(_,_,p)) |- (i,p));
-let chosen = route(_,p) |- (p,1);
+let chosen = route(depth,p) |- (p,depth);
 let paths = links(i,p) |- (p,i);
-let selected = paths(p,i) * chosen(p,_) |- (i,1);
+let matched = paths(p,i) * chosen(p,depth) |- (0,(depth,i));
+let selected = matched | min | map((_,(_,i))->(i,1));
 func ancestors {
   input parent : (int,int);
   input start : (int,int);
