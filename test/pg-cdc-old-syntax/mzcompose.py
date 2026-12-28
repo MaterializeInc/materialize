@@ -304,6 +304,25 @@ def workflow_silent_connection_drop(
         _verify_exactly_n_replication_slots_exist(pg_conn, n=1)
 
 
+def workflow_sealed_subsource_remap_hold(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    """
+    Test that a sealed subsource does not hold back the compaction of its
+    source's progress collection, both when it is sealed and after a restart.
+    """
+    pg_version = get_targeted_pg_version(parser)
+    with c.override(create_postgres(pg_version=pg_version)):
+        c.up("materialized", "postgres")
+        c.run_testdrive_files("override/sealed-subsource-remap-hold-setup.td")
+        c.run_testdrive_files("--no-reset", "override/sealed-subsource-remap-hold.td")
+
+        c.kill("materialized")
+        c.up("materialized")
+
+        c.run_testdrive_files("--no-reset", "override/sealed-subsource-remap-hold.td")
+
+
 def _await_postgres_replication_slot_state(
     pg_conn: Connection, await_active: bool, error_message: str
 ) -> None:
