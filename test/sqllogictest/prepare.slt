@@ -157,6 +157,9 @@ EXECUTE param_text(current_user)
 statement error pg_backend_pid in a constant expression not yet supported
 SELECT pg_cancel_backend(pg_backend_pid())
 
+statement ok
+SELECT pg_cancel_backend(mod(999999, 1000000))
+
 # A second PREPARE under an existing name fails and keeps the first statement.
 statement ok
 PREPARE dup AS SELECT 1

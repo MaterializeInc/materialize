@@ -48,7 +48,6 @@ use mz_adapter_types::dyncfgs::{
     ENABLE_MCP_DEVELOPER, ENABLE_MCP_DEVELOPER_QUERY_TOOL, ENABLE_MCP_UNIFIED,
     MCP_MAX_RESPONSE_SIZE, MCP_REQUEST_TIMEOUT,
 };
-use mz_ore::cast::CastLossy;
 use mz_repr::namespaces::{self, SYSTEM_SCHEMAS};
 use mz_sql::names::ResolvedDatabaseSpecifier;
 use mz_sql::parse::{parse_item_name_with_limit, parse_with_limit};
@@ -422,17 +421,18 @@ where
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
-/// MCP request ids are strings or numbers. Any other id, `null` included, gets
-/// `-32600` with no id in the reply.
+/// MCP request ids are strings or integers. Any other id, `null` and fractions
+/// included, gets `-32600` with no id in the reply.
 fn is_valid_request_id(id: &serde_json::Value) -> bool {
-    matches!(
-        id,
-        serde_json::Value::String(_) | serde_json::Value::Number(_)
-    )
+    match id {
+        serde_json::Value::String(_) => true,
+        serde_json::Value::Number(n) => n.is_i64() || n.is_u64(),
+        _ => false,
+    }
 }
 
 fn invalid_id() -> McpRequestError {
-    McpRequestError::InvalidRequest("id must be a string or a number".into())
+    McpRequestError::InvalidRequest("id must be a string or an integer".into())
 }
 
 /// MCP method variants with their associated parameters.
@@ -731,6 +731,7 @@ impl McpResponse {
 #[serde(untagged)]
 enum McpResult {
     Initialize(InitializeResult),
+    Ping {},
     Discover(DiscoverResult),
     ToolsList(ToolsListResult),
     ToolContent(ToolContentResult),
@@ -759,7 +760,7 @@ impl McpResult {
                 ttl_ms: CACHE_TTL_MS,
                 cache_scope: "private",
             }),
-            McpResult::Initialize(_) | McpResult::ToolContent(_) => None,
+            McpResult::Initialize(_) | McpResult::Ping {} | McpResult::ToolContent(_) => None,
         }
     }
 }
@@ -1456,6 +1457,7 @@ async fn handle_mcp_method(
                 read_data_product_tool_enabled,
             )
         }
+        McpMethod::Ping(_) if !protocol.is_modern() => Ok(McpResult::Ping {}),
         McpMethod::ToolsList(params) => {
             debug!(endpoint = %endpoint_type, "Processing tools/list");
             if protocol.is_modern()
@@ -1680,10 +1682,7 @@ fn handle_tools_list(
     read_data_product_tool_enabled: bool,
     max_response_size: usize,
 ) -> Result<McpResult, McpRequestError> {
-    let size_hint = format!(
-        "Response limit: {:.1} MB.",
-        f64::cast_lossy(max_response_size) / 1_000_000.0
-    );
+    let size_hint = format!("Response limit: {max_response_size} bytes.");
 
     let tools = match endpoint_type {
         McpEndpointType::Agent => {
@@ -1903,6 +1902,14 @@ async fn handle_tools_call(
         }
         (McpEndpointType::Unified, ToolsCallParams::GetDataProductDetails(p)) => {
             get_data_product_read_details(client, &p.name, max_response_size).await
+        }
+        (
+            McpEndpointType::Agent,
+            ToolsCallParams::ReadDataProduct(_) | ToolsCallParams::Query(_),
+        ) if !read_data_product_tool_enabled && !query_tool_enabled => {
+            Err(McpRequestError::ToolNotFound(format!(
+                "{tool_name} tool is not available. Only get_data_products and get_data_product_details are enabled."
+            )))
         }
         (McpEndpointType::Agent, ToolsCallParams::ReadDataProduct(_))
             if !read_data_product_tool_enabled =>
@@ -2267,6 +2274,7 @@ async fn read_data_product(
 
     // Parse and safely quote the name for SQL interpolation.
     let safe_name = safe_data_product_name(name)?;
+    Placement::cluster_or_default(cluster_override).validate()?;
 
     // Existence check and cluster routing. `mz_mcp_data_products.cluster` is
     // non-null only when the role has USAGE on that cluster, so any value here
@@ -3499,6 +3507,21 @@ mod tests {
         }
     }
 
+    #[mz_ore::test]
+    fn test_tools_list_exact_response_limit() {
+        for limit in [1024, 1_960_000] {
+            let result = handle_tools_list(McpEndpointType::Developer, true, false, limit).unwrap();
+            let McpResult::ToolsList(list) = result else {
+                panic!("Expected ToolsList result");
+            };
+            assert_eq!(list.tools.len(), 2);
+            let hint = format!("Response limit: {limit} bytes.");
+            for tool in list.tools {
+                assert!(tool.description.contains(&hint), "expected {hint}");
+            }
+        }
+    }
+
     #[mz_ore::test(tokio::test)]
     async fn test_tools_list_agent_query_tool_disabled() {
         let result = handle_tools_list(McpEndpointType::Agent, false, true, 1_000_000).unwrap();
@@ -3736,6 +3759,29 @@ mod tests {
     }
 
     #[mz_ore::test]
+    fn test_parse_mcp_request_content_types() {
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let parse = |content_type: &'static str| {
+            let headers = HeaderMap::from_iter([(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(content_type),
+            )]);
+            parse_mcp_request(&headers, body)
+        };
+
+        for mime in ["application/json; charset=utf-8", "application/rpc+json"] {
+            assert!(parse(mime).is_ok(), "expected to accept {mime}");
+        }
+        for mime in ["text/json", "application/xml", "not a mime type"] {
+            assert_eq!(
+                parse(mime).unwrap_err().status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "for {mime}"
+            );
+        }
+    }
+
+    #[mz_ore::test]
     fn test_parse_mcp_request_keeps_other_rejections() {
         for (headers, body, want) in [
             (
@@ -3872,6 +3918,20 @@ mod tests {
         )
         .expect_err("query_system_catalog requires sql_query");
         assert!(err.to_string().contains("sql_query"), "{err}");
+    }
+
+    #[mz_ore::test]
+    fn test_text_response_byte_limit() {
+        for text in ["abc", "aé"] {
+            let McpResult::ToolContent(result) = text_response(text.to_string(), 3).unwrap() else {
+                panic!("Expected ToolContent");
+            };
+            assert_eq!(result.content[0].text, text);
+            assert!(matches!(
+                text_response(text.to_string(), 2),
+                Err(McpRequestError::QueryExecutionFailed(_))
+            ));
+        }
     }
 
     #[mz_ore::test]
@@ -4259,5 +4319,16 @@ mod tests {
             .check("tools/list", ToolName::NotToolsCall)
             .expect_err("non-ASCII Mcp-Method");
         assert_eq!(err.error_code(), error_codes::HEADER_MISMATCH);
+    }
+
+    #[mz_ore::test]
+    fn request_ids_are_strings_or_integers() {
+        let parse = |id: &str| serde_json::from_str::<serde_json::Value>(id).expect("valid JSON");
+        for id in ["1", "0", "-7", "18446744073709551615", r#""abc""#, r#""""#] {
+            assert!(is_valid_request_id(&parse(id)), "{id} is a valid id");
+        }
+        for id in ["1.5", "1e3", "1.0", "null", "true", "[]", "{}"] {
+            assert!(!is_valid_request_id(&parse(id)), "{id} is not a valid id");
+        }
     }
 }

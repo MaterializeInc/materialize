@@ -14,6 +14,9 @@ export const AUTH_ROUTES = {
   logoutPath: "/account/logout",
 };
 
+/** Frontegg's own sign-up page, its default path. */
+export const SIGN_UP_PATH = "/account/sign-up";
+
 const AUTH_ROUTES_LIST = Object.values(AUTH_ROUTES);
 export function getIsFronteggRoute(pathname: string) {
   return AUTH_ROUTES_LIST.includes(pathname);
@@ -34,6 +37,11 @@ const ROUTES_SKIPPED_BY_LOGIN_BOX: ReadonlySet<string> = new Set([
   "customLoginAuthenticatedUrl",
   "stepUpUrl",
 ]);
+
+// Where the login box finishes a social sign-in and keeps its PKCE verifier.
+// These mirror Frontegg 7.138.0 too.
+export const SOCIAL_LOGIN_SUCCESS_PATH = "/account/social/success";
+export const CODE_VERIFIER_STORAGE_KEY = "FRONTEGG_CODE_VERIFIER";
 
 /**
  * True when Frontegg's login box would treat `pathname` as one of its own

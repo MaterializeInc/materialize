@@ -149,7 +149,7 @@ const SourceGallery = () => {
   return (
     <Flex justifyContent="center" height="100%" flex="1">
       <VStack
-        mt="10"
+        my="10"
         width="100%"
         maxWidth="896px"
         spacing="10"
@@ -164,6 +164,9 @@ const SourceGallery = () => {
           </Text>
           <SearchInput
             name="source"
+            // `FormModal` leaves initial focus to its content. Without this,
+            // focus stays on the document body when the gallery opens.
+            autoFocus
             value={labelFilter}
             onChange={(e) => setLabelFilter(e.target.value)}
           />

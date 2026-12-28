@@ -201,8 +201,10 @@ _shtab_scratch() {
     local this_word="${COMP_WORDS[$word_index]}"
 
     if [[ $pos_only = 1 || " $this_word " != " -- " ]]; then
-      if [[ -n $sub_parsers && " ${sub_parsers[@]} " == *" $this_word "* ]]; then
-        # valid subcommand: add it to the prefix & reset the current action
+      if [[ -n $sub_parsers && " ${sub_parsers[@]} " == *" $this_word "* &&
+            "$current_action_is_positional" = true &&
+            " ${current_action_choices} " == *" $this_word "* ]]; then
+        # valid subcommand (not an option's value): add it to the prefix & reset the current action
         prefix="${prefix}_$(_shtab_replace_nonword $this_word)"
         _set_parser_defaults
       fi

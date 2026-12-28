@@ -16,8 +16,9 @@ use k8s_openapi::{
         core::v1::{
             Affinity, Capabilities, ConfigMap, ConfigMapVolumeSource, Container, ContainerPort,
             EmptyDirVolumeSource, EnvVar, HTTPGetAction, KeyToPath, PodSecurityContext, PodSpec,
-            PodTemplateSpec, Probe, ResourceRequirements, SeccompProfile, SecretVolumeSource,
-            SecurityContext, Service, ServicePort, ServiceSpec, Toleration, Volume, VolumeMount,
+            PodTemplateSpec, Probe, ResourceRequirements, SeccompProfile, Secret,
+            SecretVolumeSource, SecurityContext, Service, ServicePort, ServiceSpec, Toleration,
+            Volume, VolumeMount,
         },
         networking::v1::{
             IPBlock, NetworkPolicy, NetworkPolicyIngressRule, NetworkPolicyPeer, NetworkPolicyPort,
@@ -46,7 +47,11 @@ use crate::{
         apply_resource, get_resource, pod_disruption_budget, recommended_k8s_labels,
         replace_resource,
     },
-    tls::{DefaultCertificateSpecs, create_certificate, issuer_ref_defined},
+    tls::{
+        DefaultCertificateSpecs, certificate_secret_hash, create_external_certificate,
+        delete_replaced_certificate, existing_certificate_secret, external_certificate_secret_name,
+        validate_external_certificate_spec,
+    },
 };
 use mz_cloud_resources::crd::{
     ManagedResource,
@@ -223,7 +228,7 @@ impl Context {
         &self,
         console: &Console,
     ) -> anyhow::Result<Option<Certificate>> {
-        create_certificate(
+        create_external_certificate(
             self.config
                 .default_certificate_specs
                 .console_external
@@ -232,7 +237,6 @@ impl Context {
             console.spec.external_certificate_spec.clone(),
             console.external_certificate_name(),
             console.external_certificate_secret_name(),
-            None,
             CertificatePrivateKeyAlgorithm::Ecdsa,
         )
     }
@@ -264,7 +268,23 @@ impl Context {
         }
     }
 
-    fn create_console_deployment_object(&self, console: &Console) -> Deployment {
+    /// The name of the Secret holding the console's external certificate, or
+    /// `None` when the console does not serve TLS.
+    fn external_certificate_secret_name(&self, console: &Console) -> Option<String> {
+        external_certificate_secret_name(
+            &self.config.default_certificate_specs.console_external,
+            &console.spec.external_certificate_spec,
+            console.external_certificate_secret_name(),
+        )
+    }
+
+    /// `external_cert_hash` is the [`certificate_secret_hash`] of the
+    /// console's external certificate Secret, if it exists yet.
+    fn create_console_deployment_object(
+        &self,
+        console: &Console,
+        external_cert_hash: Option<&str>,
+    ) -> Deployment {
         let mut pod_template_labels = console.default_labels();
         pod_template_labels.insert(
             "materialize.cloud/name".to_owned(),
@@ -295,6 +315,12 @@ impl Context {
                 "prometheus.io/path".to_owned() => "/metrics".to_string(),
                 "prometheus.io/scheme".to_owned() => "http".to_string(),
             });
+        }
+        // nginx reads its certificate only at startup, so a changed
+        // certificate must roll the pods.
+        if let Some(hash) = external_cert_hash {
+            pod_template_annotations
+                .insert(EXTERNAL_CERT_HASH_ANNOTATION.to_owned(), hash.to_owned());
         }
 
         let scheme = match console.spec.balancerd.scheme {
@@ -364,15 +390,12 @@ impl Context {
             );
         }
 
-        let scheme = if issuer_ref_defined(
-            &self.config.default_certificate_specs.console_external,
-            &console.spec.external_certificate_spec,
-        ) {
+        let scheme = if let Some(secret_name) = self.external_certificate_secret_name(console) {
             volumes.push(Volume {
                 name: "external-certificate".to_owned(),
                 secret: Some(SecretVolumeSource {
                     default_mode: Some(0o400),
-                    secret_name: Some(console.external_certificate_secret_name()),
+                    secret_name: Some(secret_name),
                     items: None,
                     optional: Some(false),
                 }),
@@ -645,6 +668,46 @@ ssl_certificate_key /nginx/tls/tls.key;",
     }
 }
 
+/// Pod template annotation holding a hash of the console's external
+/// certificate, so that a changed certificate rolls the console pods.
+pub const EXTERNAL_CERT_HASH_ANNOTATION: &str = "materialize.cloud/external-cert-hash";
+
+/// The external certificate hash on a console deployment's pod template, if
+/// any.
+pub fn deployed_external_certificate_hash(deployment: &Deployment) -> Option<String> {
+    deployment
+        .spec
+        .as_ref()?
+        .template
+        .metadata
+        .as_ref()?
+        .annotations
+        .as_ref()?
+        .get(EXTERNAL_CERT_HASH_ANNOTATION)
+        .cloned()
+}
+
+/// Whether `console` may mount the Secret `name` in `namespace` as its
+/// external certificate.
+///
+/// This matches both a Secret named by `secretName` and the Secret
+/// cert-manager writes the operator-managed Certificate to. It does not
+/// consult the operator's default certificate specs, so it can match a
+/// console that serves no TLS; reconciling that console is harmless.
+///
+/// A Console has no status until its first reconcile, and the managed Secret's
+/// name is derived from the status. Such a Console only matches by
+/// `secretName`. Writing its status reconciles it anyway.
+pub fn console_uses_external_certificate_secret(
+    console: &Console,
+    namespace: &str,
+    name: &str,
+) -> bool {
+    console.meta().namespace.as_deref() == Some(namespace)
+        && (existing_certificate_secret(&console.spec.external_certificate_spec) == Some(name)
+            || (console.status.is_some() && console.external_certificate_secret_name() == name))
+}
+
 #[async_trait::async_trait]
 impl k8s_controller::Context for Context {
     type Resource = Console;
@@ -682,7 +745,14 @@ impl k8s_controller::Context for Context {
         let deployment_api: Api<Deployment> = Api::namespaced(client.clone(), &namespace);
         let service_api: Api<Service> = Api::namespaced(client.clone(), &namespace);
         let certificate_api: Api<Certificate> = Api::namespaced(client.clone(), &namespace);
+        let secret_api: Api<Secret> = Api::namespaced(client.clone(), &namespace);
         let pdb_api: Api<PodDisruptionBudget> = Api::namespaced(client.clone(), &namespace);
+
+        // Reject an invalid certificate spec before the deployment mounts it.
+        validate_external_certificate_spec(
+            &console.spec.external_certificate_spec,
+            &console.external_certificate_secret_name(),
+        )?;
 
         let step = metadata.step("network_policies");
         trace!("creating new network policies");
@@ -704,7 +774,29 @@ impl k8s_controller::Context for Context {
 
         let step = metadata.step("deployment");
         trace!("creating new console deployment");
-        let console_deployment = self.create_console_deployment_object(console);
+        let external_cert_hash = match self.external_certificate_secret_name(console) {
+            Some(name) => {
+                let hash = get_resource(&secret_api, &name)
+                    .await?
+                    .and_then(|secret| certificate_secret_hash(&secret));
+                match hash {
+                    Some(hash) => Some(hash),
+                    // The Secret is missing or has no certificate, for
+                    // example because cert-manager has not issued it yet or
+                    // because it is being replaced. Keep the hash the
+                    // deployment already has, if any: dropping it would roll
+                    // the console onto pods that can't mount the Secret. The
+                    // Secret watch reconciles again once it appears.
+                    None => get_resource(&deployment_api, &console.deployment_name())
+                        .await?
+                        .as_ref()
+                        .and_then(deployed_external_certificate_hash),
+                }
+            }
+            None => None,
+        };
+        let console_deployment =
+            self.create_console_deployment_object(console, external_cert_hash.as_deref());
         self.fix_deployment(&deployment_api, &console_deployment)
             .await?;
         apply_resource(&deployment_api, &console_deployment).await?;
@@ -730,6 +822,17 @@ impl k8s_controller::Context for Context {
             trace!("creating new console external certificate");
             apply_resource(&certificate_api, certificate).await?;
             step.finish(Outcome::Completed);
+        } else if existing_certificate_secret(&console.spec.external_certificate_spec).is_some() {
+            // The certificate comes from an existing Secret, so stop managing
+            // any Certificate created before the switch.
+            trace!("deleting console external certificate");
+            delete_replaced_certificate(
+                &certificate_api,
+                console,
+                &console.external_certificate_name(),
+            )
+            .await?;
+            step.finish(Outcome::Completed);
         } else {
             step.finish(Outcome::Skipped);
         }
@@ -744,6 +847,8 @@ impl k8s_controller::Context for Context {
 
 #[cfg(test)]
 mod tests {
+    use k8s_openapi::ByteString;
+    use mz_cloud_resources::crd::MaterializeExternalCertSpec;
     use mz_cloud_resources::crd::console::v1alpha1::ConsoleSpec;
 
     use super::*;
@@ -788,7 +893,7 @@ mod tests {
             let mut context = test_context(false);
             context.config.enable_user_namespaces = enabled;
             let pod = context
-                .create_console_deployment_object(&test_console())
+                .create_console_deployment_object(&test_console(), None)
                 .spec
                 .unwrap()
                 .template
@@ -802,7 +907,7 @@ mod tests {
     fn metrics_listener_is_exposed_and_annotated_when_enabled() {
         for annotate in [false, true] {
             let deployment =
-                test_context(annotate).create_console_deployment_object(&test_console());
+                test_context(annotate).create_console_deployment_object(&test_console(), None);
             let template = deployment.spec.unwrap().template;
             let container = &template.spec.unwrap().containers[0];
 
@@ -827,5 +932,129 @@ mod tests {
                 .and_then(|annotations| annotations.get("prometheus.io/port").cloned());
             assert_eq!(scrape_port.as_deref(), annotate.then_some("8081"));
         }
+    }
+
+    #[mz_ore::test]
+    fn external_certificate_from_existing_secret() {
+        let mut console = test_console();
+        console.spec.external_certificate_spec = Some(MaterializeExternalCertSpec {
+            secret_name: Some("wildcard-tls".to_owned()),
+            ..Default::default()
+        });
+        let context = test_context(false);
+        assert!(
+            context
+                .create_console_external_certificate(&console)
+                .unwrap()
+                .is_none()
+        );
+        let pod = context
+            .create_console_deployment_object(&console, None)
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap();
+        let secret = pod
+            .volumes
+            .iter()
+            .flatten()
+            .find(|volume| volume.name == "external-certificate")
+            .and_then(|volume| volume.secret.as_ref())
+            .and_then(|secret| secret.secret_name.as_deref());
+        assert_eq!(secret, Some("wildcard-tls"));
+        let listener = pod.containers[0]
+            .env
+            .iter()
+            .flatten()
+            .find(|var| var.name == "MZ_NGINX_LISTENER_CONFIG")
+            .and_then(|var| var.value.clone())
+            .unwrap();
+        assert!(listener.starts_with("listen 8080 ssl;"), "{listener}");
+        assert!(listener.contains("ssl_certificate /nginx/tls/tls.crt;"));
+        assert!(listener.contains("ssl_certificate_key /nginx/tls/tls.key;"));
+    }
+
+    fn tls_secret(cert: &str, key: &str) -> Secret {
+        Secret {
+            data: Some(btreemap! {
+                "tls.crt".to_owned() => ByteString(cert.as_bytes().to_vec()),
+                "tls.key".to_owned() => ByteString(key.as_bytes().to_vec()),
+                "ca.crt".to_owned() => ByteString(b"ca".to_vec()),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[mz_ore::test]
+    fn external_certificate_hash_annotates_pod_template() {
+        // Reading the hash back off the deployment is what keeps it in place
+        // while the Secret is missing.
+        let annotation = |console: &Console, hash: Option<&str>| {
+            deployed_external_certificate_hash(
+                &test_context(false).create_console_deployment_object(console, hash),
+            )
+        };
+        let mut console = test_console();
+        console.spec.external_certificate_spec = Some(MaterializeExternalCertSpec {
+            secret_name: Some("wildcard-tls".to_owned()),
+            ..Default::default()
+        });
+        let hash_a = certificate_secret_hash(&tls_secret("a", "key")).unwrap();
+        let hash_b = certificate_secret_hash(&tls_secret("b", "key")).unwrap();
+        assert_eq!(annotation(&console, Some(&hash_a)), Some(hash_a.clone()));
+        assert_eq!(annotation(&console, Some(&hash_b)), Some(hash_b));
+        // No external certificate, so no Secret to hash.
+        let console = test_console();
+        assert_eq!(
+            test_context(false).external_certificate_secret_name(&console),
+            None
+        );
+        assert_eq!(annotation(&console, None), None);
+        assert_eq!(
+            deployed_external_certificate_hash(&Deployment::default()),
+            None
+        );
+    }
+
+    #[mz_ore::test]
+    fn console_uses_external_certificate_secret_matches() {
+        let mut console = test_console();
+        let managed = console.external_certificate_secret_name();
+        assert!(console_uses_external_certificate_secret(
+            &console, "test", &managed
+        ));
+        assert!(!console_uses_external_certificate_secret(
+            &console, "other", &managed
+        ));
+        assert!(!console_uses_external_certificate_secret(
+            &console,
+            "test",
+            "wildcard-tls"
+        ));
+        console.spec.external_certificate_spec = Some(MaterializeExternalCertSpec {
+            secret_name: Some("wildcard-tls".to_owned()),
+            ..Default::default()
+        });
+        assert!(console_uses_external_certificate_secret(
+            &console,
+            "test",
+            "wildcard-tls"
+        ));
+        // A Console that has no status yet has no managed Secret name to
+        // compare, and must not panic.
+        console.status = None;
+        assert!(console_uses_external_certificate_secret(
+            &console,
+            "test",
+            "wildcard-tls"
+        ));
+        assert!(!console_uses_external_certificate_secret(
+            &console, "test", &managed
+        ));
+        console.spec.external_certificate_spec = None;
+        assert!(!console_uses_external_certificate_secret(
+            &console, "test", &managed
+        ));
     }
 }

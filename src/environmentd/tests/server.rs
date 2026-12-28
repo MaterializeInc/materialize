@@ -34,7 +34,7 @@ use jsonwebtoken::{DecodingKey, EncodingKey};
 use mz_adapter::session::SessionConfig;
 use mz_auth::password::Password;
 use mz_auth::{Authenticated, AuthenticatorKind};
-use mz_compute_types::plan::pinned::PinnedDataflow;
+use mz_compute_types::plan::pinned::{self, PinnedDataflow};
 use mz_environmentd::test_util::{self, Ca, KAFKA_ADDRS, PostgresErrorExt, make_pg_tls};
 use mz_environmentd::{WebSocketAuth, WebSocketResponse};
 use mz_frontegg_auth::{
@@ -6164,6 +6164,22 @@ fn test_mcp_agent_read_data_product_disabled() {
     );
 }
 
+#[mz_ore::test]
+fn test_mcp_agent_discovery_only() {
+    let harness = test_util::TestHarness::default()
+        .with_mcp_routes(true, false)
+        .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
+        .with_system_parameter_default(
+            "enable_mcp_agent_query_tool".to_string(),
+            "false".to_string(),
+        )
+        .with_system_parameter_default(
+            "enable_mcp_agent_read_data_product_tool".to_string(),
+            "false".to_string(),
+        );
+    run_mcp_datadriven("tests/testdata/mcp/agent_discovery_only", harness);
+}
+
 /// Tests the MCP agent endpoint under `restrict_to_user_objects = true`,
 /// the setting clients use to scope sessions down to user objects only.
 /// Covers a small, focused set of cases; broader agent coverage lives in
@@ -9210,6 +9226,7 @@ fn test_pinned_plans_dir() {
         for statement in [
             "CREATE TABLE t1 (a int)",
             "CREATE TABLE t2 (a int)",
+            "CREATE TABLE t3 (a int)",
             "INSERT INTO t1 VALUES (1), (2)",
             "INSERT INTO t2 VALUES (2)",
             &format!("CREATE MATERIALIZED VIEW mv AS {join}"),
@@ -9221,6 +9238,13 @@ fn test_pinned_plans_dir() {
             "CREATE MATERIALIZED VIEW unstable_mv AS \
              SELECT mz_catalog.has_role(NULL::oid, 1::oid, 'USAGE')",
             "CREATE INDEX t1_a ON t1 (a)",
+            // A chain this long nests the pin far deeper than `serde_json`
+            // reads by default. It reads a table of its own so that no other
+            // plan here imports it.
+            &format!(
+                "CREATE INDEX deep_idx ON t3 (({}))",
+                vec!["a"; 500].join(" + ")
+            ),
         ] {
             client.batch_execute(statement).unwrap();
         }
@@ -9229,6 +9253,11 @@ fn test_pinned_plans_dir() {
         let control = global_id(&mut client, "control");
         assert!(pin_file(&mv).exists(), "creating {mv} pinned it");
         assert!(pin_file(&idx).exists(), "creating {idx} pinned it");
+        let deep_idx = global_id(&mut client, "deep_idx");
+        assert!(
+            pin_file(&deep_idx).exists(),
+            "creating {deep_idx} pinned it"
+        );
         // Refused pins do not count as fallbacks, which the assertion below
         // checks.
         for (name, refusal) in [
@@ -9276,9 +9305,8 @@ fn test_pinned_plans_dir() {
     );
     assert_eq!(fallbacks(&server), 1, "only the control fell back");
     let t1_a = global_id(&mut client, "t1_a");
-    let repinned: PinnedDataflow =
-        serde_json::from_slice(&std::fs::read(pin_file(&control)).unwrap())
-            .expect("the control's unreadable pin was replaced by a loadable one");
+    let repinned: PinnedDataflow = pinned::from_json(&std::fs::read(pin_file(&control)).unwrap())
+        .expect("the control's unreadable pin was replaced by a loadable one");
     assert!(
         repinned
             .sink_exports

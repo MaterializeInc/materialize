@@ -7,7 +7,7 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 
-FROM node:26-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS node
+FROM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS node
 
 # Node 25 dropped corepack from the distribution, but the console pins its
 # package manager through `packageManager` in console/package.json and CI drives
@@ -21,7 +21,7 @@ FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:c366020d90478ea2a9deee4b
 # Stage 1: Build a minimum CI Builder image that we can use for the initial
 # steps like `mkpipeline` and `Build`, as well as any tests that are self
 # contained and use other Docker images.
-FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS ci-builder-min
+FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS ci-builder-min
 
 WORKDIR /workdir
 
@@ -71,9 +71,9 @@ RUN apt-get update --fix-missing && TZ=UTC DEBIAN_FRONTEND=noninteractive apt-ge
     && sed -i 's/^UID_MIN.*/UID_MIN\t500/' /etc/login.defs
 
 # renovate: datasource=github-release-attachments depName=trufflesecurity/trufflehog
-ARG TRUFFLEHOG_AMD64=v3.100.1@b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69
+ARG TRUFFLEHOG_AMD64=v3.101.0@6e23e5a51c4be627243c31300c3b00f0aa8582d8de691c6be1d0a0b4e4108b67
 # renovate: datasource=github-release-attachments depName=trufflesecurity/trufflehog
-ARG TRUFFLEHOG_ARM64=v3.100.1@017b4f2124199c164579caff85c07839be1c79f6e5908b0f1dd3bccc775c6452
+ARG TRUFFLEHOG_ARM64=v3.101.0@24238c8ce1fd697755db00a229378c629e1f99bef43649e26632e845c3dcf0ea
 
 RUN TRUFFLEHOG_VERSION=${TRUFFLEHOG_AMD64%@*} \
     && curl -fsSL https://github.com/trufflesecurity/trufflehog/releases/download/${TRUFFLEHOG_VERSION}/trufflehog_${TRUFFLEHOG_VERSION#v}_linux_$ARCH_GO.tar.gz > trufflehog.tar.gz \
@@ -85,7 +85,7 @@ RUN TRUFFLEHOG_VERSION=${TRUFFLEHOG_AMD64%@*} \
 # Install Python dependencies. These are necessary to run some of our base tooling.
 COPY requirements.txt /workdir/
 # renovate: datasource=github-releases depName=astral-sh/uv
-ARG UV_VERSION=0.13.13
+ARG UV_VERSION=0.14.0
 RUN curl -LsSf https://astral.sh/uv/$UV_VERSION/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_UNMANAGED_INSTALL=1 sh \
     && uv pip install --system --break-system-packages -r /workdir/requirements.txt && rm /workdir/requirements*.txt \
     && rm -rf /root/.cache/uv
@@ -230,7 +230,7 @@ ARG BUF_VERSION=v1.76.0
 # renovate: datasource=github-releases depName=boz/kail
 ARG KAIL_VERSION=v0.17.4
 # renovate: datasource=github-releases depName=parca-dev/parca-debuginfo
-ARG PARCA_DEBUGINFO_VERSION=v0.13.0
+ARG PARCA_DEBUGINFO_VERSION=v0.13.2
 
 RUN curl -fsSL https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.$ARCH_GCC.tar.xz > shellcheck.tar.xz \
     && tar -xJf shellcheck.tar.xz -C /usr/local/bin --strip-components 1 shellcheck-${SHELLCHECK_VERSION}/shellcheck \
@@ -293,11 +293,11 @@ RUN mkdir rust \
     && cargo install --root /usr/local --version "=3.8.0" --locked cargo-deb \
     && cargo install --root /usr/local --version "=0.22.3" --locked cargo-deny \
     && cargo install --root /usr/local --version "=0.1.0" --locked cargo-deplint \
-    && cargo install --root /usr/local --version "=0.9.152" --locked cargo-nextest \
+    && cargo install --root /usr/local --version "=0.9.154" --locked cargo-nextest \
     && cargo install --root /usr/local --version "=0.9.4" --locked cargo-llvm-cov \
     && cargo install --root /usr/local --version "=0.1.61" --locked --features=vendored-openssl cargo-udeps \
     && cargo install --root /usr/local --version "=0.4.0" --locked cargo-binutils \
-    && cargo install --root /usr/local --version "=0.15.1" --locked wasm-pack \
+    && cargo install --root /usr/local --version "=0.15.2" --locked wasm-pack \
     && if [ "$RUST_VERSION" = "nightly" ]; then \
            # NOTE: no --locked, unlike the installs above. cargo-fuzz 0.13.1's \
            # bundled Cargo.lock pins deps that fail on the pinned nightly \
@@ -333,7 +333,7 @@ RUN curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$ARCH_GCC-$AWS_CLI
 # Install the gcloud CLI.
 
 # renovate: datasource=custom.gcloud depName=gcloud
-ARG GCLOUD_VERSION=595.0.0
+ARG GCLOUD_VERSION=596.0.2
 RUN arch_gcloud=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm/" -e "s/amd64/x86_64/") \
     && curl -fsSL "https://storage.googleapis.com/cloud-sdk-release/google-cloud-cli-$GCLOUD_VERSION-linux-$arch_gcloud.tar.gz" > gcloud.tar.gz \
     && tar -xzf gcloud.tar.gz -C /opt \
@@ -356,9 +356,9 @@ RUN arch_gcloud=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm/" -e "s/amd64/x86_64/
 # renovate: datasource=github-release-attachments depName=wjdp/htmltest
 ARG HTMLTEST_AMD64=v0.17.0@775c597ee74899d6002cd2d93076f897f4ba68686bceabe2e5d72e84c57bc0fb
 # renovate: datasource=github-release-attachments depName=gohugoio/hugo
-ARG HUGO_AMD64=v0.172.0@6a59cf999f3494fbe2c642c4463232ca4ca6ed8f9d80b1c0898014a777a56728
+ARG HUGO_AMD64=v0.173.0@99f2d14d64f05dcb5880e1df5f7c0ab2ab27be03a82a0a58af16e5ab269d41d5
 # renovate: datasource=github-release-attachments depName=sass/dart-sass
-ARG DART_SASS_AMD64=1.109.0@0dfa237edc701f59aaaf2799a649ae7cf8f216b05b15fd52dc980fd2ab2910e8
+ARG DART_SASS_AMD64=2.3.0@984ea3cd59de90485452afba0676abcce7e7bc218c37257c81271fa7e34cd268
 
 RUN if [ $ARCH_GCC = x86_64 ]; then \
     HTMLTEST_VERSION=${HTMLTEST_AMD64%@*} \
@@ -408,9 +408,9 @@ RUN curl -fsSL https://get.helm.sh/helm-${HELM_VERSION}-linux-$ARCH_GO.tar.gz > 
     && rm helm.tar.gz
 
 # renovate: datasource=github-release-attachments depName=norwoodj/helm-docs
-ARG HELM_DOCS_AMD64=v1.15.1@cf91a800baa3da3443ffb0842317b0f9d2ecffb2deb598ddefd2bc53cd634b88
+ARG HELM_DOCS_AMD64=v1.16.1@cb5c16ef31b591c4cfe9c11ff164ec4df9edb9f62c479bfac32749a6af496f8a
 # renovate: datasource=github-release-attachments depName=norwoodj/helm-docs
-ARG HELM_DOCS_ARM64=v1.15.1@fdaa292e52579a70b12af9c88c8c43707099d8d7fe924200c8cd762170d759e0
+ARG HELM_DOCS_ARM64=v1.16.1@22775fcd3853585d6c7b34fd081212f97092f530e0f0f2a41b1b73492cae92a7
 
 RUN arch_helm_docs=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm64/" -e "s/amd64/x86_64/") \
     && HELM_DOCS_VERSION=${HELM_DOCS_AMD64%@*} \
@@ -455,9 +455,9 @@ RUN TERRAFORM_DOCS_VERSION=${TERRAFORM_DOCS_AMD64%@*} \
     && rm terraform-docs.tar.gz
 
 # renovate: datasource=github-release-attachments depName=mikefarah/yq
-ARG YQ_AMD64=v4.54.3@129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
+ARG YQ_AMD64=v4.55.1@6e92be74575f4a03255b0aff9f7fcba37071a26c955387d4f62ca21ed4e190e9
 # renovate: datasource=github-release-attachments depName=mikefarah/yq
-ARG YQ_ARM64=v4.54.3@89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
+ARG YQ_ARM64=v4.55.1@69d0349df0e6b6bcedc7261d4672c09169505fbbbce277e4a20dcec8ee7580e9
 
 RUN YQ_VERSION=${YQ_AMD64%@*} \
     && curl -fsSL https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_$ARCH_GO > yq \
@@ -489,6 +489,18 @@ RUN arch_zizmor=$(echo "$ARCH_GCC" | sed -e "s/amd64/x86_64/") \
     && tar xvf zizmor.tar.gz \
     && mv zizmor /usr/local/bin \
     && rm zizmor.tar.gz
+
+# renovate: datasource=custom.sccache depName=mozilla/sccache packageName=x86_64
+ARG SCCACHE_AMD64=v0.23.0@14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb
+# renovate: datasource=custom.sccache depName=mozilla/sccache packageName=aarch64
+ARG SCCACHE_ARM64=v0.23.0@1fbb6f1e11cd2ffff123b448c45d4b436f79f308a7134a9f1bfb3f1138109007
+
+RUN SCCACHE_VERSION=${SCCACHE_AMD64%@*} \
+    && curl -fsSL https://github.com/mozilla/sccache/releases/download/${SCCACHE_VERSION}/sccache-${SCCACHE_VERSION}-$ARCH_GCC-unknown-linux-musl.tar.gz > sccache.tar.gz \
+    && if [ $ARCH_GCC = x86_64 ]; then echo "${SCCACHE_AMD64#*@} sccache.tar.gz" | sha256sum --check; fi \
+    && if [ $ARCH_GCC = aarch64 ]; then echo "${SCCACHE_ARM64#*@} sccache.tar.gz" | sha256sum --check; fi \
+    && tar -xzf sccache.tar.gz -C /usr/local/bin --strip-components=1 sccache-${SCCACHE_VERSION}-$ARCH_GCC-unknown-linux-musl/sccache \
+    && rm sccache.tar.gz
 
 # Install a pinned libduckdb for libduckdb-sys to link against via
 # `DUCKDB_LIB_DIR`, so builds don't download it. The testdrive image copies it
@@ -531,7 +543,7 @@ RUN mkdir /cargo && chmod 777 /cargo
 VOLUME /cargo
 
 # Stage 3: Build a lightweight CI Builder image for console/playwright jobs.
-FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS ci-builder-console
+FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS ci-builder-console
 
 ARG ARCH_GCC
 ARG ARCH_GO

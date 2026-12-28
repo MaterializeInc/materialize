@@ -82,7 +82,7 @@ SERVICES = [
         name="hydration-flags",
         config={
             # renovate: datasource=docker depName=python versioning=docker
-            "image": "python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d",
+            "image": "python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a",
             "volumes": ["./mock_hydration_flags.py:/app/server.py"],
             "command": ["python3", "-u", "/app/server.py"],
             "healthcheck": {

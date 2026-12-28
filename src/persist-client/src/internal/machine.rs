@@ -622,6 +622,12 @@ where
                         // loop).
                         return CompareAndAppendRes::UpperMismatch(seqno, shard_upper);
                     }
+                    if self.applier.is_tombstone() {
+                        // A tombstone has forgotten every writer, so a previous
+                        // attempt can no longer be told apart from one that
+                        // didn't commit. Nobody can read the shard either way.
+                        return CompareAndAppendRes::UpperMismatch(seqno, shard_upper);
+                    }
                     // This is the bad case. We can't distinguish if some
                     // previous attempt that got an Indeterminate error
                     // succeeded or not. This should be sufficiently rare in

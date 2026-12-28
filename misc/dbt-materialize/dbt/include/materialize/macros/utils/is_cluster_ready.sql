@@ -25,7 +25,8 @@
   Returns a dictionary with:
   - ready: bool - True if status is 'ready'
   - status: str - 'ready', 'hydrating', 'lagging', or 'failing'
-  - failure_reason: str - 'no_replicas', 'all_replicas_problematic', or None
+  - failure_reason: 'cluster_not_found', 'no_replicas',
+    'all_replicas_problematic', or None
   - hydrated_count: int - Number of hydrated objects
   - total_count: int - Total objects to hydrate
   - max_lag_secs: int - Maximum lag in seconds

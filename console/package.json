@@ -89,7 +89,7 @@
     "jotai": "~3.0.0",
     "jotai-family": "^1.1.0",
     "jwt-decode": "^4.0.0",
-    "kysely": "0.29.9",
+    "kysely": "0.29.10",
     "launchdarkly-js-client-sdk": "^3.9.6",
     "lodash.debounce": "^4.0.8",
     "markdown-table": "^3.0.4",
@@ -200,7 +200,7 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.43.13",
     "@types/react@*": "^18.3.12",
-    "diff": "^9.0.0",
+    "diff": "^10.0.0",
     "esbuild": "^0.28.0",
     "glob": "^15.0.0",
     "ip-address": "^10.4.0",
@@ -215,7 +215,7 @@
     "not chrome < 112"
   ],
   "volta": {
-    "node": "26.15.0",
+    "node": "26.15.1",
     "yarn": "4.19.0"
   },
   "packageManager": "yarn@4.19.0",

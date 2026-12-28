@@ -226,15 +226,13 @@ class MaterializeAdapter(PostgresAdapter, SQLAdapter):
         for v in raw_columns.values():
             if v.get("constraints"):
                 col_name = cls.quote(v["name"]) if v.get("quote") else v["name"]
-                rendered_column_constraint = [col_name]
-                for con in v.get("constraints", None):
+                for con in v["constraints"]:
                     constraint = cls._parse_column_constraint(con)
                     c = cls.process_parsed_constraint(
                         constraint, cls.render_column_constraint
                     )
-                    if c is not None:
-                        rendered_column_constraint.insert(0, c)
-                rendered_column_constraints.append(" ".join(rendered_column_constraint))
+                    if c:
+                        rendered_column_constraints.append(f"{c} {col_name}")
 
         return rendered_column_constraints
 

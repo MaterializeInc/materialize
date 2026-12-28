@@ -24,7 +24,7 @@ use k8s_openapi::{
 };
 use kube::{
     Api, Client, CustomResourceExt, Resource, ResourceExt,
-    api::{DeleteParams, ObjectMeta, Patch, PatchParams, PostParams},
+    api::{DeleteParams, ObjectMeta, Patch, PatchParams, PostParams, Preconditions},
     core::Status,
     core::response::StatusSummary,
 };
@@ -89,16 +89,35 @@ where
     K: Resource + Clone + Send + DeserializeOwned + Serialize + std::fmt::Debug + 'static,
     <K as Resource>::DynamicType: Default,
 {
-    match kube::runtime::wait::delete::delete_and_finalize(
-        api.clone(),
-        name,
-        &DeleteParams::foreground(),
-    )
-    .await
-    {
+    delete_resource_with_uid(api, name, None).await
+}
+
+/// Deletes the resource `name`, but only if it still has the given UID, when
+/// one is given. A resource that is gone, or that was replaced by another of
+/// the same name, is left alone.
+pub async fn delete_resource_with_uid<K>(
+    api: &Api<K>,
+    name: &str,
+    uid: Option<&str>,
+) -> Result<(), anyhow::Error>
+where
+    K: Resource + Clone + Send + DeserializeOwned + Serialize + std::fmt::Debug + 'static,
+    <K as Resource>::DynamicType: Default,
+{
+    let mut params = DeleteParams::foreground();
+    if let Some(uid) = uid {
+        params = params.preconditions(Preconditions {
+            uid: Some(uid.to_owned()),
+            resource_version: None,
+        });
+    }
+    match kube::runtime::wait::delete::delete_and_finalize(api.clone(), name, &params).await {
         Ok(_) => Ok(()),
-        Err(kube::runtime::wait::delete::Error::Delete(kube::Error::Api(e))) if e.code == 404 => {
-            // the resource already doesn't exist
+        Err(kube::runtime::wait::delete::Error::Delete(kube::Error::Api(e)))
+            if e.code == 404 || (uid.is_some() && e.code == 409) =>
+        {
+            // The resource is already gone, or is no longer the one that was
+            // meant.
             Ok(())
         }
         Err(e) => Err(e.into()),

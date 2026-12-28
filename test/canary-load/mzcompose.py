@@ -13,6 +13,7 @@ import json
 import os
 import threading
 import time
+import traceback
 import urllib.parse
 from collections.abc import Callable
 from textwrap import dedent
@@ -123,9 +124,10 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     APP_PASSWORD = os.environ["CANARY_LOADTEST_APP_PASSWORD"]
 
     parser.add_argument("--runtime", default=600, type=int, help="Runtime in seconds")
+    # A validation takes 15s, 26s at p99.9, which leaves over 30s for the outage.
     parser.add_argument(
         "--recovery-timeout",
-        default=30,
+        default=60,
         type=int,
         help="Maximum seconds after a connection error to complete a successful validation",
     )
@@ -155,16 +157,15 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
         failures: list[TestFailureDetails] = []
         connection_failures: list[tuple[str, str]] = []
         recovery_deadline: float | None = None
+        missed_recovery = TestFailureDetails(
+            message="No successful validation after connection errors",
+            details=f"Recovery must complete within {args.recovery_timeout}s and before the run ends.",
+        )
         boot: tuple[str, datetime.datetime] | None = None
 
         try:
             count_chunk = 0
             while time.time() - start_time < args.runtime:
-                if (
-                    recovery_deadline is not None
-                    and time.monotonic() >= recovery_deadline
-                ):
-                    break
                 count_chunk = count_chunk + 1
                 try:
                     c.testdrive(dedent("""
@@ -215,7 +216,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
                             recovery_deadline is not None
                             and time.monotonic() >= recovery_deadline
                         ):
-                            break
+                            failures.append(missed_recovery)
                         recovery_deadline = None
                         i += 1
 
@@ -279,16 +280,20 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
                     )
                     # collect, continue, and rethrow at the end
                     failures.append(TestFailureDetails(message=msg, details=None))
+        except Exception as e:
+            # Propagating would replace the failures collected so far and skip
+            # the open recovery window and the connection failure summary.
+            traceback.print_exc()
+            failures.extend(
+                c.extract_test_errors(
+                    e, f"{e.__class__.__module__}.{e.__class__.__name__}: {e}"
+                )
+            )
         finally:
             webhook_sender.stop()
 
         if recovery_deadline is not None:
-            failures.append(
-                TestFailureDetails(
-                    message="No successful validation after connection errors",
-                    details=f"Recovery must complete within {args.recovery_timeout}s and before the run ends.",
-                )
-            )
+            failures.append(missed_recovery)
 
         if connection_failures:
             print("\n--- Connection failure summary ---")

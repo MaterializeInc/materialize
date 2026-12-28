@@ -564,7 +564,7 @@ steps:
                 - EXTERNAL_METADATA_STORE: alloydb
         agents:
           # `gosu` doesn't work on Graviton
-          queue: linux-x86_64-small
+          queue: linux-x86_64
 
 
   - group: Limits

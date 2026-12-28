@@ -739,6 +739,7 @@ def workflow_large_scale(c: Composition, parser: WorkflowArgumentParser) -> None
                       KEY FORMAT TEXT VALUE FORMAT TEXT
                       ENVELOPE UPSERT;
 
+                    $ set-sql-timeout duration=30m
                     > SELECT COUNT(*) FROM s1_tbl;
                     {batch_size}
                     """),

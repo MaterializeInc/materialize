@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import React, { ReactElement } from "react";
 
 import {
@@ -41,6 +41,8 @@ describe("UpgradedPlanDetails", () => {
     renderComponent(<UpgradedPlanDetails />);
 
     expect(await screen.findByText("Capacity")).toBeVisible();
-    expect(await screen.findByText("Total balance")).toBeVisible();
+    await waitFor(() => {
+      expect(screen.getByText("Total balance")).toBeVisible();
+    });
   });
 });

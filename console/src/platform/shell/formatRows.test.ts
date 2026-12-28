@@ -8,6 +8,7 @@
 // by the Apache License, Version 2.0.
 
 import { MzDataType } from "~/api/materialize/types";
+import { buildColumn } from "~/api/mocks/buildSqlQueryHandler";
 
 import formatRows from "./formatRows";
 
@@ -229,6 +230,19 @@ describe("formatRows", () => {
   });
 
   describe("arrays", () => {
+    it.each(["_timestamp", "_timestamptz", "_jsonb"] as const)(
+      "distinguishes a null %s from an empty array and a null element",
+      (type) => {
+        const column = buildColumn({ type_oid: MzDataType[type] });
+
+        expect(formatRows([column], [[null], [[]], [[null]]])).toEqual([
+          ["null"],
+          ["{}"],
+          ["{null}"],
+        ]);
+      },
+    );
+
     it("should format string arrays with weird characters correctly", () => {
       const columns = [
         {

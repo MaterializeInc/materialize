@@ -27,6 +27,7 @@ use mz_dyncfg::{Config, ConfigDefault, ConfigSet, ConfigUpdates, ParameterScope}
 use mz_ore::instrument;
 use mz_ore::now::NowFn;
 use mz_persist::cfg::BlobKnobs;
+use mz_persist::gcs::GCS_MULTIPART_UPLOAD_ENABLED;
 use mz_persist::retry::Retry;
 use mz_persist::s3::{BLOB_HTTP_POOL_MAX_IN_FLIGHT_PER_CLIENT, BlobHttpPool};
 use mz_postgres_client::PostgresClientKnobs;
@@ -885,6 +886,10 @@ impl BlobKnobs for PersistConfig {
 
     fn http_pool_max_in_flight_per_client(&self) -> usize {
         BLOB_HTTP_POOL_MAX_IN_FLIGHT_PER_CLIENT.get(self)
+    }
+
+    fn gcs_multipart_upload_enabled(&self) -> bool {
+        GCS_MULTIPART_UPLOAD_ENABLED.get(self)
     }
 }
 

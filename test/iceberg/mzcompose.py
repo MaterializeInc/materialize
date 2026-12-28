@@ -39,7 +39,7 @@ SERVICES = [
         "polaris-proxy",
         {
             # renovate: datasource=docker depName=python versioning=docker
-            "image": "python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d",
+            "image": "python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a",
             "command": ["python", "-u", "polaris_proxy.py"],
             "working_dir": "/workdir",
             "volumes": [".:/workdir"],
@@ -129,6 +129,7 @@ def workflow_smoke(c: Composition) -> None:
         "catalog.td",
         "nested-records.td",
         "uuid-column.td",
+        "jsonb-column.td",
         "key-validation.td",
         "duckdb-value-format.td",
     )

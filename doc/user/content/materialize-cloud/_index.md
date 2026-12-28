@@ -22,4 +22,5 @@ and try the [Quickstart](/get-started/quickstart/).
 
 - Learn about [free trials](/materialize-cloud/free-trials/).
 - Understand [usage and billing](/materialize-cloud/billing/).
-- Plan for [disaster recovery](/materialize-cloud/disaster-recovery/).
+- Plan for [disaster
+  recovery](/production-readiness/disaster-recovery/).

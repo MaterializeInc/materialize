@@ -391,73 +391,43 @@ true
 # Automated cluster scheduling for REFRESH
 # ----------------------------------------
 
-# The controller owns a scheduled cluster's replica set (the legacy scheduler is
-# inert while the gate is on): it holds the realized `replication_factor` at 0 and
-# toggles a single replica in and out of the refresh window, so on/off is checked
-# by the replica count in `mz_cluster_replicas` rather than `replication_factor`.
-# Drive the controller tick down so those transitions settle quickly.
 $ postgres-execute connection=postgres://mz_system@${testdrive.materialize-internal-sql-addr}/materialize
 ALTER SYSTEM SET cluster_controller_tick_interval = '5ms'
 
 > CREATE CLUSTER scheduled_cluster (SIZE = 'scale=1,workers=1', SCHEDULE = ON REFRESH);
 
-# No MV yet, so the cluster should be turned off.
-> SELECT count(*) FROM mz_cluster_replicas r JOIN mz_clusters c ON r.cluster_id = c.id WHERE c.name = 'scheduled_cluster';
-0
+$ set-from-sql var=scheduled-cluster-id
+SELECT id FROM mz_clusters WHERE name = 'scheduled_cluster';
+
+> SELECT name FROM mz_cluster_replicas WHERE cluster_id = '${scheduled-cluster-id}';
 
 > CREATE MATERIALIZED VIEW mv11
   IN CLUSTER scheduled_cluster
   WITH (REFRESH = EVERY '8 sec')
   AS SELECT count(*) FROM t2;
 
-# The cluster should be turned on at some point.
-> SELECT count(*) FROM mz_cluster_replicas r JOIN mz_clusters c ON r.cluster_id = c.id WHERE c.name = 'scheduled_cluster';
-1
-
-# And then the cluster should compute MV results.
 > SELECT * FROM mv11;
 4
 
 # Seems to take a while in k8s
 $ set-max-tries max-tries=5000
 
-# The cluster should be turned off at some point.
-> SELECT count(*) FROM mz_cluster_replicas r JOIN mz_clusters c ON r.cluster_id = c.id WHERE c.name = 'scheduled_cluster';
-0
-
-# We should have a "drop" in `mz_audit_events`; the controller retires the
-# replica when the refresh window closes.
-> SELECT count(*) > 0
-  FROM mz_audit_events
-  WHERE
-    event_type = 'drop' AND
-    object_type = 'cluster-replica' AND
-    (details->'cluster_name')::text = '"scheduled_cluster"' AND
-    (details->'reason')::text = '"retired"' AND
-    user IS NULL;
-true
+> SELECT name FROM mz_cluster_replicas WHERE cluster_id = '${scheduled-cluster-id}';
 
 > DELETE FROM t2;
 
-# The cluster should be turned on at some point again.
-> SELECT count(*) FROM mz_cluster_replicas r JOIN mz_clusters c ON r.cluster_id = c.id WHERE c.name = 'scheduled_cluster';
-1
-
-# And then the cluster should compute MV results again.
 > SELECT * FROM mv11;
 0
 
-# We should have a "create" in `mz_audit_events`; a window-open create carries
-# the schedule reason.
-> SELECT count(*) > 0
+# A replica can start and retire between polls of mz_cluster_replicas.
+> SELECT row_number() OVER (ORDER BY id), event_type, details->>'reason'
   FROM mz_audit_events
-  WHERE
-    event_type = 'create' AND
-    object_type = 'cluster-replica' AND
-    (details->'cluster_name')::text = '"scheduled_cluster"' AND
-    (details->'reason')::text = '"schedule"' AND
-    user IS NULL;
-true
+  WHERE object_type = 'cluster-replica' AND user IS NULL
+    AND details->>'cluster_id' = '${scheduled-cluster-id}'
+  ORDER BY id LIMIT 3;
+1 create schedule
+2 drop retired
+3 create schedule
 
 # Things should keep working if we switch from managed to unmanaged cluster and then back.
 > ALTER CLUSTER scheduled_cluster SET (MANAGED = false, SCHEDULE = MANUAL);
@@ -510,17 +480,13 @@ CREATE CLUSTER REPLICA scheduled_cluster.unbilled SIZE 'scale=2,workers=2', BILL
 
 # Unbilled is not auto-dropped.
 
-> SELECT r.name
-  FROM mz_catalog.mz_cluster_replicas r, mz_catalog.mz_clusters c
-  WHERE c.id = r.cluster_id AND c.name = 'scheduled_cluster';
+> SELECT name FROM mz_cluster_replicas WHERE cluster_id = '${scheduled-cluster-id}';
 unbilled
 
 > SELECT mz_unsafe.mz_sleep(3);
 <null>
 
-> SELECT r.name
-  FROM mz_catalog.mz_cluster_replicas r, mz_catalog.mz_clusters c
-  WHERE c.id = r.cluster_id AND c.name = 'scheduled_cluster';
+> SELECT name FROM mz_cluster_replicas WHERE cluster_id = '${scheduled-cluster-id}';
 unbilled
 
 # Things continue normally after the unbilled is (manually) dropped.

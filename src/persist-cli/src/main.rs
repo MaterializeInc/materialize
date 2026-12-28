@@ -16,6 +16,7 @@
 
 //! Persist command-line utilities
 
+use mz_build_info::{BuildInfo, build_info};
 use mz_orchestrator_tracing::{StaticTracingConfig, TracingCliArgs};
 use mz_ore::cli::{self, CliConfig};
 use mz_ore::error::ErrorExt;
@@ -24,6 +25,14 @@ use mz_ore::metrics::MetricsRegistry;
 pub mod maelstrom;
 pub mod open_loop;
 pub mod service;
+
+// NOTE: The SHA of `mz_persist_client::BUILD_INFO` may be another commit's, see
+// `build_info!`. The version still comes from there, because this package's
+// own version is not bumped with the releases.
+const BUILD_INFO: BuildInfo = BuildInfo {
+    version: mz_persist_client::BUILD_INFO.version,
+    sha: build_info!().sha,
+};
 
 #[derive(Debug, clap::Parser)]
 #[clap(about = "Persist command-line utilities", long_about = None)]
@@ -61,7 +70,7 @@ fn main() {
         .block_on(args.tracing.configure_tracing(
             StaticTracingConfig {
                 service_name: "persistcli",
-                build_info: mz_persist_client::BUILD_INFO,
+                build_info: BUILD_INFO,
             },
             MetricsRegistry::new(),
         ))

@@ -292,6 +292,7 @@ steps:
       - "**/*.pt"
       - "**/*.proto"
       - "**/testdata/**"
+      - "test/sqllogictest/lir-corpus/**"
     depends_on: []
     env:
       AWS_DEFAULT_REGION: "us-east-1"

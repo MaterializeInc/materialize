@@ -70,8 +70,9 @@ fn digest(updates: &[Update]) -> String {
 }
 
 /// The digests pin the output of the single-threaded generator. Sources
-/// replay the generator after a restart and retract rows they regenerate, so
-/// any change to the output breaks existing sources.
+/// replay the generator after a restart and retract the orders and lineitems
+/// they regenerate, so changing those rows, or the random draws before them,
+/// breaks existing sources.
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 fn snapshot_matches_golden() {
@@ -81,7 +82,7 @@ fn snapshot_matches_golden() {
     assert_eq!(updates.len(), 86857);
     assert_eq!(
         digest(&updates),
-        "c7ffe8ba3b9ef7dba651ec6b8e0a1d14f14a8532b59c0b5b95aa17170c8c4020"
+        "b8af31d43d0417f6ef0f19d72bc1dc0fa297d6c5eb974f39d10fe9ee580302f0"
     );
 }
 
@@ -95,7 +96,7 @@ fn ticks_match_golden() {
     assert_eq!(updates.len(), 92406);
     assert_eq!(
         digest(&updates),
-        "f3e9a44157c5e4bd1a5215d4c10d4df4677f9b8d02a033510414d4715b92b85f"
+        "7545cf77ee1a78c64940574694a4506ab3f4fd4a415e5f006dcfffa35fa085c1"
     );
 }
 

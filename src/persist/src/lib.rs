@@ -29,6 +29,7 @@ pub mod intercept;
 pub mod location;
 pub mod mem;
 pub mod metrics;
+mod multipart;
 pub mod postgres;
 pub mod retry;
 pub mod s3;

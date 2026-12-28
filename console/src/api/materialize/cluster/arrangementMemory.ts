@@ -10,6 +10,8 @@
 import { QueryKey } from "@tanstack/react-query";
 import { InferResult, sql } from "kysely";
 
+import { buildIdListQuery } from "~/api/materialize/expressionBuilders";
+
 import { executeSqlV2, queryBuilder } from "../";
 
 export type ArrangmentMemoryUsageParams = {
@@ -26,7 +28,9 @@ export function buildArrangmentMemoryUsageQuery({
   Pick<ArrangmentMemoryUsageParams, "replicaHeapLimit" | "arrangmentIds">
 >) {
   return queryBuilder
+    .with("ids", () => buildIdListQuery(arrangmentIds))
     .selectFrom("mz_objects as o")
+    .innerJoin("ids", "ids.id", "o.id")
     .innerJoin("mz_compute_exports as ce", "ce.export_id", "o.id")
     .innerJoin(
       "mz_dataflow_arrangement_sizes as das",
@@ -43,8 +47,7 @@ export function buildArrangmentMemoryUsageQuery({
             )}) * 100`.as("memoryPercentage")
           : sql<null>`null`.as("memoryPercentage"),
       ];
-    })
-    .where("o.id", "in", arrangmentIds);
+    });
 }
 
 /**

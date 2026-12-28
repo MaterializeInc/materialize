@@ -7,12 +7,6 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 
-#
-# Check that TRUNCATE table is properly replicated. Debezium is supposed
-# to issue a dedicated TRUNCATE message on the topic, however instead
-# it suffers an internal Java exception and replication stops
-#
-
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 CREATE TABLE truncate_table (f1 INTEGER PRIMARY KEY);
 INSERT INTO truncate_table VALUES (1),(2),(3);
@@ -44,6 +38,6 @@ $ postgres-execute connection=postgres://postgres:postgres@postgres
 TRUNCATE TABLE truncate_table;
 INSERT INTO truncate_table VALUES (2),(3),(4);
 
-# TODO: database-issues#8602
-# ! SELECT * FROM truncate_table_tbl;
-# contains:table was truncated
+# Debezium emits TRUNCATE with a null key.
+! SELECT * FROM truncate_table_tbl;
+contains:record with NULL key in UPSERT source

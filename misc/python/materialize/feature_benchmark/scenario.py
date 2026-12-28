@@ -24,9 +24,7 @@ class RootScenario:
     MAX_SCALE: float | None = None  # Cap scale to this value when set
     RELATIVE_THRESHOLD: dict[MeasurementType, float] = {
         MeasurementType.WALLCLOCK: 0.10,
-        # Increased the other measurements since they are easy to regress now
-        # that we take the run with the minimum wallclock time:
-        MeasurementType.MEMORY_MZ: 0.20,
+        MeasurementType.MEMORY_MZ: 0.10,
         MeasurementType.MEMORY_CLUSTERD: 0.50,
     }
 

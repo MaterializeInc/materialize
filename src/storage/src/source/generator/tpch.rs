@@ -96,7 +96,7 @@ impl Tpch {
         let count_nation: i64 = NATIONS.len().try_into().unwrap();
         let count_region: i64 = REGIONS.len().try_into().unwrap();
 
-        let mut rows = (0..ctx.tpch.count_supplier)
+        let mut rows = (1..=ctx.tpch.count_supplier)
             .map(|i| (TpchView::Supplier, i))
             .chain((1..=ctx.tpch.count_part).map(|i| (TpchView::Part, i)))
             .chain((1..=ctx.tpch.count_customer).map(|i| (TpchView::Customer, i)))
@@ -147,13 +147,29 @@ impl Tpch {
                             .join("  ");
                         let m = rng.gen_range(1..=5);
                         let n = rng.gen_range(1..=5);
-                        for _ in 1..=4 {
-                            let suppkey = (key
-                                + (rng.gen_range(0..=3)
-                                    * ((ctx.tpch.count_supplier / 4)
-                                        + (key - 1) / ctx.tpch.count_supplier)))
+                        let mut suppkeys = Vec::new();
+                        for i in 0..4 {
+                            // TPC-H 4.2.3: the part's i-th supplier. The draw is
+                            // unused, but removing it would change every later
+                            // value, including the order seeds that ticks retract.
+                            let _: i64 = rng.gen_range(0..=3);
+                            let mut suppkey = (key
+                                + (i * ((ctx.tpch.count_supplier / 4)
+                                    + (key - 1) / ctx.tpch.count_supplier)))
                                 % ctx.tpch.count_supplier
                                 + 1;
+                            // NOTE: With few suppliers the formula repeats one for
+                            // some parts, for example for part 31 with 10
+                            // suppliers. Take the next supplier the part does not
+                            // have, so that `(partkey, suppkey)` is a key. The
+                            // part keeps every supplier of the formula, which
+                            // `order_row` picks from. With fewer than four
+                            // suppliers the part gets each of them once.
+                            let exhausted = i >= ctx.tpch.count_supplier;
+                            while !exhausted && suppkeys.contains(&suppkey) {
+                                suppkey = suppkey % ctx.tpch.count_supplier + 1;
+                            }
+                            suppkeys.push(suppkey);
                             row.packer().extend([
                                 Datum::Int64(key),
                                 Datum::Int64(suppkey),
@@ -166,7 +182,7 @@ impl Tpch {
                                     198,
                                 )),
                             ]);
-                            if !owned {
+                            if !owned || exhausted {
                                 continue;
                             }
                             pending.push_back((

@@ -21,6 +21,7 @@ import dbt_common.exceptions
 import psycopg2
 from dbt_common.semver import versions_compatible
 
+from dbt.adapters.contracts.connection import ConnectionState
 from dbt.adapters.events.logging import AdapterLogger
 from dbt.adapters.postgres import PostgresConnectionManager, PostgresCredentials
 
@@ -209,24 +210,35 @@ class MaterializeConnectionManager(PostgresConnectionManager):
             retryable_exceptions=retryable_exceptions,
         )
 
-        # Prevents psycopg connection from automatically opening transactions.
-        # More info: https://www.psycopg.org/docs/usage.html#transactions-control
-        connection.handle.autocommit = True
+        handle = connection.handle
+        try:
+            # Prevents psycopg connection from automatically opening transactions.
+            # More info: https://www.psycopg.org/docs/usage.html#transactions-control
+            handle.autocommit = True
 
-        mz_version = connection.handle.info.parameter_status(
-            "mz_version"
-        )  # e.g. v0.79.0-dev (937dfde5e)
-        if mz_version is None:
-            raise dbt_common.exceptions.DbtRuntimeError(
-                f"Server did not report an mz_version. {NOT_MATERIALIZE_ERROR}"
-            )
-        mz_version = mz_version.split()[0]  # e.g. v0.79.0-dev
-        mz_version = mz_version[1:]  # e.g. 0.79.0-dev
-        if not versions_compatible(mz_version, SUPPORTED_MATERIALIZE_VERSIONS):
-            raise dbt_common.exceptions.DbtRuntimeError(
-                f"Detected unsupported Materialize version {mz_version}\n"
-                f"  Supported versions: {SUPPORTED_MATERIALIZE_VERSIONS}"
-            )
+            mz_version = handle.info.parameter_status(
+                "mz_version"
+            )  # e.g. v0.79.0-dev (937dfde5e)
+            if mz_version is None:
+                raise dbt_common.exceptions.DbtRuntimeError(
+                    f"Server did not report an mz_version. {NOT_MATERIALIZE_ERROR}"
+                )
+            mz_version = mz_version.split()[0]  # e.g. v0.79.0-dev
+            mz_version = mz_version[1:]  # e.g. 0.79.0-dev
+            if not versions_compatible(mz_version, SUPPORTED_MATERIALIZE_VERSIONS):
+                raise dbt_common.exceptions.DbtRuntimeError(
+                    f"Detected unsupported Materialize version {mz_version}\n"
+                    f"  Supported versions: {SUPPORTED_MATERIALIZE_VERSIONS}"
+                )
+        except Exception:
+            # retry_connection already marked this connection open.
+            connection.state = ConnectionState.FAIL
+            connection.handle = None
+            try:
+                handle.close()
+            except psycopg2.Error as exc:
+                logger.debug(f"Failed to close rejected connection: {exc}")
+            raise
 
         return connection
 

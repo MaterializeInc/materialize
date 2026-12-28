@@ -1,9 +1,7 @@
 GEM
   remote: https://rubygems.org/
   specs:
-    pg (1.7.1-aarch64-linux)
-    pg (1.7.1-arm64-darwin)
-    pg (1.7.1-x86_64-linux)
+    pg (1.7.1)
     power_assert (3.1.1)
     test-unit (3.8.0)
       power_assert

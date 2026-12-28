@@ -45,6 +45,7 @@ use crate::adt::interval::Interval;
 use crate::adt::numeric::DecimalLike;
 #[cfg(any(test, feature = "proptest"))]
 use crate::scalar::{arb_naive_date_time, arb_utc_date_time};
+use crate::strconv::roll_over_leap_second;
 
 include!(concat!(env!("OUT_DIR"), "/mz_repr.adt.timestamp.rs"));
 
@@ -622,23 +623,19 @@ impl<T: TimestampLike> CheckedTimestamp<T> {
         self.t.checked_sub_signed(rhs)
     }
 
-    /// Returns the difference between `self` and the provided [`CheckedTimestamp`] as a number of
-    /// "unit"s.
+    /// Returns the number of `unit` boundaries crossed from `other` to `self`, negative if `self`
+    /// is earlier. Weeks start on Monday.
     ///
     /// Note: used for `DATEDIFF(...)`, which isn't a Postgres function, but is in a number of
     /// other databases.
     pub fn diff_as(&self, other: &Self, unit: DateTimePart) -> Result<i64, TimestampError> {
         const QUARTERS_PER_YEAR: i64 = 4;
-        const DAYS_PER_WEEK: i64 = 7;
 
-        fn diff_inner<U>(
-            a: &CheckedTimestamp<U>,
-            b: &CheckedTimestamp<U>,
-            unit: DateTimePart,
-        ) -> Option<i64>
-        where
-            U: TimestampLike,
-        {
+        fn diff_inner<U: TimestampLike>(a: &U, b: &U, unit: DateTimePart) -> Option<i64> {
+            // A `TIME` keeps a parsed `:60` as chrono's leap second, which the truncations below
+            // would drop.
+            let a = U::from_date_time(roll_over_leap_second(a.date_time())?);
+            let b = U::from_date_time(roll_over_leap_second(b.date_time())?);
             match unit {
                 DateTimePart::Millennium => {
                     i64::cast_from(a.millennium()).checked_sub(i64::cast_from(b.millennium()))
@@ -665,37 +662,37 @@ impl<T: TimestampLike> CheckedTimestamp<T> {
                     months.checked_add(diff)
                 }
                 DateTimePart::Week => {
-                    let diff = a.clone() - b.clone();
-                    diff.num_days().checked_div(DAYS_PER_WEEK)
+                    let diff = a.truncate_week().ok()? - b.truncate_week().ok()?;
+                    Some(diff.num_weeks())
                 }
                 DateTimePart::Day => {
-                    let diff = a.clone() - b.clone();
+                    let diff = a.truncate_day() - b.truncate_day();
                     Some(diff.num_days())
                 }
                 DateTimePart::Hour => {
-                    let diff = a.clone() - b.clone();
+                    let diff = a.truncate_hour() - b.truncate_hour();
                     Some(diff.num_hours())
                 }
                 DateTimePart::Minute => {
-                    let diff = a.clone() - b.clone();
+                    let diff = a.truncate_minute() - b.truncate_minute();
                     Some(diff.num_minutes())
                 }
                 DateTimePart::Second => {
-                    let diff = a.clone() - b.clone();
+                    let diff = a.truncate_second() - b.truncate_second();
                     Some(diff.num_seconds())
                 }
                 DateTimePart::Milliseconds => {
-                    let diff = a.clone() - b.clone();
+                    let diff = a.truncate_milliseconds() - b.truncate_milliseconds();
                     Some(diff.num_milliseconds())
                 }
                 DateTimePart::Microseconds => {
-                    let diff = a.clone() - b.clone();
+                    let diff = a.truncate_microseconds() - b.truncate_microseconds();
                     diff.num_microseconds()
                 }
             }
         }
 
-        diff_inner(self, other, unit).ok_or(TimestampError::OutOfRange)
+        diff_inner(&self.t, &other.t, unit).ok_or(TimestampError::OutOfRange)
     }
 
     /// Implementation was roughly ported from Postgres's `timestamp.c`.

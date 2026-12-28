@@ -38,10 +38,10 @@ operator                      total_memory   total_records
 "  Stream <XXX>"              <null>         <null>
 
 > EXPLAIN ANALYZE CLUSTER CPU;
-object                      global_id    total_elapsed
-------------------------------------------------------
-materialize.green.t_idx     <XXX>        <XXX>
-materialize.blue.t_idx      <XXX>        <XXX>
+object                      global_id    part     total_elapsed
+-----------------------------------------------------------
+materialize.green.t_idx     <XXX>        index    <XXX>
+materialize.blue.t_idx      <XXX>        index    <XXX>
 
 > ALTER SCHEMA blue SWAP WITH green;
 
@@ -57,9 +57,9 @@ operator                      total_memory   total_records
 "  Stream <XXX>"              <null>         <null>
 
 > EXPLAIN ANALYZE CLUSTER CPU;
-object                      global_id    total_elapsed
-------------------------------------------------------
-materialize.blue.t_idx      <XXX>        <XXX>
+object                      global_id    part     total_elapsed
+-----------------------------------------------------------
+materialize.blue.t_idx      <XXX>        index    <XXX>
 
 # ensure we can explain mz_internal objects
 

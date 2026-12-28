@@ -8,7 +8,7 @@ adbc-driver-postgresql==1.13.0
     # via -r requirements.in
 duckdb==2.0.1
     # via -r requirements.in
-pyarrow==26.0.1
+pyarrow==27.0.0
     # via -r requirements.in
 typing-extensions==4.16.0
     # via adbc-driver-manager

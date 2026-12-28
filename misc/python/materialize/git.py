@@ -362,6 +362,8 @@ def try_get_remote_name_by_url(url: str) -> str | None:
     result = spawn.capture(["git", "remote", "--verbose"])
     for line in result.splitlines():
         remote, desc = line.split("\t")
+        # A partial clone has its filter after the kind, as in `(fetch) [blob:none]`.
+        desc = desc.split(" [")[0]
         if desc.lower() in (f"{url} (fetch)".lower(), f"{url}.git (fetch)".lower()):
             return remote
     return None
@@ -372,9 +374,15 @@ def get_remote(
     default_remote_name: str = "origin",
 ) -> str:
     url = url or get_remote_url()
-    # Alternative syntax
-    remote = try_get_remote_name_by_url(url) or try_get_remote_name_by_url(
-        url.replace("https://github.com/", "git@github.com:")
+    # Alternative syntaxes
+    remote = (
+        try_get_remote_name_by_url(url)
+        or try_get_remote_name_by_url(
+            url.replace("https://github.com/", "git@github.com:")
+        )
+        or try_get_remote_name_by_url(
+            url.replace("https://github.com/", "ssh://git@github.com/")
+        )
     )
     if not remote:
         remote = default_remote_name

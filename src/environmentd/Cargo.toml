@@ -1,7 +1,7 @@
 [package]
 name = "mz-environmentd"
 description = "Manages a single Materialize environment."
-version = "26.56.0-dev.0"
+version = "26.57.0-dev.0"
 authors = ["Materialize, Inc."]
 license = "proprietary"
 edition.workspace = true
@@ -153,6 +153,8 @@ uuid.workspace = true
 anyhow.workspace = true
 cc.workspace = true
 mz-npm = { path = "../npm" }
+# Only constrains the version that openssl-sys vendors.
+openssl-src.workspace = true
 
 [features]
 default = ["tokio-console", "mz-alloc-default"]

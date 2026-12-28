@@ -23,14 +23,13 @@
   swap in place.
 
   ## Arguments
-  - `wait` (boolean, optional): Waits for the deployment to be fully hydrated.
+  - `wait` (boolean, optional): Call `deploy_await` before the swap.
     Defaults to false. We recommend calling `deploy_await` manually and running
     additional validation checks before promoting a deployment.
-  - `poll_interval` (integer): The interval, in seconds, between each readiness
-    check. Default: '15s'.
-  - `lag_threshold` (string): The maximum lag threshold, which determines when
-    all objects in the environment are considered hydrated and it''s safe to
-    perform the cutover step. Default: '1s'.
+  - `poll_interval` (integer): Seconds between readiness checks when `wait`
+    is true. Defaults to 15.
+  - `lag_threshold` (string): Maximum allowed lag per cluster when `wait`
+    is true. Defaults to '1s'.
   - `dry_run` (boolean, optional): When `true`, prints out the sequence of
     commands dbt would execute without actually promoting the deployment, for
     validation.

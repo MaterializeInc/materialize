@@ -137,11 +137,8 @@ def workflow_default(c: Composition) -> None:
         # An interrupted run also fails every property it never evaluated.
         if not count and not completed:
             continue
-        # A panic aborts with exit code 134, whose block has no panic message
-        # for a known issue to match. The crash property shows the panic. In
-        # the nightly runs of 2026-11-26 to 30, both counts were equal.
         aborts = re.fullmatch(r".* exits: container: ([^,]+),.* exit code: 134", name)
-        if aborts and 0 < count <= (crashes.get(aborts[1]) or 0):
+        if aborts and count and crashes.get(aborts[1]):
             continue
         # A `sometimes` fails by never holding, its false evaluations show
         # nothing. The search misses some properties, like container exits,

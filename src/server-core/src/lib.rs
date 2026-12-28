@@ -520,6 +520,9 @@ impl TlsCertConfig {
         // client offers it. The preset lets the client's order decide, and
         // most clients list AES-128 first.
         builder.set_options(SslOptions::CIPHER_SERVER_PREFERENCE);
+        // Since OpenSSL 4.0, a client that disconnects without a TLS
+        // close_notify is a read error instead of an ordinary end of stream.
+        builder.set_options(SslOptions::IGNORE_UNEXPECTED_EOF);
         builder.set_ciphersuites(
             "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256",
         )?;

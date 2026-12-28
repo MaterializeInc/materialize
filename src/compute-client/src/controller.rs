@@ -968,10 +968,14 @@ impl ComputeController {
         }
 
         // Validation: storage sink collections
+        // Resolve the sink metadata early to prevent race conditions
+        let mut sink_metadata = BTreeMap::new();
         for id in dataflow.persist_sink_ids() {
-            if self.storage_collections.check_exists(id).is_err() {
-                return Err(CollectionMissing(id));
-            }
+            let metadata = self
+                .storage_collections
+                .collection_metadata(id)
+                .map_err(|_| CollectionMissing(id))?;
+            sink_metadata.insert(id, metadata);
         }
         let time_dependence = self
             .determine_time_dependence(instance_id, &dataflow, &used_imports)
@@ -999,6 +1003,7 @@ impl ComputeController {
                 dataflow,
                 import_read_holds,
                 shared_collection_state,
+                sink_metadata,
                 target_replica,
             )
             .expect("validated")
