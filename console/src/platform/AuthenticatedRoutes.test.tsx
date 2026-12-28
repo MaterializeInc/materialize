@@ -149,6 +149,13 @@ describe("AuthenticatedRoutes", () => {
           "Your Materialize plan has lapsed or is upgrading",
         ),
       ).toBeVisible();
+      // NOTE: The notice's own organization query refetches on mount. Staying
+      // blocked through a full interval keeps that refetch from passing the
+      // test without a poll.
+      await act(() => vi.advanceTimersByTimeAsync(5_000));
+      expect(
+        screen.getByText("Your Materialize plan has lapsed or is upgrading"),
+      ).toBeVisible();
 
       server.use(
         buildCloudOrganizationsResponse({
