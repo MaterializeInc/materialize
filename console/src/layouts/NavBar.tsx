@@ -243,7 +243,9 @@ export const NavBar = ({ isCollapsed, accountOnly }: NavBarProps) => {
               />
             </Box>
           )}
-          {!accountOnly && <CreateObjectButton isCollapsed={isCollapsed} />}
+          <HideIfEnvironmentDisabled>
+            <CreateObjectButton isCollapsed={isCollapsed} />
+          </HideIfEnvironmentDisabled>
           <AppConfigSwitch
             cloudConfigElement={({ runtimeConfig }) => (
               <CloudNavMenu
