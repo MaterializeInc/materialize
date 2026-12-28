@@ -287,7 +287,8 @@ async fn joining_writer_does_not_close_seconds_it_did_not_sample() {
     let flushed = a.flush(&mut pending_a, &policy, 200 * SECOND_MS).await;
     assert!(flushed.unwrap());
 
-    // `b` starts at 220s. `a` holds samples from the watermark on.
+    // The flush at 200s leaves the watermark at 195s after the 5s grace.
+    // Only `a` has samples for [195s, 220s), before `b` starts.
     let mut b = store.writer(220 * SECOND_MS).await;
     let mut pending_b = Pending::default();
     for second in 195..250 {
@@ -372,11 +373,113 @@ async fn watermark_survives_clock_rollback_and_restart() {
 
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)]
+async fn scan_survives_writer_ticks() {
+    let store = Store::new();
+    let mut writer = store.writer(0).await;
+    let mut pending = Pending::default();
+    let config = Arc::new(mz_dyncfgs::all_dyncfgs());
+    let policy = Policy::new(&config);
+    // Initialize the minute frontier at zero, then let one minute expire.
+    let now = policy.minute_retention_ms;
+    assert!(writer.flush(&mut pending, &policy, now).await.unwrap());
+
+    // Hold the scan at reader acquisition while the writer keeps ticking.
+    let (release, wait) = oneshot::channel();
+    let mut wait = Some(wait);
+    let (_tx, rx) = mpsc::channel(1);
+    let (shutdown, shutdown_rx) = oneshot::channel();
+    let (tick, mut ticks) = mpsc::unbounded_channel();
+    let mut task = Task {
+        read_handle_fn: move || {
+            wait.take()
+                .expect("scan restarted")
+                .map(Result::unwrap)
+                .boxed()
+        },
+        rx,
+        shutdown_rx,
+        pending,
+        now: NowFn::from(move || {
+            tick.send(()).unwrap();
+            now + MINUTE_MS
+        }),
+        config,
+        metrics: FreshnessHistogramMetrics::new(&MetricsRegistry::new()),
+    };
+    let mut gc = Gc::Idle;
+    let control = async {
+        for _ in 0..3 {
+            ticks.recv().await.unwrap();
+        }
+        let (_, read) = store.open().await;
+        assert!(release.send(read).is_ok(), "scan was cancelled");
+        // Wait for the staged batch to commit on a subsequent tick.
+        loop {
+            ticks.recv().await.unwrap();
+            if frontiers(&store.contents().await, Resolution::Minute) == [MINUTE_MS] {
+                break;
+            }
+        }
+        shutdown.send(()).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (result, ()) = tokio::join!(task.drive(&mut writer, &mut gc), control);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)]
+async fn longer_retention_pauses_only_the_affected_resolution() {
+    let store = Store::new();
+    let mut writer = store.writer(0).await;
+    let mut pending = Pending::default();
+    let initial = policy(HOUR_MS, 2 * HOUR_MS);
+    assert!(
+        writer
+            .flush(&mut pending, &initial, 2 * HOUR_MS)
+            .await
+            .unwrap()
+    );
+
+    // The minute frontier is at 1h. Extending retention moves the cutoff
+    // back to zero, but cannot recover the first hour.
+    let extended = policy(3 * HOUR_MS, 2 * HOUR_MS);
+    writer.sync().await.unwrap();
+    assert_eq!(writer.control.frontier(Resolution::Minute), Some(HOUR_MS));
+    assert_eq!(writer.gc_window(&extended, 2 * HOUR_MS), None);
+
+    // Hourly GC can still advance while minute GC waits.
+    let (window, mut batch) = store
+        .scan(&mut writer, &extended, 3 * HOUR_MS)
+        .await
+        .unwrap();
+    assert_eq!(window.resolution, Resolution::Hour);
+    assert!(matches!(
+        writer.commit_gc(&window, &mut batch).await.unwrap(),
+        GcCommit::Committed
+    ));
+    writer.sync().await.unwrap();
+    assert_eq!(writer.gc_window(&extended, 3 * HOUR_MS), None);
+
+    let window = writer
+        .gc_window(&extended, 4 * HOUR_MS + MINUTE_MS)
+        .unwrap();
+    assert_eq!(window.resolution, Resolution::Minute);
+    assert_eq!((window.start, window.end), (HOUR_MS, HOUR_MS + MINUTE_MS));
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)]
 async fn expiration_retracts_each_window_once() {
     let store = Store::new();
     let policy = policy(MINUTE_MS, 30 * DAY_MS);
     let mut a = store.writer(0).await;
     let mut pending = Pending::default();
+    // At minute five only the last minute is still within retention.
+    // The hour containing all five observations is still open.
     for minute in 0..5 {
         let at = minute * MINUTE_MS + 30 * SECOND_MS;
         pending.admit(
@@ -393,8 +496,7 @@ async fn expiration_retracts_each_window_once() {
         5
     );
 
-    // Two writers stage the same window. Only one batch may apply, and it
-    // must still apply after the upper has moved on.
+    // Both writers independently stage retractions for the first four minutes.
     let mut b = store.writer(now).await;
     let window = a.gc_window(&policy, now).unwrap();
     assert_eq!((window.start, window.end), (0, 4 * MINUTE_MS));
@@ -411,6 +513,8 @@ async fn expiration_retracts_each_window_once() {
     }
     let mut batch_b = batches.pop().unwrap();
     let mut batch_a = batches.pop().unwrap();
+    // Move the upper without moving the GC frontier. Writer `a` can
+    // retry its batch, but its commit must invalidate `b`'s batch.
     b.heartbeat(now + SECOND_MS).await.unwrap();
     assert!(matches!(
         a.commit_gc(&window, &mut batch_a).await.unwrap(),
@@ -423,6 +527,7 @@ async fn expiration_retracts_each_window_once() {
     batch_b.delete().await;
 
     let contents = store.contents().await;
+    // Expiring minute counts must leave the hour counts intact.
     let seconds = |resolution| -> Vec<u64> {
         let counted = counted(&contents, resolution);
         let mut seconds: Vec<_> = counted.into_iter().map(|(_, second)| second).collect();

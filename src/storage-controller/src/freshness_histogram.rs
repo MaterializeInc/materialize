@@ -15,6 +15,21 @@
 //! (see [`Record`]), so a writer never acts on state another writer has
 //! changed.
 //!
+//! One resolution, with time running left to right:
+//!
+//! ```text
+//!             GC frontier                    watermark                 now
+//!                  |                              |                      |
+//!   already gone   | next GC |   closed counts    | next flush |  grace  |
+//! -----------------+---------+--------------------+------------+---------+-->
+//!                  |-------->|                    |----------->|
+//!                   GC commit                       flush
+//! ```
+//!
+//! The arrows show how far each commit moves its boundary. GC only
+//! retracts whole expired periods. A flush closes whole seconds, leaving
+//! recent samples pending to allow for delivery delays.
+//!
 //! Counting each object-second once works through the watermark. A flush
 //! commits the samples of the seconds between the old and the new watermark
 //! together with the watermark's move. Of two writers racing to flush the same
@@ -66,7 +81,7 @@ type ReadHandle = mz_persist_client::read::ReadHandle<SourceData, (), Timestamp,
 /// The watermark scope of this writer.
 ///
 /// Every writer samples every object, so there is one scope.
-// TODO: Writers that partition the objects between them need a scope per
+// NOTE: Writers that partition the objects between them need a scope per
 // partition, and a handover protocol for an object that changes partition.
 const SCOPE: &str = "";
 
@@ -311,9 +326,9 @@ fn plan_flush(
     // Moving the watermark closes the seconds it crosses for every writer. A
     // writer that started after the watermark lacks samples that a longer
     // running writer still holds, so it waits for that writer to move the
-    // watermark past its start. A live writer does so within one flush
-    // interval plus the grace. One more interval without that happening means
-    // nobody else is flushing.
+    // watermark past its start. After two flush intervals plus the grace,
+    // assume no other writer is making progress. Advancing the watermark
+    // can discard samples held by a slower writer, but avoids waiting forever.
     let flush_interval_ms = u64::try_from(policy.flush_interval.as_millis()).unwrap_or(u64::MAX);
     let alone_at = collecting_from
         .saturating_add(ADMISSION_GRACE_MS)
@@ -486,8 +501,13 @@ impl<'a> Writer<'a> {
     /// The window ends at or before every watermark. Samples are accepted
     /// only at or after their scope's watermark, so no count can be added to
     /// the window once it is chosen.
-    // TODO: A scope created after the window was chosen breaks this. Scopes
-    // other than `SCOPE` must start at or after every frontier.
+    ///
+    /// Returns `None` if control rows are missing or neither resolution has
+    /// a complete, closed period to expire. Increasing retention can put the
+    /// cutoff behind a frontier. That resolution waits until the cutoff
+    /// passes the frontier again.
+    // NOTE: A new scope must not reopen an existing GC window. Its watermark
+    // must respect every frontier and any scan already in flight.
     fn gc_window(&self, policy: &Policy, now: u64) -> Option<gc::Window> {
         let watermark = self.control.min_watermark()?;
         for (resolution, max_periods) in GC_MAX_PERIODS {
@@ -601,19 +621,51 @@ type GcTask = AbortOnDropHandle<anyhow::Result<ProtoBatch>>;
 /// An expiration scan, from choosing its window to committing its batch.
 #[derive(Default)]
 enum Gc {
+    /// No outstanding window. A failed scan leaves us here during backoff.
     #[default]
     Idle,
+    /// The background task is building retractions for this window.
     Scanning(gc::Window, GcTask),
+    /// The batch is ready to commit or retry against a newer upper.
     Staged(gc::Window, Batch<SourceData, (), Timestamp, StorageDiff>),
 }
 
 impl Gc {
-    /// Resolves when a running scan finishes. Pends forever otherwise.
-    async fn scanned(&mut self) -> anyhow::Result<ProtoBatch> {
-        match self {
-            Gc::Scanning(_, task) => task.await,
-            Gc::Idle | Gc::Staged(..) => std::future::pending().await,
+    /// Wait for a running scan and stage its batch. On failure return to idle.
+    /// Pending if there is no scan. Safe to cancel in the writer's select.
+    async fn stage(&mut self, write: &WriteHandle) -> anyhow::Result<()> {
+        let Gc::Scanning(window, task) = self else {
+            return std::future::pending().await;
+        };
+        match task.await {
+            Ok(batch) => {
+                *self = Gc::Staged(*window, write.batch_from_transmittable_batch(batch));
+                Ok(())
+            }
+            Err(error) => {
+                *self = Gc::Idle;
+                Err(error)
+            }
         }
+    }
+
+    /// Try a staged batch once per writer tick. Keep it staged on contention.
+    async fn commit_staged(&mut self, writer: &mut Writer<'_>) -> anyhow::Result<()> {
+        // Borrow the state first. Taking it unconditionally would drop
+        // the task handle and abort any scan that spans a tick.
+        let Gc::Staged(window, batch) = self else {
+            return Ok(());
+        };
+        match writer.commit_gc(window, batch).await? {
+            GcCommit::Retry => {}
+            GcCommit::Committed => *self = Gc::Idle,
+            GcCommit::Superseded => {
+                std::mem::replace(self, Gc::Idle)
+                    .abandon(writer.write)
+                    .await;
+            }
+        }
+        Ok(())
     }
 
     /// Deletes whatever the scan has written so far.
@@ -672,19 +724,10 @@ where
                     self.metrics.dropped_late.inc_by(late);
                     continue;
                 }
-                result = gc.scanned() => {
-                    let Gc::Scanning(window, _) = std::mem::take(gc) else {
-                        unreachable!("only a running scan resolves");
-                    };
-                    match result {
-                        Ok(batch) => {
-                            let batch = writer.write.batch_from_transmittable_batch(batch);
-                            *gc = Gc::Staged(window, batch);
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "freshness histogram GC scan will retry");
-                            gc_retry_at = Instant::now() + RESTART_BACKOFF;
-                        }
+                result = gc.stage(writer.write) => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "freshness histogram GC scan will retry");
+                        gc_retry_at = Instant::now() + RESTART_BACKOFF;
                     }
                     continue;
                 }
@@ -694,17 +737,9 @@ where
             let policy = Policy::new(&self.config);
             let now = (self.now)();
 
-            if let Gc::Staged(window, mut batch) = std::mem::take(gc) {
-                match writer.commit_gc(&window, &mut batch).await {
-                    Ok(GcCommit::Committed) => {}
-                    Ok(GcCommit::Retry) => *gc = Gc::Staged(window, batch),
-                    Ok(GcCommit::Superseded) => batch.delete().await,
-                    Err(error) => {
-                        batch.delete().await;
-                        return Err(error);
-                    }
-                }
-            }
+            // Only ticks write to Persist. An unfinished scan need not
+            // delay a flush or the heartbeat that keeps the shard readable.
+            gc.commit_staged(writer).await?;
 
             let flush_due = last_flush.is_none_or(|last| last.elapsed() >= policy.flush_interval);
             if flush_due {
@@ -715,6 +750,8 @@ where
                 writer.heartbeat(now).await?;
             }
 
+            // Once idle and past any backoff, choose the next expired
+            // window from the control rows after this tick's writes.
             if matches!(gc, Gc::Idle) && Instant::now() >= gc_retry_at {
                 writer.sync().await?;
                 if let Some(window) = writer.gc_window(&policy, now) {

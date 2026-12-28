@@ -38,6 +38,9 @@ impl Window {
     }
 }
 
+/// Fetch parts that may contain counts of this resolution with period
+/// starts in the window. Missing or inconclusive statistics cannot rule
+/// out a part, even if it contains only retractions.
 fn should_fetch(
     window: &Window,
     stats: Option<&LazyPartStats>,
@@ -100,10 +103,9 @@ pub(super) async fn build(
         .await
         .map_err(|e| anyhow!("histogram GC snapshot unavailable: {e:?}"))?;
     while let Some(chunk) = cursor.next().await {
-        for (i, ((data, ()), _, diff)) in chunk.into_iter().enumerate() {
-            if i % 1024 == 0 {
-                tokio::task::yield_now().await;
-            }
+        for ((data, ()), _, diff) in chunk {
+            // A whole chunk can miss the window and never await builder.add.
+            tokio::task::consume_budget().await;
             let row = data.0.map_err(|e| anyhow!("{e}"))?;
             // NOTE: The cursor may return a row's updates unconsolidated, and
             // a negative diff among them is fine. Negating every update of
@@ -116,7 +118,6 @@ pub(super) async fn build(
             }
             builder.add(&SourceData(Ok(row)), &(), &-diff).await;
         }
-        tokio::task::yield_now().await;
     }
     // The cursor's lease on its parts lives only as long as the reader.
     drop(cursor);
