@@ -145,18 +145,18 @@ const SUBSECOND_BUCKETS: [(u64, u64); 7] = [
 /// bucket. From 10ms on, a bucket is at most an eighth as wide as its lower
 /// bound.
 pub fn bucket_bounds(lag_ms: u64) -> (u64, u64) {
-    let (start, width) = if lag_ms < SECOND_MS {
+    let (start_ms, width_ms) = if lag_ms < SECOND_MS {
         *SUBSECOND_BUCKETS
             .iter()
-            .rfind(|(start, _)| *start <= lag_ms)
-            .expect("ranges start at zero")
+            .rfind(|(start_ms, _)| *start_ms <= lag_ms)
+            .expect("ranges start_ms at zero")
     } else {
         let doubling = (lag_ms / SECOND_MS).ilog2();
         (SECOND_MS << doubling, (SECOND_MS / 8) << doubling)
     };
-    let lower = lag_ms - (lag_ms - start) % width;
+    let lower = lag_ms - (lag_ms - start_ms) % width_ms;
     // Saturates only for lags within one bucket of `u64::MAX` milliseconds.
-    (lower, lower.saturating_add(width))
+    (lower, lower.saturating_add(width_ms))
 }
 
 /// A period width at which counts are kept.

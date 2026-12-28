@@ -2636,6 +2636,8 @@ struct CollectionState {
     /// Keys are `(period, lag, labels)` triples, values are counts.
     ///
     /// If this is `None`, wallclock lag is not tracked for this collection.
+    // TODO(CPU-373): Remove the legacy histogram and its sampling code
+    // once consumers have migrated to mz_freshness_histogram.
     wallclock_lag_histogram_stash: Option<
         BTreeMap<
             (

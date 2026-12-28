@@ -171,17 +171,8 @@ pub struct CollectionManager {
     append_only_collections:
         Arc<Mutex<BTreeMap<GlobalId, (AppendOnlyWriteChannel, WriteTask, ShutdownSender)>>>,
 
-    /// The freshness histogram collection and its writer, once registered.
-    freshness_histogram: Arc<
-        Mutex<
-            Option<(
-                GlobalId,
-                FreshnessHistogramSender,
-                WriteTask,
-                ShutdownSender,
-            )>,
-        >,
-    >,
+    /// The builtin histogram writer lives for the lifetime of the controller.
+    freshness_histogram: Arc<Mutex<Option<(FreshnessHistogramSender, WriteTask, ShutdownSender)>>>,
 
     /// Amount of time we'll wait before sending a batch of inserts to Persist, for user
     /// collections.
@@ -343,7 +334,7 @@ impl CollectionManager {
             + 'static,
     {
         let mut guard = self.freshness_histogram.lock().expect("poisoned");
-        if let Some((_, _, task, _)) = &*guard {
+        if let Some((_, task, _)) = &*guard {
             if !task.is_finished() {
                 tracing::error!("Registered a collection twice! {id:?}");
                 return;
@@ -357,7 +348,7 @@ impl CollectionManager {
             config,
             metrics,
         );
-        *guard = Some((id, sender, task, shutdown_tx));
+        *guard = Some((sender, task, shutdown_tx));
     }
 
     /// Returns the sender for freshness histogram observations.
@@ -366,7 +357,7 @@ impl CollectionManager {
     /// - If the freshness histogram collection is not registered.
     pub(super) fn freshness_histogram_sender(&self) -> FreshnessHistogramSender {
         let guard = self.freshness_histogram.lock().expect("poisoned");
-        let (_, sender, _, _) = guard.as_ref().expect("freshness histogram registered");
+        let (sender, _, _) = guard.as_ref().expect("freshness histogram registered");
         sender.clone()
     }
 
@@ -402,16 +393,6 @@ impl CollectionManager {
             // Notify the task it needs to shutdown.
             //
             // We can ignore errors here because they indicate the task is already done.
-            let _ = shutdown_tx.send(());
-            return Box::pin(prev_task.map(|_| ()));
-        }
-
-        let mut histogram = self.freshness_histogram.lock().expect("poisoned");
-        if histogram
-            .as_ref()
-            .is_some_and(|(prev_id, ..)| *prev_id == id)
-        {
-            let (_, _, prev_task, shutdown_tx) = histogram.take().expect("checked above");
             let _ = shutdown_tx.send(());
             return Box::pin(prev_task.map(|_| ()));
         }
