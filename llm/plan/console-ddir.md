@@ -15,7 +15,9 @@ focus and restricts tags, attributes and links. Links target local routes or
 the configured support URL.
 React may mount a host inside an existing route. Any additional React use needs
 a documented reason at the boundary and a condition for removing it. Existing
-React pages are migration targets.
+React pages are migration targets. Keep React where it provides useful browser
+or library integrations. Measure progress by how much state, computation and
+rendering DDIR owns.
 
 Move Object Explorer first, including the search field and type controls.
 Use the same output for cluster metrics and status tables, workflow positions
@@ -32,9 +34,14 @@ The first pass opts 69 executeSqlV2 call sites into live reads and makes 39
 timers conditional on fallback. Run `yarn ddir:inventory --json` to review
 the current list. These are static counts, not measured subscription coverage.
 
+Workflow simulation and SQL comparisons now maintain local reference sets
+alongside live inputs. DDIR generates both graph cards and SVG paths, and
+renders page tabs. The worker sends changed row handles and counts after each
+sealed batch. Existing query consumers still request snapshots.
+
 Next, trace the remaining reads by route, verify fallback and reconnection,
 and replace snapshot adapters with signed input batches. Extend the DOM
-programs to the rest of the cluster tables, graph edges, notifications and
+programs to the rest of the cluster tables, notifications and
 contextual actions. Measure steady-state costs before expanding rollout.
 
 ## What we want to delete
