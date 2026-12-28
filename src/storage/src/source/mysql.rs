@@ -254,6 +254,17 @@ struct SourceOutputInfo {
     binlog_full_metadata: bool,
 }
 
+impl SourceOutputInfo {
+    /// Whether an event at `gtid` that ends ingestion of the upstream table applies to this output.
+    ///
+    /// The replication stream resumes at the least upper of all outputs, so it replays events that
+    /// precede this output or that it already committed. Sealing on one that it already committed
+    /// loses the error, because the persist sink drops updates below the output's resume upper.
+    fn ends_at(&self, gtid: &GtidPartition) -> bool {
+        self.initial_gtid_set.less_equal(gtid) && self.resume_upper.less_equal(gtid)
+    }
+}
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum ReplicationError {
     #[error(transparent)]
@@ -385,12 +396,46 @@ pub(crate) struct RewindRequest {
     pub(crate) snapshot_upper: Antichain<GtidPartition>,
 }
 
+/// What the snapshot operator reports to the replication operator for each output it snapshots.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) enum SnapshotResult {
+    /// The output is snapshotted and needs a rewind.
+    Rewind(RewindRequest),
+    /// The upstream schema is incompatible with the output, so nothing is copied. The replication
+    /// operator seals the output with `error`.
+    Seal {
+        output_index: usize,
+        error: DefiniteError,
+    },
+}
+
 /// The data output ports of an operator, one per source export in output index order.
 type DataOutputs = SharedFuel<
     GtidPartition,
     CapacityContainerBuilder<Vec<(Result<SourceMessage, DataflowError>, GtidPartition, Diff)>>,
 >;
 
+/// Emits `error` at `time` as the final update of the output at `output_index` and drops the
+/// output's capabilities.
+///
+/// The output's upper advances to the empty frontier once the error is reclocked, which persists
+/// that its ingestion has ended. A restarted dataflow excludes outputs with an empty upper. One
+/// that resumed from its last upper instead would miss every upstream change since the error.
+async fn seal_output(
+    data_outputs: &mut DataOutputs,
+    cap_set: &mut CapabilitySet<GtidPartition>,
+    output_index: usize,
+    error: DefiniteError,
+    time: &GtidPartition,
+) {
+    let cap = cap_set.delayed(time);
+    let update = (Err(error.into()), time.clone(), Diff::ONE);
+    data_outputs.give(output_index, &cap, update).await;
+    *cap_set = CapabilitySet::new();
+}
+
+/// Emits `err` to every output in `outputs` that is not sealed, and reports it as the status of
+/// the source.
 async fn return_definite_error(
     err: DefiniteError,
     outputs: &[usize],
@@ -404,14 +449,15 @@ async fn return_definite_error(
 ) {
     tracing::warn!("Returning definite error: {err}");
     for &output_index in outputs {
+        let Some(cap) = data_cap_sets[output_index].first() else {
+            continue;
+        };
         let update = (
             Err(err.clone().into()),
             GtidPartition::new_range(Uuid::minimum(), Uuid::maximum(), GtidState::MAX),
             Diff::ONE,
         );
-        data_outputs
-            .give(output_index, &data_cap_sets[output_index][0], update)
-            .await;
+        data_outputs.give(output_index, cap, update).await;
     }
     definite_error_handle.give(
         &definite_error_cap_set[0],

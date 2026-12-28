@@ -52,10 +52,15 @@ where
             // desc is compatible with the new desc.
             outputs
                 .into_iter()
-                .filter_map(|output| match &cur_schemas.get(table) {
+                .filter_map(|output| match cur_schemas.get(table) {
                     None => Some((output, DefiniteError::TableDropped(table.to_string()))),
+                    // `schema_info` lists tables and columns in separate queries. A table dropped
+                    // between the two has no columns.
+                    Some(schema) if schema.columns.is_empty() => {
+                        Some((output, DefiniteError::TableDropped(table.to_string())))
+                    }
                     Some(schema) => {
-                        let new_desc = (*schema).clone().to_desc(
+                        let new_desc = schema.clone().to_desc(
                             Some(&BTreeSet::from_iter(
                                 output.text_columns.iter().map(|s| s.as_str()),
                             )),

@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::pin::Pin;
 
 use mysql_async::BinlogStream;
@@ -20,7 +20,9 @@ use mz_storage_types::sources::mysql::{GtidPartition, GtidState};
 
 use crate::metrics::source::mysql::MySqlSourceMetrics;
 use crate::source::RawSourceCreationConfig;
-use crate::source::mysql::{DataOutputs, MySqlTableName, RewindRequest, SourceOutputInfo};
+use crate::source::mysql::{
+    DataOutputs, DefiniteError, MySqlTableName, RewindRequest, SourceOutputInfo, seal_output,
+};
 
 /// A container to hold various context information for the replication process, used when
 /// processing events from the binlog stream.
@@ -34,7 +36,6 @@ pub(super) struct ReplContext<'a> {
     pub(super) data_cap_sets: &'a mut [CapabilitySet<GtidPartition>],
     // Owned values:
     pub(super) rewinds: BTreeMap<usize, RewindRequest>,
-    pub(super) errored_outputs: BTreeSet<usize>,
     /// Whether ports without a pending rewind advance on their own instead of in lockstep.
     concurrent_replication: bool,
     data_upper: Antichain<GtidPartition>,
@@ -63,11 +64,32 @@ impl<'a> ReplContext<'a> {
             data_outputs,
             data_cap_sets,
             rewinds,
-            errored_outputs: BTreeSet::new(),
             concurrent_replication,
             data_upper: Antichain::from_elem(GtidPartition::minimum()),
             data_upper_stale: false,
         }
+    }
+
+    /// Returns the outputs of `table` that are not sealed.
+    pub(super) fn unsealed_outputs(&self, table: &MySqlTableName) -> Vec<&'a SourceOutputInfo> {
+        let table_info = self.table_info;
+        table_info
+            .get(table)
+            .into_iter()
+            .flatten()
+            .filter(|output| !self.data_cap_sets[output.output_index].is_empty())
+            .collect()
+    }
+
+    /// Ends ingestion of the output at `output_index` with `error` at `gtid`.
+    pub(super) async fn seal(
+        &mut self,
+        output_index: usize,
+        error: DefiniteError,
+        gtid: &GtidPartition,
+    ) {
+        let cap_set = &mut self.data_cap_sets[output_index];
+        seal_output(self.data_outputs, cap_set, output_index, error, gtid).await;
     }
 
     /// Records `new_upper` as the data frontier. The data capability sets advance to it at the
@@ -114,16 +136,22 @@ impl<'a> ReplContext<'a> {
             res
         });
 
+        let unsealed = self
+            .data_cap_sets
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, cap_set)| !cap_set.is_empty());
+
         // A pending rewind emits negated snapshot data at the minimum timestamp. Its port has to
         // keep the minimum capability until the rewind resolves.
         if self.concurrent_replication {
-            for (output_index, cap_set) in self.data_cap_sets.iter_mut().enumerate() {
+            for (output_index, cap_set) in unsealed {
                 if !self.rewinds.contains_key(&output_index) {
                     cap_set.downgrade(new_upper.elements());
                 }
             }
         } else if self.rewinds.is_empty() {
-            for cap_set in self.data_cap_sets.iter_mut() {
+            for (_, cap_set) in unsealed {
                 cap_set.downgrade(new_upper.elements());
             }
         }

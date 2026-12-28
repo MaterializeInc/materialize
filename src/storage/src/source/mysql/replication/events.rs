@@ -11,7 +11,6 @@ use itertools::Itertools;
 use sqlparser::ast::{ObjectName, ObjectNamePart, ObjectType, Statement};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
-use std::collections::BTreeMap;
 
 use maplit::btreemap;
 use mysql_async::binlog::events::{OptionalMetaExtractor, QueryEvent, RowsEventData};
@@ -23,11 +22,10 @@ use mz_storage_types::sources::mysql::GtidPartition;
 use timely::progress::Timestamp;
 use tracing::trace;
 
-use crate::source::mysql::SourceOutputInfo;
 use crate::source::types::SourceMessage;
 
 use super::super::schemas::verify_schemas;
-use super::super::{DefiniteError, MySqlTableName, TransientError};
+use super::super::{DefiniteError, MySqlTableName, TransientError, seal_output};
 use super::context::ReplContext;
 
 const DIALECT: MySqlDialect = MySqlDialect {};
@@ -127,7 +125,12 @@ pub(super) async fn handle_query_event(
                 &current_schema,
             )?;
             is_complete_event = true;
-            if ctx.table_info.contains_key(&table) {
+            let outputs: Vec<_> = ctx
+                .unsealed_outputs(&table)
+                .into_iter()
+                .filter(|output| output.ends_at(new_gtid))
+                .collect();
+            if !outputs.is_empty() {
                 trace!(%id, "timely-{worker_id} DDL change detected \
                        for {table:?}");
                 // The schema check below opens a connection to MySQL and waits on it. Timely
@@ -140,7 +143,6 @@ pub(super) async fn handle_query_event(
                 // Rewinds aren't a worry either. Rows events send rewinds before they return,
                 // and none are left waiting by the time we get here.
                 ctx.downgrade_data_cap_sets();
-                let info = &ctx.table_info[&table];
                 let mut conn = ctx
                     .connection_config
                     .connect(
@@ -149,16 +151,12 @@ pub(super) async fn handle_query_event(
                     )
                     .await?;
                 for (err_output, err) in
-                    verify_schemas(&mut *conn, btreemap! { &table => info }).await?
+                    verify_schemas(&mut *conn, btreemap! { &table => outputs }).await?
                 {
                     tracing::warn!(%id, "timely-{worker_id} DDL change \
                            verification error for {table:?}[{}]: {err:?}",
                            err_output.output_index);
-                    let output_index = err_output.output_index;
-                    let gtid_cap = ctx.data_cap_sets[output_index].delayed(new_gtid);
-                    let update = (Err(err.into()), new_gtid.clone(), Diff::ONE);
-                    ctx.data_outputs.give(output_index, &gtid_cap, update).await;
-                    ctx.errored_outputs.insert(output_index);
+                    ctx.seal(err_output.output_index, err, new_gtid).await;
                 }
             }
         }
@@ -166,36 +164,15 @@ pub(super) async fn handle_query_event(
         (Some("drop"), Some("table")) => {
             let dropped_tables = drop_table_identifiers(&current_schema, &query)?;
 
-            // Sources referencing the dropped table name that were created before the table was dropped. Before is determined
-            // by looking at the initial gtid set for the source and ensuring that's before the new gtid.
-            let sources_to_drop: BTreeMap<&MySqlTableName, Vec<&SourceOutputInfo>> = dropped_tables
-                .iter()
-                .filter_map(|table_name| {
-                    ctx.table_info
-                        .get_key_value(table_name)
-                        .map(|(name, info)| {
-                            let kept = info
-                                .iter()
-                                .filter(|output| {
-                                    !ctx.errored_outputs.contains(&output.output_index)
-                                    // Only drop sources that were created before the table was dropped.
-                                    && output.initial_gtid_set.less_equal(new_gtid)
-                                })
-                                .collect();
-                            (name, kept)
-                        })
-                })
-                .collect();
             is_complete_event = true;
-            for (table_name, outputs) in sources_to_drop {
-                tracing::info!(%id, "timely-{worker_id} DDL change dropped outputs: {outputs:?}");
-                for output in outputs {
-                    let err = DefiniteError::TableDropped(table_name.to_string());
-                    let output_index = output.output_index;
-                    let gtid_cap = ctx.data_cap_sets[output_index].delayed(new_gtid);
-                    let update = (Err(err.into()), new_gtid.clone(), Diff::ONE);
-                    ctx.data_outputs.give(output_index, &gtid_cap, update).await;
-                    ctx.errored_outputs.insert(output_index);
+            for table in &dropped_tables {
+                for output in ctx.unsealed_outputs(table) {
+                    if !output.ends_at(new_gtid) {
+                        continue;
+                    }
+                    tracing::info!(%id, "timely-{worker_id} DDL change dropped output: {output:?}");
+                    let err = DefiniteError::TableDropped(table.to_string());
+                    ctx.seal(output.output_index, err, new_gtid).await;
                 }
             }
         }
@@ -214,24 +191,14 @@ pub(super) async fn handle_query_event(
                 table_ident(second, &current_schema)?
             };
             is_complete_event = true;
-            if ctx.table_info.contains_key(&table) {
+            for output in ctx.unsealed_outputs(&table) {
+                if !output.ends_at(new_gtid) {
+                    continue;
+                }
                 trace!(%id, "timely-{worker_id} TRUNCATE detected \
                        for {table:?}");
-                if let Some(info) = ctx.table_info.get(&table) {
-                    for output in info {
-                        let output_index = output.output_index;
-                        let gtid_cap = ctx.data_cap_sets[output_index].delayed(new_gtid);
-                        let update = (
-                            Err(DataflowError::from(DefiniteError::TableTruncated(
-                                table.to_string(),
-                            ))),
-                            new_gtid.clone(),
-                            Diff::ONE,
-                        );
-                        ctx.data_outputs.give(output_index, &gtid_cap, update).await;
-                        ctx.errored_outputs.insert(output_index);
-                    }
-                }
+                let err = DefiniteError::TableTruncated(table.to_string());
+                ctx.seal(output.output_index, err, new_gtid).await;
             }
         }
         // Detect `COMMIT` statements which signify the end of a transaction on non-XA capable
@@ -328,32 +295,45 @@ pub(super) async fn handle_rows_event(
         &*table_map_event.table_name(),
     );
 
-    let outputs = ctx.table_info.get(&table).map(|outputs| {
-        outputs
-            .into_iter()
-            .filter(|output| !ctx.errored_outputs.contains(&output.output_index))
-            .collect::<Vec<_>>()
-    });
-    let outputs = match outputs {
-        Some(outputs) => outputs,
-        None => {
-            // We don't know about this table, or there are no un-errored outputs for it.
-            return Ok(());
-        }
-    };
+    let mut outputs = ctx.unsealed_outputs(&table);
+    if outputs.is_empty() {
+        // We don't know about this table, or all of its outputs are sealed.
+        return Ok(());
+    }
 
     trace!(%id, "timely-{worker_id} handling RowsEvent for {table:?}");
+
+    // We can check here if the binlog has full row metadata by looking at the column name optional
+    // metadata, which is only present if full metadata is enabled.
+    let optional_metadata = OptionalMetaExtractor::new(table_map_event.iter_optional_meta())?;
+    let has_full_metadata = optional_metadata.iter_column_name().next().is_some();
+    if !has_full_metadata {
+        let undecodable: Vec<_> = outputs
+            .extract_if(.., |output| output.binlog_full_metadata)
+            .collect();
+        for output in undecodable {
+            if !output.ends_at(new_gtid) {
+                continue;
+            }
+            let err = DefiniteError::ValueDecodeError(format!(
+                "Table {0} was created with binlog_row_metadata=FULL but binlog_row_metadata has since been set to a different value, meaning we cannot reliably decode the columns",
+                output.table_name
+            ));
+            // `ReplContext::seal` would borrow all of `ctx`, but `table_map_event` borrows its stream.
+            let output_index = output.output_index;
+            let cap_set = &mut ctx.data_cap_sets[output_index];
+            seal_output(ctx.data_outputs, cap_set, output_index, err, new_gtid).await;
+        }
+        if outputs.is_empty() {
+            return Ok(());
+        }
+    }
 
     // Capabilities for this event, one per output in `outputs`.
     let gtid_caps: Vec<_> = outputs
         .iter()
         .map(|output| ctx.data_cap_sets[output.output_index].delayed(new_gtid))
         .collect();
-
-    // We can check here if the binlog has full row metadata by looking at the column name optional
-    // metadata, which is only present if full metadata is enabled.
-    let optional_metadata = OptionalMetaExtractor::new(table_map_event.iter_optional_meta())?;
-    let has_full_metadata = optional_metadata.iter_column_name().next().is_some();
 
     // Iterate over the rows in this RowsEvent. Each row is a pair of 'before_row', 'after_row',
     // to accomodate for updates and deletes (which include a before_row),
@@ -387,33 +367,23 @@ pub(super) async fn handle_rows_event(
             let row = mysql_async::Row::try_from(binlog_row)?;
             for ((output, row_val), gtid_cap) in outputs.iter().repeat_clone(row).zip_eq(&gtid_caps)
             {
-                let event = if !has_full_metadata && output.binlog_full_metadata {
-                    ctx.errored_outputs.insert(output.output_index);
-                    Err(DataflowError::from(DefiniteError::ValueDecodeError(
-                        format!(
-                            "Table {0} was created with binlog_row_metadata=FULL but binlog_row_metadata has since been set to a different value, meaning we cannot reliably decode the columns",
-                            output.table_name
-                        ),
-                    )))
-                } else {
-                    match pack_mysql_row(
-                        &mut final_row,
-                        row_val,
-                        &output.desc,
-                        Some(&gtid_str),
-                        output.binlog_full_metadata,
-                    ) {
-                        Ok(row) => Ok(SourceMessage {
-                            key: Row::default(),
-                            value: row,
-                            metadata: Row::default(),
-                        }),
-                        // Produce a DefiniteError in the stream for any rows that fail to decode
-                        Err(err @ MySqlError::ValueDecodeError { .. }) => Err(DataflowError::from(
-                            DefiniteError::ValueDecodeError(err.to_string()),
-                        )),
-                        Err(err) => Err(err)?,
-                    }
+                let event = match pack_mysql_row(
+                    &mut final_row,
+                    row_val,
+                    &output.desc,
+                    Some(&gtid_str),
+                    output.binlog_full_metadata,
+                ) {
+                    Ok(row) => Ok(SourceMessage {
+                        key: Row::default(),
+                        value: row,
+                        metadata: Row::default(),
+                    }),
+                    // Produce a DefiniteError in the stream for any rows that fail to decode
+                    Err(err @ MySqlError::ValueDecodeError { .. }) => Err(DataflowError::from(
+                        DefiniteError::ValueDecodeError(err.to_string()),
+                    )),
+                    Err(err) => Err(err)?,
                 };
 
                 let output_index = output.output_index;

@@ -113,6 +113,10 @@ pub(crate) fn render<'scope>(
             let commit_loop = async {
                 while let Some(uppers) = resume_uppers.next().await {
                     for (id, frontier) in &uppers.exports {
+                        // The frontier of a sealed export is empty. Its last offset stays in place.
+                        if frontier.is_empty() {
+                            continue;
+                        }
                         if let Some(stat) = config.statistics.get(id) {
                             stat.set_offset_committed(aggregate_mysql_frontier(frontier));
                         }

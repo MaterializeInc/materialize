@@ -81,8 +81,8 @@ use crate::source::RawSourceCreationConfig;
 use crate::source::types::{SharedFuel, SignaledFuture, SourceMessage, StackedCollection};
 
 use super::{
-    DefiniteError, ReplicationError, RewindRequest, SourceOutputInfo, TransientError,
-    return_definite_error, validate_mysql_repl_settings,
+    DefiniteError, ReplicationError, SnapshotResult, SourceOutputInfo, TransientError,
+    return_definite_error, seal_output, validate_mysql_repl_settings,
 };
 
 mod context;
@@ -106,7 +106,7 @@ pub(crate) fn render<'scope>(
     config: RawSourceCreationConfig,
     connection: MySqlSourceConnection,
     source_outputs: Vec<SourceOutputInfo>,
-    rewind_stream: StreamVec<'scope, GtidPartition, RewindRequest>,
+    rewind_stream: StreamVec<'scope, GtidPartition, SnapshotResult>,
     metrics: MySqlSourceMetrics,
 ) -> (
     Vec<StackedCollection<'scope, GtidPartition, Result<SourceMessage, DataflowError>>>,
@@ -276,7 +276,26 @@ pub(crate) fn render<'scope>(
             let mut rewinds = BTreeMap::new();
             while let Some(event) = rewind_input.next().await {
                 if let AsyncEvent::Data(_, data) = event {
-                    for req in data {
+                    for result in data {
+                        let req = match result {
+                            SnapshotResult::Rewind(req) => req,
+                            SnapshotResult::Seal {
+                                output_index,
+                                error,
+                            } => {
+                                // Nothing was copied, so the error takes the place of the
+                                // snapshot at the minimum.
+                                seal_output(
+                                    &mut data_outputs,
+                                    &mut data_cap_sets[output_index],
+                                    output_index,
+                                    error,
+                                    &GtidPartition::minimum(),
+                                )
+                                .await;
+                                continue;
+                            }
+                        };
                         // Check that the replication stream will be resumed from the snapshot point or before.
                         if !PartialOrder::less_equal(&resume_upper, &req.snapshot_upper) {
                             let err = DefiniteError::BinlogMissingResumePoint(

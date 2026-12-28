@@ -148,8 +148,8 @@ use crate::statistics::SourceStatistics;
 
 use super::schemas::verify_schemas;
 use super::{
-    DefiniteError, MySqlTableName, ReplicationError, RewindRequest, SourceOutputInfo,
-    TransientError, return_definite_error, validate_mysql_repl_settings,
+    DefiniteError, MySqlTableName, ReplicationError, RewindRequest, SnapshotResult,
+    SourceOutputInfo, TransientError, return_definite_error, validate_mysql_repl_settings,
 };
 
 /// The raw (unquoted) name and scalar type of a table's primary key, when it is a
@@ -693,7 +693,7 @@ pub(crate) fn render<'scope>(
     metrics: MySqlSnapshotMetrics,
 ) -> (
     Vec<StackedCollection<'scope, GtidPartition, Result<SourceMessage, DataflowError>>>,
-    StreamVec<'scope, GtidPartition, RewindRequest>,
+    StreamVec<'scope, GtidPartition, SnapshotResult>,
     StreamVec<'scope, GtidPartition, ReplicationError>,
     PressOnDropButton,
 ) {
@@ -920,11 +920,11 @@ pub(crate) fn render<'scope>(
                     if !config.responsible_for(&output.table_name) {
                         continue;
                     }
-                    let output_index = output.output_index;
-                    let update = (Err(err.clone().into()), GtidPartition::minimum(), Diff::ONE);
-                    raw_handles
-                        .give(output_index, &data_cap_sets[output_index][0], update)
-                        .await;
+                    let seal = SnapshotResult::Seal {
+                        output_index: output.output_index,
+                        error: err.clone(),
+                    };
+                    rewinds_handle.give(&rewind_cap_set[0], seal);
                     tracing::warn!(%id, "timely-{worker_id} stopping snapshot of output {output:?} \
                                 due to schema mismatch");
                 }
@@ -967,7 +967,7 @@ pub(crate) fn render<'scope>(
                                 output_index: output.output_index,
                                 snapshot_upper: snapshot_gtid_frontier.clone(),
                             };
-                            rewinds_handle.give(&rewind_cap_set[0], req);
+                            rewinds_handle.give(&rewind_cap_set[0], SnapshotResult::Rewind(req));
                         }
                     }
                     *rewind_cap_set = CapabilitySet::new();
