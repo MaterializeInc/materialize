@@ -2467,6 +2467,39 @@ def workflow_replacement_mvs(c: Composition, parser: WorkflowArgumentParser) -> 
         wait_for_sink_running(c, "event_sink")
 
 
+def workflow_replacement_transition(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    """The deployment that makes a schema ``SET api = stable`` still swaps it, so
+    dependents of its changed MVs in other schemas must be redeployed."""
+    setup_base(c)
+
+    for args in (
+        ["apply"],
+        ["stage", "--deploy-id", "rt1", "--allow-dirty"],
+        ["wait", "rt1", "--timeout", "300", "--allowed-lag", "86400"],
+        ["promote", "rt1", "--no-ready-check"],
+    ):
+        run_mz_deploy(c, "replacement-transition/v1", *args)
+
+    with c.test_case("transition-to-stable-redeploys-cross-schema-dependent"):
+        # v2 makes `core` stable and changes `core.event_totals`. The dependent
+        # `report.event_report` is unchanged.
+        result = run_mz_deploy(
+            c,
+            "replacement-transition/v2",
+            "stage",
+            "--deploy-id",
+            "rt2",
+            "--allow-dirty",
+            "--dry-run",
+            "--output",
+            "json",
+        )
+        schemas = {o["schema"] for o in json.loads(result.stdout)["objects"]}
+        assert schemas == {"core", "report"}, f"unexpected staged schemas: {schemas}"
+
+
 def workflow_concurrent_deploys(c: Composition, parser: WorkflowArgumentParser) -> None:
     """Exercise concurrent non-overlapping deployments.
 
