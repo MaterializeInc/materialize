@@ -8,7 +8,11 @@
 // by the Apache License, Version 2.0.
 
 import * as Sentry from "@sentry/react";
-import { useSuspenseQuery } from "@tanstack/react-query";
+import {
+  focusManager,
+  useQueryClient,
+  useSuspenseQuery,
+} from "@tanstack/react-query";
 import { add, Duration, formatDuration, sub } from "date-fns";
 import deepEqual from "fast-deep-equal";
 import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
@@ -452,18 +456,41 @@ export const usePollEnvironmentHealth = (options: {
   const mergeEnvironments = useSetAtom(mergeEnvironmentsWithHealth);
   const cloudRegions = useAtomValue(cloudRegionsSelector);
   const appConfig = useAtomValue(appConfigAtom);
+  const queryClient = useQueryClient();
 
   // appConfig is intentionally excluded from queryKey — appConfig.consoleUrl
   // is a live window.location reference that changes on every navigation,
   // which would mint a new cache key on each route change and cause
   // useSuspenseQuery to re-throw. mergeEnvironments is a stable useSetAtom
   // reference.
-  // eslint-disable-next-line @tanstack/query/exhaustive-deps
-  useSuspenseQuery<EnvironmentsPoll>({
-    queryKey: [
+  const queryKey = React.useMemo(
+    () => [
       ...environmentQueryKeys.environmentHealth(cloudRegions),
       canAccessDatabase,
     ],
+    [cloudRegions, canAccessDatabase],
+  );
+
+  // Returning to the tab checks every region. React Query's own refetch on
+  // focus is turned off below because it would check only the regions whose
+  // scheduled time has arrived.
+  React.useEffect(
+    () =>
+      focusManager.subscribe((focused) => {
+        if (!focused) return;
+        queryClient.setQueryData<EnvironmentsPoll>(
+          queryKey,
+          (poll) => poll && { ...poll, nextPollAt: new Map() },
+        );
+        void queryClient.refetchQueries({ queryKey, exact: true });
+      }),
+    [queryClient, queryKey],
+  );
+
+  // eslint-disable-next-line @tanstack/query/exhaustive-deps
+  useSuspenseQuery<EnvironmentsPoll>({
+    queryKey,
+    refetchOnWindowFocus: false,
     refetchInterval: (query) => {
       if (!canAccessDatabase) return false;
       const nextPollAt = query.state.data?.nextPollAt;
@@ -471,7 +498,7 @@ export const usePollEnvironmentHealth = (options: {
       const earliest = Math.min(...nextPollAt.values());
       return Math.max(earliest - Date.now(), SPIN_UP_POLL_INTERVAL_MS);
     },
-    queryFn: async ({ client, queryKey }): Promise<EnvironmentsPoll> => {
+    queryFn: async ({ client }): Promise<EnvironmentsPoll> => {
       return Sentry.startSpan(
         {
           name: "poll-environment-health",
@@ -489,18 +516,15 @@ export const usePollEnvironmentHealth = (options: {
             canAccessDatabase,
             isDue,
           });
+          // Scheduling from the end of the poll keeps a slow health check from
+          // shortening the wait before the next one.
+          const finishedAt = Date.now();
 
-          const environments: EnvironmentsWithHealth = new Map();
-          for (const regionId of cloudRegions.keys()) {
-            const environment = isDue(regionId)
-              ? polled.get(regionId)
-              : previous?.environments.get(regionId);
-            if (environment) environments.set(regionId, environment);
-          }
-          // Self-managed and impersonation fetch one environment outside
-          // cloudRegions.
-          for (const [regionId, environment] of polled) {
-            if (!environments.has(regionId)) {
+          // A region fetched in this poll takes the fresh result and a new
+          // schedule. A skipped region keeps its previous result and schedule.
+          const environments: EnvironmentsWithHealth = new Map(polled);
+          for (const [regionId, environment] of previous?.environments ?? []) {
+            if (!polled.has(regionId) && !isDue(regionId)) {
               environments.set(regionId, environment);
             }
           }
@@ -521,9 +545,9 @@ export const usePollEnvironmentHealth = (options: {
             const previousNextPollAt = previous?.nextPollAt.get(regionId);
             nextPollAt.set(
               regionId,
-              !isDue(regionId) && previousNextPollAt !== undefined
+              !polled.has(regionId) && previousNextPollAt !== undefined
                 ? previousNextPollAt
-                : startedAt +
+                : finishedAt +
                     regionPollIntervalMs({
                       environment,
                       creatingSince: creatingSince.get(regionId),

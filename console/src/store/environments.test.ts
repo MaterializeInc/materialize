@@ -7,9 +7,10 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+import { focusManager, useQueryClient } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { useAtomValue } from "jotai";
-import { http, HttpResponse } from "msw";
+import { delay, http, HttpResponse } from "msw";
 
 import { buildRegionQueryKey } from "~/api/buildQueryKeySchema";
 import NetworkPolicyError from "~/api/materialize/NetworkPolicyError";
@@ -24,6 +25,8 @@ import {
   badRequestHandler,
   successfulHealthCheckResponse,
 } from "~/api/mocks/materializeHandlers";
+import { SelfManagedAppConfig } from "~/config/AppConfig";
+import { appConfigAtom } from "~/config/store";
 import { getStore, resetStore } from "~/jotai";
 import {
   createProviderWrapper,
@@ -643,6 +646,81 @@ describe("store/environments", () => {
       ).toEqual(expect.objectContaining({ state: "unknown" }));
       expect(requests["eu-west-1"]).toBe(1);
       expect(requests["us-east-1"]).toBe(1);
+    });
+
+    it("checks every region when the tab regains focus", async () => {
+      const requests = countRegionRequests(() => healthyRegionResponse());
+      await pollFor(0);
+      expect(requests).toEqual({ "us-east-1": 1, "eu-west-1": 1 });
+
+      try {
+        act(() => focusManager.setFocused(false));
+        act(() => focusManager.setFocused(true));
+        await waitFor(() => {
+          expect(requests).toEqual({ "us-east-1": 2, "eu-west-1": 2 });
+        });
+      } finally {
+        focusManager.setFocused(undefined);
+      }
+    });
+
+    it("uses a self-managed health check that runs before its scheduled time", async () => {
+      server.use(successfulHealthCheckResponse);
+      const store = getStore();
+      const { result } = renderHook(
+        () => {
+          usePollEnvironmentHealth({
+            intervalMs: 30_000,
+            canAccessDatabase: true,
+          });
+          return useQueryClient();
+        },
+        {
+          wrapper: await createProviderWrapper({
+            store,
+            initializeState: ({ set }) =>
+              set(appConfigAtom, new SelfManagedAppConfig()),
+          }),
+        },
+      );
+      await waitFor(() => {
+        expect([
+          ...(store.get(environmentsWithHealth)?.values() ?? []),
+        ]).toEqual([
+          expect.objectContaining({
+            status: expect.objectContaining({ health: "healthy" }),
+          }),
+        ]);
+      });
+
+      server.use(
+        http.post("*/api/sql", () => new HttpResponse(null, { status: 500 })),
+      );
+      await act(() => result.current.refetchQueries());
+
+      expect([...(store.get(environmentsWithHealth)?.values() ?? [])]).toEqual([
+        expect.objectContaining({
+          status: expect.objectContaining({ health: "crashed" }),
+        }),
+      ]);
+    });
+
+    it("waits the full interval after a slow health check before the next poll", async () => {
+      const threeMinutesAgo = new Date(Date.now() - 3 * 60_000).toISOString();
+      const requests = countRegionRequests(() =>
+        healthyRegionResponse(threeMinutesAgo),
+      );
+      server.use(
+        http.post("*/api/sql", async () => {
+          await delay(2_000);
+          return new HttpResponse(null, { status: 500 });
+        }),
+      );
+
+      // The next poll is due 5 seconds after the first one ends.
+      await pollFor(3_500);
+
+      expect(requests).toEqual({ "us-east-1": 1, "eu-west-1": 1 });
     });
 
     it("slows down once a new environment is healthy", async () => {
