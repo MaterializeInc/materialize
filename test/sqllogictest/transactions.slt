@@ -1392,6 +1392,20 @@ SELECT * FROM blue_t1 LIMIT 1;
 ----
 10
 
+# An object created in the same transaction cannot be read either.
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE SOURCE s FROM LOAD GENERATOR COUNTER;
+
+statement error transactions which modify objects are restricted to just modifying objects
+SELECT count(*) FROM s;
+
+statement ok
+ROLLBACK;
+
 # Make sure SHOW COLUMNS does not use a different cluster during a transaction.
 #
 # SHOW COLUMNS is planned separately from other SHOW statements, and previously it would ignore
