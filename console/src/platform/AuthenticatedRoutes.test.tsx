@@ -8,6 +8,8 @@
 // by the Apache License, Version 2.0.
 
 import { act, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useAtomValue } from "jotai";
 import { http, HttpResponse } from "msw";
 import React from "react";
 
@@ -20,6 +22,11 @@ import {
   type ITeamUserPermission,
   useAuthUser,
 } from "~/external-library-wrappers/frontegg";
+import EnvironmentSelect from "~/layouts/EnvironmentSelect";
+import {
+  currentRegionIdAtom,
+  environmentsWithHealth,
+} from "~/store/environments";
 import {
   healthyEnvironment,
   renderComponent,
@@ -36,9 +43,31 @@ vi.mock("~/components/AppInitializer", () => ({
 vi.mock("~/layouts/BaseLayout", () => ({
   BaseLayout: ({ children }: React.PropsWithChildren) => children,
 }));
-vi.mock("~/platform/query-history/QueryHistoryRoutes", () => ({
-  default: () => <div>Query History</div>,
+// A region page that suspends forever in `mockSlowRegion.id`, so a test can
+// see what stays on screen while a newly selected region loads.
+const mockSlowRegion = vi.hoisted(() => ({
+  id: undefined as string | undefined,
+  promise: new Promise<never>(() => {}),
 }));
+vi.mock("~/platform/query-history/QueryHistoryRoutes", () => {
+  const RegionPage = () => {
+    const regionId = useAtomValue(currentRegionIdAtom);
+    if (regionId === mockSlowRegion.id) throw mockSlowRegion.promise;
+    return (
+      <>
+        <div>Query History</div>
+        <div>Showing {regionId as string}</div>
+      </>
+    );
+  };
+  return {
+    default: () => (
+      <React.Suspense fallback={<div>Loading region page</div>}>
+        <RegionPage />
+      </React.Suspense>
+    ),
+  };
+});
 vi.mock("~/platform/support/SupportPage", () => ({
   default: () => <div>Support page</div>,
 }));
@@ -229,6 +258,49 @@ describe("AuthenticatedRoutes", () => {
     });
 
     expect(await screen.findByText("Query History")).toBeVisible();
+  });
+
+  it("replaces the previous region's page while the newly selected region loads", async () => {
+    mockSlowRegion.id = "aws/eu-west-1";
+    vi.mocked(useAuthUser).mockReturnValue(dummyValidUser);
+    const startPath = "/regions/aws-us-east-1/query-history";
+    // NOTE: EnvironmentSelect builds the new path from window.location, which
+    // the test's memory router doesn't update.
+    window.history.replaceState({}, "", startPath);
+    const user = userEvent.setup();
+    try {
+      await renderComponent(
+        <>
+          <EnvironmentSelect user={dummyValidUser} />
+          <AuthenticatedRoutes />
+        </>,
+        {
+          initialRouterEntries: [startPath],
+          initializeState: ({ set }) => {
+            set(appConfigAtom, new CloudAppConfig());
+            set(currentRegionIdAtom, "aws/us-east-1");
+            set(
+              environmentsWithHealth,
+              new Map([
+                ["aws/us-east-1", healthyEnvironment],
+                ["aws/eu-west-1", healthyEnvironment],
+              ]),
+            );
+          },
+        },
+      );
+      expect(await screen.findByText("Showing aws/us-east-1")).toBeVisible();
+
+      await user.click(screen.getByLabelText("Environment"));
+      await user.click(await screen.findByText("aws/eu-west-1"));
+
+      expect(await screen.findByText("Loading region page")).toBeVisible();
+      expect(
+        screen.queryByText("Showing aws/us-east-1"),
+      ).not.toBeInTheDocument();
+    } finally {
+      mockSlowRegion.id = undefined;
+    }
   });
 
   it("renders the support page in Cloud", async () => {

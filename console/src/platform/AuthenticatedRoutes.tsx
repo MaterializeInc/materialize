@@ -323,7 +323,10 @@ const EnvironmentRoutes = () => {
 
   return (
     <ShellWebsocketProvider regionId={regionId} organizationId={organizationId}>
-      <SentryRoutes>
+      {/* A region switch runs in a transition, which keeps a suspended page's
+          previous content on screen. Its actions would already target the new
+          region, so remount the pages to show their loading state instead. */}
+      <SentryRoutes key={regionId}>
         <Route
           path={HOME_PAGE_SLUG}
           element={
