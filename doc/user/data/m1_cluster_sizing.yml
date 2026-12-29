@@ -5,6 +5,12 @@ columns:
   - column: "Notes"
 
 rows:
+  - Cluster size: "**M.1-pico**"
+    "Compute Credits/Hour": "0.09"
+    Total Capacity: "13 GiB"
+    Per Process Capacity: "13 GiB" # Not displayed; just to keep the math clear
+    Processes: "1" # Not displayed; just to keep the math clear
+
   - Cluster size: "**M.1-nano**"
     "Compute Credits/Hour": "0.75"
     Total Capacity: "26 GiB"
