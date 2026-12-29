@@ -95,8 +95,9 @@ const EnableRegionContent = ({ user }: { user: User }) => {
             fontSize="16px"
             color={colors.foreground.secondary}
           >
-            Every new region starts with a default <code>25cc</code> quickstart
-            cluster for trying out Materialize. This cluster accrues a{" "}
+            Every new region starts with a default <code>M.1-pico</code>{" "}
+            quickstart cluster for trying out Materialize. This cluster accrues
+            a{" "}
             <TextLink
               href={docUrls["/docs/administration/billing/"]}
               target="_blank"
