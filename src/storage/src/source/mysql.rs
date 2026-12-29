@@ -255,12 +255,12 @@ struct SourceOutputInfo {
 }
 
 impl SourceOutputInfo {
-    /// Whether an event at `gtid` that ends ingestion of the upstream table applies to this output.
+    /// Whether an event at `gtid` still has to be applied to this output.
     ///
     /// The replication stream resumes at the least upper of all outputs, so it replays events that
     /// precede this output or that it already committed. Sealing on one that it already committed
     /// loses the error, because the persist sink drops updates below the output's resume upper.
-    fn ends_at(&self, gtid: &GtidPartition) -> bool {
+    fn should_apply(&self, gtid: &GtidPartition) -> bool {
         self.initial_gtid_set.less_equal(gtid) && self.resume_upper.less_equal(gtid)
     }
 }

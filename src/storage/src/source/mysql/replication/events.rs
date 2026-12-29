@@ -128,7 +128,7 @@ pub(super) async fn handle_query_event(
             let outputs: Vec<_> = ctx
                 .unsealed_outputs(&table)
                 .into_iter()
-                .filter(|output| output.ends_at(new_gtid))
+                .filter(|output| output.should_apply(new_gtid))
                 .collect();
             if !outputs.is_empty() {
                 trace!(%id, "timely-{worker_id} DDL change detected \
@@ -167,7 +167,7 @@ pub(super) async fn handle_query_event(
             is_complete_event = true;
             for table in &dropped_tables {
                 for output in ctx.unsealed_outputs(table) {
-                    if !output.ends_at(new_gtid) {
+                    if !output.should_apply(new_gtid) {
                         continue;
                     }
                     tracing::info!(%id, "timely-{worker_id} DDL change dropped output: {output:?}");
@@ -192,7 +192,7 @@ pub(super) async fn handle_query_event(
             };
             is_complete_event = true;
             for output in ctx.unsealed_outputs(&table) {
-                if !output.ends_at(new_gtid) {
+                if !output.should_apply(new_gtid) {
                     continue;
                 }
                 trace!(%id, "timely-{worker_id} TRUNCATE detected \
@@ -312,7 +312,7 @@ pub(super) async fn handle_rows_event(
             .extract_if(.., |output| output.binlog_full_metadata)
             .collect();
         for output in undecodable {
-            if !output.ends_at(new_gtid) {
+            if !output.should_apply(new_gtid) {
                 continue;
             }
             let err = DefiniteError::ValueDecodeError(format!(
