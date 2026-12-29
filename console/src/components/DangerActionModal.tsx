@@ -66,12 +66,21 @@ const DangerActionModal = ({
   title,
   ...props
 }: Props) => {
-  const { isOpen, onOpen, onClose } = useDisclosure();
   const [confirmation, setConfirmation] = useState("");
+  const [isPending, setIsPending] = useState(false);
+  const { isOpen, onOpen, onClose } = useDisclosure({
+    onClose: () => setConfirmation(""),
+  });
   const isConfirmed = confirmation === confirmText;
   const handleConfirm = async () => {
-    await onConfirm();
-    onClose();
+    if (!isConfirmed || isPending) return;
+    setIsPending(true);
+    try {
+      await onConfirm();
+      onClose();
+    } finally {
+      setIsPending(false);
+    }
   };
 
   return (
@@ -81,6 +90,7 @@ const DangerActionModal = ({
         onClick={onOpen}
         title={title}
         {...props}
+        isDisabled={props.isDisabled || isPending}
       >
         {actionText || confirmIcon}
       </Button>
@@ -110,6 +120,7 @@ const DangerActionModal = ({
                   <Input
                     m="0"
                     size="sm"
+                    value={confirmation}
                     onChange={(e) => setConfirmation(e.target.value)}
                   />
                 </VStack>
@@ -124,7 +135,8 @@ const DangerActionModal = ({
                   size="sm"
                   colorScheme={props.colorScheme}
                   isDisabled={!isConfirmed}
-                  onClick={handleConfirm}
+                  isLoading={isPending}
+                  type="submit"
                 >
                   {finalActionText || actionText}
                 </Button>
