@@ -225,10 +225,23 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
 - `bootstrap_pinned_plan` queues the ids that need a pin: `Unrecorded`,
   `Unreadable`, `Lost`, `NewerOnly`, and failed instantiations.
 - After bootstrap, a self-sent coordinator message pins up to 100 queued ids
-  from the catalog's physical plans through `write_pin`, skipping dropped
-  items, and re-sends itself until the queue is empty. Boot no longer pays
-  for a clone and pin per item; each batch delays the commands queued
-  behind it.
+  from the catalog's physical plans through `write_pin`, and re-sends itself
+  until the queue is empty. Boot no longer pays for a clone and pin per item;
+  each batch delays the commands queued behind it.
+- DDL writes go through the same loop, which bounds the store's queue (see
+  "Writes are batched and bounded"). The coordinator keeps two sets, ids that
+  need a pin and ids that need removal, and sends the next batch only once the
+  previous `update` resolves. A create adds its id to the first set. A drop
+  moves its id to the second, in the same coordinator step that removes the
+  item from the catalog, so every id still waiting for a pin has a catalog
+  entry; a missing one is a bug (`soft_panic_or_log!`). A drop after its pin
+  was handed to the store lands in a later batch, and the store applies
+  batches in order. Neither set is durable: after a crash, the open removes
+  dropped items' records as stale and reports pending pins lost, and the
+  backfill writes them.
+- `use-catalog-store-instead-of-files` still sends one `update` per DDL
+  without waiting, so it does not bound the queue. Land this before pinning is
+  enabled in production.
 - Tests: a boot with an empty store backfills every existing item. Restore
   the assertions this PR's predecessor dropped: `test_pinned_plans` checks
   the control's corrupt record is repinned with its fresh plan (reading
