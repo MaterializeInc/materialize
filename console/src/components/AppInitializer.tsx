@@ -22,7 +22,10 @@ import { useSentryIdentifyOrganization } from "~/sentry";
 import { useSubscribeToAllClusters } from "~/store/allClusters";
 import { useSubscribeToAllObjects } from "~/store/allObjects";
 import { useSubscribeToAllSchemas } from "~/store/allSchemas";
-import { usePollEnvironmentHealth } from "~/store/environments";
+import {
+  usePollEnvironmentHealth,
+  useWatchSpinningUpEnvironments,
+} from "~/store/environments";
 import { useTrackFocus } from "~/store/focus";
 
 import IncidentStatusWidget from "./IncidentStatusWidget/IncidentStatusWidget";
@@ -35,6 +38,7 @@ const useAppInitializer = ({
 }) => {
   useTrackFocus();
   usePollEnvironmentHealth({ intervalMs: 30_000, canAccessDatabase });
+  useWatchSpinningUpEnvironments({ canAccessDatabase });
   useShowEnvironmentErrors();
   useSetInitialRegion();
   usePrivileges();
