@@ -62,6 +62,7 @@ describe("apply-vercel-csp", () => {
     ["internal.console.materialize.com", "no-referrer"],
     ["console-git-my-branch.internal.console.materialize.com", "no-referrer"],
     ["loadtest.console.materialize.com", "no-referrer"],
+    ["staging-console.materialize.com", "no-referrer"],
     ["unknown.example.com", "no-referrer"],
   ])("sends the right Referrer-Policy on %s", (host, policy) => {
     const headers = pageHeaders(groups, host);
