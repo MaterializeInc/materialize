@@ -8,7 +8,7 @@
 # by the Apache License, Version 2.0.
 
 """
-Native Postgres source tests, functional.
+Native Postgres source and sink tests, functional.
 """
 
 import glob

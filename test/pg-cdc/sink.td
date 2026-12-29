@@ -7,13 +7,21 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 
-$ set-arg-default single-replica-cluster=quickstart
+# The sink runs on a cluster of its own, because the restarts below change the
+# cluster's replication factor and the default cluster is shared with every
+# other file in this composition.
+
+> DROP CLUSTER IF EXISTS pgsink_cluster CASCADE
+
+> CREATE CLUSTER pgsink_cluster SIZE '${arg.default-replica-size}', REPLICATION FACTOR 1
 
 # Assertions on the Postgres side go through `pgsink.wait_for`, which polls
 # until a query returns the expected text, because the sink works
 # asynchronously. It is a procedure so that it can COMMIT between polls, and
 # each CALL has to be the only statement on its line, since statements that
 # share a line share an implicit transaction that the COMMIT may not end.
+# A query on a table the sink has not created yet counts as a mismatch, and
+# is polled again.
 
 # The publication makes this test cover a target database configured for
 # logical replication. `FOR ALL TABLES` covers every table created after it,
@@ -25,7 +33,7 @@ DROP SCHEMA IF EXISTS pgsink CASCADE;
 DROP SCHEMA IF EXISTS materialize CASCADE;
 CREATE SCHEMA pgsink;
 CREATE PUBLICATION pgsink_all_tables FOR ALL TABLES;
-CREATE PROCEDURE pgsink.wait_for(query text, expected text) LANGUAGE plpgsql AS $$ DECLARE actual text; BEGIN FOR i IN 1..600 LOOP EXECUTE query INTO actual; IF actual IS NOT DISTINCT FROM expected THEN RETURN; END IF; COMMIT; PERFORM pg_sleep(0.1); END LOOP; RAISE EXCEPTION 'query % returned % but expected %', query, actual, expected; END $$;
+CREATE PROCEDURE pgsink.wait_for(query text, expected text) LANGUAGE plpgsql AS $$ DECLARE actual text; BEGIN FOR i IN 1..600 LOOP BEGIN EXECUTE query INTO actual; EXCEPTION WHEN undefined_table THEN actual := NULL; END; IF actual IS NOT DISTINCT FROM expected THEN RETURN; END IF; COMMIT; PERFORM pg_sleep(0.1); END LOOP; RAISE EXCEPTION 'query % returned % but expected %', query, actual, expected; END $$;
 
 > CREATE SECRET pgsink_pass AS 'postgres'
 
@@ -43,7 +51,7 @@ CREATE PROCEDURE pgsink.wait_for(query text, expected text) LANGUAGE plpgsql AS 
 $ postgres-execute connection=mz_system
 ALTER SYSTEM SET enable_postgres_sink = false
 
-! CREATE SINK pgsink_gated_snk IN CLUSTER ${arg.single-replica-cluster}
+! CREATE SINK pgsink_gated_snk IN CLUSTER pgsink_cluster
   FROM pgsink_gated
   INTO POSTGRES CONNECTION pgsink_conn (SCHEMA = 'pgsink', TABLE = 'gated')
 contains:CREATE SINK INTO POSTGRES is not available
@@ -64,14 +72,14 @@ ALTER SYSTEM SET enable_postgres_sink = true
 # ENFORCED.
 
 ! CREATE SINK pgsink_badkey_snk
-  IN CLUSTER ${arg.single-replica-cluster}
+  IN CLUSTER pgsink_cluster
   FROM pgsink_t
   INTO POSTGRES CONNECTION pgsink_conn (SCHEMA = 'pgsink', TABLE = 'target')
   KEY (a)
 contains:upsert key could not be validated as unique
 
 > CREATE SINK pgsink_snk
-  IN CLUSTER ${arg.single-replica-cluster}
+  IN CLUSTER pgsink_cluster
   FROM pgsink_t
   INTO POSTGRES CONNECTION pgsink_conn (SCHEMA = 'pgsink', TABLE = 'target')
   KEY (a) NOT ENFORCED
@@ -136,7 +144,7 @@ CALL pgsink.wait_for('SELECT string_agg(a || ''|'' || coalesce(b, ''<NULL>''), '
 > CREATE MATERIALIZED VIEW pgsink_agg AS SELECT a, count(*) AS n FROM pgsink_t GROUP BY a
 
 > CREATE SINK pgsink_agg_snk
-  IN CLUSTER ${arg.single-replica-cluster}
+  IN CLUSTER pgsink_cluster
   FROM pgsink_agg
   INTO POSTGRES CONNECTION pgsink_conn (SCHEMA = 'pgsink', TABLE = 'agg_target')
   KEY (a)
@@ -157,7 +165,7 @@ CALL pgsink.wait_for('SELECT string_agg(a || ''|'' || n, '' ; '' ORDER BY a) FRO
 > CREATE MATERIALIZED VIEW pgsink_kl AS SELECT v FROM pgsink_kl_src
 
 > CREATE SINK pgsink_kl_snk
-  IN CLUSTER ${arg.single-replica-cluster}
+  IN CLUSTER pgsink_cluster
   FROM pgsink_kl
   INTO POSTGRES CONNECTION pgsink_conn (SCHEMA = 'pgsink', TABLE = 'keyless_target')
 
@@ -181,8 +189,8 @@ running
 # applying anything twice.
 
 $ postgres-execute connection=mz_system
-ALTER CLUSTER ${arg.single-replica-cluster} SET (REPLICATION FACTOR 0);
-ALTER CLUSTER ${arg.single-replica-cluster} SET (REPLICATION FACTOR 1);
+ALTER CLUSTER pgsink_cluster SET (REPLICATION FACTOR 0);
+ALTER CLUSTER pgsink_cluster SET (REPLICATION FACTOR 1);
 
 > INSERT INTO pgsink_t VALUES (5, 'after restart', NULL, NULL, NULL, NULL, NULL)
 
@@ -200,13 +208,13 @@ running
 # that window.
 
 $ postgres-execute connection=mz_system
-ALTER CLUSTER ${arg.single-replica-cluster} SET (REPLICATION FACTOR 0);
+ALTER CLUSTER pgsink_cluster SET (REPLICATION FACTOR 0);
 
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 UPDATE materialize.sink_progress SET mz_frontier = mz_frontier + 1 WHERE sink_id = '${sink-id}';
 
 $ postgres-execute connection=mz_system
-ALTER CLUSTER ${arg.single-replica-cluster} SET (REPLICATION FACTOR 1);
+ALTER CLUSTER pgsink_cluster SET (REPLICATION FACTOR 1);
 
 > SELECT status FROM mz_internal.mz_sink_statuses WHERE name = 'pgsink_snk'
 running
@@ -219,25 +227,25 @@ CALL pgsink.wait_for('SELECT count(*)::text FROM pgsink.target WHERE a = 6', '1'
 # A progress row claimed by a newer version of the sink fences this one off.
 
 $ postgres-execute connection=mz_system
-ALTER CLUSTER ${arg.single-replica-cluster} SET (REPLICATION FACTOR 0);
+ALTER CLUSTER pgsink_cluster SET (REPLICATION FACTOR 0);
 
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 UPDATE materialize.sink_progress SET sink_version = 999 WHERE sink_id = '${sink-id}';
 
 $ postgres-execute connection=mz_system
-ALTER CLUSTER ${arg.single-replica-cluster} SET (REPLICATION FACTOR 1);
+ALTER CLUSTER pgsink_cluster SET (REPLICATION FACTOR 1);
 
 > SELECT status, error ~ 'fenced off by a newer version' FROM mz_internal.mz_sink_statuses WHERE name = 'pgsink_snk'
 stalled true
 
 $ postgres-execute connection=mz_system
-ALTER CLUSTER ${arg.single-replica-cluster} SET (REPLICATION FACTOR 0);
+ALTER CLUSTER pgsink_cluster SET (REPLICATION FACTOR 0);
 
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 UPDATE materialize.sink_progress SET sink_version = 0 WHERE sink_id = '${sink-id}';
 
 $ postgres-execute connection=mz_system
-ALTER CLUSTER ${arg.single-replica-cluster} SET (REPLICATION FACTOR 1);
+ALTER CLUSTER pgsink_cluster SET (REPLICATION FACTOR 1);
 
 > SELECT status FROM mz_internal.mz_sink_statuses WHERE name = 'pgsink_snk'
 running
@@ -247,13 +255,13 @@ running
 # sink has to say so rather than silently skip them.
 
 $ postgres-execute connection=mz_system
-ALTER CLUSTER ${arg.single-replica-cluster} SET (REPLICATION FACTOR 0);
+ALTER CLUSTER pgsink_cluster SET (REPLICATION FACTOR 0);
 
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 UPDATE materialize.sink_progress SET mz_frontier = 0 WHERE sink_id = '${sink-id}';
 
 $ postgres-execute connection=mz_system
-ALTER CLUSTER ${arg.single-replica-cluster} SET (REPLICATION FACTOR 1);
+ALTER CLUSTER pgsink_cluster SET (REPLICATION FACTOR 1);
 
 > SELECT status, error ~ 'is behind its progress shard' FROM mz_internal.mz_sink_statuses WHERE name = 'pgsink_snk'
 stalled true
@@ -263,14 +271,14 @@ stalled true
 # There is no envelope to state, so stating one is an error whichever it is.
 
 ! CREATE SINK pgsink_envelope_snk
-  IN CLUSTER ${arg.single-replica-cluster}
+  IN CLUSTER pgsink_cluster
   FROM pgsink_t
   INTO POSTGRES CONNECTION pgsink_conn (SCHEMA = 'pgsink', TABLE = 'envelope_target')
   ENVELOPE UPSERT
 contains:ENVELOPE is not supported for Postgres sinks
 
 ! CREATE SINK pgsink_envelope_snk
-  IN CLUSTER ${arg.single-replica-cluster}
+  IN CLUSTER pgsink_cluster
   FROM pgsink_t
   INTO POSTGRES CONNECTION pgsink_conn (SCHEMA = 'pgsink', TABLE = 'envelope_target')
   ENVELOPE DEBEZIUM
@@ -282,7 +290,7 @@ contains:ENVELOPE is not supported for Postgres sinks
 > CREATE TABLE pgsink_bad (a uint8)
 
 > CREATE SINK pgsink_bad_snk
-  IN CLUSTER ${arg.single-replica-cluster}
+  IN CLUSTER pgsink_cluster
   FROM pgsink_bad
   INTO POSTGRES CONNECTION pgsink_conn (SCHEMA = 'pgsink', TABLE = 'bad_target')
   KEY (a) NOT ENFORCED
@@ -294,6 +302,8 @@ $ postgres-execute connection=postgres://postgres:postgres@postgres
 CALL pgsink.wait_for('SELECT count(*)::text FROM pg_tables WHERE schemaname = ''pgsink'' AND tablename LIKE ''bad_target%''', '0');
 
 > DROP SINK pgsink_bad_snk
+
+> DROP CLUSTER pgsink_cluster CASCADE
 
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 DROP PUBLICATION IF EXISTS pgsink_all_tables;

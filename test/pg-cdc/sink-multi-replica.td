@@ -19,14 +19,14 @@
 # sink cover the second case. The replicas have different worker counts so
 # that the active worker for setup and apply differs between them.
 #
-# See postgres-sink.td for why `wait_for` is a procedure and has to be called
+# See sink.td for why `wait_for` is a procedure and has to be called
 # on its own line.
 
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 DROP SCHEMA IF EXISTS pgsink_mr CASCADE;
 DROP SCHEMA IF EXISTS materialize CASCADE;
 CREATE SCHEMA pgsink_mr;
-CREATE PROCEDURE pgsink_mr.wait_for(query text, expected text) LANGUAGE plpgsql AS $$ DECLARE actual text; BEGIN FOR i IN 1..600 LOOP EXECUTE query INTO actual; IF actual IS NOT DISTINCT FROM expected THEN RETURN; END IF; COMMIT; PERFORM pg_sleep(0.1); END LOOP; RAISE EXCEPTION 'query % returned % but expected %', query, actual, expected; END $$;
+CREATE PROCEDURE pgsink_mr.wait_for(query text, expected text) LANGUAGE plpgsql AS $$ DECLARE actual text; BEGIN FOR i IN 1..600 LOOP BEGIN EXECUTE query INTO actual; EXCEPTION WHEN undefined_table THEN actual := NULL; END; IF actual IS NOT DISTINCT FROM expected THEN RETURN; END IF; COMMIT; PERFORM pg_sleep(0.1); END LOOP; RAISE EXCEPTION 'query % returned % but expected %', query, actual, expected; END $$;
 
 > DROP CLUSTER IF EXISTS pgsink_mr_cluster CASCADE
 
