@@ -7,15 +7,15 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 
-# This test verifies the Quickstart page works: https://materialize.com/docs/get-started/quickstart/
+# This test verifies the Console's quickstart tutorial works: console/src/platform/shell/Tutorial.tsx
 # Uses shared compute+storage cluster
 #
-# Deviations from the page, and why:
+# Deviations from the tutorial, and why:
 #
-# - The generator runs with (TICK INTERVAL '0.05s', UP TO 1000) instead of the
-#   page's (TICK INTERVAL '1s', AS OF 100000), so the dataset is finite and the
-#   row contents are deterministic under the generator's fixed RNG seed.
-# - All five auction relations get a table, not just the page's `auctions` and
+# - The generator runs with (TICK INTERVAL '0.01s', UP TO 4000) instead of the
+#   tutorial's (TICK INTERVAL '1s', AS OF 100000), so the dataset is finite and
+#   the row contents are deterministic under the generator's fixed RNG seed.
+# - All five auction relations get a table, not just the tutorial's `auctions` and
 #   `bids`, to keep coverage of ingesting every relation of a multi-output
 #   source.
 # - `auctions.end_time` is wall-clock derived (generation time + 10s), so
@@ -36,7 +36,7 @@ $ set-sql-timeout duration=60s
 > CREATE SOURCE auction_house
   IN CLUSTER quickstart_tutorial
   FROM LOAD GENERATOR AUCTION
-  (TICK INTERVAL '0.05s', UP TO 1000)
+  (TICK INTERVAL '0.01s', UP TO 4000)
 
 > CREATE TABLE accounts FROM SOURCE auction_house (REFERENCE accounts);
 > CREATE TABLE auctions FROM SOURCE auction_house (REFERENCE auctions);
@@ -101,21 +101,22 @@ Target cluster: quickstart_tutorial
 44 719 4 96 "Best Pizza in Town" 2822
 62 3016 6 77 "Best Pizza in Town" 2500
 
-# Step 5: auction flipping activity. Buying an item and reselling the same item
-# at a higher price within 8 days.
+# Step 5: auction flipping activity. Buying an item and then reselling the same
+# item at a higher price within 8 days.
 > CREATE VIEW flip_activities AS
   SELECT w2.seller as flipper_id,
          w2.item AS item,
          w2.amount AS sold_amount,
          w1.amount AS purchased_amount,
          w2.amount - w1.amount AS diff_amount,
-         datediff('days', w2.bid_time, w1.bid_time) AS timeframe_days
+         datediff('days', w1.bid_time, w2.bid_time) AS timeframe_days
    FROM  winning_bids AS w1
      JOIN winning_bids AS w2
        ON w1.buyer = w2.seller
           AND w1.item = w2.item
    WHERE w2.amount > w1.amount
-     AND datediff('days', w2.bid_time, w1.bid_time) < 8
+     AND w2.bid_time > w1.bid_time
+     AND datediff('days', w1.bid_time, w2.bid_time) < 8
 
 # Indexes on the complete join keys, so the self-join does not have to form
 # every pair of rows sharing an `item` before filtering on buyer/seller.
@@ -127,8 +128,8 @@ Target cluster: quickstart_tutorial
 ? EXPLAIN OPTIMIZED PLAN AS VERBOSE TEXT FOR SELECT * FROM flip_activities
 Explained Query:
   Project (#1, #5, #10, #3, #15, #14)
-    Filter (#14 < 8) AND (#10{amount} > #3{amount})
-      Map (datediff("days", #11{bid_time}, #4{bid_time}), (#10{amount} - #3{amount}))
+    Filter (#14 < 8) AND (#10{amount} > #3{amount}) AND (#11{bid_time} > #4{bid_time})
+      Map (datediff("days", #4{bid_time}, #11{bid_time}), (#10{amount} - #3{amount}))
         Join on=(#1{buyer} = #13{seller} AND #5{item} = #12{item}) type=differential
           ArrangeBy keys=[[#5{item}, #1{buyer}]]
             ReadIndex on=winning_bids wins_by_item_buyer=[differential join]
@@ -149,14 +150,15 @@ Target cluster: quickstart_tutorial
 > SELECT count(*) FROM flip_activities WHERE sold_amount <= purchased_amount
 0
 
-# The generated data contains exactly one flip, even once every auction has
-# ended: user 2646 bought a "City Bar Crawl" for 46 and resold it for 99. Since
-# `flip_activities` is append-only here and never exceeds this one row, matching
-# the full view is stable rather than a race against ingestion. `timeframe_days`
-# is left out because `datediff` counts midnights, so it is 1 when midnight UTC
-# falls between the two bids.
-> SELECT flipper_id, item, sold_amount, purchased_amount, diff_amount FROM flip_activities
-2646 "City Bar Crawl" 99 46 53
+# User 1396 bought a "Best Pizza in Town" for 73 and later resold it for 97.
+# User 2330 sold a "City Bar Crawl" for 89 before buying one for 69, which is not
+# a flip. Both of 2330's auctions end before 1396's flip shows up. User 2646 also
+# sells before buying, but only 5 seconds apart, so a stalled generator can turn
+# that into a flip and the check leaves it out. `timeframe_days` is left out
+# because `datediff` counts midnights, so it is 1 when midnight UTC falls between
+# the two bids.
+> SELECT flipper_id, item, sold_amount, purchased_amount, diff_amount FROM flip_activities WHERE flipper_id IN (1396, 2330)
+1396 "Best Pizza in Town" 97 73 24
 
 # Only `known_flippers` can flag a flipper in this dataset. The single flip
 # activity does not reach the view's `HAVING count(*) >= 2` threshold.
@@ -183,11 +185,11 @@ $ set-regex match=\d{13,20} replacement=<TIMESTAMP>
 # is outside the generator's user id range (1..=4076) so that the generated
 # auction data cannot also produce it via `flip_activities`.
 #
-# The page uses WITH (snapshot = false) here. That option delivers nothing when
+# The tutorial uses WITH (snapshot = false) here. That option delivers nothing when
 # the SUBSCRIBE is driven through a cursor in an explicit transaction, which is
 # the only form testdrive can drive, so this relies on the snapshot being empty
 # for the filtered id instead. FETCH then blocks until the INSERT lands, which
-# is the same "appears live" behavior the page describes.
+# is the same "appears live" behavior the tutorial describes.
 > BEGIN
 
 > DECLARE c CURSOR FOR SUBSCRIBE TO (
