@@ -20,12 +20,16 @@ cd "$(dirname "$0")/../../../.."
 if [[ ! "${MZDEV_NO_PYTHON:-}" ]]; then
   EXIT_CODE=0
 
+  # Tracked files only: check-js-typedefs.sh runs concurrently and rewrites
+  # test/dataflow-visualizer/node_modules, which makes `find` fail.
+  py_files=$(git_files 'misc/python/materialize/*.py' 'test/*.py')
+
   # check whether occurrences of `run("testdrive"` (in a single line or spread across two lines) exist, which are discouraged
 
   # shellcheck disable=SC2016
-  TD_SINGLE_LINE_MATCHES=$(find misc/python/materialize test -name '*.py' -print0 | xargs -0 awk '/\.run\("testdrive",/ {print FILENAME ":" FNR} {prev_line = $0}')
+  TD_SINGLE_LINE_MATCHES=$(xargs awk '/\.run\("testdrive",/ {print FILENAME ":" FNR} {prev_line = $0}' <<< "$py_files")
   # shellcheck disable=SC2016
-  TD_MULTI_LINE_MATCHES=$(find misc/python/materialize test -name '*.py' -print0 | xargs -0 awk '/"testdrive",/ && prev_line ~ /\.run\($/ {print FILENAME ":" FNR} {prev_line = $0}')
+  TD_MULTI_LINE_MATCHES=$(xargs awk '/"testdrive",/ && prev_line ~ /\.run\($/ {print FILENAME ":" FNR} {prev_line = $0}' <<< "$py_files")
 
   TD_MULTI_LINE_MATCHES=$(echo "$TD_MULTI_LINE_MATCHES" | grep -v "misc/python/materialize/mzcompose/composition.py" || true)
 
