@@ -55,7 +55,7 @@ import { AUTH_FONTS, AUTH_TEXT_RENDERING } from "~/theme/authPage";
 import { ProgressScope, useQuickstartProgress } from "./progress";
 import { QuickstartDiagram } from "./QuickstartDiagram";
 import { QuickstartPreview } from "./QuickstartPreview";
-import { LIGHT_EMPHASIS, LIGHT_RESULT_CARD } from "./quickstartStyles";
+import { LIGHT_RESULT_CARD } from "./quickstartStyles";
 import { Connection, HOP_MS, QuickstartScenario } from "./scenario";
 
 const FOCUS = {
@@ -150,7 +150,7 @@ const StepList = ({
             color={active ? WS.purple200 : done ? WS.text : WS.textSubtle}
             fontSize="13px"
             fontWeight={active ? "500" : "400"}
-            _light={active ? LIGHT_EMPHASIS : undefined}
+            _light={active ? { color: WS.text } : undefined}
             borderRadius="6px"
             _focusVisible={FOCUS}
             _hover={{ color: WS.purple200 }}
@@ -163,7 +163,9 @@ const StepList = ({
               border={`1px solid ${active || done ? color : WS.line}`}
               bg={active ? WS.chipSelected : undefined}
               _light={
-                active ? { background: "white", borderWidth: "2px" } : undefined
+                active
+                  ? { background: WS.purple200, color: WS.primaryText }
+                  : undefined
               }
               color={color}
               fontSize="12px"

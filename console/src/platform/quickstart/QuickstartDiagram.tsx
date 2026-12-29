@@ -28,7 +28,6 @@ import {
 import { ink, WS } from "~/platform/environment-not-ready/waitingScreenTheme";
 import { AUTH_FONTS } from "~/theme/authPage";
 
-import { LIGHT_EMPHASIS } from "./quickstartStyles";
 import {
   Connection,
   DiagramStage,
@@ -79,7 +78,7 @@ const tile = (built: boolean, view = false) => ({
     : "none",
   _light: built
     ? {
-        ...(!view && { background: "white" }),
+        background: "white",
         boxShadow:
           "0 1px 2px rgb(0 0 0 / 0.06), 0 4px 8px -4px rgb(0 0 0 / 0.12)",
       }
@@ -156,7 +155,10 @@ const Rail = ({
   </Box>
 );
 
-const IconChip = ({ children }: React.PropsWithChildren) => (
+const IconChip = ({
+  accent,
+  children,
+}: React.PropsWithChildren<{ accent?: boolean }>) => (
   <Flex
     flex="none"
     align="center"
@@ -164,6 +166,7 @@ const IconChip = ({ children }: React.PropsWithChildren) => (
     boxSize="28px"
     borderRadius="8px"
     bg={ink(0.06)}
+    _light={accent ? { background: WS.chipSelected } : undefined}
     sx={{ [COMPACT]: { display: "none" } }}
   >
     {children}
@@ -213,7 +216,7 @@ const Node = ({
     }}
   >
     <Box sx={{ [TABLET]: { display: "none" } }}>
-      <IconChip>
+      <IconChip accent={icon === "view"}>
         <NodeIcon icon={icon} />
       </IconChip>
     </Box>
@@ -223,13 +226,7 @@ const Node = ({
       </Text>
       {children}
       {value && (
-        <Text
-          mt="3px"
-          color={valueColor}
-          fontSize="12px"
-          fontWeight="500"
-          _light={LIGHT_EMPHASIS}
-        >
+        <Text mt="3px" color={valueColor} fontSize="12px" fontWeight="500">
           {value}
         </Text>
       )}
