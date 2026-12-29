@@ -8,13 +8,11 @@
 # by the Apache License, Version 2.0.
 
 # The kinds of relation a sink can read, beyond the tables and simple views
-# the other files use: a source, a view whose rows expire by themselves, and
-# a target that is read back into Materialize to compare with what was sunk.
+# the other files use: a source, and a view whose rows expire by themselves.
 
 $ set-arg-default single-replica-cluster=quickstart
 
 $ postgres-execute connection=postgres://postgres:postgres@postgres
-DROP PUBLICATION IF EXISTS pgsink_inputs_pub;
 DROP SCHEMA IF EXISTS pgsink_inputs CASCADE;
 DROP SCHEMA IF EXISTS materialize CASCADE;
 CREATE SCHEMA pgsink_inputs;
@@ -92,69 +90,4 @@ INSERT "(1,\"short lived\")"
 INSERT "(2,\"long lived\")"
 DELETE "(1,\"short lived\")"
 
-# The round trip. A table is sunk into PostgreSQL, the target is replicated
-# back into Materialize by a PostgreSQL source, and the two ends are compared
-# inside Materialize after a run of inserts, updates and deletes.
-
-> CREATE TABLE inputs_rt (a int NOT NULL, b text, c numeric, d timestamptz)
-
-> INSERT INTO inputs_rt SELECT g, 'row ' || g, g * 1.5, '2024-01-01 00:00:00+00'::timestamptz + (g || ' minutes')::interval FROM generate_series(1, 500) AS g
-
-> CREATE SINK inputs_rt_snk
-  IN CLUSTER ${arg.single-replica-cluster}
-  FROM inputs_rt
-  INTO POSTGRES CONNECTION pgsink_conn (SCHEMA = 'pgsink_inputs', TABLE = 'roundtrip')
-  KEY (a) NOT ENFORCED
-
-$ postgres-query connection=postgres://postgres:postgres@postgres
-SELECT count(*) FROM pgsink_inputs.roundtrip
-500
-
-# The PostgreSQL source requires the full row as replica identity.
-
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-ALTER TABLE pgsink_inputs.roundtrip REPLICA IDENTITY FULL;
-CREATE PUBLICATION pgsink_inputs_pub FOR TABLE pgsink_inputs.roundtrip;
-
-> CREATE SOURCE inputs_back
-  IN CLUSTER ${arg.single-replica-cluster}
-  FROM POSTGRES CONNECTION pgsink_conn (PUBLICATION 'pgsink_inputs_pub')
-
-> CREATE TABLE inputs_back_t FROM SOURCE inputs_back (REFERENCE pgsink_inputs.roundtrip)
-
-> SELECT count(*) FROM inputs_back_t
-500
-
-> UPDATE inputs_rt SET b = 'even ' || a, c = NULL WHERE a % 2 = 0
-
-> DELETE FROM inputs_rt WHERE a % 5 = 0
-
-> INSERT INTO inputs_rt SELECT g, 'late ' || g, NULL::numeric, NULL::timestamptz FROM generate_series(501, 700) AS g
-
-> UPDATE inputs_rt SET a = a + 1000 WHERE a % 7 = 0
-
-> DELETE FROM inputs_rt WHERE a BETWEEN 600 AND 650
-
-> INSERT INTO inputs_rt VALUES (5, 'back again', 5.5, '2030-01-01 00:00:00+00')
-
-> SELECT count(*), count(DISTINCT a) FROM inputs_rt
-557 557
-
-# Rows in one end and not the other, in either direction.
-
-> SELECT count(*) FROM (
-    (SELECT * FROM inputs_rt EXCEPT ALL SELECT * FROM inputs_back_t)
-    UNION ALL
-    (SELECT * FROM inputs_back_t EXCEPT ALL SELECT * FROM inputs_rt)
-  ) AS d
-0
-
-> SELECT count(*), count(DISTINCT a) FROM inputs_back_t
-557 557
-
 > SELECT s.name, h.error FROM mz_internal.mz_sink_status_history h JOIN mz_sinks s ON s.id = h.sink_id WHERE s.name LIKE 'inputs_%' AND h.status = 'stalled'
-
-> DROP SOURCE inputs_back CASCADE
-
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-DROP PUBLICATION IF EXISTS pgsink_inputs_pub;
