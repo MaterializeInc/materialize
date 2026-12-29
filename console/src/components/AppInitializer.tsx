@@ -22,7 +22,10 @@ import { useSentryIdentifyOrganization } from "~/sentry";
 import { useSubscribeToAllClusters } from "~/store/allClusters";
 import { useSubscribeToAllObjects } from "~/store/allObjects";
 import { useSubscribeToAllSchemas } from "~/store/allSchemas";
-import { usePollEnvironmentHealth } from "~/store/environments";
+import {
+  usePollEnvironmentHealth,
+  useWatchSpinningUpEnvironments,
+} from "~/store/environments";
 import { useTrackFocus } from "~/store/focus";
 
 import IncidentStatusWidget from "./IncidentStatusWidget/IncidentStatusWidget";
@@ -30,17 +33,12 @@ import IncidentStatusWidget from "./IncidentStatusWidget/IncidentStatusWidget";
 /** Initializes global features, rendered after frontegg token is available if Cloud */
 const useAppInitializer = ({
   canAccessDatabase,
-  organizationId,
 }: {
   canAccessDatabase: boolean;
-  organizationId?: string;
 }) => {
   useTrackFocus();
-  usePollEnvironmentHealth({
-    intervalMs: 30_000,
-    canAccessDatabase,
-    organizationId,
-  });
+  usePollEnvironmentHealth({ intervalMs: 30_000, canAccessDatabase });
+  useWatchSpinningUpEnvironments({ canAccessDatabase });
   useShowEnvironmentErrors();
   useSetInitialRegion();
   usePrivileges();
@@ -54,7 +52,6 @@ const useAppInitializer = ({
 export const CloudAppInitializer = ({ user }: { user: User }) => {
   useAppInitializer({
     canAccessDatabase: hasDatabaseAccessPermission(user),
-    organizationId: user.tenantId,
   });
   useHubspotNpsSurvey({ user });
   useSegmentPageTracking({ user });
