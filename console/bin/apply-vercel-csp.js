@@ -117,8 +117,17 @@ const HEADER_GROUP_SOURCE_PATTERN = "/(.*)";
 
 const CSP_ENV_MAPPINGS = {
   production: ["console.materialize.com"],
+  staging: [
+    "staging.console.materialize.com",
+    ".*\\.preview\\.console\\.materialize\\.com",
+  ],
   noReport: ["loadtest.console.materialize.com"],
 };
+
+// HubSpot's NPS survey needs the console's origin as its referrer. Every other
+// host keeps the default from vercel.json: impersonation hostnames contain the
+// customer's organization ID.
+const STRICT_ORIGIN_ENVS = ["production", "staging"];
 
 function getArgs() {
   const { values } = parseArgs({
@@ -173,6 +182,13 @@ function writeCsp(sentryRelease) {
     for (const domain of domains) {
       const group = structuredClone(headerGroupBase);
       group.has = [{ type: "host", value: domain }];
+      if (STRICT_ORIGIN_ENVS.includes(env)) {
+        group.headers = group.headers.map((header) =>
+          header.key === "Referrer-Policy"
+            ? { ...header, value: "strict-origin" }
+            : header,
+        );
+      }
       group.headers.push({
         key: "Content-Security-Policy",
         value: buildCsp(sentryRelease, sentryEnvironment),

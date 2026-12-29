@@ -22,7 +22,7 @@
         },
         {
           "key": "Referrer-Policy",
-          "value": "strict-origin"
+          "value": "no-referrer"
         }
       ]
     },
