@@ -1191,9 +1191,9 @@ default keep their Ed25519 key pairs.
 
 P-384 follows the NSA's [Commercial National Security Algorithm Suite][cnsa-2.0]
 (CNSA). CNSA 2.0 replaces ECDSA with the quantum-resistant ML-DSA-87, and the
-NSA [advises moving to post-quantum cryptography now][nsa-pqc]. OpenSSH does
-not support ML-DSA-87 keys yet, and P-384 remains approved until the transition
-completes. Future versions of Materialize may add quantum-resistant SSH key
+NSA [advises moving to post-quantum cryptography now][nsa-pqc]. OpenSSH
+supports ML-DSA-87 keys only from version 10.7, and P-384 remains approved until
+the transition completes. Future versions of Materialize may add quantum-resistant SSH key
 algorithms as SSH servers support them.
 
 #### Examples {#ssh-tunnel-example}
