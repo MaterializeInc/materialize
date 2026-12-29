@@ -497,6 +497,7 @@ impl Catalog {
             None,
             None,
             true,
+            None,
         )
         .await?;
         Ok(catalog)
@@ -536,6 +537,7 @@ impl Catalog {
             None,
             aws_context,
             true,
+            None,
         )
         .await?;
         Ok(catalog)
@@ -571,6 +573,7 @@ impl Catalog {
             None,
             None,
             true,
+            None,
         )
         .await?;
         Ok(catalog)
@@ -612,6 +615,7 @@ impl Catalog {
             enable_expression_cache_override,
             aws_context,
             true,
+            None,
         )
         .await?;
         Ok(catalog)
@@ -628,6 +632,7 @@ impl Catalog {
         enable_expression_cache_override: Option<bool>,
         aws_context: Option<DebugAwsContext>,
         skip_migrations: bool,
+        force_migration: Option<String>,
     ) -> Result<OpenCatalogResult, anyhow::Error> {
         let metrics_registry = &MetricsRegistry::new();
         let secrets_reader = Arc::new(InMemorySecretsController::new());
@@ -712,7 +717,7 @@ impl Catalog {
                 builtin_item_migration_config: BuiltinItemMigrationConfig {
                     persist_client: persist_client.clone(),
                     read_only,
-                    force_migration: None,
+                    force_migration,
                 },
                 persist_client,
                 enable_expression_cache_override,

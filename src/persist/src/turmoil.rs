@@ -42,7 +42,7 @@
 //! }
 //! ```
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
@@ -256,12 +256,34 @@ enum ConsensusCommand {
 
 /// State of a turmoil consensus server.
 #[derive(Clone, Debug)]
-pub struct ConsensusState(MemConsensus);
+pub struct ConsensusState {
+    mem: MemConsensus,
+    commits: Arc<Mutex<Vec<String>>>,
+    blocked: Arc<Mutex<Option<String>>>,
+}
 
 impl ConsensusState {
     /// Create a new [ConsensusState].
     pub fn new() -> Self {
-        Self(MemConsensus::default())
+        Self {
+            mem: MemConsensus::default(),
+            commits: Default::default(),
+            blocked: Default::default(),
+        }
+    }
+
+    /// Returns the key of each successful compare-and-set so far, in order.
+    ///
+    /// Consensus holds all of persist's durable state transitions, so a test can use this to crash
+    /// a process between two of them.
+    pub fn commits(&self) -> Vec<String> {
+        self.commits.lock().expect("poisoned").clone()
+    }
+
+    /// Drops the connection of every compare-and-set to `key`, before applying it, until the next
+    /// call. `None` blocks nothing.
+    pub fn block(&self, key: Option<String>) {
+        *self.blocked.lock().expect("poisoned") = key;
     }
 }
 
@@ -288,27 +310,33 @@ async fn serve_consensus_connection(
         let cmd = rpc_read(&mut conn).await?;
         match cmd {
             ConsensusCommand::ListKeys => {
-                let keys = state.0.list_keys().try_collect::<Vec<_>>().await;
+                let keys = state.mem.list_keys().try_collect::<Vec<_>>().await;
                 let keys = keys.map_err(RpcError::from);
                 rpc_write(&mut conn, keys).await?;
             }
             ConsensusCommand::Head { key } => {
-                let data = state.0.head(&key).await;
+                let data = state.mem.head(&key).await;
                 let data = data.map_err(RpcError::from);
                 rpc_write(&mut conn, data).await?;
             }
             ConsensusCommand::CompareAndSet { key, new } => {
-                let result = state.0.compare_and_set(&key, new).await;
+                if state.blocked.lock().expect("poisoned").as_ref() == Some(&key) {
+                    return Ok(());
+                }
+                let result = state.mem.compare_and_set(&key, new).await;
+                if let Ok(CaSResult::Committed) = &result {
+                    state.commits.lock().expect("poisoned").push(key);
+                }
                 let result = result.map_err(RpcError::from);
                 rpc_write(&mut conn, result).await?;
             }
             ConsensusCommand::Scan { key, from, limit } => {
-                let data = state.0.scan(&key, from, limit).await;
+                let data = state.mem.scan(&key, from, limit).await;
                 let data = data.map_err(RpcError::from);
                 rpc_write(&mut conn, data).await?;
             }
             ConsensusCommand::Truncate { key, seqno } => {
-                let count = state.0.truncate(&key, seqno).await;
+                let count = state.mem.truncate(&key, seqno).await;
                 let count = count.map_err(RpcError::from);
                 rpc_write(&mut conn, count).await?;
             }
