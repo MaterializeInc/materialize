@@ -152,9 +152,11 @@ Target cluster: quickstart_tutorial
 # The generated data contains exactly one flip, even once every auction has
 # ended: user 2646 bought a "City Bar Crawl" for 46 and resold it for 99. Since
 # `flip_activities` is append-only here and never exceeds this one row, matching
-# the full view is stable rather than a race against ingestion.
-> SELECT * FROM flip_activities
-2646 "City Bar Crawl" 99 46 53 0
+# the full view is stable rather than a race against ingestion. `timeframe_days`
+# is left out because `datediff` counts midnights, so it is 1 when midnight UTC
+# falls between the two bids.
+> SELECT flipper_id, item, sold_amount, purchased_amount, diff_amount FROM flip_activities
+2646 "City Bar Crawl" 99 46 53
 
 # Only `known_flippers` can flag a flipper in this dataset. The single flip
 # activity does not reach the view's `HAVING count(*) >= 2` threshold.
