@@ -27,7 +27,11 @@ cloud-style sizes (`25cc`, `50cc`, ...).
 
 Run unit tests with `cargo test`.
 If available, use `cargo nextest` instead.
-If these complain about `METADATA_BACKEND_URL`, then use `bin/cargo-test` instead.
+Tests that boot `environmentd` (for example `mz-environmentd`'s `server`
+tests) need a metadata store and a built `clusterd`. Run them with
+`bin/cargo-test`, which provides both. Under plain `cargo test` they fail on a
+missing `METADATA_BACKEND_URL`, or, with it set but no `clusterd` built, hang
+with "error connecting to replica: No such file or directory" in the logs.
 `bin/cargo-test` sets `METADATA_BACKEND_URL` from its `--postgres` argument,
 which defaults to `MZDEV_POSTGRES` or else the local CockroachDB, and
 overwrites any value already in the environment. To run against another
