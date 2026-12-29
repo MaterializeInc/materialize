@@ -423,11 +423,12 @@ type DataOutputs = SharedFuel<
 /// that resumed from its last upper instead would miss every upstream change since the error.
 async fn seal_output(
     data_outputs: &mut DataOutputs,
-    cap_set: &mut CapabilitySet<GtidPartition>,
+    data_cap_sets: &mut [CapabilitySet<GtidPartition>],
     output_index: usize,
     error: DefiniteError,
     time: &GtidPartition,
 ) {
+    let cap_set = &mut data_cap_sets[output_index];
     let cap = cap_set.delayed(time);
     let update = (Err(error.into()), time.clone(), Diff::ONE);
     data_outputs.give(output_index, &cap, update).await;

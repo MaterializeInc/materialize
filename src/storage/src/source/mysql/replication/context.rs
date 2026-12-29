@@ -88,8 +88,14 @@ impl<'a> ReplContext<'a> {
         error: DefiniteError,
         gtid: &GtidPartition,
     ) {
-        let cap_set = &mut self.data_cap_sets[output_index];
-        seal_output(self.data_outputs, cap_set, output_index, error, gtid).await;
+        seal_output(
+            self.data_outputs,
+            self.data_cap_sets,
+            output_index,
+            error,
+            gtid,
+        )
+        .await;
     }
 
     /// Records `new_upper` as the data frontier. The data capability sets advance to it at the

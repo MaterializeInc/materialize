@@ -320,9 +320,14 @@ pub(super) async fn handle_rows_event(
                 output.table_name
             ));
             // `ReplContext::seal` would borrow all of `ctx`, but `table_map_event` borrows its stream.
-            let output_index = output.output_index;
-            let cap_set = &mut ctx.data_cap_sets[output_index];
-            seal_output(ctx.data_outputs, cap_set, output_index, err, new_gtid).await;
+            seal_output(
+                ctx.data_outputs,
+                ctx.data_cap_sets,
+                output.output_index,
+                err,
+                new_gtid,
+            )
+            .await;
         }
         if outputs.is_empty() {
             return Ok(());

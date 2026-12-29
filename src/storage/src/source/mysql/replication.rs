@@ -287,7 +287,7 @@ pub(crate) fn render<'scope>(
                                 // snapshot at the minimum.
                                 seal_output(
                                     &mut data_outputs,
-                                    &mut data_cap_sets[output_index],
+                                    data_cap_sets,
                                     output_index,
                                     error,
                                     &GtidPartition::minimum(),
