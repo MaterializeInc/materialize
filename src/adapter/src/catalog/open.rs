@@ -46,7 +46,9 @@ use mz_catalog::memory::error::{Error, ErrorKind};
 use mz_catalog::memory::objects::{
     CommentsMap, DefaultPrivileges, RoleAuth, StateUpdate, StateUpdateKind,
 };
-use mz_catalog::pinned_plans::{Access, OpenedPins, PinnedPlanStoreConfig, PinnedPlanStoreHandle};
+use mz_catalog::pinned_plans::{
+    Access, CouldNotFence, OpenedPins, PinnedPlanStoreConfig, PinnedPlanStoreHandle,
+};
 use mz_controller::clusters::ReplicaLogging;
 use mz_controller_types::ClusterId;
 use mz_ore::cast::usize_to_u64;
@@ -520,7 +522,7 @@ impl Catalog {
                             .ore_catch_unwind()
                             .await;
                         match opened {
-                            Ok(opened) => {
+                            Ok(Ok(opened)) => {
                                 info!(
                                     "startup: coordinator init: catalog open: pinned plan store \
                                      open complete in {:?}",
@@ -528,6 +530,8 @@ impl Catalog {
                                 );
                                 Some(opened)
                             }
+                            // `spawn` has already reported it.
+                            Ok(Err(CouldNotFence)) => None,
                             Err(panic) => {
                                 let message = panic
                                     .downcast_ref::<&str>()
