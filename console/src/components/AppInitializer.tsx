@@ -30,11 +30,17 @@ import IncidentStatusWidget from "./IncidentStatusWidget/IncidentStatusWidget";
 /** Initializes global features, rendered after frontegg token is available if Cloud */
 const useAppInitializer = ({
   canAccessDatabase,
+  organizationId,
 }: {
   canAccessDatabase: boolean;
+  organizationId?: string;
 }) => {
   useTrackFocus();
-  usePollEnvironmentHealth({ intervalMs: 30_000, canAccessDatabase });
+  usePollEnvironmentHealth({
+    intervalMs: 30_000,
+    canAccessDatabase,
+    organizationId,
+  });
   useShowEnvironmentErrors();
   useSetInitialRegion();
   usePrivileges();
@@ -48,6 +54,7 @@ const useAppInitializer = ({
 export const CloudAppInitializer = ({ user }: { user: User }) => {
   useAppInitializer({
     canAccessDatabase: hasDatabaseAccessPermission(user),
+    organizationId: user.tenantId,
   });
   useHubspotNpsSurvey({ user });
   useSegmentPageTracking({ user });

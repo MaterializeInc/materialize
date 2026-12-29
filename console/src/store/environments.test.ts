@@ -688,6 +688,30 @@ describe("store/environments", () => {
       expect(requests["us-east-1"]).toBe(1);
     });
 
+    it("checks every region after signing into another organization", async () => {
+      const requests = countRegionRequests(() => healthyRegionResponse());
+      const store = getStore();
+      const { rerender } = renderHook(
+        ({ organizationId }) =>
+          usePollEnvironmentHealth({
+            intervalMs: 30_000,
+            canAccessDatabase: true,
+            organizationId,
+          }),
+        { wrapper: Wrapper, initialProps: { organizationId: "org-a" } },
+      );
+      await waitFor(() => {
+        expect(store.get(environmentsWithHealth)).toBeTruthy();
+      });
+      expect(requests).toEqual({ "us-east-1": 1, "eu-west-1": 1 });
+
+      rerender({ organizationId: "org-b" });
+
+      await waitFor(() => {
+        expect(requests).toEqual({ "us-east-1": 2, "eu-west-1": 2 });
+      });
+    });
+
     it("checks every region when the tab regains focus", async () => {
       const requests = countRegionRequests(() => healthyRegionResponse());
       await pollFor(0);

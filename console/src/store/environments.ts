@@ -451,8 +451,10 @@ interface EnvironmentsPoll {
 export const usePollEnvironmentHealth = (options: {
   intervalMs: number;
   canAccessDatabase: boolean;
+  /** Starts a fresh schedule when a user signs into another organization. */
+  organizationId?: string;
 }) => {
-  const { canAccessDatabase } = options;
+  const { canAccessDatabase, organizationId } = options;
   const mergeEnvironments = useSetAtom(mergeEnvironmentsWithHealth);
   const cloudRegions = useAtomValue(cloudRegionsSelector);
   const appConfig = useAtomValue(appConfigAtom);
@@ -467,8 +469,9 @@ export const usePollEnvironmentHealth = (options: {
     () => [
       ...environmentQueryKeys.environmentHealth(cloudRegions),
       canAccessDatabase,
+      organizationId,
     ],
-    [cloudRegions, canAccessDatabase],
+    [cloudRegions, canAccessDatabase, organizationId],
   );
 
   // Returning to the tab checks every region. React Query's own refetch on
