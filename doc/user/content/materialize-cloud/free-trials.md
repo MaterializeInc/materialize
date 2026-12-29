@@ -62,12 +62,12 @@ SELECT sum(s.credits_per_hour) AS credit_consumption_rate
 
 For example, if you start your free trial by following the [getting started guide](/get-started/quickstart),
 or if you otherwise only use the pre-installed `quickstart` cluster
-(`25cc`), you will end up consuming `.25` credit per hour:
+(`M.1-pico`), you will end up consuming `.09` credit per hour:
 
 ```nofmt
  credit_consumption_rate
 -------------------------
-                     .25
+                     .09
 (1 row)
 ```
 
