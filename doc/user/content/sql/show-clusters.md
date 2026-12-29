@@ -41,9 +41,10 @@ pre-installed.
 
 ### `quickstart` cluster
 
-A cluster named `quickstart` with a size of `25cc` and a replication factor of
-`1` will be pre-installed in every environment. You can modify or drop this
-cluster at any time.
+A cluster named `quickstart` with a replication factor of `1` will be
+pre-installed in every environment. Its default size is `M.1-pico` in
+Materialize Cloud and `25cc` in Self-Managed Materialize. You can modify or drop
+this cluster at any time.
 
 {{< note >}}
 The default value for the `cluster` session parameter is `quickstart`.

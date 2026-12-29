@@ -18,8 +18,9 @@ menu:
 ### Initial state
 
 Each Materialize region initially contains a [pre-installed cluster](/sql/show-clusters/#pre-installed-clusters)
-named `quickstart` with a size of `25cc` and a replication factor of `1`. You
-can drop or alter this cluster to suit your needs.
+named `quickstart` with a replication factor of `1`. Its default size is
+`M.1-pico` in Materialize Cloud and `25cc` in Self-Managed Materialize. You can
+drop or alter this cluster to suit your needs.
 
 ### Choosing a cluster
 
