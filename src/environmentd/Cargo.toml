@@ -153,6 +153,8 @@ uuid.workspace = true
 anyhow.workspace = true
 cc.workspace = true
 mz-npm = { path = "../npm" }
+# Only constrains the version that openssl-sys vendors.
+openssl-src.workspace = true
 
 [features]
 default = ["tokio-console", "mz-alloc-default"]

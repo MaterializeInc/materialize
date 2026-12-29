@@ -798,7 +798,8 @@ impl GlueSchemaCache {
                     // future variant a compile error rather than a
                     // silent reclassification.
                     Err(e @ mz_aws_glue_schema_registry::GetSchemaVersionError::Other(_)) => {
-                        return Err(e.into());
+                        return Err(anyhow::Error::from(e)
+                            .context(format!("failed to fetch Avro schema (uuid = {uuid})")));
                     }
                 };
                 v.insert(parsed)
@@ -959,7 +960,8 @@ impl SchemaCache {
                         }
                     })
                     .run_in_task(|| format!("fetch_avro_schema:{}", id))
-                    .await?;
+                    .await
+                    .with_context(|| format!("failed to fetch Avro schema (id = {id})"))?;
 
                 // Now, we've gotten some json back, so we want to cache it (regardless of whether it's a valid
                 // avro schema, it won't change).

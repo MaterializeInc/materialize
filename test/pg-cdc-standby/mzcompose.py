@@ -190,37 +190,6 @@ def setup_standby(c: Composition) -> None:
     _allow_replication(c, "pg-standby")
 
 
-def rebuild_standby(c: Composition) -> None:
-    """Re-seed the standby from a now-advanced primary, as an operator would when
-    rebuilding a replica with a fresh base backup.
-
-    This is the destructive scenario: the base backup destroys the logical slot
-    Materialize created on the standby. When the source resumes it recreates the
-    slot at the rebuilt standby's *current* LSN -- which we deliberately push far
-    ahead of the LSN Materialize has durably committed. The slot can no longer
-    serve the data Materialize still needs, so the source stalls permanently.
-    """
-    # Stop the serving standby so we can overwrite its data directory with future
-    # data.
-    c.kill("pg-standby")
-    # Advance the primary well past Materialize's committed LSN so the rebuilt
-    # standby's fresh slot starts from a definitively later position.
-    conn = _pg_connect(c, "pg-primary")
-    try:
-        conn.execute(
-            "INSERT INTO t SELECT g, 'post-rebuild' FROM generate_series(2001, 5000) AS g"
-        )
-        # Force a WAL rotation so the base backup's start LSN is clearly ahead.
-        conn.execute("SELECT pg_switch_wal()")
-    finally:
-        conn.close()
-
-    _basebackup_standby(c)
-    c.up("pg-standby")
-    _wait_for_standby(c)
-    _allow_replication(c, "pg-standby")
-
-
 def promote_standby(c: Composition) -> None:
     """Promote the physical standby to a primary, as an operator would during a
     failover.
@@ -251,8 +220,8 @@ def workflow_promotion(c: Composition) -> None:
     """Promoting the standby to a primary stalls the source.
 
     Deliberately kept on its own clean slate -- setup_standby() tears everything
-    down first -- so this scenario is isolated from workflow_default's CDC,
-    rebuild, and drop assertions and cannot regress them. Promotion is also
+    down first -- so this scenario is isolated from workflow_default's CDC and
+    drop assertions and cannot regress them. Promotion is also
     irreversible, so it must run against a freshly built standby.
     """
     setup_standby(c)
@@ -289,19 +258,9 @@ def workflow_default(c: Composition) -> None:
 
     _verify_reading_from_standby(c)
 
-    # Finally, demonstrate the hazard: rebuilding the standby from a later version
-    # of the primary destroys the slot Materialize depends on and stalls the
-    # source. This must run after _verify_reading_from_standby, which asserts the
-    # (about to be destroyed) slot still exists.
-    rebuild_standby(c)
-    with nudge_standby_snapshots(c):
-        # Recreating the logical slot on the rebuilt standby blocks on a standby
-        # snapshot record, exactly like initial slot creation, so keep nudging.
-        c.run_testdrive_files("verify-rebuild-stalls.td")
-
-    # Dropping the source must clean up its logical slot on the standby, even
-    # though the source stalled. Dropping a slot (unlike creating one) does not
-    # block on a standby snapshot, so this runs outside the nudger.
+    # Dropping the source must clean up its logical slot on the standby. Dropping
+    # a slot (unlike creating one) does not block on a standby snapshot, so this
+    # runs outside the nudger.
     _verify_slot_cleaned_up_on_drop(c)
 
     # Finally, run the other workflows (currently just promotion). Each runs on

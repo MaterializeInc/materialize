@@ -49,7 +49,7 @@ dbt-extractor==0.6.0
     # via -r requirements.in
 dbt-postgres==1.11.0
     # via dbt-materialize
-dbt-protos==1.0.615
+dbt-protos==1.0.658
     # via
     #   dbt-adapters
     #   dbt-common
@@ -101,7 +101,7 @@ msgpack==1.2.4
     # via mashumaro
 networkx==3.7
     # via dbt-core
-opentelemetry-api==1.46.1
+opentelemetry-api==1.46.2
     # via
     #   dbt-common
     #   dbt-core
@@ -111,7 +111,7 @@ packaging==26.4
     # via
     #   dbt-core
     #   pytest
-parsedatetime==2.6
+parsedatetime==2.7
     # via agate
 pathspec==1.0.4
     # via
@@ -133,7 +133,7 @@ pydantic==2.14.4
     #   metricflow
 pydantic-core==2.50.5
     # via pydantic
-pygments==2.21.0
+pygments==2.21.1
     # via pytest
 pytest==9.2.0
     # via
@@ -179,9 +179,9 @@ rpds-py==2026.9.1
     #   referencing
 six==1.17.0
     # via python-dateutil
-snowplow-tracker==1.1.0
+snowplow-tracker==1.1.1
     # via dbt-core
-sqlglot==30.40.0
+sqlglot==30.41.0
     # via metricflow
 sqlparse==0.6.1
     # via dbt-core

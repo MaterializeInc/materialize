@@ -366,6 +366,8 @@ pub enum DefiniteError {
     PublicationDropped(String),
     #[error("replication slot has been invalidated because it exceeded the maximum reserved size")]
     InvalidReplicationSlot,
+    #[error("replication slot {0:?} does not exist")]
+    ReplicationSlotMissing(String),
     #[error("unexpected number of columns while parsing COPY output")]
     MissingColumn,
     #[error("failed to parse COPY protocol")]
@@ -461,6 +463,7 @@ impl From<DefiniteError> for DataflowError {
                 DefiniteError::TableDropped => SourceErrorDetails::Other(m),
                 DefiniteError::PublicationDropped(_) => SourceErrorDetails::Initialization(m),
                 DefiniteError::InvalidReplicationSlot => SourceErrorDetails::Initialization(m),
+                DefiniteError::ReplicationSlotMissing(_) => SourceErrorDetails::Initialization(m),
                 DefiniteError::MissingColumn => SourceErrorDetails::Other(m),
                 DefiniteError::InvalidCopyInput => SourceErrorDetails::Other(m),
                 DefiniteError::InvalidTimelineId { .. } => SourceErrorDetails::Initialization(m),
@@ -478,6 +481,20 @@ impl From<DefiniteError> for DataflowError {
             },
         }))
     }
+}
+
+/// Whether an export resumes from a non-minimum LSN, which only the existing replication slot can
+/// serve.
+///
+/// Neither creating nor advancing a slot can place it at an earlier LSN, and the slot is what
+/// retains the WAL and catalog rows needed to decode from there. Recreating a missing slot would
+/// start it past where such an export resumes.
+fn slot_must_exist(table_info: &BTreeMap<u32, BTreeMap<usize, SourceOutputInfo>>) -> bool {
+    table_info
+        .values()
+        .flat_map(BTreeMap::values)
+        .flat_map(|output| output.resume_upper.elements())
+        .any(|lsn| *lsn != MzOffset::minimum())
 }
 
 /// Creates the replication slot `slot` unless it exists, with `FAILOVER` if `failover` is set.

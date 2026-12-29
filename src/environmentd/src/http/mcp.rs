@@ -48,7 +48,6 @@ use mz_adapter_types::dyncfgs::{
     ENABLE_MCP_DEVELOPER, ENABLE_MCP_DEVELOPER_QUERY_TOOL, ENABLE_MCP_UNIFIED,
     MCP_MAX_RESPONSE_SIZE, MCP_REQUEST_TIMEOUT,
 };
-use mz_ore::cast::CastLossy;
 use mz_repr::namespaces::{self, SYSTEM_SCHEMAS};
 use mz_sql::names::ResolvedDatabaseSpecifier;
 use mz_sql::parse::{parse_item_name_with_limit, parse_with_limit};
@@ -1683,10 +1682,7 @@ fn handle_tools_list(
     read_data_product_tool_enabled: bool,
     max_response_size: usize,
 ) -> Result<McpResult, McpRequestError> {
-    let size_hint = format!(
-        "Response limit: {:.1} MB.",
-        f64::cast_lossy(max_response_size) / 1_000_000.0
-    );
+    let size_hint = format!("Response limit: {max_response_size} bytes.");
 
     let tools = match endpoint_type {
         McpEndpointType::Agent => {
@@ -2278,6 +2274,7 @@ async fn read_data_product(
 
     // Parse and safely quote the name for SQL interpolation.
     let safe_name = safe_data_product_name(name)?;
+    Placement::cluster_or_default(cluster_override).validate()?;
 
     // Existence check and cluster routing. `mz_mcp_data_products.cluster` is
     // non-null only when the role has USAGE on that cluster, so any value here
@@ -3507,6 +3504,21 @@ mod tests {
                 bind_with_stub_catalog(sql).is_err(),
                 "{sql} should be rejected"
             );
+        }
+    }
+
+    #[mz_ore::test]
+    fn test_tools_list_exact_response_limit() {
+        for limit in [1024, 1_960_000] {
+            let result = handle_tools_list(McpEndpointType::Developer, true, false, limit).unwrap();
+            let McpResult::ToolsList(list) = result else {
+                panic!("Expected ToolsList result");
+            };
+            assert_eq!(list.tools.len(), 2);
+            let hint = format!("Response limit: {limit} bytes.");
+            for tool in list.tools {
+                assert!(tool.description.contains(&hint), "expected {hint}");
+            }
         }
     }
 

@@ -27,6 +27,12 @@
       "defaultRegistryUrlTemplate": "https://docs.aws.amazon.com/inspector/latest/user/sbom-generator-versions.html",
       "format": "html",
       "transformTemplates": ["{\"releases\": [releases[$contains(version, 'amazon-inspector-sbomgen.s3.amazonaws.com/') and $contains(version, '/linux/amd64/') and $not($contains(version, '/latest/'))].{\"version\": $split(version, '/')[3]}]}"]
+    },
+    // github-release-attachments pins the hash of sccache's .sha256 files
+    // instead of the archives, because those files don't name the archive.
+    "sccache": {
+      "defaultRegistryUrlTemplate": "https://api.github.com/repos/mozilla/sccache/releases",
+      "transformTemplates": ["{\"releases\": [$.assets[digest and $contains(name, /^sccache-v.*-{{packageName}}-unknown-linux-musl\\.tar\\.gz$/)].{\"version\": %.tag_name, \"releaseTimestamp\": %.published_at, \"digest\": $substringAfter(digest, 'sha256:')}]}"]
     }
   },
   "customManagers": [
@@ -214,6 +220,24 @@
       "matchManagers": ["cargo"],
       "matchPackageNames": ["openssh-mux-client"],
       "allowedVersions": "<0.17.10"
+    },
+    {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["google-cloud-auth"],
+      "allowedVersions": "<1.20"
+    },
+    {
+      // OpenSSL 4.1.0 lacks CVE fixes that 4.0.4 and 4.1.1 have.
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["openssl-src"],
+      "allowedVersions": "!/^400\\.1\\.0$/"
+    },
+    {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["quick-xml"],
+      "allowedVersions": "<0.42"
     },
     {
       "matchManagers": ["cargo"],
@@ -527,6 +551,15 @@
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": "{{replace '-$' '' additionalBranchPrefix}} simple",
       "groupSlug": "{{additionalBranchPrefix}}simple"
+    },
+    {
+      // A new OpenSSL minor version can change TLS behavior.
+      "matchManagers": ["cargo"],
+      "matchFileNames": ["Cargo.toml"],
+      "matchPackageNames": ["openssl-src"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "{{replace '-$' '' additionalBranchPrefix}} openssl",
+      "groupSlug": "{{additionalBranchPrefix}}openssl"
     },
     {
       "matchManagers": ["cargo"],

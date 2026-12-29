@@ -22,7 +22,7 @@ This section contains various resources for managing Materialize.
 |-------|-------------|
 | [Operational guidelines](/clusters/operational-guidelines/) | General operational guidelines |
 | [Monitoring and alerting](/observability/) | Guides to set up monitoring and alerting |
-| [Disaster Recovery](/materialize-cloud/disaster-recovery/) | Disaster recovery strategies for Materialize Cloud |
+| [Disaster Recovery](/production-readiness/disaster-recovery/) | Disaster recovery strategies for Materialize |
 
 
 ## Manage via dbt/Terraform

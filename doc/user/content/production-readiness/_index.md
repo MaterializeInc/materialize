@@ -26,6 +26,11 @@ For the full split of who owns what, see the customer responsibility model for
   database, object storage, configuration, upgrades, and monitoring. It applies
   only if you run Materialize yourself.
 
+- [Disaster recovery](/production-readiness/disaster-recovery/) covers recovery
+  strategies, how to recover faster, and the recovery characteristics (RPO and
+  RTO) of each failure. It applies to every deployment, with sections for what
+  differs between Materialize Cloud and self-managed.
+
 - The [production readiness checklist](/production-readiness/checklist/) is a
   short list to work through before go-live, with a version for
   [Materialize Cloud](/production-readiness/checklist/cloud/) and one for

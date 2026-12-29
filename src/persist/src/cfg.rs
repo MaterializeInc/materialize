@@ -24,7 +24,7 @@ use mz_postgres_client::metrics::PostgresClientMetrics;
 
 use crate::azure::{AzureBlob, AzureBlobConfig};
 use crate::file::{FileBlob, FileBlobConfig};
-use crate::gcs::{GcsBlob, GcsBlobConfig};
+use crate::gcs::{GcsBlob, GcsBlobConfig, MULTIPART_PART_SIZE, MULTIPART_THRESHOLD};
 use crate::hedge::HedgeSibling;
 use crate::location::{Blob, Consensus, Determinate, ExternalError};
 use crate::mem::{MemBlob, MemBlobConfig, MemConsensus};
@@ -43,6 +43,7 @@ pub fn all_dyn_configs(configs: ConfigSet) -> ConfigSet {
         .add(&crate::hedge::BLOB_HEDGED_GET_WARM_INTERVAL)
         .add(&crate::s3::BLOB_HTTP_POOL)
         .add(&crate::s3::BLOB_HTTP_POOL_MAX_IN_FLIGHT_PER_CLIENT)
+        .add(&crate::gcs::GCS_MULTIPART_UPLOAD_ENABLED)
 }
 
 /// Opens the sibling handle that [crate::hedge::HedgedBlob] runs hedge
@@ -145,6 +146,10 @@ pub trait BlobKnobs: std::fmt::Debug + Send + Sync {
     fn http_pool_max_in_flight_per_client(&self) -> usize {
         *crate::s3::BLOB_HTTP_POOL_MAX_IN_FLIGHT_PER_CLIENT.default()
     }
+    /// See [`crate::gcs::GCS_MULTIPART_UPLOAD_ENABLED`].
+    fn gcs_multipart_upload_enabled(&self) -> bool {
+        *crate::gcs::GCS_MULTIPART_UPLOAD_ENABLED.default()
+    }
 }
 
 impl BlobConfig {
@@ -231,7 +236,15 @@ impl BlobConfig {
                     .to_string();
 
                 query_params.clear();
-                let config = GcsBlobConfig::new(bucket, prefix, knobs, metrics).await?;
+                let config = GcsBlobConfig::new(
+                    bucket,
+                    prefix,
+                    MULTIPART_THRESHOLD,
+                    MULTIPART_PART_SIZE,
+                    knobs,
+                    metrics,
+                )
+                .await?;
 
                 Ok(BlobConfig::Gcs(config))
             }

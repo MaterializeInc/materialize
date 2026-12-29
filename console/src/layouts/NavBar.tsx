@@ -278,12 +278,12 @@ const NavBarContent = ({
               />
             </Box>
           )}
-          {!accountOnly && (
+          <HideIfEnvironmentDisabled>
             <CreateObjectButton
               isCollapsed={isCollapsed}
               canCreate={canCreate}
             />
-          )}
+          </HideIfEnvironmentDisabled>
           <AppConfigSwitch
             cloudConfigElement={({ runtimeConfig }) => (
               <CloudNavMenu
