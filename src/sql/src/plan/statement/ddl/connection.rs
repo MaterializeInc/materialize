@@ -103,6 +103,9 @@ generate_extracted_config!(
 
 /// SSH key algorithms for new connections without `KEY ALGORITHM`, most
 /// preferred first. The first one whose flag is on is the default.
+///
+/// `ssh-mldsa87-p384` is only available through `KEY ALGORITHM`, because
+/// bastions older than OpenSSH 10.7 reject it.
 const SSH_KEY_ALGORITHM_PREFERENCE: [SshKeyAlgorithm; 2] =
     [SshKeyAlgorithm::EcdsaP384, SshKeyAlgorithm::Ed25519];
 
@@ -111,6 +114,7 @@ fn ssh_key_algorithm_flag(algorithm: SshKeyAlgorithm) -> Option<&'static vars::F
     match algorithm {
         SshKeyAlgorithm::Ed25519 => None,
         SshKeyAlgorithm::EcdsaP384 => Some(&vars::ENABLE_SSH_KEY_ECDSA_P384),
+        SshKeyAlgorithm::MlDsa87P384 => Some(&vars::ENABLE_SSH_KEY_MLDSA87_P384),
     }
 }
 

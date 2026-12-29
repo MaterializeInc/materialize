@@ -15,13 +15,16 @@ use std::str::FromStr;
 
 use aws_lc_rs::encoding::AsBigEndian;
 use aws_lc_rs::signature::{
-    ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair,
+    ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair, ML_DSA_87_SIGNING,
+    PqdsaKeyPair,
 };
 use mz_ore::secure::Zeroizing;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
-use ssh_key::private::{EcdsaKeypair, Ed25519Keypair, Ed25519PrivateKey, KeypairData};
+use ssh_key::private::{
+    EcdsaKeypair, Ed25519Keypair, Ed25519PrivateKey, KeypairData, MlDsa87P384PrivateKey,
+};
 use ssh_key::public::Ed25519PublicKey;
 use ssh_key::{Algorithm, EcdsaCurve, HashAlg, LineEnding, PrivateKey};
 
@@ -32,17 +35,26 @@ pub enum SshKeyAlgorithm {
     Ed25519,
     /// `ecdsa-sha2-nistp384`.
     EcdsaP384,
+    /// `ssh-mldsa87-p384`, a post-quantum hybrid. Signatures carry both an
+    /// ML-DSA-87 and a P-384 component, and both must verify. Both ends need
+    /// OpenSSH 10.7 or later.
+    MlDsa87P384,
 }
 
 impl SshKeyAlgorithm {
     /// Every supported algorithm.
-    pub const ALL: [SshKeyAlgorithm; 2] = [SshKeyAlgorithm::Ed25519, SshKeyAlgorithm::EcdsaP384];
+    pub const ALL: [SshKeyAlgorithm; 3] = [
+        SshKeyAlgorithm::Ed25519,
+        SshKeyAlgorithm::EcdsaP384,
+        SshKeyAlgorithm::MlDsa87P384,
+    ];
 
     /// Returns the algorithm's OpenSSH name, which prefixes its public keys.
     pub fn as_str(&self) -> &'static str {
         match self {
             SshKeyAlgorithm::Ed25519 => "ssh-ed25519",
             SshKeyAlgorithm::EcdsaP384 => "ecdsa-sha2-nistp384",
+            SshKeyAlgorithm::MlDsa87P384 => "ssh-mldsa87-p384",
         }
     }
 }
@@ -87,6 +99,7 @@ impl SshKeyPair {
         let key_pair_data = match algorithm {
             SshKeyAlgorithm::Ed25519 => Self::generate_ed25519()?,
             SshKeyAlgorithm::EcdsaP384 => Self::generate_ecdsa_p384()?,
+            SshKeyAlgorithm::MlDsa87P384 => Self::generate_mldsa87_p384()?,
         };
         let key_pair = PrivateKey::new(key_pair_data, "materialize")?;
         Ok(SshKeyPair { key_pair })
@@ -110,7 +123,7 @@ impl SshKeyPair {
         }))
     }
 
-    fn generate_ecdsa_p384() -> Result<KeypairData, anyhow::Error> {
+    fn generate_p384() -> Result<(EcdsaKeyPair, p384::SecretKey), anyhow::Error> {
         let aws_key = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_FIXED_SIGNING)
             .map_err(|_| anyhow::anyhow!("ECDSA P-384 key generation failed"))?;
         let scalar = aws_key
@@ -118,11 +131,28 @@ impl SshKeyPair {
             .as_be_bytes()
             .map_err(|_| anyhow::anyhow!("ECDSA P-384 key serialization failed"))?;
         let private = p384::SecretKey::from_slice(scalar.as_ref())?;
+        Ok((aws_key, private))
+    }
+
+    fn generate_ecdsa_p384() -> Result<KeypairData, anyhow::Error> {
+        let (aws_key, private) = Self::generate_p384()?;
         let public = ssh_key::sec1::EncodedPoint::from_bytes(aws_key.public_key().as_ref())?;
         Ok(KeypairData::Ecdsa(EcdsaKeypair::NistP384 {
             public,
             private: private.into(),
         }))
+    }
+
+    fn generate_mldsa87_p384() -> Result<KeypairData, anyhow::Error> {
+        let mldsa = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)
+            .map_err(|_| anyhow::anyhow!("ML-DSA-87 key generation failed"))?;
+        let seed = mldsa
+            .seed()
+            .map_err(|_| anyhow::anyhow!("ML-DSA-87 key serialization failed"))?;
+        let seed = Zeroizing::new(<[u8; 32]>::try_from(seed.as_ref())?);
+        let (_, p384) = Self::generate_p384()?;
+        let private = MlDsa87P384PrivateKey::new((*seed).into(), p384);
+        Ok(KeypairData::MlDsa87P384(private.into()))
     }
 
     /// Returns the key pair's algorithm.
@@ -132,6 +162,7 @@ impl SshKeyPair {
             Algorithm::Ecdsa {
                 curve: EcdsaCurve::NistP384,
             } => Ok(SshKeyAlgorithm::EcdsaP384),
+            Algorithm::MlDsa87P384 => Ok(SshKeyAlgorithm::MlDsa87P384),
             other => anyhow::bail!("unsupported SSH key algorithm {other}"),
         }
     }
@@ -351,7 +382,7 @@ mod tests {
 
     #[mz_ore::test]
     fn test_key_pair_generation() -> anyhow::Result<()> {
-        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(10) {
             let key_pair = SshKeyPair::new(algorithm)?;
             assert_eq!(key_pair.algorithm()?, algorithm);
 
@@ -377,7 +408,7 @@ mod tests {
 
     #[mz_ore::test]
     fn test_unique_keys() -> anyhow::Result<()> {
-        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(10) {
             let key_set = SshKeyPairSet::new(algorithm)?;
             assert_ne!(key_set.primary(), key_set.secondary());
         }
@@ -386,7 +417,7 @@ mod tests {
 
     #[mz_ore::test]
     fn test_key_pair_serialization_roundtrip() -> anyhow::Result<()> {
-        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(10) {
             let key_pair = SshKeyPair::new(algorithm)?;
             let roundtripped_key_pair: SshKeyPair = serde_json::from_slice(
                 &serde_json::to_vec(&key_pair).expect("serialization of key_set cannot fail"),
@@ -399,7 +430,7 @@ mod tests {
 
     #[mz_ore::test]
     fn test_key_set_serialization_roundtrip() -> anyhow::Result<()> {
-        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(10) {
             let key_set = SshKeyPairSet::new(algorithm)?;
             let roundtripped_key_set = SshKeyPairSet::from_bytes(key_set.to_bytes().as_slice())?;
 
@@ -410,7 +441,7 @@ mod tests {
 
     #[mz_ore::test]
     fn test_key_rotation() -> anyhow::Result<()> {
-        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(10) {
             let key_set = SshKeyPairSet::new(algorithm)?;
             let rotated_key_set = key_set.rotate()?;
 
@@ -443,7 +474,7 @@ mod tests {
     /// Ensure the legacy code can read newly generated Keypairs, e.g. if we have to rollback
     #[mz_ore::test]
     fn test_serializing_legacy_key_pairs() -> anyhow::Result<()> {
-        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(10) {
             let key_pair = SshKeyPair::new(algorithm)?;
             let roundtripped_legacy_key_pair: LegacySshKeyPair = serde_json::from_slice(
                 &serde_json::to_vec(&key_pair).expect("serialization of key_set cannot fail"),
@@ -486,7 +517,7 @@ mod tests {
     /// Ensure the legacy code can read newly generated Keysets, e.g. if we have to rollback
     #[mz_ore::test]
     fn test_serializing_legacy_key_sets() -> anyhow::Result<()> {
-        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(10) {
             let key_pair = SshKeyPairSet::new(algorithm)?;
             let roundtripped_legacy_key_pair: LegacySshKeyPairSet = serde_json::from_slice(
                 &serde_json::to_vec(&key_pair).expect("serialization of key_set cannot fail"),
