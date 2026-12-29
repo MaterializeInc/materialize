@@ -466,6 +466,8 @@ pub enum Message {
     },
     DrainStatementLog,
     PrivateLinkVpcEndpointEvents(Vec<VpcEndpointEvent>),
+    /// Writes the next batch of pinned plans, see [`pinned_plans`].
+    PinnedPlanBatch,
 
     /// One pull/apply call from the cluster controller task, answered on the main
     /// coordinator message loop from the catalog and live controller signals.
@@ -575,6 +577,7 @@ impl Message {
             Message::ClusterStageReady { .. } => "cluster_stage_ready",
             Message::DrainStatementLog => "drain_statement_log",
             Message::PrivateLinkVpcEndpointEvents(_) => "private_link_vpc_endpoint_events",
+            Message::PinnedPlanBatch => "pinned_plan_batch",
             Message::ClusterControllerRequest(_) => "cluster_controller_request",
             Message::DeferredStatementReady => "deferred_statement_ready",
         }
@@ -2448,9 +2451,7 @@ impl Coordinator {
         let optimize_dataflows_start = Instant::now();
         info!("startup: coordinator init: bootstrap: optimize dataflow plans beginning");
         let uncached_global_exps = self.bootstrap_dataflow_plans(&entries, cached_global_exprs)?;
-        if let Some(pinned_plans) = &mut self.pinned_plans {
-            pinned_plans.bootstrap_complete();
-        }
+        self.pinned_plans_bootstrap_complete();
         info!(
             "startup: coordinator init: bootstrap: optimize dataflow plans complete in {:?}",
             optimize_dataflows_start.elapsed()

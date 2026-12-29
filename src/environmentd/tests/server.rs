@@ -9203,19 +9203,6 @@ fn pinned(record: &Option<Result<PinRecord, String>>) -> bool {
     matches!(record, Some(Ok(PinRecord::Pinned(_))))
 }
 
-/// The pinned plan record for `id` at this release's LIR version, as stored
-/// now.
-fn pin_record(
-    server: &test_util::TestServerWithRuntime,
-    id: &str,
-) -> Option<Result<PinRecord, String>> {
-    let (persist, shard_id) = server.pinned_plan_shard();
-    server
-        .runtime()
-        .block_on(pin_testing::records(&persist, shard_id))
-        .remove(&(id.parse().unwrap(), LIR_VERSION))
-}
-
 #[allow(clippy::disallowed_methods)]
 fn item_global_id(client: &mut postgres::Client, schema: &str, name: &str) -> String {
     client
@@ -9355,9 +9342,15 @@ fn test_pinned_plans() {
         "only the control fell back"
     );
     let t1_a = item_global_id(&mut client, "public", "t1_a");
+    let Some(Ok(PinRecord::Pinned(repinned))) = await_pin_record(&server, &control, pinned) else {
+        unreachable!("awaited a pin");
+    };
     assert!(
-        matches!(pin_record(&server, &control), Some(Err(_))),
-        "boot leaves the control's unreadable record in place"
+        repinned
+            .sink_exports
+            .contains_key(&control.parse().unwrap())
+            && repinned.index_imports.contains_key(&t1_a.parse().unwrap()),
+        "the control's pin is its fresh plan, which reads t1_a"
     );
     for item in ["MATERIALIZED VIEW mv", "INDEX idx"] {
         let plan = explain(&mut client, item);
@@ -9614,6 +9607,7 @@ fn test_pinned_plans_survive_apply_replacement() {
         [control_new],
         "the restart replanned the control, which reads the replacement's id"
     );
+    await_pin_record(&server, &control, pinned);
     assert_eq!(
         compute_dependencies(&index),
         [old],
@@ -9633,12 +9627,14 @@ fn test_pinned_plans_survive_apply_replacement() {
 }
 
 /// A boot with pinning disabled writes nothing to the store, and clears the
-/// watermark, so an index it creates is not reported lost once pinning is
-/// enabled again.
+/// watermark, so the indexes it creates are pinned, not reported lost, once
+/// pinning is enabled again. Some are dropped right after the enabled boot,
+/// possibly while their pins still wait behind the backfill's first batch.
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
 fn test_pinned_plans_disabled() {
+    const INDEXES: usize = mz_adapter::PINNED_PLAN_BATCH_SIZE + 20;
     let data_dir = tempfile::tempdir().unwrap();
     let harness = test_util::TestHarness::default()
         .unsafe_mode()
@@ -9652,7 +9648,7 @@ fn test_pinned_plans_disabled() {
     // Sets the watermark.
     drop(enabled(true).start_blocking());
 
-    let id = {
+    let ids = {
         let server = enabled(false).start_blocking();
         let mut client = server.connect(postgres::NoTls).unwrap();
         let (persist, shard_id) = server.pinned_plan_shard();
@@ -9664,7 +9660,6 @@ fn test_pinned_plans_disabled() {
         let before = upper();
         for stmt in [
             "CREATE TABLE t (a int)",
-            "CREATE INDEX t_idx ON t (a)",
             "CREATE INDEX dropped_idx ON t (a)",
             "DROP INDEX dropped_idx",
         ] {
@@ -9672,18 +9667,37 @@ fn test_pinned_plans_disabled() {
                 .batch_execute(stmt)
                 .unwrap_or_else(|e| panic!("{stmt}: {e:?}"));
         }
-        let id = item_global_id(&mut client, "public", "t_idx");
+        let ids: Vec<String> = (0..INDEXES)
+            .map(|i| {
+                client
+                    .batch_execute(&format!("CREATE INDEX t_idx_{i} ON t (a)"))
+                    .unwrap();
+                item_global_id(&mut client, "public", &format!("t_idx_{i}"))
+            })
+            .collect();
         assert_eq!(
             upper(),
             before,
             "a disabled boot wrote nothing to the store"
         );
-        id
+        ids
     };
 
     let server = enabled(true).start_blocking();
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    let (kept, dropped) = ids.split_at(INDEXES - 5);
+    for i in INDEXES - 5..INDEXES {
+        client
+            .batch_execute(&format!("DROP INDEX t_idx_{i}"))
+            .unwrap();
+    }
     assert_eq!(pin_counter(&server, "mz_pinned_plan_lost_writes_total"), 0);
-    assert_eq!(pin_record(&server, &id), None, "boot writes no records");
+    for id in kept {
+        await_pin_record(&server, id, pinned);
+    }
+    for id in dropped {
+        await_pin_record(&server, id, Option::is_none);
+    }
 }
 
 /// Every ALTER that applies to an index or materialized view, or to what it
@@ -9817,7 +9831,8 @@ fn test_pinned_plans_survive_alters() {
 }
 
 /// An index whose record is missing though it was created after the
-/// watermark is counted as a lost write at boot, and runs a fresh plan.
+/// watermark is counted as a lost write at boot, runs a fresh plan, and is
+/// pinned again.
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
@@ -9851,12 +9866,12 @@ fn test_pinned_plans_count_lost_writes() {
 
     let server = harness.start_blocking();
     assert_eq!(pin_counter(&server, "mz_pinned_plan_lost_writes_total"), 1);
-    assert_eq!(pin_record(&server, &id), None, "boot writes no records");
     assert_eq!(
         pin_counter(&server, "mz_pinned_plan_fallbacks_total"),
         0,
         "a lost write is not a fallback"
     );
+    await_pin_record(&server, &id, pinned);
     let mut client = server.connect(postgres::NoTls).unwrap();
     let count: i64 = client
         .query_one("SELECT count(*) FROM t", &[])

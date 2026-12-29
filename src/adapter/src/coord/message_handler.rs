@@ -239,6 +239,7 @@ impl Coordinator {
             Message::DrainStatementLog => {
                 self.drain_statement_log();
             }
+            Message::PinnedPlanBatch => self.message_pinned_plan_batch(),
             Message::PrivateLinkVpcEndpointEvents(events) => {
                 if !self.controller.read_only() {
                     self.controller.storage.append_introspection_updates(
