@@ -28,6 +28,7 @@ const OLD: Deployment = Deployment {
         sha: "0000000000000000000000000000000000000000",
     },
     generation: 0,
+    force_migration: None,
 };
 const NEW: Deployment = Deployment {
     build_info: &BuildInfo {
@@ -35,6 +36,7 @@ const NEW: Deployment = Deployment {
         sha: "0000000000000000000000000000000000000000",
     },
     generation: 1,
+    force_migration: None,
 };
 
 #[test] // allow(test-attribute)

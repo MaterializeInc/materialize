@@ -74,6 +74,11 @@ slow-timeout = { period = "120s", terminate-after = 2 }
 priority = 80
 
 [[profile.default.overrides]]
+filter = "package(mz-adapter) and test(catalog::open::upgrade_tests)"
+slow-timeout = { period = "300s", terminate-after = 2 }
+priority = 75
+
+[[profile.default.overrides]]
 filter = "package(mz-storage-types) and test(all_datums_parquet_roundtrip)"
 slow-timeout = { period = "120s", terminate-after = 2 }
 priority = 70

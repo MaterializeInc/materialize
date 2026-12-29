@@ -14,6 +14,8 @@ mod builtin_schema_migration;
 mod sim;
 #[cfg(test)]
 mod sim_tests;
+#[cfg(test)]
+mod upgrade_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;

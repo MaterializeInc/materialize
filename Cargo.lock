@@ -6332,6 +6332,7 @@ dependencies = [
  "mz-timestamp-oracle",
  "mz-tracing",
  "mz-transform",
+ "mz-txn-wal",
  "opentelemetry",
  "prometheus",
  "proptest",
