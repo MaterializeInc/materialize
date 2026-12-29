@@ -83,7 +83,8 @@
 //!    dropped within `pinned_plan_write_retry_max_duration` plus one persist
 //!    call, and its callers' futures resolve in every case. The queue is
 //!    applied in order, so the oldest pending write's age, which the metrics
-//!    expose, also grows while a persist call hangs.
+//!    expose, also grows while a persist call hangs. The queue is unbounded,
+//!    so only the caller bounds the plans it holds.
 //!
 //! These rely on the caller to pass every catalog item's ids when opening (3);
 //! to record every index and materialized view created while pinning is
@@ -92,7 +93,8 @@
 //! watermark when opening, and take every index and materialized view at boot,
 //! since a lost write is found only by taking its id (5); and to pass its
 //! current catalog epoch when writable, running without pinned plans if the
-//! open fails (1).
+//! open fails (1); and to keep one `update` outstanding at a time, so that a
+//! hung persist call holds back at most one batch of plans (6).
 //!
 //! `pinned_plans_model_tests.rs` checks 1, 3, 4, and 5's computation against
 //! a model of the shard's contents, and `pinned_plans_turmoil_tests.rs` checks

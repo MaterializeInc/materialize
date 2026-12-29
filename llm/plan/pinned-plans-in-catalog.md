@@ -112,8 +112,41 @@ dropped and the next boot reports its pins as lost. Metrics:
 exposes a persist call that hangs. The coordinator never awaits a write on the
 DDL path.
 
+The store's queue is unbounded, so the coordinator bounds it: it keeps one
+`update` outstanding and queues ids, not plans, behind it (see
+`backfill-pins-in-background`). A hung persist call then holds back one batch
+of plans plus a set of ids.
+
 The batching and fence need review by someone who knows the catalog and
 persist well.
+
+### When pins become authoritative
+
+Once a pin decides what runs, and dataflow creation waits on it, a lost write
+is no longer acceptable. The change:
+
+- Write the pin before the catalog commit, and have the DDL wait for it.
+  Waiting after the commit does not work: if the write then fails, the item is
+  committed but cannot ship. A failed write before the commit fails the DDL
+  and commits nothing.
+- A DDL that wrote its pin and then failed to commit leaves a record under an
+  id the catalog never contains. `GlobalId`s are never reused, and the next
+  writable open already removes such records as stale.
+- `update` returns its outcome. A dropped or fenced write fails the DDL, and
+  the retry budget then bounds DDL latency, so it likely wants its own value.
+- No dataflow runs without a durable pin, so an item without one never ran.
+  `Lost` becomes a bug, and the watermark only separates items created before
+  pinning.
+- DDL waiting on the write bounds memory by itself. The id queue remains for
+  the backfill and repairs, and the store's merging acts as group commit for
+  concurrent DDL.
+- Sequencing ships exactly the plan it pinned.
+- Costs one persist compare-and-append per DDL, or per group of concurrent
+  DDL, on the critical path.
+- Concurrent adapters need writes ordered through the catalog or per-key
+  ownership, since the epoch fence admits one writer.
+- Worth considering then: a hash of each pin in the catalog transaction, so
+  boot can check that the record is the one committed.
 
 ## Stack
 
