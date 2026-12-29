@@ -267,8 +267,9 @@ impl Harness {
                     dyncfgs,
                     metrics: PinnedPlanStoreMetrics::register(&MetricsRegistry::new()),
                 };
-                let (handle, mut opened) =
-                    PinnedPlanStoreHandle::spawn_at(config, *lir_version).await;
+                let (handle, mut opened) = PinnedPlanStoreHandle::spawn_at(config, *lir_version)
+                    .await
+                    .expect("open fences");
                 if !*read_only {
                     self.model.open(*epoch, *lir_version, pinnable);
                 }

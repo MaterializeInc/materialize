@@ -94,6 +94,9 @@ A writable open therefore writes its catalog epoch under `fence`, in the same
 append that removes stale records, and every write checks the fence after
 syncing and is dropped if a newer epoch is there. Compare-and-append orders a
 stale write against the fence, so the open either sees it or it never lands.
+A writable open whose fence write conflicts for the whole retry budget fails
+without writing anything, and boot runs without pinned plans: a process that
+wrote unfenced could have its records overwritten by the old leader.
 
 ### Writes are batched and bounded
 

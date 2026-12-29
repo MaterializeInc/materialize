@@ -139,7 +139,9 @@ fn records(
             async move {
                 let persist = persist(location).await;
                 let config = config(persist, shard_id, ids.clone(), Access::ReadOnly, metrics());
-                let (_, mut opened) = PinnedPlanStoreHandle::spawn(config).await;
+                let (_, mut opened) = PinnedPlanStoreHandle::spawn(config)
+                    .await
+                    .expect("open fences");
                 result.borrow_mut().replace(recorded_ids(&mut opened, ids));
                 Ok(())
             }
@@ -170,7 +172,9 @@ fn a_fenced_leaders_writes_precede_the_fence_or_never_land() {
                     let persist = persist(location).await;
                     let metrics = metrics();
                     let config = config(persist, shard_id, [], writable(1), metrics.clone());
-                    let (handle, _) = PinnedPlanStoreHandle::spawn(config).await;
+                    let (handle, _) = PinnedPlanStoreHandle::spawn(config)
+                        .await
+                        .expect("open fences");
                     let mut writes = Vec::new();
                     for id in 0..IDS {
                         writes.push(
@@ -196,7 +200,9 @@ fn a_fenced_leaders_writes_precede_the_fence_or_never_land() {
                     tokio::time::sleep(delay).await;
                     let persist = persist(location).await;
                     let config = config(persist, shard_id, 0..IDS, writable(2), metrics());
-                    let (_, mut pins) = PinnedPlanStoreHandle::spawn(config).await;
+                    let (_, mut pins) = PinnedPlanStoreHandle::spawn(config)
+                        .await
+                        .expect("open fences");
                     opened.borrow_mut().replace(recorded_ids(&mut pins, 0..IDS));
                     Ok(())
                 }
@@ -234,23 +240,6 @@ fn a_write_that_conflicts_for_the_whole_budget_is_dropped() {
         let mut sim = sim(seed);
         let location = init_persist(&mut sim);
         let shard_id = ShardId::new();
-        sim.host("churn", {
-            let location = location.clone();
-            move || {
-                let location = location.clone();
-                async move {
-                    let persist = persist(location).await;
-                    let mut cache =
-                        DurableCache::<PinCodec>::new(&persist, shard_id, "churn").await;
-                    let mut n = 0u64;
-                    loop {
-                        let val = Bytes::from(n.to_string());
-                        cache.set(&Bytes::from("churn"), Some(&val)).await;
-                        n += 1;
-                    }
-                }
-            }
-        });
         let opened: Shared<()> = Rc::default();
         let slowed: Rc<RefCell<bool>> = Rc::default();
         let done: Shared<(u64, u64, Duration)> = Rc::default();
@@ -273,7 +262,9 @@ fn a_write_that_conflicts_for_the_whole_budget_is_dropped() {
                     let metrics = metrics();
                     let mut config = config(persist, shard_id, [], writable(1), metrics.clone());
                     config.dyncfgs = dyncfgs(BUDGET);
-                    let (handle, _) = PinnedPlanStoreHandle::spawn(config).await;
+                    let (handle, _) = PinnedPlanStoreHandle::spawn(config)
+                        .await
+                        .expect("open fences");
                     opened.borrow_mut().replace(());
                     while !*slowed.borrow() {
                         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -296,6 +287,24 @@ fn a_write_that_conflicts_for_the_whole_budget_is_dropped() {
         // its sync and its compare-and-append. The link exists only once the
         // leader has talked to consensus.
         step_until(&mut sim, &opened);
+        // The churn starts after the open, which would otherwise conflict too.
+        sim.host("churn", {
+            let location = location.clone();
+            move || {
+                let location = location.clone();
+                async move {
+                    let persist = persist(location).await;
+                    let mut cache =
+                        DurableCache::<PinCodec>::new(&persist, shard_id, "churn").await;
+                    let mut n = 0u64;
+                    loop {
+                        let val = Bytes::from(n.to_string());
+                        cache.set(&Bytes::from("churn"), Some(&val)).await;
+                        n += 1;
+                    }
+                }
+            }
+        });
         sim.set_link_latency("leader", "consensus", Duration::from_millis(50));
         *slowed.borrow_mut() = true;
         let (dropped, retries, elapsed) = step_until(&mut sim, &done);
@@ -311,6 +320,106 @@ fn a_write_that_conflicts_for_the_whole_budget_is_dropped() {
             "seed {seed}: the dropped record never landed"
         );
     }
+}
+
+/// An old leader keeps writing while a new leader opens with no retry budget,
+/// so the open fails on its first conflict. A failed open leaves no handle to
+/// write with and changes nothing: the old fence and the stale record the
+/// open would have removed both remain (property 1).
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+fn an_open_that_cannot_fence_fails_and_changes_nothing() {
+    const WRITES: u64 = 20;
+    const STALE: u64 = 1000;
+    let mut outcomes = BTreeSet::new();
+    for seed in 0..SEEDS {
+        let mut sim = sim(seed);
+        let location = init_persist(&mut sim);
+        let shard_id = ShardId::new();
+
+        let old_opened: Shared<()> = Rc::default();
+        sim.host("old", {
+            let (location, old_opened) = (location.clone(), Rc::clone(&old_opened));
+            move || {
+                let (location, old_opened) = (location.clone(), Rc::clone(&old_opened));
+                async move {
+                    let persist = persist(location).await;
+                    let config = config(persist, shard_id, [], writable(1), metrics());
+                    let (handle, _) = PinnedPlanStoreHandle::spawn(config)
+                        .await
+                        .expect("open fences");
+                    handle
+                        .update(vec![(GlobalId::User(STALE), pin(STALE))], BTreeSet::new())
+                        .await;
+                    old_opened.borrow_mut().replace(());
+                    for id in 0..WRITES {
+                        handle
+                            .update(vec![(GlobalId::User(id), pin(id))], BTreeSet::new())
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Ok(())
+                }
+            }
+        });
+        step_until(&mut sim, &old_opened);
+
+        // The new leader opens at a seed-chosen point in the old leader's
+        // writes, so some opens race a write and some do not.
+        let delay = Duration::from_millis(seed * 3);
+        let fenced: Shared<bool> = Rc::default();
+        sim.host("new", {
+            let (location, fenced) = (location.clone(), Rc::clone(&fenced));
+            move || {
+                let (location, fenced) = (location.clone(), Rc::clone(&fenced));
+                async move {
+                    tokio::time::sleep(delay).await;
+                    let persist = persist(location).await;
+                    let mut config = config(persist, shard_id, [], writable(2), metrics());
+                    config.dyncfgs = dyncfgs(Duration::ZERO);
+                    let opened = PinnedPlanStoreHandle::spawn(config).await;
+                    fenced.borrow_mut().replace(opened.is_ok());
+                    Ok(())
+                }
+            }
+        });
+        let fenced = step_until(&mut sim, &fenced);
+        sim.crash("old");
+
+        let shard: Shared<(Option<Bytes>, bool)> = Rc::default();
+        sim.host("inspector", {
+            let (location, shard) = (location.clone(), Rc::clone(&shard));
+            move || {
+                let (location, shard) = (location.clone(), Rc::clone(&shard));
+                async move {
+                    let persist = persist(location).await;
+                    let cache = DurableCache::<PinCodec>::new(&persist, shard_id, "test").await;
+                    let fence = cache.get_local(&Key::Fence.encode()).cloned();
+                    let records = testing::records(&persist, shard_id).await;
+                    let stale = records.contains_key(&(GlobalId::User(STALE), LIR_VERSION));
+                    shard.borrow_mut().replace((fence, stale));
+                    Ok(())
+                }
+            }
+        });
+        let (fence, stale) = step_until(&mut sim, &shard);
+        let expected = if fenced { "2" } else { "1" };
+        assert_eq!(
+            fence,
+            Some(Bytes::from(expected)),
+            "seed {seed}: only a successful open fences"
+        );
+        assert_eq!(
+            stale, !fenced,
+            "seed {seed}: only a successful open removes stale records"
+        );
+        outcomes.insert(fenced);
+    }
+    assert_eq!(
+        outcomes,
+        BTreeSet::from([false, true]),
+        "the seeds reached both a failed and a successful open"
+    );
 }
 
 /// While the leader is cut off from consensus, persist retries on its own and
@@ -344,7 +453,9 @@ fn a_write_stuck_in_persist_shows_on_the_gauge_and_lands_after_repair() {
                 let persist = persist(location).await;
                 let metrics = metrics();
                 let config = config(persist, shard_id, [], writable(1), metrics.clone());
-                let (handle, _) = PinnedPlanStoreHandle::spawn(config).await;
+                let (handle, _) = PinnedPlanStoreHandle::spawn(config)
+                    .await
+                    .expect("open fences");
                 opened.borrow_mut().replace(metrics);
                 while !*partitioned.borrow() {
                     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -412,7 +523,9 @@ fn a_crash_mid_write_leaves_the_record_or_reports_it_lost() {
                 async move {
                     let persist = persist(location).await;
                     let config = config(persist, shard_id, [], writable(1), metrics());
-                    let (handle, _) = PinnedPlanStoreHandle::spawn(config).await;
+                    let (handle, _) = PinnedPlanStoreHandle::spawn(config)
+                        .await
+                        .expect("open fences");
                     ready.borrow_mut().replace(());
                     tokio::time::sleep(write_after).await;
                     handle
@@ -440,7 +553,9 @@ fn a_crash_mid_write_leaves_the_record_or_reports_it_lost() {
                     let persist = persist(location).await;
                     let mut config = config(persist, shard_id, [0], writable(2), metrics());
                     config.watermark = Some(GlobalId::User(0));
-                    let (_, opened) = PinnedPlanStoreHandle::spawn(config).await;
+                    let (_, opened) = PinnedPlanStoreHandle::spawn(config)
+                        .await
+                        .expect("open fences");
                     next.borrow_mut().replace(opened);
                     Ok(())
                 }

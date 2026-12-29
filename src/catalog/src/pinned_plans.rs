@@ -44,8 +44,12 @@
 //!    it is seen by the open. Without the fence, a fenced-out leader's queued
 //!    write could overwrite the new leader's record for the same key, since
 //!    the LIR version need not change between releases. This relies on
-//!    catalog epochs increasing with each writable open. It does not hold for
-//!    a boot whose own fence write runs out of retries, which is logged.
+//!    catalog epochs increasing with each writable open, and on a writable
+//!    open that cannot append its fence failing without writing anything. A
+//!    process that wrote unfenced could have its records overwritten by an
+//!    older one that still sees the older fence. The fence supports one writer
+//!    at a time, the catalog's leader: concurrent writable processes would
+//!    fence each other out.
 //! 2. *A writable open returns the state it fenced.* Each attempt rescans
 //!    before building its append, so the contents returned are those the
 //!    successful append was made against. A read-only open returns some
@@ -87,7 +91,8 @@
 //! record, clear it whenever a boot has pinning disabled, pass the committed
 //! watermark when opening, and take every index and materialized view at boot,
 //! since a lost write is found only by taking its id (5); and to pass its
-//! current catalog epoch when writable (1).
+//! current catalog epoch when writable, running without pinned plans if the
+//! open fails (1).
 //!
 //! `pinned_plans_model_tests.rs` checks 1, 3, 4, and 5's computation against
 //! a model of the shard's contents, and `pinned_plans_turmoil_tests.rs` checks
@@ -373,6 +378,12 @@ struct Scan {
     superseded: usize,
 }
 
+/// A writable open could not write its fence within
+/// [`PINNED_PLAN_WRITE_RETRY_MAX_DURATION`], and changed nothing in the shard.
+#[derive(Debug, thiserror::Error)]
+#[error("could not fence the pinned plan store")]
+pub struct CouldNotFence;
+
 enum WriteOutcome {
     Written,
     /// A newer process fenced this one out.
@@ -413,7 +424,7 @@ impl PinnedPlanStore {
             metrics,
         }: PinnedPlanStoreConfig,
         lir_version: u64,
-    ) -> (Self, OpenedPins) {
+    ) -> Result<(Self, OpenedPins), CouldNotFence> {
         let durable_cache = DurableCache::new(&persist, shard_id, "pinned plans").await;
         let epoch = match access {
             Access::ReadOnly => None,
@@ -446,10 +457,13 @@ impl PinnedPlanStore {
                     %epoch,
                     "pinned plan store is fenced by a newer process; this process will not write"
                 ),
-                WriteOutcome::GaveUp => error!(
-                    %epoch,
-                    "could not fence the pinned plan store; stale records stay until the next open"
-                ),
+                WriteOutcome::GaveUp => {
+                    error!(
+                        %epoch,
+                        "could not fence the pinned plan store; running without pinned plans"
+                    );
+                    return Err(CouldNotFence);
+                }
             }
         }
 
@@ -484,7 +498,7 @@ impl PinnedPlanStore {
             watermark,
             taken: BTreeSet::new(),
         };
-        (store, opened)
+        Ok((store, opened))
     }
 
     /// Classify every entry in the local copy of the pinned plan shard.
@@ -575,6 +589,8 @@ impl PinnedPlanStore {
         let start = Instant::now();
         let mut backoff = INITIAL_BACKOFF;
         loop {
+            // TODO: Revisit before a pin decides what runs on concurrent
+            // adapters. The fence admits one writer at a time.
             if self.fence().is_some_and(|fence| fence > epoch.get()) {
                 return WriteOutcome::Fenced;
             }
@@ -587,7 +603,7 @@ impl PinnedPlanStore {
                 return WriteOutcome::Written;
             };
             if start.elapsed() + backoff > budget {
-                error!(
+                warn!(
                     "giving up on a pinned plan store write after {:?}: {err}",
                     start.elapsed()
                 );
@@ -767,17 +783,23 @@ pub struct PinnedPlanStoreHandle {
 impl PinnedPlanStoreHandle {
     /// Opens the store at this release's LIR version and spawns the task
     /// that writes to it. See [`PinnedPlanStoreConfig`] and [`OpenedPins`].
-    pub async fn spawn(config: PinnedPlanStoreConfig) -> (Self, OpenedPins) {
+    ///
+    /// Only a writable open fails, and the caller must then run without
+    /// pinned plans (property 1 in the module docs).
+    pub async fn spawn(config: PinnedPlanStoreConfig) -> Result<(Self, OpenedPins), CouldNotFence> {
         Self::spawn_at(config, LIR_VERSION).await
     }
 
-    async fn spawn_at(config: PinnedPlanStoreConfig, lir_version: u64) -> (Self, OpenedPins) {
+    async fn spawn_at(
+        config: PinnedPlanStoreConfig,
+        lir_version: u64,
+    ) -> Result<(Self, OpenedPins), CouldNotFence> {
         let read_only = matches!(config.access, Access::ReadOnly);
         let pending = PendingWrites {
             requested: Arc::new(Mutex::new(VecDeque::new())),
             gauge: config.metrics.oldest_pending_write.clone(),
         };
-        let (mut store, opened) = PinnedPlanStore::open_at(config, lir_version).await;
+        let (mut store, opened) = PinnedPlanStore::open_at(config, lir_version).await?;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let task_pending = pending.clone();
         spawn(|| "pinned-plan-store", async move {
@@ -801,7 +823,7 @@ impl PinnedPlanStoreHandle {
             pending,
             read_only,
         };
-        (handle, opened)
+        Ok((handle, opened))
     }
 
     fn send(&self, op: Operation) {
@@ -1052,7 +1074,9 @@ mod tests {
         let unpinnable = PinRecord::Unpinnable("reads a builtin".to_string());
 
         let (handle, opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1))).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1)))
+                .await
+                .expect("open fences");
         assert!(records(&opened).is_empty());
         handle
             .update(
@@ -1065,7 +1089,9 @@ mod tests {
             .await;
 
         let config = with_watermark(config(&persist, shard_id, [1, 2], epoch(1)), 1);
-        let (_, mut opened) = PinnedPlanStoreHandle::spawn(config).await;
+        let (_, mut opened) = PinnedPlanStoreHandle::spawn(config)
+            .await
+            .expect("open fences");
         assert_eq!(
             take(&mut opened, [1, 2]),
             BTreeMap::from([(1, recorded(pin(1))), (2, recorded(unpinnable))])
@@ -1078,14 +1104,17 @@ mod tests {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
 
-        let (handle, _) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1))).await;
+        let (handle, _) = PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1)))
+            .await
+            .expect("open fences");
         handle
             .update(vec![(GlobalId::User(6), pin(6))], BTreeSet::new())
             .await;
 
         let config = with_watermark(config(&persist, shard_id, [4, 5, 6], epoch(1)), 5);
-        let (_, mut opened) = PinnedPlanStoreHandle::spawn(config).await;
+        let (_, mut opened) = PinnedPlanStoreHandle::spawn(config)
+            .await
+            .expect("open fences");
         assert_eq!(
             take(&mut opened, [4, 5, 6]),
             BTreeMap::from([
@@ -1106,7 +1135,9 @@ mod tests {
         write_raw(&persist, shard_id, &[("pin/u1/2", &newer[..])]).await;
 
         let config = with_watermark(config(&persist, shard_id, [1], epoch(1)), 1);
-        let (_, mut opened) = PinnedPlanStoreHandle::spawn_at(config, 1).await;
+        let (_, mut opened) = PinnedPlanStoreHandle::spawn_at(config, 1)
+            .await
+            .expect("open fences");
         assert_eq!(
             opened.take(GlobalId::User(1)),
             Lookup::NewerOnly,
@@ -1120,7 +1151,9 @@ mod tests {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
         let (_, mut opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], epoch(1))).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], epoch(1)))
+                .await
+                .expect("open fences");
         assert_eq!(
             take(&mut opened, [1, 2]),
             BTreeMap::from([(1, Lookup::Unrecorded), (2, Lookup::Unrecorded)])
@@ -1133,7 +1166,9 @@ mod tests {
     async fn taking_an_id_twice_is_a_bug() {
         let persist = PersistClient::new_for_tests().await;
         let (_, mut opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, ShardId::new(), [1], epoch(1))).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, ShardId::new(), [1], epoch(1)))
+                .await
+                .expect("open fences");
         opened.take(GlobalId::User(1));
         opened.take(GlobalId::User(1));
     }
@@ -1144,7 +1179,9 @@ mod tests {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
         let (handle, _) =
-            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [], epoch(1)), 1).await;
+            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [], epoch(1)), 1)
+                .await
+                .expect("open fences");
         handle
             .update(
                 vec![(GlobalId::User(1), pin(1)), (GlobalId::User(2), pin(2))],
@@ -1152,7 +1189,9 @@ mod tests {
             )
             .await;
         let (handle, _) =
-            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1, 2], epoch(1)), 2).await;
+            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1, 2], epoch(1)), 2)
+                .await
+                .expect("open fences");
         handle
             .update(
                 vec![(GlobalId::User(2), pin(2))],
@@ -1186,7 +1225,8 @@ mod tests {
 
         let (_, opened) =
             PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1, 2, 3], epoch(1)), 2)
-                .await;
+                .await
+                .expect("open fences");
         assert_eq!(
             versions(&opened),
             BTreeMap::from([
@@ -1214,8 +1254,9 @@ mod tests {
     async fn only_a_writable_open_removes_dropped_items() {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
-        let (handle, _) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1))).await;
+        let (handle, _) = PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1)))
+            .await
+            .expect("open fences");
         handle
             .update(
                 vec![(GlobalId::User(1), pin(1)), (GlobalId::User(2), pin(2))],
@@ -1224,24 +1265,30 @@ mod tests {
             .await;
 
         let (_, opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [2], Access::ReadOnly)).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [2], Access::ReadOnly))
+                .await
+                .expect("open fences");
         assert_eq!(
             versions(&opened),
             BTreeMap::from([(GlobalId::User(2), LIR_VERSION)])
         );
         let (_, opened) =
             PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], Access::ReadOnly))
-                .await;
+                .await
+                .expect("open fences");
         assert_eq!(
             versions(&opened).len(),
             2,
             "the read-only open left u1's record in place"
         );
 
-        PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [2], epoch(1))).await;
+        PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [2], epoch(1)))
+            .await
+            .expect("open fences");
         let (_, opened) =
             PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], Access::ReadOnly))
-                .await;
+                .await
+                .expect("open fences");
         assert_eq!(
             versions(&opened),
             BTreeMap::from([(GlobalId::User(2), LIR_VERSION)])
@@ -1253,15 +1300,18 @@ mod tests {
     async fn a_read_only_open_does_not_write() {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
-        PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], Access::ReadOnly)).await;
+        PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], Access::ReadOnly))
+            .await
+            .expect("open fences");
         assert_eq!(
             testing::upper(&persist, shard_id).await,
             Antichain::from_elem(1),
             "opening a new shard makes its first timestamp readable, and nothing more"
         );
 
-        let (writer, _) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1))).await;
+        let (writer, _) = PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1)))
+            .await
+            .expect("open fences");
         writer
             .update(
                 vec![(GlobalId::User(1), pin(1)), (GlobalId::User(2), pin(2))],
@@ -1272,7 +1322,9 @@ mod tests {
         // u2 is dropped, so a writable open would remove its record, and the
         // newer epoch would fence.
         let before = testing::upper(&persist, shard_id).await;
-        PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1], Access::ReadOnly)).await;
+        PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1], Access::ReadOnly))
+            .await
+            .expect("open fences");
         assert_eq!(testing::upper(&persist, shard_id).await, before);
     }
 
@@ -1283,12 +1335,16 @@ mod tests {
         let shard_id = ShardId::new();
         let old_config = config(&persist, shard_id, [], epoch(1));
         let old_metrics = old_config.metrics.clone();
-        let (old, _) = PinnedPlanStoreHandle::spawn(old_config).await;
+        let (old, _) = PinnedPlanStoreHandle::spawn(old_config)
+            .await
+            .expect("open fences");
         old.update(vec![(GlobalId::User(1), pin(1))], BTreeSet::new())
             .await;
 
         let (new, opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], epoch(2))).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], epoch(2)))
+                .await
+                .expect("open fences");
         assert_eq!(
             versions(&opened),
             BTreeMap::from([(GlobalId::User(1), LIR_VERSION)]),
@@ -1305,13 +1361,16 @@ mod tests {
 
         let (_, opened) =
             PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], Access::ReadOnly))
-                .await;
+                .await
+                .expect("open fences");
         assert_eq!(records(&opened)[&GlobalId::User(2)], (LIR_VERSION, pin(2)));
 
         // An open with an older epoch neither fences nor removes anything.
         let stale_config = config(&persist, shard_id, [2], epoch(1));
         let stale_metrics = stale_config.metrics.clone();
-        let (stale, _) = PinnedPlanStoreHandle::spawn(stale_config).await;
+        let (stale, _) = PinnedPlanStoreHandle::spawn(stale_config)
+            .await
+            .expect("open fences");
         assert!(
             raw_keys(&persist, shard_id)
                 .await
@@ -1332,7 +1391,9 @@ mod tests {
         // No time to retry, so the first conflict drops the write.
         writer_config.dyncfgs = dyncfgs(Duration::ZERO);
         let metrics = writer_config.metrics.clone();
-        let (handle, _) = PinnedPlanStoreHandle::spawn(writer_config).await;
+        let (handle, _) = PinnedPlanStoreHandle::spawn(writer_config)
+            .await
+            .expect("open fences");
         // Another writer advances the shard past what the store last saw.
         write_raw(&persist, shard_id, &[("not a key", b"")]).await;
 
@@ -1356,7 +1417,9 @@ mod tests {
         let shard_id = ShardId::new();
         let writer_config = config(&persist, shard_id, [], epoch(1));
         let metrics = writer_config.metrics.clone();
-        let (handle, _) = PinnedPlanStoreHandle::spawn(writer_config).await;
+        let (handle, _) = PinnedPlanStoreHandle::spawn(writer_config)
+            .await
+            .expect("open fences");
 
         let writes = [
             handle.update(
@@ -1374,7 +1437,8 @@ mod tests {
 
         let (_, opened) =
             PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2], Access::ReadOnly))
-                .await;
+                .await
+                .expect("open fences");
         assert_eq!(
             records(&opened),
             BTreeMap::from([(
@@ -1393,7 +1457,9 @@ mod tests {
         write_raw(&persist, shard_id, &[("pin/u1/3", &newer[..])]).await;
 
         let (handle, _) =
-            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1], epoch(1)), 2).await;
+            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1], epoch(1)), 2)
+                .await
+                .expect("open fences");
         // Sent without awaiting, so the task merges both into one batch.
         let writes = [
             handle.update(Vec::new(), BTreeSet::from([GlobalId::User(1)])),
@@ -1421,7 +1487,9 @@ mod tests {
         .await;
 
         let (handle, _) =
-            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1, 10], epoch(1)), 2).await;
+            PinnedPlanStoreHandle::spawn_at(config(&persist, shard_id, [1, 10], epoch(1)), 2)
+                .await
+                .expect("open fences");
         handle
             .update(vec![(GlobalId::User(1), pin(1))], BTreeSet::new())
             .await;
@@ -1455,7 +1523,9 @@ mod tests {
         .await;
 
         let (_, mut opened) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2, 3], epoch(1))).await;
+            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [1, 2, 3], epoch(1)))
+                .await
+                .expect("open fences");
         for (id, lookup) in take(&mut opened, [1, 2, 3]) {
             assert!(matches!(lookup, Lookup::Unreadable(_)), "u{id}: {lookup:?}");
         }
@@ -1473,8 +1543,9 @@ mod tests {
         let persist = PersistClient::new_for_tests().await;
         let shard_id = ShardId::new();
         let ids = 1..=200;
-        let (handle, _) =
-            PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1))).await;
+        let (handle, _) = PinnedPlanStoreHandle::spawn(config(&persist, shard_id, [], epoch(1)))
+            .await
+            .expect("open fences");
         handle
             .update(
                 ids.clone()
@@ -1486,7 +1557,8 @@ mod tests {
 
         let (_, opened) =
             PinnedPlanStoreHandle::spawn(config(&persist, shard_id, ids.clone(), Access::ReadOnly))
-                .await;
+                .await
+                .expect("open fences");
         let expected: BTreeMap<_, _> = ids
             .map(|id| (GlobalId::User(id), (LIR_VERSION, pin(id))))
             .collect();
