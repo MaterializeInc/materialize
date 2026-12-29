@@ -123,6 +123,28 @@ describe("BYOC stack queries", () => {
     expect(result.current.data?.phase).toBe("Ready");
   });
 
+  it("stops polling a stack once it is gone", async () => {
+    const deleting = buildByocStack({ phase: "Deleting" });
+    server.use(buildByocStackResponse({ payload: deleting }));
+    usePollingTimers();
+    const { result } = renderHook(() => useByocStack("byoc-1"), {
+      wrapper: await createProviderWrapper(),
+    });
+    await vi.advanceTimersByTimeAsync(millisecondsInSecond);
+    expect(result.current.data?.phase).toBe("Deleting");
+    // NOTE: React Query re-renders only for result fields that were read, so
+    // `isError` has to be read before it changes.
+    expect(result.current.isError).toBe(false);
+
+    server.use(buildByocStackResponse({ status: 404 }));
+    await vi.advanceTimersByTimeAsync(15 * millisecondsInSecond);
+    expect(result.current.isError).toBe(true);
+
+    server.use(buildByocStackResponse({ payload: deleting }));
+    await vi.advanceTimersByTimeAsync(millisecondsInMinute);
+    expect(result.current.isError).toBe(true);
+  });
+
   it("polls the stack list until every stack is Ready", async () => {
     const ready = buildByocStack({ name: "byoc-1", phase: "Ready" });
     server.use(
@@ -155,7 +177,7 @@ describe("BYOC stack queries", () => {
     expect(phases()).toEqual(["Ready", "Ready"]);
   });
 
-  it("polls a stack's environment until it is enabled", async () => {
+  it("polls a stack's environment until it has applied", async () => {
     server.use(buildPendingRegionResponse("enablement-pending"));
     usePollingTimers();
     const { result } = renderHook(() => useByocEnvironment("byoc-1"), {
@@ -164,9 +186,13 @@ describe("BYOC stack queries", () => {
     await vi.advanceTimersByTimeAsync(millisecondsInSecond);
     expect(result.current.data?.regionState).toBe("enablement-pending");
 
+    server.use(buildEnabledRegionReponse({ upToDate: "Unknown" }));
+    await vi.advanceTimersByTimeAsync(15 * millisecondsInSecond);
+    expect(result.current.data?.regionInfo?.upToDate).toBe("Unknown");
+
     server.use(buildEnabledRegionReponse());
     await vi.advanceTimersByTimeAsync(15 * millisecondsInSecond);
-    expect(result.current.data?.regionState).toBe("enabled");
+    expect(result.current.data?.regionInfo?.upToDate).toBe("True");
   });
 
   it("refreshes a stack's environment after creating it", async () => {

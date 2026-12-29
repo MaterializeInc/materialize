@@ -82,6 +82,35 @@ def test_git_commit_sha_is_none_when_git_fails(monkeypatch, error):
     assert MaterializeAdapter.get_git_commit_sha() is None
 
 
+@pytest.mark.parametrize(
+    "deploy, force, expected",
+    [
+        (False, False, "prod_custom"),
+        (True, False, "prod_custom_dbt_deploy"),
+        (False, True, "prod_custom_dbt_deploy"),
+        (True, True, "prod_custom_dbt_deploy"),
+    ],
+)
+def test_generate_final_cluster_name(deploy, force, expected):
+    def execute_macro(name, kwargs):
+        suffix = {
+            "generate_cluster_name": "_custom",
+            "generate_deploy_cluster_name": "_dbt_deploy",
+        }[name]
+        return kwargs["custom_cluster_name"] + suffix
+
+    adapter = MaterializeAdapter.__new__(MaterializeAdapter)
+    adapter.connections = SimpleNamespace(
+        profile=SimpleNamespace(cli_vars={"deploy": deploy})
+    )
+    adapter.execute_macro = execute_macro
+
+    assert (
+        adapter.generate_final_cluster_name("prod", force_deploy_suffix=force)
+        == expected
+    )
+
+
 def test_atomic_swap_returns_true_on_success():
     handle = FakeHandle()
     assert swap_adapter(handle).try_atomic_swap(SWAP_SQL) is True

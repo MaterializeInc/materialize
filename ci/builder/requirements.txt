@@ -15,7 +15,6 @@ annotated-types==0.8.0
     # via pydantic
 anyio==4.16.0
     # via
-    #   httpx
     #   httpx2
     #   jupyter-server
 appnope==1.0.0 ; sys_platform == 'darwin'
@@ -32,7 +31,7 @@ asn1crypto==1.5.1
     # via scramp
 asttokens==3.0.2
     # via stack-data
-async-lru==2.4.0
+async-lru==2.5.0
     # via jupyterlab
 attrs==26.1.0
     # via
@@ -40,7 +39,7 @@ attrs==26.1.0
     #   confluent-kafka
     #   jsonschema
     #   referencing
-authlib==1.9.10
+authlib==1.10.0
     # via confluent-kafka
 babel==2.19.0
     # via jupyterlab-server
@@ -48,17 +47,15 @@ bcrypt==5.1.0
     # via paramiko
 beautifulsoup4==4.15.0
     # via nbconvert
-black==26.10.1
+black==26.12.0
     # via
     #   -r requirements.in
     #   jupyter-black
-bleach==6.4.0
-    # via nbconvert
-boto3==1.44.19
+boto3==1.45.8
     # via -r requirements.in
-boto3-stubs==1.44.19
+boto3-stubs==1.45.8
     # via -r requirements.in
-botocore==1.44.19
+botocore==1.45.8
     # via
     #   boto3
     #   ec2instanceconnectcli
@@ -72,8 +69,6 @@ cachetools==8.0.5
 certifi==2026.11.20
     # via
     #   confluent-kafka
-    #   httpcore
-    #   httpx
     #   kubernetes
     #   minio
     #   requests
@@ -104,7 +99,7 @@ confluent-kafka==2.16.2
     # via -r requirements.in
 contourpy==1.4.0
     # via matplotlib
-cryptography==51.0.0
+cryptography==51.0.1
     # via
     #   -r requirements.in
     #   authlib
@@ -114,13 +109,13 @@ cryptography==51.0.0
     #   secretstorage
 cycler==0.12.1
     # via matplotlib
-debugpy==1.8.22
+debugpy==1.8.23
     # via ipykernel
 defusedxml==0.7.1
     # via nbconvert
 docker==7.2.0
     # via -r requirements.in
-docutils==0.23.1
+docutils==0.23.2
     # via readme-renderer
 durationpy==0.12
     # via kubernetes
@@ -140,30 +135,25 @@ frozenlist==1.8.0
     # via
     #   aiohttp
     #   aiosignal
-h11==0.16.0
-    # via
-    #   httpcore
-    #   httpcore2
+h11==0.16.0 ; sys_platform != 'emscripten'
+    # via httpcore2
 hatchling==1.33.0
     # via -r requirements.in
-httpcore==1.0.9
-    # via httpx
-httpcore2==2.17.0 ; sys_platform != 'emscripten'
+httpcore2==2.18.1 ; sys_platform != 'emscripten'
     # via httpx2
-httpx==0.29.0
-    # via jupyterlab
-httpx2==2.17.0
-    # via confluent-kafka
+httpx2==2.18.1
+    # via
+    #   confluent-kafka
+    #   jupyterlab
 httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
     # via httpx2
 humanize==4.17.0
     # via -r requirements.in
 id==1.6.1
     # via twine
-idna==3.20
+idna==3.22
     # via
     #   anyio
-    #   httpx
     #   httpx2
     #   jsonschema
     #   requests
@@ -182,7 +172,7 @@ ipython==9.19.1
     #   ipykernel
     #   ipympl
     #   ipywidgets
-ipython-pygments-lexers==1.1.1
+ipython-pygments-lexers==1.2.0
     # via ipython
 ipywidgets==8.1.9
     # via
@@ -196,7 +186,7 @@ jaraco-context==6.1.2 ; platform_machine != 'ppc64le' and platform_machine != 's
     # via keyring
 jaraco-functools==4.6.0 ; platform_machine != 'ppc64le' and platform_machine != 's390x'
     # via keyring
-jedi==0.20.1
+jedi==0.20.2
     # via ipython
 jeepney==0.9.0 ; platform_machine != 'ppc64le' and platform_machine != 's390x' and sys_platform == 'linux'
     # via
@@ -217,7 +207,7 @@ joserfc==1.8.0
     # via authlib
 json5==0.17.3
     # via jupyterlab-server
-jsonpointer==3.12
+jsonpointer==3.13
     # via jsonschema
 jsonschema==4.26.0
     # via
@@ -232,7 +222,7 @@ junitparser==5.0.3
     # via -r requirements.in
 jupyter-black==0.4.0
     # via -r requirements.in
-jupyter-builder==1.3.1
+jupyter-builder==1.4.0
     # via jupyterlab
 jupyter-client==8.10.0
     # via
@@ -253,7 +243,7 @@ jupyter-events==0.12.1
     # via jupyter-server
 jupyter-lsp==2.3.1
     # via jupyterlab
-jupyter-server==2.21.1
+jupyter-server==2.21.3
     # via
     #   jupyter-lsp
     #   jupyterlab
@@ -261,11 +251,11 @@ jupyter-server==2.21.1
     #   notebook-shim
 jupyter-server-terminals==0.5.4
     # via jupyter-server
-jupyterlab==4.6.6
+jupyterlab==4.7.0
     # via -r requirements.in
 jupyterlab-pygments==0.3.0
     # via nbconvert
-jupyterlab-server==2.28.1
+jupyterlab-server==2.29.0
     # via jupyterlab
 jupyterlab-widgets==3.0.17
     # via ipywidgets
@@ -277,9 +267,9 @@ kubernetes==37.0.1
     # via -r requirements.in
 lark==1.3.1
     # via rfc3987-syntax
-launchdarkly-api==26.2.0
+launchdarkly-api==27.0.0
     # via -r requirements.in
-markdown-it-py==4.3.0
+markdown-it-py==4.4.0
     # via rich
 markdown2==2.5.6
     # via pdoc
@@ -309,31 +299,31 @@ more-itertools==11.2.1 ; platform_machine != 'ppc64le' and platform_machine != '
     # via
     #   jaraco-classes
     #   jaraco-functools
-multidict==7.2.1
+multidict==7.3.0
     # via
     #   aiohttp
     #   yarl
-mypy-boto3-ec2==1.44.16
+mypy-boto3-ec2==1.45.7
     # via boto3-stubs
-mypy-boto3-iam==1.44.17
+mypy-boto3-iam==1.45.3
     # via boto3-stubs
-mypy-boto3-kinesis==1.44.5
+mypy-boto3-kinesis==1.45.0
     # via boto3-stubs
-mypy-boto3-s3==1.44.14
+mypy-boto3-s3==1.45.0
     # via boto3-stubs
-mypy-boto3-s3tables==1.44.14
+mypy-boto3-s3tables==1.45.0
     # via boto3-stubs
-mypy-boto3-sqs==1.44.0
+mypy-boto3-sqs==1.45.0
     # via boto3-stubs
-mypy-boto3-ssm==1.44.8
+mypy-boto3-ssm==1.45.0
     # via boto3-stubs
-mypy-boto3-sts==1.44.17
+mypy-boto3-sts==1.45.0
     # via boto3-stubs
 mypy-extensions==1.2.0
     # via black
 nbclient==0.11.0
     # via nbconvert
-nbconvert==7.17.2
+nbconvert==7.18.0
     # via jupyter-server
 nbformat==5.11.1
     # via
@@ -396,7 +386,7 @@ parameterized==0.9.0
     # via -r requirements.in
 paramiko==5.1.0
     # via -r requirements.in
-parso==0.8.7
+parso==0.8.8
     # via jedi
 pathspec==1.1.1
     # via
@@ -407,13 +397,13 @@ pdoc==16.0.0
     # via -r requirements.in
 pexpect==4.9.0 ; sys_platform != 'emscripten' and sys_platform != 'win32'
     # via ipython
-pg8000==1.31.7
+pg8000==1.31.8
     # via -r requirements.in
 pillow==13.0.0
     # via
     #   ipympl
     #   matplotlib
-platformdirs==4.14.9
+platformdirs==4.16.0
     # via
     #   black
     #   jupyter-core
@@ -423,7 +413,7 @@ pluggy==1.7.0
     #   pytest
 prettytable==3.19.0
     # via -r requirements.in
-prometheus-client==0.26.0
+prometheus-client==0.27.0
     # via jupyter-server
 prompt-toolkit==3.0.53
     # via ipython
@@ -435,9 +425,9 @@ psutil==7.2.2
     # via
     #   -r requirements.in
     #   ipython
-psycopg==3.3.9
+psycopg==3.3.11
     # via -r requirements.in
-psycopg-binary==3.3.9
+psycopg-binary==3.3.11
     # via -r requirements.in
 ptyprocess==0.7.0 ; os_name != 'nt' or (sys_platform != 'emscripten' and sys_platform != 'win32')
     # via
@@ -445,15 +435,15 @@ ptyprocess==0.7.0 ; os_name != 'nt' or (sys_platform != 'emscripten' and sys_pla
     #   terminado
 pure-eval==0.2.4
     # via stack-data
-pyarrow==26.0.1
+pyarrow==27.0.0
     # via
     #   -r requirements.in
     #   pyarrow-stubs
-pyarrow-stubs==20.0.0.20260819
+pyarrow-stubs==26.0.1.20261224
     # via -r requirements.in
 pycparser==3.12 ; implementation_name != 'PyPy'
     # via cffi
-pycryptodome==4.7.0
+pycryptodome==4.8.0
     # via minio
 pydantic==2.14.4
     # via
@@ -464,7 +454,7 @@ pydantic-core==2.50.5
     # via pydantic
 pyelftools==0.33
     # via -r requirements.in
-pygments==2.21.0
+pygments==2.21.1
     # via
     #   ipython
     #   ipython-pygments-lexers
@@ -479,7 +469,7 @@ pymysql==1.2.4
     # via -r requirements.in
 pynacl==1.6.2
     # via paramiko
-pyparsing==3.3.3
+pyparsing==3.3.4
     # via matplotlib
 pyproject-hooks==1.3.3
     # via build
@@ -489,7 +479,7 @@ pytest==9.2.0
     #   pytest-split
 pytest-split==0.11.0
     # via -r requirements.in
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
     # via
     #   arrow
     #   botocore
@@ -514,7 +504,7 @@ pywinpty==3.1.2 ; os_name == 'nt'
     #   jupyter-server
     #   jupyter-server-terminals
     #   terminado
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via
     #   -r requirements.in
     #   jupyter-events
@@ -566,9 +556,9 @@ rpds-py==2026.9.1
     #   referencing
 ruamel-yaml==0.19.1
     # via -r requirements.in
-ruff==0.17.6
+ruff==0.17.8
     # via -r requirements.in
-s3transfer==0.19.3
+s3transfer==0.19.5
     # via boto3
 scipy==1.18.1
     # via -r requirements.in
@@ -578,36 +568,33 @@ scramp==1.5.0
     # via pg8000
 secretstorage==3.5.0 ; platform_machine != 'ppc64le' and platform_machine != 's390x' and sys_platform == 'linux'
     # via keyring
-semver==3.2.0
+semver==3.2.2
     # via -r requirements.in
 send2trash==2.2.0
     # via jupyter-server
-shtab==1.14.0
+shtab==1.14.2
     # via -r requirements.in
 six==1.17.0
     # via
     #   junit-xml
-    #   python-dateutil
     #   rfc3339-validator
-soupsieve==4.1.4
+soupsieve==4.1.6
     # via beautifulsoup4
 sqlparse==0.6.1
     # via -r requirements.in
 stack-data==0.6.3
     # via ipython
-terminado==0.18.1
+terminado==0.19.0
     # via
     #   jupyter-server
     #   jupyter-server-terminals
-tinycss2==1.5.1
-    # via bleach
 tokenize-rt==6.2.0
     # via black
 toml==0.10.2
     # via -r requirements.in
 tomlkit==0.15.3
     # via hatchling
-tornado==6.6.1
+tornado==6.6.2
     # via
     #   ipykernel
     #   jupyter-client
@@ -636,25 +623,27 @@ truststore==0.10.5 ; sys_platform != 'emscripten'
     # via
     #   httpcore2
     #   httpx2
+turbohtml==1.17.5
+    # via nbconvert
 twine==7.0.0
     # via -r requirements.in
-ty==1.0.0
+ty==1.5.0
     # via -r requirements.in
-types-markdown==3.11.4.20261128
+types-markdown==3.11.4.20261223
     # via -r requirements.in
 types-prettytable==3.4.2.6
     # via -r requirements.in
-types-psutil==7.2.2.20261122
+types-psutil==7.2.2.20261223
     # via -r requirements.in
-types-pymysql==1.2.4.20261122
+types-pymysql==1.2.4.20261216
     # via -r requirements.in
-types-pyyaml==6.0.12.20261122
+types-pyyaml==6.0.12.20261223
     # via -r requirements.in
 types-requests==2.33.0.20261030
     # via -r requirements.in
 types-s3transfer==0.19.3
     # via boto3-stubs
-types-setuptools==84.2.0.20261122
+types-setuptools==84.2.0.20261204
     # via -r requirements.in
 types-toml==0.10.8.20260518
     # via -r requirements.in
@@ -677,9 +666,10 @@ tzdata==2026.6
     #   arrow
     #   pandas
     #   psycopg
+    #   python-dateutil
 uri-template==1.3.0
     # via jsonschema
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   botocore
     #   docker
@@ -690,16 +680,12 @@ urllib3==2.8.0
     #   requests
     #   twine
     #   types-requests
-wcwidth==0.9.5
+wcwidth==0.9.6
     # via
     #   prettytable
     #   prompt-toolkit
 webcolors==25.10.0
     # via jsonschema
-webencodings==0.6.1
-    # via
-    #   bleach
-    #   tinycss2
 websocket-client==1.9.2
     # via
     #   -r requirements.in
@@ -713,5 +699,5 @@ yamllint==1.38.0
     # via -r requirements.in
 yarl==1.25.1
     # via aiohttp
-zstandard==0.25.0
+zstandard==0.26.0
     # via -r requirements.in

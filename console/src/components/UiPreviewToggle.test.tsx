@@ -39,6 +39,11 @@ describe("UiPreviewToggle", () => {
   beforeEach(() => {
     delete flags[clusterListPreview.ldFlag];
     localStorage.clear();
+    // The preview defaults on, so start from a stored opt-out.
+    localStorage.setItem(
+      uiPreviewOptInStorageKey("clusterListUsageMetrics"),
+      "false",
+    );
     sessionStorage.clear();
   });
 

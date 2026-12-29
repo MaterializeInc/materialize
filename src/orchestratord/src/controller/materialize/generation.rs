@@ -851,10 +851,15 @@ fn create_environmentd_statefulset_object(
             config.image_pull_policy.as_kebab_case_str(),
         ),
     ]);
-    for selector in &config.clusterd_node_selector {
+    let clusterd_node_selector = mz.spec.clusterd_node_selector.clone().unwrap_or_default();
+    let global_node_selector = config
+        .clusterd_node_selector
+        .iter()
+        .filter(|selector| !clusterd_node_selector.contains_key(&selector.key))
+        .map(|selector| (&selector.key, &selector.value));
+    for (key, value) in global_node_selector.chain(&clusterd_node_selector) {
         args.push(format!(
-            "--orchestrator-kubernetes-service-node-selector={}={}",
-            selector.key, selector.value,
+            "--orchestrator-kubernetes-service-node-selector={key}={value}"
         ));
     }
     if mz.meets_minimum_version(&V144) {
@@ -864,8 +869,14 @@ fn create_environmentd_statefulset_object(
                 "--orchestrator-kubernetes-service-affinity={affinity}"
             ))
         }
-        if let Some(tolerations) = &config.clusterd_tolerations {
-            let tolerations = serde_json::to_string(tolerations).unwrap();
+        let tolerations: Vec<_> = config
+            .clusterd_tolerations
+            .iter()
+            .chain(&mz.spec.clusterd_tolerations)
+            .flatten()
+            .collect();
+        if !tolerations.is_empty() {
+            let tolerations = serde_json::to_string(&tolerations).unwrap();
             args.push(format!(
                 "--orchestrator-kubernetes-service-tolerations={tolerations}"
             ))
@@ -1375,9 +1386,14 @@ fn create_environmentd_statefulset_object(
             value: None,
         },
     ];
-    if let Some(user_tolerations) = &config.environmentd_tolerations {
-        tolerations.extend(user_tolerations.iter().cloned());
-    }
+    tolerations.extend(
+        config
+            .environmentd_tolerations
+            .iter()
+            .chain(&mz.spec.environmentd_tolerations)
+            .flatten()
+            .cloned(),
+    );
     let tolerations = Some(tolerations);
 
     let pod_template_spec = PodTemplateSpec {
@@ -1395,6 +1411,13 @@ fn create_environmentd_statefulset_object(
                     .environmentd_node_selector
                     .iter()
                     .map(|selector| (selector.key.clone(), selector.value.clone()))
+                    .chain(
+                        mz.spec
+                            .environmentd_node_selector
+                            .clone()
+                            .into_iter()
+                            .flatten(),
+                    )
                     .collect(),
             ),
             affinity: config.environmentd_affinity.clone(),
@@ -1811,18 +1834,24 @@ struct SkipCatchupError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
     use std::time::Duration;
 
-    use k8s_openapi::api::core::v1::{HTTPGetAction, Probe, TCPSocketAction};
+    use k8s_openapi::api::core::v1::{HTTPGetAction, Probe, TCPSocketAction, Toleration};
     use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
     use kube::api::ObjectMeta;
     use mz_cloud_resources::crd::materialize::v1alpha1::{Materialize, MaterializeSpec};
     use mz_cloud_resources::crd::materialize::{AdditionalTrustBundle, TrustBundleKeyRef};
+    use mz_ore::cli::KeyValueArg;
+    use mz_server_core::listeners::{AuthenticatorKind, v26_32_0};
 
     use super::{
-        additional_trust_bundle_args, environmentd_probe, retry_delay, validate_probe_handlers,
+        Resources, additional_trust_bundle_args, environmentd_probe, retry_delay,
+        validate_probe_handlers,
     };
+    use crate::controller::materialize::Config;
 
     fn base() -> Probe {
         Probe {
@@ -1845,6 +1874,65 @@ mod tests {
                 (Duration::from_secs(5)..Duration::from_secs(10)).contains(&delay),
                 "generation {generation} retried after {delay:?}"
             );
+        }
+    }
+
+    #[mz_ore::test]
+    fn environmentd_probes_target_bound_sql_ports() {
+        let config = Config {
+            environmentd_sql_port: 7875,
+            environmentd_internal_sql_port: 7877,
+            ..Default::default()
+        };
+        let mut mz = Materialize::new("test", MaterializeSpec::default());
+        mz.metadata.namespace = Some("test".into());
+        mz.metadata.uid = Some("test".into());
+        mz.status = Some(mz.status());
+
+        let current = concat!("v", env!("CARGO_PKG_VERSION"));
+        for (version, auth) in [
+            (current, AuthenticatorKind::None),
+            (current, AuthenticatorKind::Frontegg),
+            (current, AuthenticatorKind::Password),
+            (current, AuthenticatorKind::Sasl),
+            (current, AuthenticatorKind::Oidc),
+            ("v0.146.0", AuthenticatorKind::None),
+        ] {
+            mz.spec.environmentd_image_ref = format!("environmentd:{version}");
+            mz.spec.authenticator_kind = auth;
+            let resources = Resources::new(&config, &mz, 1).unwrap();
+            let spec = resources.environmentd_statefulset.spec.unwrap();
+            let container = &spec.template.spec.unwrap().containers[0];
+            let args = container.args.as_ref().unwrap();
+
+            let sql_ports: Vec<_> = if args
+                .iter()
+                .any(|arg| arg.starts_with("--listeners-config-path="))
+            {
+                let data = resources.connection_info.listeners_configmap.data.unwrap();
+                let listeners: v26_32_0::ListenersConfig =
+                    serde_json::from_str(&data["listeners.json"]).unwrap();
+                listeners.sql.values().map(|l| l.addr.port()).collect()
+            } else {
+                args.iter()
+                    .filter_map(|arg| arg.split_once('='))
+                    .filter(|(flag, _)| {
+                        matches!(*flag, "--sql-listen-addr" | "--internal-sql-listen-addr")
+                    })
+                    .map(|(_, addr)| addr.parse::<SocketAddr>().unwrap().port())
+                    .collect()
+            };
+
+            for probe in [&container.liveness_probe, &container.readiness_probe] {
+                let probe = probe.as_ref().unwrap();
+                let port = &probe.tcp_socket.as_ref().unwrap().port;
+                assert!(
+                    sql_ports
+                        .iter()
+                        .any(|&p| *port == IntOrString::Int(p.into())),
+                    "{version} {auth:?} probes {port:?} but binds SQL on {sql_ports:?}"
+                );
+            }
         }
     }
 
@@ -1954,6 +2042,83 @@ mod tests {
         assert!(
             err.to_string().contains("httpGet, tcpSocket"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[mz_ore::test]
+    fn node_selectors_and_tolerations_merge_over_global() {
+        let selector = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let global_selector: Vec<_> = [("a", "1"), ("b", "2")]
+            .into_iter()
+            .map(|(k, v)| KeyValueArg {
+                key: k.to_owned(),
+                value: v.to_owned(),
+            })
+            .collect();
+        let toleration = |key: &str| Toleration {
+            key: Some(key.to_owned()),
+            operator: Some("Exists".to_owned()),
+            ..Default::default()
+        };
+        let config = Config {
+            environmentd_node_selector: global_selector.clone(),
+            environmentd_tolerations: Some(vec![toleration("global")]),
+            clusterd_node_selector: global_selector,
+            clusterd_tolerations: Some(vec![toleration("global")]),
+            ..Default::default()
+        };
+        let mut mz = Materialize::new(
+            "test",
+            MaterializeSpec {
+                environmentd_image_ref: concat!("environmentd:v", env!("CARGO_PKG_VERSION"))
+                    .to_owned(),
+                environmentd_node_selector: Some(selector(&[("b", "env"), ("c", "env")])),
+                environmentd_tolerations: Some(vec![toleration("env")]),
+                clusterd_node_selector: Some(selector(&[("b", "cl"), ("c", "cl")])),
+                clusterd_tolerations: Some(vec![toleration("cl")]),
+                ..Default::default()
+            },
+        );
+        mz.metadata.namespace = Some("test".into());
+        mz.metadata.uid = Some("test".into());
+        mz.status = Some(mz.status());
+
+        let resources = Resources::new(&config, &mz, 1).unwrap();
+        let pod = resources
+            .environmentd_statefulset
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap();
+        assert_eq!(
+            pod.node_selector.unwrap(),
+            selector(&[("a", "1"), ("b", "env"), ("c", "env")])
+        );
+        let tolerations = pod.tolerations.unwrap();
+        assert_eq!(
+            tolerations[tolerations.len() - 2..],
+            [toleration("global"), toleration("env")]
+        );
+
+        let args = pod.containers[0].args.clone().unwrap();
+        let selector_args: Vec<_> = args
+            .iter()
+            .filter_map(|arg| arg.strip_prefix("--orchestrator-kubernetes-service-node-selector="))
+            .collect();
+        assert_eq!(selector_args, ["a=1", "b=cl", "c=cl"]);
+        let tolerations_arg = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--orchestrator-kubernetes-service-tolerations="))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<Toleration>>(tolerations_arg).unwrap(),
+            [toleration("global"), toleration("cl")]
         );
     }
 }

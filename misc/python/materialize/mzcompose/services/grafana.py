@@ -20,7 +20,7 @@ class Grafana(Service):
             name=name,
             config={
                 # renovate: datasource=docker depName=grafana/grafana versioning=docker
-                "image": "grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101",
+                "image": "grafana/grafana:13.4.1@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7",
                 "ports": ["3000"],
                 "environment": [
                     "GF_AUTH_ANONYMOUS_ENABLED=true",

@@ -77,12 +77,17 @@ const mockFrontegg = (tokens: UserApiToken[]) => {
   return created;
 };
 
-const renderPage = (openNewModal = false) =>
-  renderComponent(<AppPasswordsPage user={dummyValidUser} />, {
+const renderPage = async (openNewModal = false) => {
+  await renderComponent(<AppPasswordsPage user={dummyValidUser} />, {
     initialRouterEntries: openNewModal
       ? [{ pathname: "/", state: { new: true } }]
       : ["/"],
   });
+  if (openNewModal) {
+    // The dialog takes focus on the next frame, which can interrupt typing.
+    await waitFor(() => expect(screen.getByRole("dialog")).toHaveFocus());
+  }
+};
 
 const renderImpersonatedPage = () => {
   // Flipping the flag after construction leaves the config's impersonation

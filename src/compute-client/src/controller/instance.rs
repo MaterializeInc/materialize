@@ -39,6 +39,7 @@ use mz_repr::adt::timestamp::CheckedTimestamp;
 use mz_repr::refresh_schedule::RefreshSchedule;
 use mz_repr::{Datum, Diff, GlobalId, RelationDesc, Row, Timestamp};
 use mz_storage_client::controller::{IntrospectionType, WallclockLag, WallclockLagHistogramPeriod};
+use mz_storage_types::controller::CollectionMetadata;
 use mz_storage_types::read_holds::{self, ReadHold};
 use mz_storage_types::read_policy::ReadPolicy;
 use thiserror::Error;
@@ -1428,9 +1429,12 @@ impl Instance {
         dataflow: LirDataflowDescription,
         import_read_holds: Vec<ReadHold>,
         mut shared_collection_state: BTreeMap<GlobalId, SharedCollectionState>,
+        mut sink_metadata: BTreeMap<GlobalId, CollectionMetadata>,
         target_replica: Option<ReplicaId>,
     ) -> Result<(), DataflowCreationError> {
         use DataflowCreationError::*;
+
+        fail::fail_point!("compute_instance_create_dataflow");
 
         // Validate that the target replica, if specified, exists.
         // A targeted dataflow is only installed on a single replica; if that
@@ -1561,11 +1565,7 @@ impl Instance {
         for (id, se) in dataflow.sink_exports {
             let connection = match se.connection {
                 ComputeSinkConnection::MaterializedView(conn) => {
-                    let metadata = self
-                        .storage_collections
-                        .collection_metadata(id)
-                        .map_err(|_| CollectionMissing(id))?
-                        .clone();
+                    let metadata = sink_metadata.remove(&id).ok_or(CollectionMissing(id))?;
                     let conn = MaterializedViewSinkConnection {
                         value_desc: conn.value_desc,
                         storage_metadata: metadata,

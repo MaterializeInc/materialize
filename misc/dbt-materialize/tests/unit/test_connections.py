@@ -13,9 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import Mock
+
 import psycopg2
 import pytest
-from dbt.adapters.contracts.connection import Connection
+from dbt.adapters.contracts.connection import Connection, ConnectionState
 from dbt.adapters.exceptions import FailedToConnectError
 from dbt.adapters.materialize.connections import (
     DEFAULT_SESSION_PARAMETERS,
@@ -24,6 +26,7 @@ from dbt.adapters.materialize.connections import (
     MaterializeCredentials,
     _build_options_string,
 )
+from dbt_common.exceptions import DbtRuntimeError
 
 
 def parse_options(options_string):
@@ -138,3 +141,37 @@ def test_other_connection_errors_are_retried_unchanged(monkeypatch):
 
     assert NOT_MATERIALIZE_ERROR not in message
     assert len(calls) == 4
+
+
+@pytest.mark.parametrize(
+    "version, message",
+    [(None, NOT_MATERIALIZE_ERROR), ("v0.67.0", "unsupported Materialize version")],
+)
+def test_reopen_after_version_check_fails(monkeypatch, version, message):
+    rejected, valid = Mock(), Mock()
+    rejected.info.parameter_status.return_value = version
+    valid.info.parameter_status.return_value = "v26.54.0"
+    connect = Mock(side_effect=[rejected, valid])
+    monkeypatch.setattr(psycopg2, "connect", connect)
+    credentials = MaterializeCredentials(
+        host="localhost",
+        port=6875,
+        database="materialize",
+        schema="public",
+        user="materialize",
+        password="",
+    )
+    connection = Connection(type="materialize", name="test", credentials=credentials)
+
+    with pytest.raises(DbtRuntimeError) as exc_info:
+        MaterializeConnectionManager.open(connection)
+    assert message in str(exc_info.value)
+    rejected.close.assert_called_once()
+    assert connection.state == ConnectionState.FAIL
+    assert connection.handle is None
+
+    MaterializeConnectionManager.open(connection)
+    assert connection.state == ConnectionState.OPEN
+    assert connection.handle is valid
+    assert valid.autocommit is True
+    valid.close.assert_not_called()

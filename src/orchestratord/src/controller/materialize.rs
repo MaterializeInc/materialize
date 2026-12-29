@@ -39,7 +39,7 @@ use crate::{
     matching_image_from_environmentd_image_ref,
     metrics::Metrics,
     parse_image_tag,
-    tls::{DefaultCertificateSpecs, issuer_ref_defined, resolved_dns_names},
+    tls::{DefaultCertificateSpecs, external_certificate_secret_name, resolved_dns_names},
 };
 use mz_cloud_provider::CloudProvider;
 use mz_cloud_resources::crd::{
@@ -64,7 +64,9 @@ pub mod teleport;
 pub const CONTROLLER_NAME: &str = "materialize";
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(derivative::Derivative), derivative(Default))]
 pub struct Config {
+    #[cfg_attr(test, derivative(Default(value = "CloudProvider::Local")))]
     pub cloud_provider: CloudProvider,
     pub region: String,
     pub create_balancers: bool,
@@ -117,6 +119,10 @@ pub struct Config {
     pub clusterd_tolerations: Option<Vec<Toleration>>,
     /// The name of a `PriorityClass` to assign to clusterd pods, if any.
     pub clusterd_priority_class_name: Option<String>,
+    #[cfg_attr(
+        test,
+        derivative(Default(value = "KubernetesImagePullPolicy::IfNotPresent"))
+    )]
     pub image_pull_policy: KubernetesImagePullPolicy,
     pub network_policies_internal_enabled: bool,
     pub network_policies_ingress_enabled: bool,
@@ -1053,10 +1059,13 @@ impl k8s_controller::Context for Context {
                     balancerd: BalancerdRef {
                         service_name: mz.balancerd_service_name(),
                         namespace: mz.namespace(),
-                        scheme: if issuer_ref_defined(
+                        scheme: if external_certificate_secret_name(
                             &self.config.default_certificate_specs.balancerd_external,
                             &mz.spec.balancerd_external_certificate_spec,
-                        ) {
+                            mz.balancerd_external_certificate_secret_name(),
+                        )
+                        .is_some()
+                        {
                             HttpConnectionScheme::Https
                         } else {
                             HttpConnectionScheme::Http

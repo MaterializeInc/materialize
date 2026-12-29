@@ -285,19 +285,19 @@ steps:
     inputs:
       - Cargo.lock
       - Cargo.toml
+      - ".cargo/config.toml"
       - ".config/nextest.toml"
       - "**/Cargo.toml"
       - "**/*.rs"
       - "**/*.pt"
       - "**/*.proto"
       - "**/testdata/**"
+      - "test/sqllogictest/lir-corpus/**"
     depends_on: []
     env:
       AWS_DEFAULT_REGION: "us-east-1"
       # cargo-test's coverage is handled separately by cargo-llvm-cov
       BUILDKITE_MZCOMPOSE_PLUGIN_SKIP_COVERAGE: "true"
-      # some tests run into stack overflows
-      RUST_MIN_STACK: "4194304"
     plugins:
       - ./ci/plugins/mzcompose:
           composition: cargo-test

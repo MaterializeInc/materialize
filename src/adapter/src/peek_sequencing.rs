@@ -337,6 +337,11 @@ impl PeekClient {
             }
         };
 
+        // Names resolve in the transaction's catalog, and `catalog` panics on IDs that it lacks.
+        if session.transaction().is_ddl() {
+            return Err(AdapterError::DDLOnlyTransaction);
+        }
+
         // # From handle_execute_inner
 
         let conn_catalog = catalog.for_session(session);

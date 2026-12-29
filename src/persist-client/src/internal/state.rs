@@ -1806,10 +1806,9 @@ where
             assert_eq!(self.trace.upper(), &Antichain::new());
             return Break(CompareAndAppendBreak::Upper {
                 shard_upper: Antichain::new(),
-                // This writer might have been registered before the shard upper
-                // was advanced, which would make this pessimistic in the
-                // Indeterminate handling of compare_and_append at the machine
-                // level, but that's fine.
+                // This writer's state is gone, so this upper is a placeholder.
+                // The Indeterminate handling of compare_and_append at the
+                // machine level checks for the tombstone itself.
                 writer_upper: Antichain::new(),
             });
         }

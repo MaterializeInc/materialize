@@ -340,6 +340,7 @@ columnation = "0.1.2"
 compact_bytes = "0.2.1"
 compile-time-run = "0.2.12"
 console-subscriber = "0.5.0"
+const-hex = "1.20.0"
 core_affinity = "0.8.3"
 crc32c = "0.6.8"
 crc32fast = "1.5.0"
@@ -370,7 +371,7 @@ encoding = "0.2.0"
 enum-iterator = "2.1.0"
 enum-kinds = "0.5.1"
 fail = { version = "0.5.1", features = ["failpoints"] }
-fancy-regex = "0.20.0"
+fancy-regex = "0.22.0"
 flate2 = "1.1.9"
 frontegg = { version = "0.9.0", default-features = false }
 futures = "0.3.32"
@@ -381,8 +382,12 @@ futures-util = "0.3.32"
 gcp_auth = { version = "0.12.6", default-features = false, features = ["aws-lc-rs"] }
 glob = "0.3.3"
 globset = "0.4.18"
+# Held back: 1.20 requires jiff 1.x and base16ct 1.x, see google-cloud-storage.
+google-cloud-auth = { version = "~1.19.0", default-features = false }
 google-cloud-gax = "1.4.0"
-google-cloud-storage = "1.20.0"
+# Held back: 1.23 requires jiff 1.x and base16ct 1.x. Most other crates still
+# require jiff 0.2 and base16ct 0.2.
+google-cloud-storage = "~1.22.0"
 governor = "0.10.1"
 half = "2"
 headers = "0.4.1"
@@ -410,11 +415,11 @@ indexmap = { version = "2.10.0", default-features = false, features = ["std"] }
 indicatif = "0.18.4"
 insta = { version = "1.47.2", features = ["json", "serde"] }
 ipnet = "2.12.0"
-itertools = "0.15.0"
+itertools = "0.16.0"
 jaq-core = "3.1.1"
 jaq-json = "2.0.3"
 jaq-std = "3.0.3"
-jemalloc_pprof = "0.9.0"
+jemalloc_pprof = "0.10.0"
 jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 junit-report = "0.9.1"
 k8s-controller = "0.17.1"
@@ -433,7 +438,7 @@ libc = "0.2.186"
 lru = "0.19.0"
 lz4_flex = { version = "0.14.0", default-features = false, features = ["frame", "std"] }
 maplit = "1.0.2"
-mappings = "0.7.2"
+mappings = "0.8.0"
 md-5 = "0.11.0"
 memchr = "2.8.3"
 mime = "0.3.16"
@@ -451,10 +456,17 @@ num_cpus = "1.17.0"
 num_enum = "0.7.6"
 open = "5.3.5"
 openssh = { version = "0.11.6", default-features = false, features = ["native-mux"] }
-openssh-mux-client = "0.17.9"
-openssl = { version = "0.10.80", features = ["vendored"] }
+# openssh-mux-client 0.17.10 requires typed-builder 0.24, whose derive emits
+# `type X = !`. That fails to compile with "the `!` type is experimental".
+openssh-mux-client = "=0.17.9"
+openssl = { version = "0.10.83", features = ["vendored"] }
 openssl-probe = "0.2.1"
-openssl-sys = { version = "0.9.108", features = ["vendored"] }
+# Listed so that lock file maintenance can't move to a new OpenSSL minor version.
+# TODO: Move to 4.1 once openssl-src packages 4.1.1. OpenSSL 4.1 no longer matches
+# host names against the certificate's CN, so decide whether to keep accepting
+# CN-only certificates, for example in Postgres sources with sslmode=verify-full.
+openssl-src = "~400.0.3"
+openssl-sys = { version = "0.9.119", features = ["vendored"] }
 opentelemetry = { version = "0.33.0", features = ["trace"] }
 opentelemetry-otlp = { version = "0.33.0", features = ["grpc-tonic"] }
 opentelemetry_sdk = { version = "0.33.0", features = ["experimental_trace_batch_span_processor_with_async_runtime", "rt-tokio"] }
@@ -491,6 +503,8 @@ protobuf-native = "0.3.3"
 protobuf-src = "2.1.1"
 proxy-header = "0.1.2"
 qcell = "0.5"
+# Held back: opendal, reqsign, typespec and junit-report still require 0.41.
+quick-xml = { version = "0.41.0", features = ["serialize"] }
 quote = "1.0.45"
 rand = "0.10.3"
 rand-8 = { package = "rand", version = "0.8.6", features = ["small_rng"] }
@@ -515,7 +529,7 @@ rustls = "0.23.46"
 rustls-native-certs = "0.8.3"
 rustls-platform-verifier = "0.7.0"
 rpassword = "7.5.1"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 schemars = { version = "1.2.1", features = ["uuid1"] }
 scopeguard = "1.2.0"
 seahash = "4.1.0"
@@ -530,9 +544,10 @@ serde-aux = "4.7.0"
 serde-reflection = "0.7.0"
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["serialize"] }
 serde_bytes = "0.11.19"
-serde_json = { version = "1.0.150", features = ["raw_value"] }
+serde_json = { version = "1.0.150", features = ["raw_value", "unbounded_depth"] }
 serde_plain = "1.0.2"
 serde_repr = "0.1.20"
+serde_stacker = "0.1.14"
 serde_urlencoded = "0.7.1"
 sha1 = "0.11.0"
 sha2 = "0.11.0"
@@ -543,6 +558,9 @@ smallvec = "1.15.1"
 snap = "1.1.1"
 socket2 = "0.6.3"
 sqlparser = "0.64.0"
+# Held back: 0.7 moves to `cipher` 0.5 and `signature` 3, duplicating crates
+# that `rsa`, `jsonwebtoken` and iceberg's `aes-gcm` still pull at the
+# previous version.
 ssh-key = "0.6.7"
 stacker = "0.1.24"
 static_assertions = "1.1"
@@ -558,8 +576,8 @@ tempfile = "3.27.0"
 termcolor = "1.4.1"
 thiserror = "2.0.18"
 tiberius = { version = "0.12", default-features = false, features = ["chrono", "native-tls", "sql-browser-tokio", "tds73"] }
-tikv-jemalloc-ctl = { version = "0.7", features = ["stats", "use_std"] }
-tikv-jemallocator = { version = "0.7", features = ["background_threads", "profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats", "use_std"] }
+tikv-jemallocator = { version = "0.8", features = ["background_threads", "profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
 time = "0.3.17"
 timely = "0.32.0"
 tokio = { version = "1.52.3", features = ["full", "test-util"] }
@@ -631,6 +649,9 @@ mz-transform = { opt-level = 3 }
 # Recommended by insta
 insta = { opt-level = 3 }
 similar = { opt-level = 3 }
+
+proptest = { opt-level = 3 }
+regex-syntax = { opt-level = 3 }
 
 [profile.release]
 # Compile time seems similar to "lto = false", runtime ~10% faster

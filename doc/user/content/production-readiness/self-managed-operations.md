@@ -132,7 +132,8 @@ Small configuration mistakes and untested upgrades can cause problems.
 - **Stay on a supported version.** Check the
   [self-managed release versions](/self-managed-deployments/release-versions/)
   and plan to upgrade regularly, so fixes reach you and you don't have to jump
-  many versions at once.
+  many versions at once. See [Stay on a recent
+  release](/self-managed-deployments/upgrading/#stay-on-a-recent-release).
 - **Read the release notes before every upgrade**, and follow the supported
   paths in the [upgrade guide](/self-managed-deployments/upgrading/).
 - **Upgrade staging first.** Run each new version in a staging deployment that

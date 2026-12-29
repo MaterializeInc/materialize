@@ -128,6 +128,32 @@ ci_uncollapse_current_section() {
     fi
 }
 
+ci_log_timeout() {
+    local reason=$1 hook_start=$2 minutes=${BUILDKITE_TIMEOUT:-}
+    [[ $minutes =~ ^[1-9][0-9]*$ ]] || return 0
+
+    # Buildkite counts checkout time before the command hook starts. Capture
+    # the signal time before the lookup so it can't push a cancellation past
+    # the deadline.
+    local end start started_at token
+    end=$(date +%s%3N)
+    token=${BUILDKITE_CI_API_KEY:-${BUILDKITE_TOKEN:-}}
+    if [[ $reason == signal && -n $token ]]; then
+        if ! started_at=$(curl -fsS --max-time 5 --header @- \
+            "https://api.buildkite.com/v2/organizations/$BUILDKITE_ORGANIZATION_SLUG/jobs/$BUILDKITE_JOB_ID" \
+            <<<"Authorization: Bearer $token" | jq -er '.started_at | strings | select(length > 0)') ||
+            ! start=$(date -d "$started_at" +%s%3N); then
+            echo "Could not read job start time, using command hook start" >&2
+        fi
+    fi
+    if [[ -z ${start:-} ]]; then
+        start=$(date -d "$hook_start" +%s%3N)
+    fi
+    if (( end - start >= minutes * 60 * 1000 )); then
+        printf "\n%s\n" "$BUILDKITE_LABEL: test timed out" >> run.log
+    fi
+}
+
 ci_try_passed=0
 ci_try_total=0
 

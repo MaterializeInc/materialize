@@ -147,7 +147,10 @@ export const FormBottomBar = ({
       <Button variant="outline" size="sm" onClick={onBack}>
         Back
       </Button>
+      {/* A browser submits the form if the click that advances to a submit
+          step retypes this same button, so each type gets its own button. */}
       <Button
+        key={advanceType ?? "button"}
         variant="primary"
         size="sm"
         onClick={handleNextClick}

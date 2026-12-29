@@ -853,9 +853,9 @@ dependencies = [
 
 [[package]]
 name = "itertools"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
 dependencies = [
  "either",
 ]
@@ -1066,7 +1066,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "ipnet",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "libc",
  "mz-ore-proc",
  "num",
@@ -1135,7 +1135,7 @@ dependencies = [
  "anyhow",
  "bytesize",
  "enum-kinds",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-ore",
  "mz-ore-build",
  "mz-sql-lexer",
@@ -1160,7 +1160,7 @@ dependencies = [
 name = "mz-sql-pretty"
 version = "0.0.0"
 dependencies = [
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-sql-parser",
  "pretty",
  "thiserror 2.0.21",
@@ -1180,7 +1180,7 @@ name = "mz-walkabout"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "mz-ore-build",
  "quote",
  "syn 3.0.9",

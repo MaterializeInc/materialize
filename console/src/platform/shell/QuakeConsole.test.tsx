@@ -9,13 +9,16 @@
 
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import React from "react";
+import { onTestFinished } from "vitest";
 
+import { AppErrorBoundary } from "~/components/AppErrorBoundary";
 import { renderComponent } from "~/test/utils";
 
 import QuakeConsole from "./QuakeConsole";
+import Shell from "./Shell";
 
 vi.mock("./Shell", () => ({
-  default: () => <textarea data-testid="shell-stub" />,
+  default: vi.fn(() => <textarea data-testid="shell-stub" />),
 }));
 
 const pressHotkey = () =>
@@ -56,6 +59,39 @@ describe("QuakeConsole", () => {
     await waitFor(() =>
       expect(screen.queryByTestId("quake-console")).not.toBeInTheDocument(),
     );
+  });
+
+  it("keeps the page mounted when the shell fails to render", async () => {
+    await renderComponent(
+      <AppErrorBoundary>
+        <main>Clusters</main>
+        <QuakeConsole />
+      </AppErrorBoundary>,
+    );
+    const page = screen.getByRole("main");
+
+    const error = new Error("Failed to render a result");
+    const ignoreExpectedError = (event: ErrorEvent) => {
+      if (event.error === error) event.preventDefault();
+    };
+    window.addEventListener("error", ignoreExpectedError);
+    onTestFinished(() =>
+      window.removeEventListener("error", ignoreExpectedError),
+    );
+
+    await vi.mocked(Shell).withImplementation(
+      () => {
+        throw error;
+      },
+      async () => {
+        pressHotkey();
+        await screen.findByText(error.message);
+      },
+    );
+
+    expect(page).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByTestId("shell-stub")).toBeVisible();
   });
 
   it("focuses the page's prompt on the Shell page", async () => {

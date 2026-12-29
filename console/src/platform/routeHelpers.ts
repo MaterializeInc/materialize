@@ -209,3 +209,11 @@ export const BYOC_PATH = "/byoc";
 
 /** The setup wizard for a new BYOC stack. */
 export const BYOC_NEW_STACK_PATH = `${BYOC_PATH}/new`;
+
+/** The setup wizard's grant step for a stack it already created. */
+export const byocStackGrantPath = (stackName: string) =>
+  `${BYOC_NEW_STACK_PATH}?stack=${encodeURIComponent(stackName)}`;
+
+/** A BYOC stack's page: its deployment progress, then its details. */
+export const byocStackPath = (stackName: string) =>
+  `${BYOC_PATH}/${encodeURIComponent(stackName)}`;

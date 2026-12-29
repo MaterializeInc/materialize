@@ -870,8 +870,8 @@ itself, so the spread between `t_i` values does not arise.
 
 | Error | Detected by | Default |
 | --- | --- | --- |
-| `Transient` | no SQLSTATE (a lost connection, or a TLS or name-resolution failure), `08000`, `08001`, `08003`, `08004`, `08006`, `25P03` | reconnect through the connection factory and resume, within the retry budget, then stall |
-| `CredentialsExpired` | `28000` | one reconnect through the connection factory, then `Fatal` |
+| `Transient` | no SQLSTATE (a lost connection, or a TLS or name-resolution failure), `08000`, `08001`, `08003`, `08004`, `08006`, `25P03`, `0A000` for a cluster with no replicas | reconnect through the connection factory and resume, within the retry budget, then stall |
+| `CredentialsExpired` | `28000`, `28P01` (a wrong password) | one reconnect through the connection factory, then `Fatal` |
 | `Canceled` | `57014` (a cancel or a timeout) | stop |
 | `FellBehind` | `53200`, the server retiring the subscribe with `SubscribeFellBehind` | resume from the last commit with backoff, report a metric |
 | `ConsumerFellBehind` | the client buffer staying full for `max_consumer_wait`, because the consumer or a sink call is slower than the stream | resume from the last commit with backoff, report a metric |
@@ -908,8 +908,10 @@ reconnects once with credentials from the factory and treats a second `28000` as
 
 `57014` covers an operator's cancel and statement timeouts, and retrying it
 would make a sink impossible to stop. During a subscribe, `53200` means
-`FellBehind` (see "Errors"). Other `0A000` errors at the start, such as a
-cluster with no replicas, are `Fatal`.
+`FellBehind` (see "Errors"). A cluster with no replicas, as during
+maintenance, refuses a new subscribe with `0A000` until a replica returns
+(`NoClusterReplicasAvailable` in `src/adapter/src/error.rs`), so that is
+`Transient`. Other `0A000` errors at the start are `Fatal`.
 
 Until dedicated SQLSTATEs exist, two errors need message text: `HistoryLost` and
 `ResultTooLarge`. All message matching will live in one function, with

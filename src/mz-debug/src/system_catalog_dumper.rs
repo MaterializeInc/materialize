@@ -714,7 +714,6 @@ pub async fn copy_relation_to_csv(
             }
         }
         _ => {
-            // TODO (SangJunBak): Use `WITH (HEADER TRUE)` once database-issues#2846 is implemented.
             file.write_all((column_names.join(",") + "\n").as_bytes())
                 .await?;
             let copy_query = sql!(

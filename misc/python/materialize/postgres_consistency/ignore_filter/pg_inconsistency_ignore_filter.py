@@ -236,8 +236,6 @@ class PgPreExecutionInconsistencyIgnoreFilter(
 
         if db_function.function_name_in_lower_case == "date_trunc":
             precision = expression.args[0]
-            if isinstance(precision, EnumConstant) and precision.value == "second":
-                return YesIgnore("database-issues#6628: date_trunc with seconds")
             if isinstance(precision, EnumConstant) and precision.value == "quarter":
                 return YesIgnore(
                     "database-issues#6614: date_trunc does not support quarter"
@@ -266,7 +264,7 @@ class PgPreExecutionInconsistencyIgnoreFilter(
         if db_function.function_name_in_lower_case == "replace":
             # replace is not working properly with empty text; however, it is not possible to reliably determine if an
             # expression is an empty text, we therefore need to exclude the function completely
-            return YesIgnore("DB-189: replace")
+            return YesIgnore("SQL-1029: replace")
 
         if db_function.function_name_in_lower_case == "regexp_replace":
             if expression.args[2].has_any_characteristic(
@@ -330,15 +328,6 @@ class PgPreExecutionInconsistencyIgnoreFilter(
                 return YesIgnore(
                     "materialize#28130 / database-issues#8245: record type with array or ranges"
                 )
-
-            if expression.matches(
-                partial(
-                    involves_data_type_category,
-                    data_type_category=DataTypeCategory.BYTEA,
-                ),
-                True,
-            ):
-                return YesIgnore("database-issues#8314: record type with bytea")
 
             if expression.matches(
                 partial(
@@ -1071,22 +1060,6 @@ class PgPostExecutionInconsistencyIgnoreFilter(
                 True,
             ):
                 return YesIgnore("database-issues#8247: different date string in JSONB")
-
-            if query_template.matches_specific_select_or_filter_expression(
-                col_index,
-                partial(
-                    involves_data_type_category,
-                    data_type_category=DataTypeCategory.NUMERIC,
-                ),
-                True,
-            ):
-                return YesIgnore("database-issues#8251: non-quoted numbers")
-
-        if (
-            ExpressionCharacteristics.DATE_WITH_SHORT_YEAR
-            in all_involved_characteristics
-        ):
-            return YesIgnore("database-issues#8289: short date format")
 
         if query_template.matches_specific_select_or_filter_expression(
             col_index,

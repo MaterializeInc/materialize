@@ -22,18 +22,13 @@
 import {
   ChakraTheme,
   extendTheme,
-  Flex,
   SystemStyleInterpolation,
 } from "@chakra-ui/react";
 import { mode, StyleFunctionProps } from "@chakra-ui/theme-tools";
-import React from "react";
 import { GroupBase, mergeStyles, StylesConfig } from "react-select";
 
-import { type FronteggThemeOptions } from "~/external-library-wrappers/frontegg";
-import { SUPPORT_URL } from "~/externalUrls";
-import materializeLogo from "~/img/materialize-logo-white.svg";
 import { SELECT_MENU_Z_INDEX } from "~/layouts/zIndex";
-import colors, { gradients } from "~/theme/colors";
+import colors from "~/theme/colors";
 import * as components from "~/theme/components";
 
 import { darkColors, darkShadows } from "./dark";
@@ -293,76 +288,6 @@ export const lightTheme = extendTheme(baseTheme, {
   shadows: lightShadows,
 }) as MaterializeTheme;
 
-// Extracted from Figma.
-export const fronteggAuthPageBackground = `
-  ${gradients.primary.gradient},
-  ${gradients.primary.fallback}
-`;
-const buildFronteggTheme: ({
-  requiresExternalRegistration,
-}: {
-  requiresExternalRegistration: boolean;
-}) => FronteggThemeOptions = ({ requiresExternalRegistration }) => ({
-  loginBox: {
-    boxFooter: () => (
-      <p style={{ textAlign: "center", marginTop: "2em" }}>
-        Need help?{" "}
-        <a
-          target="_blank"
-          rel="noreferrer"
-          href={SUPPORT_URL}
-          style={{ color: colors.purple[400], fontWeight: "600" }}
-        >
-          Contact support
-        </a>
-        .
-      </p>
-    ),
-    boxStyle: {
-      backgroundColor: "white",
-    },
-    login: {
-      signupMessage: requiresExternalRegistration
-        ? () => {
-            return (
-              <p style={{ textAlign: "center" }}>
-                Don&apos;t have an account?{" "}
-                <a
-                  href="https://materialize.com/register"
-                  style={{ color: colors.purple[400], fontWeight: "600" }}
-                >
-                  Sign up
-                </a>
-                .
-              </p>
-            );
-          }
-        : undefined,
-    },
-    signup: {
-      // This is a bit of a hack to redirect to the external registration form
-      // when Frontegg tries to render the stock registration form. It's not a
-      // big deal, though, since the only way the user could trigger this is
-      // by directly navigating to /account/sign-up, which shouldn't be linked
-      // to from anywhere.
-      loginMessage: requiresExternalRegistration
-        ? () => {
-            window.location.href = "https://materialize.com/register";
-          }
-        : undefined,
-      hideSignUpForm: requiresExternalRegistration,
-    },
-    logo: {
-      image: () => (
-        <Flex w="100%" justifyContent="center">
-          <img src={materializeLogo} />
-        </Flex>
-      ),
-      placement: "page",
-    },
-  },
-});
-
 export const buildReactSelectFilterStyles = <
   Option = unknown,
   IsMulti extends boolean = boolean,
@@ -455,25 +380,3 @@ export const buildReactSelectFilterStyles = <
     overrides,
   );
 };
-
-export const getFronteggTheme = ({
-  requiresExternalRegistration,
-}: {
-  requiresExternalRegistration: boolean;
-}): FronteggThemeOptions => ({
-  ...buildFronteggTheme({ requiresExternalRegistration }),
-  palette: {
-    error: {
-      main: colors.red[500],
-    },
-    primary: {
-      main: colors.purple[600],
-      light: colors.purple[200],
-      active: colors.purple[800],
-      hover: colors.purple[800],
-    },
-    background: {
-      default: colors.white,
-    },
-  },
-});

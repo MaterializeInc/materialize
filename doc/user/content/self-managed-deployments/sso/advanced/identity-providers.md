@@ -34,7 +34,11 @@ Create a new application with these settings:
 
 - **Sign-in redirect URI**: `https://<your-kratos-hostname>/self-service/methods/oidc/callback/<id>`
   where `<id>` matches the entry you'll add to tfvars (e.g. `okta`,
-  `entra`, `google`).
+  `entra`, `google`). If Hydra and Kratos share one hostname
+  (`single_domain_fqdn` on the `ory-stack` module), Kratos is served under
+  `/kratos`, so use
+  `https://<your-ory-hostname>/kratos/self-service/methods/oidc/callback/<id>`.
+  The same prefix applies to the SAML `redirectUrl` below.
 - **Grant types**: Authorization Code
 
 You don't set scopes on the application. Kratos requests them at sign-in
@@ -377,7 +381,7 @@ provider's entry:
 | Option | Default | What it does |
 |---|---|---|
 | `allowed_email_domains` | required | Only emails in these domains can sign in through this provider. Domains match exactly, so list subdomains separately. |
-| `require_email_verified` | `true` for OIDC, `false` for SAML | Refuses emails the provider doesn't mark as verified (`email_verified`). Microsoft Entra ID doesn't send `email_verified` by default, so set it to `false` there and rely on `allowed_email_domains`. SAML has no such claim. |
+| `require_email_verified` | `true` for OIDC, `false` for SAML | Refuses emails the provider doesn't mark as verified (`email_verified`). Microsoft Entra ID doesn't send `email_verified` by default, so set it to `false` there and rely on `allowed_email_domains`. Okta sends `email_verified: false` for users whose email isn't verified in Okta, such as users an admin created without an activation email. SAML has no such claim. |
 | `allowed_groups` | all groups | Only these groups from the provider reach Materialize. |
 | `group_prefix` | none | Only groups starting with this prefix reach Materialize. With `allowed_groups` also set, a group must pass both. |
 

@@ -1,0 +1,175 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 40 1280 560" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" role="img" aria-labelledby="t">
+  <title id="t">Quickstart architecture: Kafka sensor telemetry, a PostgreSQL device registry, and a MySQL site directory are simulated inside Materialize. A chain of indexed views generates a sliding clock that feeds the readings materialized view, and devices and sites are tables. The device_health materialized view joins all three. Apps and agents subscribe to device_health and look up one device at a time through an index on device_health. A second team builds the site_status materialized view on top of device_health, and it stays consistent with device_health.</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#c9c4dc"/>
+    </marker>
+    <marker id="am" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#d14be0"/>
+    </marker>
+    <!-- Object kind icons, 24x24 -->
+    <g id="i-table">
+      <rect width="24" height="24" rx="4" fill="#3a3650"/>
+      <path d="M6 6 H18 V18 H6 Z M6 10.5 H18 M12 10.5 V18" fill="none" stroke="#f2f0fa" stroke-width="1.8"/>
+    </g>
+    <g id="i-view">
+      <rect x="0.75" y="0.75" width="22.5" height="22.5" rx="4" fill="#1c1a29" stroke="#8b86a3" stroke-width="1.5" stroke-dasharray="3 2"/>
+      <path d="M6 6 H18 V18 H6 Z M6 10.5 H18 M12 10.5 V18" fill="none" stroke="#c9c4dc" stroke-width="1.5" stroke-dasharray="2.5 1.5"/>
+    </g>
+    <g id="i-mv">
+      <rect width="24" height="24" rx="4" fill="#5a2370"/>
+      <path d="M5 5 H15 V15 H5 Z M5 9 H15 M10 9 V15" fill="none" stroke="#f2f0fa" stroke-width="1.6"/>
+      <circle cx="17.5" cy="17.5" r="5.5" fill="#d14be0"/>
+      <path d="M20 16.2 A2.8 2.8 0 1 0 19.9 19" fill="none" stroke="#14121f" stroke-width="1.4"/>
+      <path d="M18.6 14.6 L20.4 16.4 L21.6 14.3" fill="none" stroke="#14121f" stroke-width="1.2"/>
+    </g>
+    <g id="i-index">
+      <rect width="24" height="24" rx="4" fill="#2a2739" stroke="#8b86a3"/>
+      <path d="M13.5 4 L7 13.5 H11.5 L10.5 20 L17 10.5 H12.5 Z" fill="#f2c94c"/>
+    </g>
+  </defs>
+  <rect y="40" width="1280" height="560" fill="#14121f"/>
+
+  <!-- Source systems, simulated in this quickstart -->
+  <g data-part="sources">
+    <g font-size="15" fill="#f2f0fa" text-anchor="middle" letter-spacing="1">
+      <rect x="40" y="257" width="180" height="56" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+      <text x="130" y="281">KAFKA</text>
+      <rect x="40" y="327" width="180" height="56" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+      <text x="130" y="351">POSTGRES</text>
+      <rect x="40" y="397" width="180" height="56" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+      <text x="130" y="421">MYSQL</text>
+    </g>
+    <g font-family="ui-sans-serif, system-ui, -apple-system, Helvetica, Arial, sans-serif" font-size="13" fill="#a8a4b8" text-anchor="middle">
+      <text x="130" y="301">sensor telemetry</text>
+      <text x="130" y="371">device registry</text>
+      <text x="130" y="441">site directory</text>
+    </g>
+    <text x="130" y="480" fill="#c9c4dc" font-size="13" text-anchor="middle">SIMULATED IN SQL</text>
+  </g>
+
+  <!-- Materialize -->
+  <rect x="300" y="80" width="740" height="450" rx="14" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+  <text x="670" y="112" fill="#f2f0fa" font-size="18" text-anchor="middle" letter-spacing="2">MATERIALIZE</text>
+
+  <!-- Drawn after the Materialize box so the arrows reach the objects. -->
+  <g data-part="sources">
+    <g stroke="#c9c4dc" stroke-width="1.5" stroke-dasharray="6 5" fill="none" marker-end="url(#a)">
+      <path d="M220 285 H331"/>
+      <path d="M220 355 H331"/>
+      <path d="M220 425 H331"/>
+    </g>
+  </g>
+
+  <g data-part="sources mv">
+    <rect x="320" y="132" width="200" height="334" rx="8" fill="none" stroke="#6d4fd8" stroke-width="1.5"/>
+    <text x="420" y="154" fill="#c9c4dc" font-size="13" text-anchor="middle" letter-spacing="1">SOURCES (simulated)</text>
+  </g>
+
+  <!-- Views that generate a sliding one-hour clock -->
+  <g data-part="sources">
+    <rect x="335" y="166" width="170" height="72" rx="6" fill="#14121f" stroke="#8b86a3"/>
+    <use href="#i-view" x="343" y="174"/>
+    <use href="#i-index" x="369" y="174"/>
+    <g font-size="12" fill="#f2f0fa">
+      <text x="399" y="185">years…seconds</text>
+      <text x="343" y="227">moments</text>
+    </g>
+    <g fill="#a8a4b8" font-size="11" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">
+      <text x="399" y="199">views + indexes</text>
+      <text x="401" y="227">view, no index</text>
+    </g>
+    <path d="M420 238 V256" stroke="#c9c4dc" stroke-width="1.2" stroke-dasharray="4 4" fill="none" marker-end="url(#a)"/>
+  </g>
+
+  <g data-part="sources mv">
+    <g fill="#14121f" stroke="#8b86a3">
+      <rect x="335" y="260" width="170" height="50" rx="6"/>
+      <rect x="335" y="330" width="170" height="50" rx="6"/>
+      <rect x="335" y="400" width="170" height="50" rx="6"/>
+    </g>
+    <use href="#i-mv" x="345" y="273"/>
+    <use href="#i-table" x="345" y="343"/>
+    <use href="#i-table" x="345" y="413"/>
+    <g font-size="13" fill="#f2f0fa">
+      <text x="379" y="282">readings</text>
+      <text x="379" y="352">devices</text>
+      <text x="379" y="422">sites</text>
+    </g>
+    <g font-size="11" fill="#a8a4b8" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">
+      <text x="379" y="299">materialized view</text>
+      <text x="379" y="369">table</text>
+      <text x="379" y="439">table</text>
+    </g>
+  </g>
+
+  <g data-part="mv">
+    <g stroke="#c9c4dc" stroke-width="1.2" stroke-dasharray="4 4" fill="none" marker-end="url(#a)">
+      <path d="M505 285 C540 285 540 278 576 278"/>
+      <path d="M505 355 C540 355 540 302 576 302"/>
+      <path d="M505 425 C548 425 540 326 576 326"/>
+    </g>
+    <text x="541" y="270" fill="#a8a4b8" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">join</text>
+  </g>
+
+  <g data-part="mv subscribe index reuse">
+    <rect x="580" y="250" width="180" height="110" rx="8" fill="none" stroke="#b52bc9" stroke-width="1.5"/>
+    <text x="670" y="242" fill="#a8a4b8" font-size="13" text-anchor="middle" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">Data product</text>
+    <use href="#i-mv" x="658" y="262"/>
+    <text x="670" y="306" fill="#f2f0fa" font-size="13" text-anchor="middle">device_health</text>
+    <g font-size="12" fill="#a8a4b8" text-anchor="middle" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">
+      <text x="670" y="326">materialized view</text>
+      <text x="670" y="344">owned by team A</text>
+    </g>
+  </g>
+
+  <g data-part="reuse">
+    <path d="M760 268 C800 268 796 190 832 190" stroke="#d14be0" stroke-width="1.5" fill="none" marker-end="url(#am)"/>
+    <text x="784" y="196" fill="#a8a4b8" font-size="12" text-anchor="end" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">reuse</text>
+    <rect x="836" y="140" width="180" height="100" rx="8" fill="none" stroke="#b52bc9" stroke-width="1.5"/>
+    <text x="926" y="132" fill="#a8a4b8" font-size="13" text-anchor="middle" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">Data product</text>
+    <use href="#i-mv" x="914" y="150"/>
+    <text x="926" y="192" fill="#f2f0fa" font-size="13" text-anchor="middle">site_status</text>
+    <g font-size="12" fill="#a8a4b8" text-anchor="middle" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">
+      <text x="926" y="211">materialized view</text>
+      <text x="926" y="228">owned by team B</text>
+      <text x="926" y="258">consistent with device_health</text>
+    </g>
+  </g>
+
+  <g data-part="mv">
+    <rect x="320" y="482" width="700" height="30" rx="6" fill="#2a1830" stroke="#b52bc9"/>
+    <text x="670" y="502" fill="#f2f0fa" font-size="13" text-anchor="middle" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">Incrementally maintained as the sources change</text>
+  </g>
+
+  <g data-part="index">
+    <path d="M670 360 V386" stroke="#d14be0" stroke-width="1.5" fill="none" marker-end="url(#am)"/>
+    <rect x="560" y="390" width="220" height="56" rx="6" fill="#2a2739" stroke="#8b86a3"/>
+    <use href="#i-index" x="570" y="406"/>
+    <text x="604" y="412" fill="#f2f0fa" font-size="12">device_health_by_name</text>
+    <text x="604" y="432" fill="#a8a4b8" font-size="11" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">index, in memory, by device_name</text>
+  </g>
+
+  <!-- Apps and agents -->
+  <g data-part="subscribe index">
+    <rect x="1080" y="240" width="160" height="130" rx="10" fill="#1c1a29" stroke="#b52bc9" stroke-width="1.5"/>
+    <text x="1160" y="300" fill="#f2f0fa" font-size="14" text-anchor="middle" letter-spacing="1">APPS &amp;</text>
+    <text x="1160" y="320" fill="#f2f0fa" font-size="14" text-anchor="middle" letter-spacing="1">AGENTS</text>
+  </g>
+  <g data-part="subscribe">
+    <path d="M760 300 H1076" stroke="#d14be0" stroke-width="1.5" fill="none" marker-end="url(#am)"/>
+    <text x="920" y="290" fill="#c9c4dc" font-size="13" text-anchor="middle">SUBSCRIBE</text>
+  </g>
+  <g data-part="index">
+    <path d="M1160 374 V418 H784" stroke="#c9c4dc" stroke-width="1.5" fill="none" marker-start="url(#a)" marker-end="url(#a)"/>
+    <text x="920" y="408" fill="#c9c4dc" font-size="13" text-anchor="middle">SELECT one device</text>
+  </g>
+
+  <!-- Legend: always visible -->
+  <g font-size="12" fill="#a8a4b8" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">
+    <use href="#i-table" x="440" y="550"/><text x="472" y="566">table</text>
+    <use href="#i-view" x="540" y="550"/><text x="572" y="566">view</text>
+    <use href="#i-mv" x="636" y="550"/><text x="668" y="566">materialized view</text>
+    <use href="#i-index" x="800" y="550"/><text x="832" y="566">index</text>
+  </g>
+</svg>

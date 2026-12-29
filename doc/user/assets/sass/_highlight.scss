@@ -36,6 +36,25 @@
     background-color: #ffffcc;
 }
 
+body.dark .chroma {
+    .hl {
+        background-color: #2b223d;
+        box-shadow: -3px 0 var(--highlight);
+    }
+
+    .na {
+        color: #e6be72;
+    }
+
+    .nc {
+        color: #79c3cc;
+    }
+
+    .cp {
+        color: var(--code-green);
+    }
+}
+
 /* LineNumbersTable */
 .chroma .lnt {
     margin-right: 0.4em;

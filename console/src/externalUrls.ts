@@ -13,6 +13,9 @@
  */
 export const SUPPORT_CHAT_URL = "https://materialize.com/s/chat";
 
+/** Sign-up page on materialize.com, where new production users register. */
+export const REGISTER_URL = "https://materialize.com/register";
+
 /** Materialize support page, listing every support channel. */
 export const SUPPORT_URL = "https://materialize.com/support/";
 

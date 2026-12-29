@@ -6,7 +6,7 @@
 # As of the Change Date specified in that file, in accordance with
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from materialize import buildkite
@@ -62,8 +62,8 @@ def _extract_build_step_data_from_build(
         parallel_job_index = job.get("parallel_group_index")
 
         if job.get("started_at") and job.get("finished_at"):
-            started_at = datetime.fromisoformat(job["started_at"])
-            finished_at = datetime.fromisoformat(job["finished_at"])
+            started_at = datetime.fromisoformat(job["started_at"]).astimezone(UTC)
+            finished_at = datetime.fromisoformat(job["finished_at"]).astimezone(UTC)
             duration_in_min = (finished_at - started_at).total_seconds() / 60
         else:
             duration_in_min = None

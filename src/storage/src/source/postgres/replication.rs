@@ -251,6 +251,7 @@ pub(crate) fn render<'scope>(
         .flat_map(|(_, outputs)| outputs.values().map(|o| o.resume_upper.clone()))
         .collect::<Vec<_>>();
     metrics.tables.set(u64::cast_from(output_uppers.len()));
+    let slot_must_exist = super::slot_must_exist(&table_info);
     // Same values as output_uppers above (output_uppers is derived from source_resume_uppers), but it contains an additional
     // entry for the top-level source when legacy syntax is used.
     let resume_lsns: BTreeMap<GlobalId, MzOffset> = config
@@ -308,15 +309,32 @@ pub(crate) fn render<'scope>(
                 // Wait for the slot to be created
             }
 
-            // The slot is always created by the snapshot operator. If the slot doesn't exist,
-            // when this check runs, this operator will return an error.
+            // The snapshot operator creates the slot unless an export resumes from it. A slot
+            // missing otherwise was dropped since, and a restart recreates it.
             let slot_metadata = super::fetch_slot_metadata(
                 &*metadata_client,
                 slot,
                 mz_storage_types::dyncfgs::PG_FETCH_SLOT_RESUME_LSN_INTERVAL
                     .get(config.config.config_set()),
             )
-            .await?;
+            .await;
+            let slot_metadata = match slot_metadata {
+                Ok(slot_metadata) => slot_metadata,
+                Err(TransientError::MissingReplicationSlot) if slot_must_exist => {
+                    let err = DefiniteError::ReplicationSlotMissing(slot.clone());
+                    emit_definite_error(
+                        err,
+                        &table_info,
+                        &mut data_outputs,
+                        data_cap_sets,
+                        &definite_error_handle,
+                        definite_error_cap_set,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
 
             // We're the only application that should be using this replication
             // slot. The only way that there can be another connection using
@@ -469,28 +487,15 @@ pub(crate) fn render<'scope>(
                             );
                             // If the replication stream cannot be obtained from the resume point there is nothing
                             // else to do. These errors are not retractable.
-                            for outputs in table_info.values() {
-                                for output_index in outputs.keys() {
-                                    // We pick `u64::MAX` as the LSN which will (in practice) never conflict
-                                    // any previously revealed portions of the TVC.
-                                    let update = (
-                                        Err(DataflowError::from(err.clone())),
-                                        MzOffset::from(u64::MAX),
-                                        Diff::ONE,
-                                    );
-                                    data_outputs
-                                        .give(
-                                            *output_index,
-                                            &data_cap_sets[*output_index][0],
-                                            update,
-                                        )
-                                        .await;
-                                }
-                            }
-                            definite_error_handle.give(
-                                &definite_error_cap_set[0],
-                                ReplicationError::Definite(Rc::new(err)),
-                            );
+                            emit_definite_error(
+                                err,
+                                &table_info,
+                                &mut data_outputs,
+                                data_cap_sets,
+                                &definite_error_handle,
+                                definite_error_cap_set,
+                            )
+                            .await;
                             return Ok(());
                         }
                         rewinds.insert(req.output_index, req);
@@ -518,25 +523,15 @@ pub(crate) fn render<'scope>(
                 Err(err) => {
                     // If the replication stream cannot be obtained in a definite way there is
                     // nothing else to do. These errors are not retractable.
-                    for outputs in table_info.values() {
-                        for output_index in outputs.keys() {
-                            // We pick `u64::MAX` as the LSN which will (in practice) never conflict
-                            // any previously revealed portions of the TVC.
-                            let update = (
-                                Err(DataflowError::from(err.clone())),
-                                MzOffset::from(u64::MAX),
-                                Diff::ONE,
-                            );
-                            data_outputs
-                                .give(*output_index, &data_cap_sets[*output_index][0], update)
-                                .await;
-                        }
-                    }
-
-                    definite_error_handle.give(
-                        &definite_error_cap_set[0],
-                        ReplicationError::Definite(Rc::new(err)),
-                    );
+                    emit_definite_error(
+                        err,
+                        &table_info,
+                        &mut data_outputs,
+                        data_cap_sets,
+                        &definite_error_handle,
+                        definite_error_cap_set,
+                    )
+                    .await;
                     return Ok(());
                 }
             };
@@ -680,27 +675,15 @@ pub(crate) fn render<'scope>(
                                     // definite, non-retryable error.
                                     let err =
                                         DefiniteError::InvalidPhysicalReplica { expected, actual };
-                                    for outputs in table_info.values() {
-                                        for output_index in outputs.keys() {
-                                            let update = (
-                                                Err(DataflowError::from(err.clone())),
-                                                // We don't have a clean way to align on when the replica changed so jump straight to u64::MAX to avoid conflicts.
-                                                MzOffset::from(u64::MAX),
-                                                Diff::ONE,
-                                            );
-                                            data_outputs
-                                                .give(
-                                                    *output_index,
-                                                    &data_cap_sets[*output_index][0],
-                                                    update,
-                                                )
-                                                .await;
-                                        }
-                                    }
-                                    definite_error_handle.give(
-                                        &definite_error_cap_set[0],
-                                        ReplicationError::Definite(Rc::new(err)),
-                                    );
+                                    emit_definite_error(
+                                        err,
+                                        &table_info,
+                                        &mut data_outputs,
+                                        data_cap_sets,
+                                        &definite_error_handle,
+                                        definite_error_cap_set,
+                                    )
+                                    .await;
                                     return Ok(());
                                 }
                                 Schema {
@@ -856,6 +839,34 @@ async fn seal_export(
     let update = (Err(error.into()), time, Diff::ONE);
     data_outputs.give(output_index, &cap_set[0], update).await;
     *cap_set = CapabilitySet::new();
+}
+
+/// Emits `err` to every export in `table_info` and reports it as the status of the source.
+///
+/// The error is not retractable, so the caller must stop producing data after this returns.
+async fn emit_definite_error(
+    err: DefiniteError,
+    table_info: &BTreeMap<u32, BTreeMap<usize, SourceOutputInfo>>,
+    data_outputs: &mut DataOutputs,
+    data_cap_sets: &[CapabilitySet<MzOffset>],
+    definite_error_handle: &AsyncOutputHandle<
+        MzOffset,
+        CapacityContainerBuilder<Vec<ReplicationError>>,
+    >,
+    definite_error_cap_set: &CapabilitySet<MzOffset>,
+) {
+    for &output_index in table_info.values().flat_map(BTreeMap::keys) {
+        // We pick `u64::MAX` as the LSN which will (in practice) never conflict
+        // any previously revealed portions of the TVC.
+        let update = (Err(err.clone().into()), MzOffset::from(u64::MAX), Diff::ONE);
+        data_outputs
+            .give(output_index, &data_cap_sets[output_index][0], update)
+            .await;
+    }
+    definite_error_handle.give(
+        &definite_error_cap_set[0],
+        ReplicationError::Definite(Rc::new(err)),
+    );
 }
 
 /// Produces the logical replication stream while taking care of regularly sending standby
@@ -1087,6 +1098,37 @@ fn outputs_at(
         .filter(move |(_, info)| !info.ignores(commit_lsn))
 }
 
+/// Removes the outputs of relation `rel` that cannot read a row committed at `commit_lsn`,
+/// because the latest Relation message lacks one of their columns, and returns their seals.
+fn seal_unreadable_outputs(
+    table_info: &mut BTreeMap<u32, BTreeMap<usize, SourceOutputInfo>>,
+    rel: u32,
+    commit_lsn: MzOffset,
+) -> Vec<Seal> {
+    let mut seals = Vec::new();
+    if let Some(outputs) = table_info.get_mut(&rel) {
+        outputs.retain(|output_index, info| {
+            let Some(Err(missing)) = &info.projection else {
+                return true;
+            };
+            if info.ignores(commit_lsn) {
+                return true;
+            }
+            seals.push(Seal {
+                output_index: *output_index,
+                resume_upper: info.resume_upper.clone(),
+                error: DefiniteError::ColumnsNotReplicated {
+                    namespace: info.desc.namespace.clone(),
+                    name: info.desc.name.clone(),
+                    columns: missing.clone(),
+                },
+            });
+            false
+        });
+    }
+    seals
+}
+
 /// Extracts a single transaction from the replication stream delimited by a BEGIN and COMMIT
 /// message. The BEGIN message must have already been consumed from the stream before calling this
 /// function.
@@ -1116,6 +1158,19 @@ fn extract_transaction<'a>(
                 _ => Err(TransientError::UnknownReplicationMessage)?,
             };
             metrics.total.inc();
+            // This has to precede decoding. The row arms below panic on an output that has no
+            // projection.
+            let row_rel = match &message {
+                Insert(body) => Some(body.rel_id()),
+                Update(body) => Some(body.rel_id()),
+                Delete(body) => Some(body.rel_id()),
+                _ => None,
+            };
+            if let Some(rel) = row_rel {
+                for seal in seal_unreadable_outputs(table_info, rel, commit_lsn) {
+                    yield TransactionEvent::Seal(seal);
+                }
+            }
             match message {
                 Insert(body) if !table_info.contains_key(&body.rel_id()) => metrics.ignored.inc(),
                 Update(body) if !table_info.contains_key(&body.rel_id()) => metrics.ignored.inc(),
@@ -1126,7 +1181,7 @@ fn extract_transaction<'a>(
                     let rel = body.rel_id();
                     for (output, info) in outputs_at(table_info, rel, commit_lsn) {
                         let tuple_data = body.tuple().tuple_data();
-                        let Some(ref projection) = info.projection else {
+                        let Some(Ok(ref projection)) = info.projection else {
                             panic!("missing projection for {rel}");
                         };
                         let datums = projection.iter().map(|idx| &tuple_data[*idx]);
@@ -1140,7 +1195,7 @@ fn extract_transaction<'a>(
                         let new_tuple = body.new_tuple();
                         let rel = body.rel_id();
                         for (output, info) in outputs_at(table_info, rel, commit_lsn) {
-                            let Some(ref projection) = info.projection else {
+                            let Some(Ok(ref projection)) = info.projection else {
                                 panic!("missing projection for {rel}");
                             };
                             let old_tuple =
@@ -1183,7 +1238,7 @@ fn extract_transaction<'a>(
                         metrics.deletes.inc();
                         let rel = body.rel_id();
                         for (output, info) in outputs_at(table_info, rel, commit_lsn) {
-                            let Some(ref projection) = info.projection else {
+                            let Some(Ok(ref projection)) = info.projection else {
                                 panic!("missing projection for {rel}");
                             };
                             let datums = projection.iter().map(|idx| &old_tuple.tuple_data()[*idx]);
@@ -1244,27 +1299,25 @@ fn extract_transaction<'a>(
                             .map(|(idx, col)| (col.name().unwrap(), idx))
                             .collect();
                         for info in outputs.values_mut() {
-                            let projection: Option<Vec<_>> = info
-                                .desc
-                                .columns
-                                .iter()
-                                .map(|col| column_positions.get(&*col.name).copied())
-                                .collect();
-                            match projection {
-                                Some(projection) => info.projection = Some(projection),
-                                // This message describes a schema from before the output was
-                                // created, which need not cover `desc`. Retaining the previous
-                                // projection is safe: messages at these LSNs are ignored, and the
-                                // schema change that made the columns diverge invalidates the
-                                // upstream's relation cache, so another Relation message arrives
-                                // ahead of the first message that isn't ignored.
-                                None if info.ignores(commit_lsn) => (),
-                                None => panic!(
-                                    "Relation message for {rel_id} at {commit_lsn} does not \
-                                     cover the captured schema of {}",
-                                    info.desc.name
-                                ),
+                            // A missing column is not an error yet. This message may describe a
+                            // schema from before the output was created. The schema or
+                            // publication change that made the column appear invalidates the
+                            // upstream's relation cache, so another Relation message arrives
+                            // ahead of the first row the output reads. If a row arrives first,
+                            // `seal_unreadable_outputs` ends the output.
+                            let mut projection = vec![];
+                            let mut missing = vec![];
+                            for col in &info.desc.columns {
+                                match column_positions.get(&*col.name) {
+                                    Some(position) => projection.push(*position),
+                                    None => missing.push(col.name.clone()),
+                                }
                             }
+                            info.projection = Some(if missing.is_empty() {
+                                Ok(projection)
+                            } else {
+                                Err(missing)
+                            });
                         }
                         for schema_error in schema_errors {
                             yield schema_error;
@@ -1395,7 +1448,7 @@ async fn ensure_replication_timeline_id(
     expected_timeline_id: &u64,
     config_set: &ConfigSet,
 ) -> Result<Result<(), DefiniteError>, TransientError> {
-    let timeline_id = mz_postgres_util::get_timeline_id(replication_client).await?;
+    let timeline_id = mz_postgres_util::get_replication_timeline_id(replication_client).await?;
     if timeline_id == *expected_timeline_id {
         Ok(Ok(()))
     } else {
@@ -1593,7 +1646,73 @@ async fn validate_schemas(
 mod tests {
     use std::cell::Cell;
 
+    use mz_postgres_util::desc::PostgresTableDesc;
+
     use super::*;
+
+    fn output(projection: Result<Vec<usize>, Vec<String>>, initial_lsn: u64) -> SourceOutputInfo {
+        SourceOutputInfo {
+            desc: PostgresTableDesc {
+                oid: 1,
+                namespace: "public".into(),
+                name: "t".into(),
+                columns: vec![],
+                keys: BTreeSet::new(),
+            },
+            projection: Some(projection),
+            casts: vec![],
+            resume_upper: Antichain::from_elem(MzOffset::from(0)),
+            export_id: GlobalId::User(1),
+            initial_lsn: MzOffset::from(initial_lsn),
+        }
+    }
+
+    #[mz_ore::test]
+    fn unreadable_outputs_are_sealed_once_they_read_a_row() {
+        let outputs = BTreeMap::from([
+            (0, output(Ok(vec![0]), 0)),
+            (1, output(Err(vec!["b".into()]), 0)),
+            (2, output(Err(vec!["b".into(), "c\"d".into()]), 10)),
+        ]);
+        let mut table_info = BTreeMap::from([(1, outputs)]);
+
+        let seals = seal_unreadable_outputs(&mut table_info, 2, MzOffset::from(5));
+        assert!(seals.is_empty(), "sealed an output of another relation");
+
+        // Output 2 ignores rows below LSN 10, so only output 1 has to read this one.
+        let seals = seal_unreadable_outputs(&mut table_info, 1, MzOffset::from(5));
+        let [seal] = &seals[..] else {
+            panic!("expected one seal, got {}", seals.len());
+        };
+        assert_eq!(seal.output_index, 1);
+        assert_eq!(
+            seal.error.to_string(),
+            "column \"b\" of table public.t is missing from the replication stream"
+        );
+        assert_eq!(table_info[&1].keys().collect::<Vec<_>>(), [&0, &2]);
+
+        let seals = seal_unreadable_outputs(&mut table_info, 1, MzOffset::from(10));
+        let [seal] = &seals[..] else {
+            panic!("expected one seal, got {}", seals.len());
+        };
+        assert_eq!(seal.output_index, 2);
+        assert_eq!(
+            seal.error.to_string(),
+            "columns \"b\", \"c\\\"d\" of table public.t are missing from the replication stream"
+        );
+        let hint = seal.error.hint().expect("the error names its recovery");
+        assert!(
+            hint.contains(
+                "CREATE TABLE v2.\"t\"\n  FROM SOURCE <source> (REFERENCE \"public\".\"t\");"
+            ),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("WITH (EXCLUDE COLUMNS (\"b\", \"c\"\"d\"))"),
+            "{hint}"
+        );
+        assert_eq!(table_info[&1].keys().collect::<Vec<_>>(), [&0]);
+    }
 
     fn connection_error() -> SchemaValidationError {
         SchemaValidationError::Postgres(PostgresError::Generic(anyhow::anyhow!(

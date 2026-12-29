@@ -1515,9 +1515,7 @@ impl HirScalarExpr {
         //     `row` if there are multiple arguments.
         //   - The <order by values> are _not_ wrapped in a `row`, even if there are more than one
         //     ORDER BY columns.
-        //   - The <original row> currently always captures the entire original row. This should
-        //     improve when we make `ProjectionPushdown` smarter, see
-        //     https://github.com/MaterializeInc/database-issues/issues/5090
+        //   - The <original row> captures all input columns.
         //
         // TODO:
         // We should probably introduce some dedicated Datum constructor functions instead of `row`

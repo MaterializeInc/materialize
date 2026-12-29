@@ -84,7 +84,7 @@ body.dark {
     --code-simple-bg: #292929;
     --code-red: #fc6e6c;
     --code-pink: #f97fe6;
-    --code-blue: #4b73f8;
+    --code-blue: #83a6ff;
     --code-green: #819A7B;
     --code-highlight: var(--code-blue);
 
@@ -102,7 +102,7 @@ body.dark {
     --tip: #3f3b4291;
     --tip-border: #983fb1;
     --tip-after: #761c91;
-    --tip-gutter: #b115b9;
+    --tip-gutter: #f39ef7;
 
     --annotation: #e9f7fb;
     --annotation-border: #c0d3d8;
@@ -116,7 +116,7 @@ body.dark {
     --public-preview-text: var(--important);
     --public-preview-border: #374e7c;
     --public-preview-after: #c0d3d8;
-    --public-preview-gutter: #306dca;
+    --public-preview-gutter: #86b9ff;
 
     --tab-bg: var(--gray-lightest);
     --tab-selected-bg: var(--tip-after);
@@ -355,3 +355,8 @@ select.version-dropdown {
 
 red { color: var(--code-red); }
 blue { color: #2300ce; }
+
+body.dark {
+    redb { color: var(--code-red); }
+    blue { color: var(--code-blue); }
+}

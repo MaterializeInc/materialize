@@ -94,6 +94,8 @@ class Generator:
     VERSION: str = "1.0.0"
 
     EXPLAIN: str | None = None
+    # Each pattern must match the start of a line in the optimized plan.
+    EXPECTED_PLAN: tuple[str, ...] = ()
 
     MAX_COUNT: int | None = None
 
@@ -125,12 +127,70 @@ class Generator:
         raise NotImplementedError
 
     @classmethod
-    def store_explain_and_run(cls, query: str) -> None:
-        """Print `query` as a testdrive command and record it for EXPLAIN
-        timing. Each call overwrites the previous one, so only the last
-        query of a scenario is timed."""
-        cls.EXPLAIN = f"EXPLAIN {query}"
+    def store_explain_and_run(
+        cls, query: str, *, materialized_view: str | None = None
+    ) -> None:
+        """Emit a testdrive query and record it or its backing view for EXPLAIN.
+
+        Only the last call in a scenario determines the plan to check and time.
+        """
+        target = (
+            f"MATERIALIZED VIEW {materialized_view}" if materialized_view else query
+        )
+        options = " WITH (arity)" if cls.EXPECTED_PLAN else ""
+        cls.EXPLAIN = f"EXPLAIN OPTIMIZED PLAN{options} FOR {target}"
         print(f"> {query}")
+
+    @classmethod
+    def check_plan(cls, plan: str) -> None:
+        """Require the expected operators and at least one column per matched join input."""
+        missing = set(cls.EXPECTED_PLAN)
+        parents: list[tuple[int, bool]] = []
+        for line in plan.splitlines():
+            node = line.lstrip()
+            indent = len(line) - len(node)
+            while parents and parents[-1][0] >= indent:
+                parents.pop()
+
+            # A zero-column input collapses to one tuple with a multiplicity,
+            # even if the other input gives the join a positive arity.
+            if parents and parents[-1][1] and not re.search(r"\barity: [1-9]", node):
+                raise AssertionError(
+                    f"{cls.__name__} expected at least one column in join input {node}\n{plan}"
+                )
+
+            matches = [p for p in cls.EXPECTED_PLAN if re.match(p, node)]
+            missing.difference_update(matches)
+            checked_join = bool(matches) and node.startswith(("Join ", "CrossJoin "))
+            parents.append((indent, checked_join))
+
+        if missing:
+            raise AssertionError(
+                f"{cls.__name__} expected {sorted(missing)} in optimized plan:\n{plan}"
+            )
+
+    @classmethod
+    def explain(cls, c: Composition) -> float | None:
+        """Time the recorded EXPLAIN and validate any required operators."""
+        if cls.EXPLAIN is None:
+            assert not cls.EXPECTED_PLAN
+            return None
+        with c.sql_cursor(
+            sslmode="require",
+            user=ADMIN_USER,
+            password=app_password(ADMIN_USER),
+            # This session does not inherit testdrive's timeouts. Allow as
+            # much planning time as FilterSubqueries, which exceeds 60s.
+            startup_params={"statement_timeout": f"{sql_timeout(3600)}s"},
+        ) as cur:
+            start_time = time.time()
+            cur.execute(cls.EXPLAIN.encode())
+            wallclock = time.time() - start_time
+            if cls.EXPECTED_PLAN:
+                row = cur.fetchone()
+                assert row is not None
+                cls.check_plan(row[0])
+            return wallclock
 
     @classmethod
     def footer(cls) -> None:
@@ -223,6 +283,8 @@ class Subscribe(Generator):
 
 
 class Indexes(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Used Indexes:",)
     MAX_COUNT = 2000  # Too long-running with count=2562
 
     @classmethod
@@ -243,6 +305,8 @@ class Indexes(Generator):
 
 
 class IndexedViews(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Used Indexes:",)
     MAX_COUNT = 2000  # TODO: Too slow with count=4000
 
     @classmethod
@@ -698,7 +762,7 @@ class KafkaSinksSameSource(Generator):
 
 class IcebergSinks(Generator):
     COUNT = min(Generator.COUNT, 100)  # polaris gets overloaded easily
-    VERSION = "1.1.0"
+    VERSION = "1.2.0"
 
     @classmethod
     def body(cls) -> None:
@@ -738,7 +802,7 @@ class IcebergSinks(Generator):
                        FROM t{i}
                        INTO ICEBERG CATALOG CONNECTION polaris_conn (
                          NAMESPACE 'default_namespace',
-                         TABLE 'sink-{i}'
+                         TABLE 'sink-{i}-${{testdrive.seed}}'
                        )
                        USING AWS CONNECTION aws_conn
                        KEY (f1) NOT ENFORCED
@@ -755,14 +819,14 @@ class IcebergSinks(Generator):
                      true
 
                      $ duckdb-query name=iceberg
-                     SELECT * FROM iceberg_scan('s3://test-bucket/default_namespace/sink-{i}')
+                     SELECT * FROM iceberg_scan('s3://test-bucket/default_namespace/sink-{i}-${{testdrive.seed}}')
                      {i}
                     """))
 
 
 class IcebergSinksSameSource(Generator):
     COUNT = min(Generator.COUNT, 100)  # polaris gets overloaded easily
-    VERSION = "1.1.0"
+    VERSION = "1.2.0"
 
     @classmethod
     def body(cls) -> None:
@@ -798,7 +862,7 @@ class IcebergSinksSameSource(Generator):
                        FROM t1
                        INTO ICEBERG CATALOG CONNECTION polaris_conn (
                          NAMESPACE 'default_namespace',
-                         TABLE 'sink-{i}'
+                         TABLE 'sink-{i}-${{testdrive.seed}}'
                        )
                        USING AWS CONNECTION aws_conn
                        KEY (f1) NOT ENFORCED
@@ -815,7 +879,7 @@ class IcebergSinksSameSource(Generator):
                      true
 
                      $ duckdb-query name=iceberg
-                     SELECT * FROM iceberg_scan('s3://test-bucket/default_namespace/sink-{i}')
+                     SELECT * FROM iceberg_scan('s3://test-bucket/default_namespace/sink-{i}-${{testdrive.seed}}')
                      1
                     """))
 
@@ -840,6 +904,8 @@ class Columns(Generator):
 
 
 class TablesCommaJoinNoCondition(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("CrossJoin",)
     COUNT = 100  # https://github.com/MaterializeInc/database-issues/issues/3682
 
     MAX_COUNT = 200  # Too long-running with 400 conditions
@@ -854,6 +920,8 @@ class TablesCommaJoinNoCondition(Generator):
 
 
 class TablesCommaJoinWithJoinCondition(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Join on=",)
     COUNT = 20  # Otherwise is very slow
 
     MAX_COUNT = 200  # Too long-running with 400 conditions
@@ -869,6 +937,8 @@ class TablesCommaJoinWithJoinCondition(Generator):
 
 
 class TablesCommaJoinWithCondition(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Join on=",)
     COUNT = min(Generator.COUNT, 100)
 
     MAX_COUNT = 200  # Too long-running with 400 conditions
@@ -884,31 +954,37 @@ class TablesCommaJoinWithCondition(Generator):
 
 
 class TablesOuterJoinUsing(Generator):
+    VERSION = "2.0.0"
+    EXPECTED_PLAN = ("Join on=",)
     COUNT = min(Generator.COUNT, 100)  # Otherwise is very slow
 
     @classmethod
     def body(cls) -> None:
         print("> CREATE TABLE t1 (f1 INTEGER);")
-        print("> INSERT INTO t1 VALUES (1);")
+        print("> INSERT INTO t1 VALUES (1), (NULL);")
         table_list = " LEFT JOIN ".join(
             f"t1 as a{i} USING (f1)" for i in cls.no_first()
         )
         cls.store_explain_and_run(f"SELECT * FROM t1 AS a1 LEFT JOIN {table_list};")
         print("1")
+        print("<null>")
 
 
 class TablesOuterJoinOn(Generator):
+    VERSION = "2.0.0"
+    EXPECTED_PLAN = ("Join on=",)
     COUNT = min(Generator.COUNT, 100)  # Otherwise is very slow
 
     @classmethod
     def body(cls) -> None:
         print("> CREATE TABLE t1 (f1 INTEGER);")
-        print("> INSERT INTO t1 VALUES (1);")
+        print("> INSERT INTO t1 VALUES (1), (NULL);")
         table_list = " LEFT JOIN ".join(
             f"t1 as a{i} ON (a{i-1}.f1 = a{i}.f1)" for i in cls.no_first()
         )
         cls.store_explain_and_run(f"SELECT * FROM t1 AS a1 LEFT JOIN {table_list};")
         print(" ".join("1" for i in cls.all()))
+        print(" ".join("<null>" for i in cls.all()))
 
 
 class SubqueriesScalarSelectListWithCondition(Generator):
@@ -961,6 +1037,8 @@ class SubqueriesExistWhereClause(Generator):
 
 
 class SubqueriesInWhereClauseCorrelated(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Join on=",)
     COUNT = min(
         Generator.COUNT, 10
     )  # https://github.com/MaterializeInc/database-issues/issues/6189
@@ -978,6 +1056,8 @@ class SubqueriesInWhereClauseCorrelated(Generator):
 
 
 class SubqueriesInWhereClauseUncorrelated(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Join on=",)
     COUNT = min(
         Generator.COUNT, 10
     )  # https://github.com/MaterializeInc/database-issues/issues/6189
@@ -1102,6 +1182,8 @@ class ReadThenWriteNestedViews(Generator):
 
 
 class CTEs(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("CrossJoin",)
     COUNT = min(
         Generator.COUNT, 10
     )  # https://github.com/MaterializeInc/database-issues/issues/2628
@@ -1121,6 +1203,8 @@ class CTEs(Generator):
 
 
 class NestedCTEsIndependent(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("CrossJoin",)
     COUNT = min(
         Generator.COUNT, 9
     )  # https://github.com/MaterializeInc/database-issues/issues/2628 and https://github.com/MaterializeInc/database-issues/issues/7830
@@ -1141,6 +1225,8 @@ class NestedCTEsIndependent(Generator):
 
 
 class NestedCTEsChained(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Join on=",)
     COUNT = min(
         Generator.COUNT, 10
     )  # https://github.com/MaterializeInc/database-issues/issues/2629
@@ -1160,6 +1246,8 @@ class NestedCTEsChained(Generator):
 
 
 class DerivedTables(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("CrossJoin",)
     COUNT = min(
         Generator.COUNT, 10
     )  # https://github.com/MaterializeInc/database-issues/issues/2630
@@ -1179,6 +1267,8 @@ class DerivedTables(Generator):
 
 
 class Lateral(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("CrossJoin|Join on=", "Filter")
     COUNT = min(
         Generator.COUNT, 10
     )  # https://github.com/MaterializeInc/database-issues/issues/2631
@@ -1198,6 +1288,8 @@ class Lateral(Generator):
 
 
 class SelectExpression(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Map ",)
     # Stack exhaustion with COUNT=1000 due to unprotected path:
     # https://github.com/MaterializeInc/database-issues/issues/3107
     COUNT = min(Generator.COUNT, 500)
@@ -1220,6 +1312,8 @@ class SelectExpression(Generator):
 
 
 class WhereExpression(Generator):
+    VERSION = "2.0.0"
+    EXPECTED_PLAN = ("Filter",)
     # Stack exhaustion with COUNT=1000 due to unprotected path:
     # https://github.com/MaterializeInc/database-issues/issues/3107
     COUNT = min(Generator.COUNT, 500)
@@ -1239,8 +1333,16 @@ class WhereExpression(Generator):
         )
         print("1")
 
+        expression = " + ".join(f"f{i}" for i in cls.all())
+        cls.store_explain_and_run(
+            f"SELECT f1 FROM t1 WHERE {expression} = {cls.COUNT};"
+        )
+        print("1")
+
 
 class WhereConditionAnd(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Filter",)
     # Stack overflow, see https://github.com/MaterializeInc/database-issues/issues/5731
     COUNT = min(Generator.COUNT, 500)
 
@@ -1258,6 +1360,8 @@ class WhereConditionAnd(Generator):
 
 
 class WhereConditionAndSameColumn(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Filter",)
     # Stack overflow, see https://github.com/MaterializeInc/database-issues/issues/5731
     COUNT = min(Generator.COUNT, 500)
 
@@ -1273,6 +1377,8 @@ class WhereConditionAndSameColumn(Generator):
 
 
 class WhereConditionOr(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Filter",)
     # Stack overflow, see https://github.com/MaterializeInc/database-issues/issues/5731
     COUNT = min(Generator.COUNT, 500)
 
@@ -1290,6 +1396,8 @@ class WhereConditionOr(Generator):
 
 
 class WhereConditionOrSameColumn(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Filter",)
     # Stack overflow, see https://github.com/MaterializeInc/database-issues/issues/5731
     COUNT = min(Generator.COUNT, 500)
 
@@ -1305,6 +1413,9 @@ class WhereConditionOrSameColumn(Generator):
 
 
 class InList(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Filter",)
+
     @classmethod
     def body(cls) -> None:
         print("> CREATE TABLE t1 (f1 INTEGER);")
@@ -1316,6 +1427,8 @@ class InList(Generator):
 
 
 class JoinUsing(Generator):
+    VERSION = "2.0.0"
+    EXPECTED_PLAN = ("Join on=",)
     COUNT = min(Generator.COUNT, 10)  # Slow
 
     @classmethod
@@ -1325,15 +1438,19 @@ class JoinUsing(Generator):
 
         value_list = ", ".join("1" for i in cls.all())
         print(f"> INSERT INTO t1 VALUES ({value_list});")
+        print("> INSERT INTO t1 DEFAULT VALUES;")
 
         column_list = ", ".join(f"f{i}" for i in cls.all())
         cls.store_explain_and_run(
             f"SELECT * FROM t1 AS a1 LEFT JOIN t1 AS a2 USING ({column_list})"
         )
         print(" ".join("1" for i in cls.all()))
+        print(" ".join("<null>" for i in cls.all()))
 
 
 class JoinOn(Generator):
+    VERSION = "2.0.0"
+    EXPECTED_PLAN = ("Join on=",)
     COUNT = min(Generator.COUNT, 10)  # Slow
 
     @classmethod
@@ -1343,15 +1460,19 @@ class JoinOn(Generator):
 
         value_list = ", ".join("1" for i in cls.all())
         print(f"> INSERT INTO t1 VALUES ({value_list});")
+        print("> INSERT INTO t1 DEFAULT VALUES;")
 
         on_clause = " AND ".join(f"a1.f{i} = a2.f1" for i in cls.all())
         cls.store_explain_and_run(
-            f"SELECT COUNT(*) FROM t1 AS a1 LEFT JOIN t1 AS a2 ON({on_clause})"
+            f"SELECT COUNT(*), COUNT(a2.f1) FROM t1 AS a1 LEFT JOIN t1 AS a2 ON ({on_clause})"
         )
-        print("1")
+        print("2 1")
 
 
 class Aggregates(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Reduce aggregates=",)
+
     @classmethod
     def body(cls) -> None:
         create_list = ", ".join(f"f{i} INTEGER" for i in cls.all())
@@ -1366,6 +1487,8 @@ class Aggregates(Generator):
 
 
 class AggregateExpression(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Reduce aggregates=",)
     # Stack exhaustion with COUNT=1000 due to unprotected path:
     # https://github.com/MaterializeInc/database-issues/issues/3107
     COUNT = min(Generator.COUNT, 500)
@@ -1384,6 +1507,9 @@ class AggregateExpression(Generator):
 
 
 class GroupBy(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Reduce group_by=",)
+
     @classmethod
     def body(cls) -> None:
         create_list = ", ".join(f"f{i} INTEGER" for i in cls.all())
@@ -1398,11 +1524,13 @@ class GroupBy(Generator):
             f"> CREATE MATERIALIZED VIEW v AS SELECT COUNT(*), {column_list_select} FROM t1 GROUP BY {column_list_group_by};"
         )
         print("> CREATE DEFAULT INDEX ON v")
-        cls.store_explain_and_run("SELECT * FROM v")
+        cls.store_explain_and_run("SELECT * FROM v", materialized_view="v")
         print("1 " + " ".join("2" for i in cls.all()))
 
 
 class Unions(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Union", "Distinct")
     COUNT = min(
         Generator.COUNT, 10
     )  # https://github.com/MaterializeInc/database-issues/issues/2628
@@ -1420,6 +1548,8 @@ class Unions(Generator):
 
 
 class UnionsNested(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Union", "Distinct")
     COUNT = min(
         Generator.COUNT, 40
     )  # Otherwise we exceed the 128 limit to nested expressions
@@ -1442,6 +1572,8 @@ class UnionsNested(Generator):
 
 
 class CaseWhen(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Map .*case when",)
     # Originally this was working with 1000, but after moving lowering and
     # decorrelation from the `plan_~` to the `sequence_~` method we had to
     # reduce it a bit in order to avoid overflowing the stack. See database-issues#7216
@@ -1461,11 +1593,14 @@ class CaseWhen(Generator):
             + " ELSE 123 END FROM t"
         )
         print("> CREATE DEFAULT INDEX ON v")
-        cls.store_explain_and_run("SELECT * FROM v")
+        cls.store_explain_and_run("SELECT * FROM v", materialized_view="v")
         print("123")
 
 
 class Coalesce(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Map .*coalesce",)
+
     @classmethod
     def body(cls) -> None:
         print(
@@ -1479,11 +1614,13 @@ class Coalesce(Generator):
             + ", 123) FROM t"
         )
         print("> CREATE DEFAULT INDEX ON v")
-        cls.store_explain_and_run("SELECT * FROM v")
+        cls.store_explain_and_run("SELECT * FROM v", materialized_view="v")
         print("123")
 
 
 class Concat(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Map .*concat",)
     MAX_COUNT = 250_000  # Too long-running with 500_000
 
     @classmethod
@@ -1497,11 +1634,13 @@ class Concat(Generator):
             + ") AS c FROM t"
         )
         print("> CREATE DEFAULT INDEX ON v")
-        cls.store_explain_and_run("SELECT LENGTH(c) FROM v")
+        cls.store_explain_and_run("SELECT LENGTH(c) FROM v", materialized_view="v")
         print(f"{cls.COUNT*1024}")
 
 
 class ArrayAgg(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = ("Reduce .*array_agg",)
     COUNT = 50
 
     @classmethod
@@ -1528,7 +1667,7 @@ class ArrayAgg(Generator):
         } FROM t GROUP BY a1;""")
         print("> CREATE DEFAULT INDEX ON v2;")
 
-        cls.store_explain_and_run("SELECT COUNT(*) FROM v2")
+        cls.store_explain_and_run("SELECT COUNT(*) FROM v2", materialized_view="v2")
         print("1")
 
 
@@ -1597,18 +1736,42 @@ class Rows(Generator):
         print(f"{cls.COUNT}")
 
 
+def create_rows_view(count: int) -> None:
+    """Generate 1 through count without giving the optimizer a unique key."""
+    print(f"> SET statement_timeout='{sql_timeout(60)}s'")
+    # INSERT and DELETE buffer their rows against max_result_size. Store only
+    # the ranges so a single DELETE can still retract the entire input.
+    batch_size = 10_000  # 100 ranges per million rows.
+    print("> CREATE TABLE batches (lo INTEGER, hi INTEGER);")
+    print(
+        f"> INSERT INTO batches SELECT i, LEAST(i + {batch_size - 1}, {count}) "
+        f"FROM generate_series(1, {count}, {batch_size}) AS i;"
+    )
+    # Distribute the ranges across workers before expanding them.
+    print("> CREATE INDEX ON batches (lo);")
+    print(
+        "> CREATE MATERIALIZED VIEW rows_input AS SELECT i AS f1 "
+        "FROM batches, LATERAL generate_series(lo, hi) AS i;"
+    )
+
+
 class RowsAggregate(Generator):
+    VERSION = "2.0.0"
+    EXPECTED_PLAN = (r"Reduce .*count\(distinct ",)
     COUNT = 1_000_000
 
     @classmethod
     def body(cls) -> None:
+        create_rows_view(cls.COUNT)
         cls.store_explain_and_run(
-            f"SELECT COUNT(*), MIN(generate_series), MAX(generate_series), COUNT(DISTINCT generate_series) FROM generate_series(1, {cls.COUNT})"
+            "SELECT COUNT(*), MIN(f1), MAX(f1), COUNT(DISTINCT f1) FROM rows_input"
         )
         print(f"{cls.COUNT} 1 {cls.COUNT} {cls.COUNT}")
 
 
 class RowsOrderByLimit(Generator):
+    VERSION = "1.1.0"
+    EXPECTED_PLAN = (r"(?:Finish|TopK) order_by=.*limit=1\b",)
     COUNT = 10_000_000
 
     MAX_COUNT = 80_000_000  # Too long-running with 160_000_000
@@ -1622,97 +1785,104 @@ class RowsOrderByLimit(Generator):
 
 
 class RowsJoinOneToOne(Generator):
+    VERSION = "2.0.0"
+    EXPECTED_PLAN = ("Join on=",)
     COUNT = 10_000_000
 
-    MAX_COUNT = 160_000_000  # A replica OOMs (and find-limit usually hangs) with 320_000_000 on the 24 GB agents
+    MAX_COUNT = 160_000_000  # A replica OOM can hang find-limit (QAR-155).
 
     @classmethod
     def body(cls) -> None:
-        print(
-            f"> CREATE MATERIALIZED VIEW v1 AS SELECT * FROM generate_series(1, {cls.COUNT});"
-        )
+        create_rows_view(cls.COUNT)
         cls.store_explain_and_run(
-            "SELECT COUNT(*) FROM v1 AS a1, v1 AS a2 WHERE a1.generate_series = a2.generate_series"
+            "SELECT COUNT(*) FROM rows_input AS a1 JOIN rows_input AS a2 USING (f1)"
         )
         print(f"{cls.COUNT}")
 
 
 class RowsJoinOneToMany(Generator):
+    VERSION = "2.0.0"
+    EXPECTED_PLAN = ("Join on=",)
     COUNT = 10_000_000
 
-    MAX_COUNT = 80_000_000  # Too long-running with 160_000_000
+    MAX_COUNT = 80_000_000
 
     @classmethod
     def body(cls) -> None:
-        print(
-            f"> CREATE MATERIALIZED VIEW v1 AS SELECT * FROM generate_series(1, {cls.COUNT});"
+        create_rows_view(cls.COUNT)
+        cls.store_explain_and_run(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE a1.f1 = 1) "
+            "FROM rows_input AS a1 JOIN rows_input AS a2 ON a1.f1 = (a2.f1 - 1) / 2 + 1"
         )
-        cls.store_explain_and_run("SELECT COUNT(*) FROM v1 AS a1, (SELECT 1) AS a2")
-        print(f"{cls.COUNT}")
+        print(f"{cls.COUNT} {min(2, cls.COUNT)}")
 
 
 class RowsJoinCross(Generator):
-    COUNT = 1_000_000
-
-    MAX_COUNT = 64_000_000  # Too long-running with 128_000_000
+    VERSION = "3.0.0"
+    EXPECTED_PLAN = ("CrossJoin",)
+    COUNT = 2_000
+    MAX_COUNT = 8_000  # 64 million pairs, about 30s locally.
 
     @classmethod
     def body(cls) -> None:
-        print(
-            f"> CREATE MATERIALIZED VIEW v1 AS SELECT * FROM generate_series(1, {cls.COUNT});"
+        create_rows_view(cls.COUNT)
+        cls.store_explain_and_run(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE a1.f1 < a2.f1) "
+            "FROM rows_input AS a1 CROSS JOIN rows_input AS a2"
         )
-        cls.store_explain_and_run("SELECT COUNT(*) FROM v1 AS a1, v1 AS a2")
-        print(f"{cls.COUNT**2}")
+        print(f"{cls.COUNT**2} {cls.COUNT * (cls.COUNT - 1) // 2}")
 
 
 class RowsJoinLargeRetraction(Generator):
+    VERSION = "2.0.0"
+    EXPECTED_PLAN = ("Join on=.* type=differential",)
     COUNT = 1_000_000
 
     @classmethod
     def body(cls) -> None:
-        print(f"> SET statement_timeout='{sql_timeout(60)}s'")
-        print("> CREATE TABLE t1 (f1 INTEGER);")
-        print(f"> INSERT INTO t1 SELECT * FROM generate_series(1, {cls.COUNT});")
-
+        create_rows_view(cls.COUNT)
         print(
-            "> CREATE MATERIALIZED VIEW v1 AS SELECT a1.f1 AS col1 , a2.f1 AS col2 FROM t1 AS a1, t1 AS a2 WHERE a1.f1 = a2.f1;"
+            "> CREATE MATERIALIZED VIEW v1 AS SELECT a1.f1 AS col1, a2.f1 AS col2 "
+            "FROM rows_input AS a1 JOIN rows_input AS a2 USING (f1);"
         )
 
-        print("> SELECT COUNT(*) > 0 FROM v1;")
-        print("true")
+        print("> SELECT COUNT(*) FROM v1;")
+        print(cls.COUNT)
 
-        print("> DELETE FROM t1")
+        print("> DELETE FROM batches")
 
-        cls.store_explain_and_run("SELECT COUNT(*) FROM v1")
+        cls.store_explain_and_run("SELECT COUNT(*) FROM v1", materialized_view="v1")
         print("0")
 
 
 class RowsJoinDifferential(Generator):
+    VERSION = "2.0.0"
+    EXPECTED_PLAN = ("Join on=.* type=differential",)
     COUNT = 1_000_000
 
     @classmethod
     def body(cls) -> None:
-        print(
-            f"> CREATE MATERIALIZED VIEW v1 AS SELECT generate_series AS f1, generate_series AS f2 FROM (SELECT * FROM generate_series(1, {cls.COUNT}));"
-        )
+        create_rows_view(cls.COUNT)
         cls.store_explain_and_run(
-            "SELECT COUNT(*) FROM v1 AS a1, v1 AS a2 WHERE a1.f1 = a2.f1"
+            "SELECT COUNT(*) FROM rows_input AS a1 JOIN rows_input AS a2 "
+            f"ON a1.f1 = {cls.COUNT} - a2.f1 + 1"
         )
         print(f"{cls.COUNT}")
 
 
 class RowsJoinOuter(Generator):
+    VERSION = "2.0.0"
+    EXPECTED_PLAN = ("Join on=",)
     COUNT = 1_000_000
 
     @classmethod
     def body(cls) -> None:
-        print(
-            f"> CREATE MATERIALIZED VIEW v1 AS SELECT generate_series AS f1, generate_series AS f2 FROM (SELECT * FROM generate_series(1, {cls.COUNT}));"
-        )
+        create_rows_view(cls.COUNT)
         cls.store_explain_and_run(
-            "SELECT COUNT(*) FROM v1 AS a1 LEFT JOIN v1 AS a2 USING (f1)"
+            "SELECT COUNT(*), COUNT(a2.f1) FROM rows_input AS a1 "
+            "LEFT JOIN rows_input AS a2 ON a1.f1 = a2.f1 AND a2.f1 % 2 = 0"
         )
-        print(f"{cls.COUNT}")
+        print(f"{cls.COUNT} {cls.COUNT // 2}")
 
 
 class PostgresSources(Generator):
@@ -2391,23 +2561,26 @@ def run_scenarios(
                 else:
                     explain_wallclock = None
                     explain_wallclock_str = ""
-                    if scenario.EXPLAIN:
-                        try:
-                            with c.sql_cursor(
-                                sslmode="require",
-                                user=ADMIN_USER,
-                                password=app_password(ADMIN_USER),
-                            ) as cur:
-                                start_time = time.time()
-                                cur.execute(scenario.EXPLAIN.encode())
-                                explain_wallclock = time.time() - start_time
-                                explain_wallclock_str = (
-                                    f", explain took {explain_wallclock:.2f} s"
-                                )
-                        except Exception as e:
-                            print(
-                                f"Failed explain in scenario {scenario.__name__} with count {scenario.COUNT}: {e}, ignoring"
+                    try:
+                        explain_wallclock = scenario.explain(c)
+                        if explain_wallclock is not None:
+                            explain_wallclock_str = (
+                                f", explain took {explain_wallclock:.2f} s"
                             )
+                    except Exception as e:
+                        # A missing operator invalidates the measurement at any scale.
+                        if scenario.EXPECTED_PLAN:
+                            failures.append(
+                                TestFailureDetails(
+                                    message=str(e),
+                                    details=traceback.format_exc(),
+                                    test_class_name_override=f"{scenario.__name__} with count {scenario.COUNT}",
+                                )
+                            )
+                            break
+                        print(
+                            f"Failed explain in scenario {scenario.__name__} with count {scenario.COUNT}: {e}, ignoring"
+                        )
                     print(
                         f"Scenario {scenario.__name__} with count {scenario.COUNT} took {wallclock:.2f} s{explain_wallclock_str}"
                     )
@@ -2432,6 +2605,8 @@ def run_scenarios(
                 sys.stdout.flush()
             try:
                 c.testdrive(f.getvalue())
+                if scenario.EXPECTED_PLAN:
+                    scenario.explain(c)
             except Exception as e:
                 failures.append(
                     TestFailureDetails(

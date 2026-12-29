@@ -1,0 +1,16 @@
+diff --git a/src/compute/src/compute_state.rs b/src/compute/src/compute_state.rs
+index 9282b71465..b0a6073c48 100644
+--- a/src/compute/src/compute_state.rs
++++ b/src/compute/src/compute_state.rs
+@@ -2167,7 +2167,10 @@ impl CollectionState {
+             export = ?self.logging.as_ref().map(|l| l.export_id()),
+             "allowing writes for dataflow",
+         );
+-        let _ = self.read_only_tx.send(false);
++        debug_assert!(
++            self.read_only_tx.send(false).is_ok(),
++            "read-only receiver dropped before writes were allowed",
++        );
+     }
+ }
+ 

@@ -23,6 +23,7 @@ class Generator:
     COUNT: int = 1000      # Number of objects to create (override per test)
     VERSION: str = "1.0.0" # Bump when test logic changes
     MAX_COUNT: int | None = None  # Upper limit for --find-limit mode
+    EXPECTED_PLAN: tuple[str, ...] = ()
 
     @classmethod
     def body(cls) -> None:
@@ -38,8 +39,10 @@ class Generator:
     def no_last(cls) -> range:   # range(1, COUNT) - skip last
 
     @classmethod
-    def store_explain_and_run(cls, query: str) -> str | None:
-        """Records EXPLAIN query for timing and prints `> {query}`."""
+    def store_explain_and_run(
+        cls, query: str, *, materialized_view: str | None = None
+    ) -> None:
+        """Print the query. Only the last call sets the EXPLAIN target."""
 ```
 
 `header()` is inherited - it resets the `public` schema and grants privileges. `footer()` prints a blank line. `generate()` calls `header()` → `body()` → `footer()`. `mz_system` is a built-in testdrive connection, so `$ postgres-execute connection=mz_system` works in `body()` without any registration.
@@ -48,12 +51,14 @@ class Generator:
 
 1. Add a new class in `test/limits/mzcompose.py` that extends `Generator`.
 2. Implement the `body()` classmethod. It must `print()` testdrive commands.
-3. Optionally override `COUNT` and `MAX_COUNT`, only if it's causing issues in CI.
+3. Set `EXPECTED_PLAN` to a tuple of regexes for the operators under test. Each must match the start of a line in the optimized plan, ignoring indentation. Pass `materialized_view="v"` to check the plan that maintains `v` when the query only reads it.
+4. Optionally override `COUNT` and `MAX_COUNT`, only if it's causing issues in CI.
 
 ### Minimal Template
 
 ```python
 class MyNewFeature(Generator):
+    EXPECTED_PLAN = ("Union",)
     COUNT = min(Generator.COUNT, 100)  # Lower if operation is slow
     MAX_COUNT = 800  # Optional: cap for --find-limit mode
 
@@ -70,9 +75,10 @@ class MyNewFeature(Generator):
             print(f"> CREATE TABLE t{i} (f1 INTEGER);")
             print(f"> INSERT INTO t{i} VALUES ({i});")
 
-        # Query and verify
+        inputs = " UNION ALL ".join(f"SELECT * FROM t{i}" for i in cls.all())
+        print(f"> CREATE MATERIALIZED VIEW v AS {inputs}")
+        cls.store_explain_and_run("SELECT * FROM v ORDER BY f1", materialized_view="v")
         for i in cls.all():
-            cls.store_explain_and_run(f"SELECT * FROM t{i}")
             print(f"{i}")
 ```
 

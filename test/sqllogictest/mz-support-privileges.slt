@@ -57,7 +57,7 @@ DETAIL: The 'mz_support' role needs CREATE privileges on SCHEMA "materialize.pub
 simple conn=mz_support,user=mz_support
 SHOW max_tables;
 ----
-100
+200
 COMPLETE 1
 
 # The mz_support user can SHOW internal system vars.

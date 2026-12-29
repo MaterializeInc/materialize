@@ -1800,8 +1800,7 @@ class ManyKafkaSourcesOnSameCluster(Scenario):
     FIXED_SCALE = True
     # clusterd memory keeps growing and is only lazily collected, so not useful
     RELATIVE_THRESHOLD: dict[MeasurementType, float] = {
-        MeasurementType.WALLCLOCK: 0.10,
-        MeasurementType.MEMORY_MZ: 0.20,
+        **Scenario.RELATIVE_THRESHOLD,
         MeasurementType.MEMORY_CLUSTERD: 100.0,
     }
 
@@ -2156,6 +2155,9 @@ class MySqlInitialLoadMultiWorkerSingleTable(MySqlCdc):
     # single INSERT suffices.
     MAX_SCALE = 6
 
+    def version(self) -> ScenarioVersion:
+        return ScenarioVersion.create(1, 1, 0)
+
     def shared(self) -> Action:
         # The PK is a CHAR(26) holding the base-36 sequence value, left-padded to a
         # fixed width so the keys sort lexicographically.
@@ -2179,6 +2181,9 @@ INSERT INTO pk_table SELECT LPAD(CONV(@i := @i + 1, 10, 36), 26, '0'), @i FROM m
             """)
 
     def benchmark(self) -> MeasurementSource:
+        # Once the read timestamp reaches the batch upper, persist can answer
+        # count(*) from metadata. Also count the nullable f2 column so each
+        # iteration loads the snapshot into clusterd's blob cache.
         return Td(f"""
 > CREATE SECRET IF NOT EXISTS mysqlpass AS '${{arg.mysql-root-password}}'
 > CREATE CONNECTION IF NOT EXISTS mysql_conn TO MYSQL (
@@ -2195,9 +2200,9 @@ INSERT INTO pk_table SELECT LPAD(CONV(@i := @i + 1, 10, 36), 26, '0'), @i FROM m
 > CREATE TABLE pk_table FROM SOURCE mz_source_mysqlcdc (REFERENCE public.pk_table);
   /* A */
 
-> SELECT count(*) FROM pk_table
+> SELECT count(*), count(f2) FROM pk_table
   /* B */
-{self.n()}
+{self.n()} {self.n()}
             """)
 
 
@@ -2281,8 +2286,7 @@ class SqlServerInitialLoad(SqlServerCdc):
     FIXED_SCALE = True  # TODO: Remove when database-issues#7556 is fixed
     # clusterd memory keeps growing and is only lazily collected, so not useful
     RELATIVE_THRESHOLD: dict[MeasurementType, float] = {
-        MeasurementType.WALLCLOCK: 0.10,
-        MeasurementType.MEMORY_MZ: 0.20,
+        **Scenario.RELATIVE_THRESHOLD,
         MeasurementType.MEMORY_CLUSTERD: 100.0,
     }
 
@@ -2489,9 +2493,8 @@ class StartupLoaded(Scenario):
     # minimum swing by 30%+ for identical binaries, so a 10% wallclock
     # threshold mostly detects noise (nightly 17404).
     RELATIVE_THRESHOLD: dict[MeasurementType, float] = {
+        **Scenario.RELATIVE_THRESHOLD,
         MeasurementType.WALLCLOCK: 0.30,
-        MeasurementType.MEMORY_MZ: 0.20,
-        MeasurementType.MEMORY_CLUSTERD: 0.50,
     }
 
     def shared(self) -> Action:

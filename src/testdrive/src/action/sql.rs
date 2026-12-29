@@ -12,11 +12,11 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter, Write as _};
 use std::time::SystemTime;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use itertools::Itertools;
 use md5::{Digest, Md5};
 use mz_ore::collections::CollectionExt;
-use mz_ore::retry::Retry;
+use mz_ore::retry::{Retry, RetryResult};
 use mz_ore::str::StrExt;
 use mz_pgrepr::{Interval, Jsonb, Numeric, UInt2, UInt4, UInt8};
 use mz_postgres_util::query_prepared;
@@ -28,7 +28,7 @@ use tokio_postgres::error::DbError;
 use tokio_postgres::row::Row;
 use tokio_postgres::types::{FromSql, Type};
 
-use crate::action::{ControlFlow, Rewrite, State};
+use crate::action::{ControlFlow, Rewrite, State, cancel_query};
 use crate::parser::{FailSqlCommand, SqlCommand, SqlExpectedError, SqlOutput};
 
 pub async fn run_sql(mut cmd: SqlCommand, state: &mut State) -> Result<ControlFlow, anyhow::Error> {
@@ -55,6 +55,9 @@ pub async fn run_sql(mut cmd: SqlCommand, state: &mut State) -> Result<ControlFl
         // EXPLAIN ... PLAN statements should always provide the expected result
         // on the first try
         ExplainPlan(_) => false,
+        // A failed COMMIT ends the transaction, and a retried COMMIT then
+        // succeeds outside of it.
+        Commit(_) => false,
         // DDL statements should always provide the expected result on the first try
         CreateConnection(_)
         | CreateCluster(_)
@@ -102,14 +105,23 @@ pub async fn run_sql(mut cmd: SqlCommand, state: &mut State) -> Result<ControlFl
         // never mark an attempt as final).
         let should_continue = retry_state.next_backoff.is_some() && should_retry;
         let start = SystemTime::now();
-        match try_run_sql(state, query, expected_output, raw_output, should_continue).await {
+        let timeout = state.timeout;
+        let attempt = try_run_sql(state, query, expected_output, raw_output, should_continue);
+        let Ok(res) = tokio::time::timeout(timeout, attempt).await else {
+            // The attempt used up the whole retry budget. Do not retry after
+            // the cancel, which may have rolled back the session's
+            // transaction. A retried COMMIT would then succeed.
+            cancel_main_query(state).await;
+            return (state, RetryResult::FatalErr(anyhow!("query timed out\n")));
+        };
+        match res {
             Ok(()) => {
                 let now = SystemTime::now();
                 let epoch = SystemTime::UNIX_EPOCH;
                 let ts = now.duration_since(epoch).unwrap().as_secs_f64();
                 let delay = now.duration_since(start).unwrap().as_secs_f64();
                 println!("rows match; continuing at ts {ts}, took {delay}s");
-                (state, Ok(()))
+                (state, RetryResult::Ok(()))
             }
             Err(e) => {
                 if let Some(backoff) = retry_state.next_backoff {
@@ -143,7 +155,7 @@ pub async fn run_sql(mut cmd: SqlCommand, state: &mut State) -> Result<ControlFl
                     }
                     state.error_line_count = 0;
                 }
-                (state, Err(e))
+                (state, RetryResult::RetryableErr(e))
             }
         }
     })
@@ -252,18 +264,8 @@ async fn try_run_sql(
         .await
         .context("preparing query failed")?;
 
-    let query_with_timeout = tokio::time::timeout(
-        state.timeout.clone(),
-        query_prepared(&state.materialize.pgclient, &stmt, &[]),
-    )
-    .await;
-
-    if query_with_timeout.is_err() {
-        bail!("query timed out\n")
-    }
-
-    let rows: Vec<_> = query_with_timeout
-        .unwrap()
+    let rows: Vec<_> = query_prepared(&state.materialize.pgclient, &stmt, &[])
+        .await
         .context("executing query failed")?
         .into_iter()
         .map(|row| decode_row(state, row))
@@ -489,7 +491,7 @@ pub async fn run_fail_sql(
             .max_tries(state.max_tries),
         false => Retry::default().max_duration(state.timeout).max_tries(1),
     }
-    .retry_async_with_state_canceling(state, |retry_state, state| {
+    .retry_async_with_state_canceling(&mut *state, |retry_state, state| {
         let expected_error = expected_error.clone();
         let expected_detail = expected_detail.clone();
         let expected_hint = expected_hint.clone();
@@ -539,6 +541,12 @@ pub async fn run_fail_sql(
             }
         }})
     .await;
+
+    if let Err(e) = &res
+        && e.is::<tokio::time::error::Elapsed>()
+    {
+        cancel_main_query(state).await;
+    }
 
     // If a timeout was expected, check whether the retry operation timed
     // out, which indicates that the test passed.
@@ -611,6 +619,19 @@ async fn try_run_fail_sql(
             None => Err(err.into()),
         },
     }
+}
+
+/// Cancels the query in progress on the main connection.
+///
+/// A query that testdrive gave up on keeps running on the server, and until it
+/// completes the connection serves no other statement and cannot close, so a
+/// hung query would block testdrive forever.
+async fn cancel_main_query(state: &State) {
+    // The cancel token carries the connection's address and TLS mode, the URL
+    // only how to verify the server.
+    let url = format!("postgres://{}", state.materialize.sql_addr);
+    let cancel_token = state.materialize.pgclient.cancel_token();
+    cancel_query(&cancel_token, &url, state.default_timeout).await;
 }
 
 pub fn print_query(query: &str, stmt: Option<&Statement<Raw>>) {

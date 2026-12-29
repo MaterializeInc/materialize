@@ -15,7 +15,7 @@
 set -eu
 
 # renovate: datasource=docker depName=ghcr.io/google/osv-scanner
-image=ghcr.io/google/osv-scanner:v2.7.1@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde
+image=ghcr.io/google/osv-scanner:v2.8.1@sha256:d643fe87a1690564aad3675d994a2b602b03ac8284f54ee832b2222d0c0c2612
 
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT

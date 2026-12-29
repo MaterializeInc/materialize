@@ -380,6 +380,8 @@ where
     ///
     /// The innermost `Result` is `Ok` if the updates were successfully written.
     /// If not, an `Upper` err containing the current global upper is returned.
+    /// See [Self::compare_and_append_batch] for the exception on a finalized
+    /// shard.
     ///
     /// In contrast to [Self::append], this linearizes mutations from all
     /// writers. It's intended for use as an atomic primitive for timestamp
@@ -519,6 +521,10 @@ where
     ///
     /// The innermost `Result` is `Ok` if the batch was successfully written. If
     /// not, an `Upper` err containing the current global upper is returned.
+    ///
+    /// NOTE: An `Upper` err with the empty antichain can also be returned for
+    /// a batch that was written, if the shard is finalized before persist
+    /// learns the outcome of the write. Nothing can read the shard by then.
     ///
     /// In contrast to [Self::append_batch], this linearizes mutations from all
     /// writers. It's intended for use as an atomic primitive for timestamp

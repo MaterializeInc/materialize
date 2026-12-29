@@ -9,13 +9,12 @@
 
 """Buildkite utilities."""
 
+import json
 import os
 from collections.abc import Callable
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any, TypeVar
-
-import yaml
 
 from materialize import git, spawn, ui
 
@@ -211,19 +210,20 @@ def notify_qa_team_about_failure(failure: str) -> None:
     label = get_var(BuildkiteEnvVar.BUILDKITE_LABEL)
     message = f"{label}: {failure}"
     print(message)
-    pipeline = {
-        "notify": [
-            {
-                "slack": {
-                    "channels": ["#team-testing-bots"],
-                    "message": message,
-                },
-                "if": 'build.state == "passed" || build.state == "failed" || build.state == "canceled"',
-            }
-        ]
-    }
+    # A build-level notification fires again when an unrelated step is retried.
+    # Only notify on step.finished, since step.failing can precede it.
+    notifications = [
+        {
+            "slack": {
+                "channels": ["#team-testing-bots"],
+                "message": message,
+            },
+            "if": 'step.state == "finished"',
+        }
+    ]
     spawn.runv(
-        ["buildkite-agent", "pipeline", "upload"], stdin=yaml.dump(pipeline).encode()
+        ["buildkite-agent", "step", "update", "notify", "--append"],
+        stdin=json.dumps(notifications).encode(),
     )
 
 

@@ -221,8 +221,10 @@ impl Coordinator {
                 Command::CancelRequest {
                     conn_id,
                     secret_key,
+                    tx,
                 } => {
                     self.handle_cancel(conn_id, secret_key).await;
+                    let _ = tx.send(());
                 }
 
                 Command::PrivilegedCancelRequest { conn_id } => {

@@ -220,6 +220,8 @@ struct SnapshotInfo {
     /// Estimated number of blocks (pages) for each table, keyed by OID.
     /// This is derived from `pg_class.relpages` and used to partition ctid ranges.
     table_block_counts: BTreeMap<u32, u64>,
+    /// The `pg_class.relkind` of each table, keyed by OID. Tables missing upstream have no entry.
+    table_kinds: BTreeMap<u32, char>,
     /// The current upstream schema of each table.
     upstream_info: BTreeMap<u32, PostgresTableDesc>,
 }
@@ -338,6 +340,49 @@ async fn estimate_table_block_counts(
     Ok(block_counts)
 }
 
+/// Fetches the `pg_class.relkind` of each table. Tables missing upstream have no entry.
+async fn fetch_table_kinds(
+    client: &Client,
+    table_oids: &[u32],
+) -> Result<BTreeMap<u32, char>, TransientError> {
+    if table_oids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let oid_list = Sql::join(table_oids.iter().copied().map(Sql::from), ",");
+    let query = sql!(
+        "SELECT oid, relkind FROM pg_class WHERE oid IN ({})",
+        oid_list
+    );
+
+    let mut table_kinds = BTreeMap::new();
+    for msg in simple_query(client, query).await? {
+        if let tokio_postgres::SimpleQueryMessage::Row(row) = msg {
+            let oid: u32 = row.get("oid").unwrap().parse().unwrap();
+            if let Some(relkind) = row.get("relkind").and_then(|k| k.chars().next()) {
+                table_kinds.insert(oid, relkind);
+            }
+        }
+    }
+
+    Ok(table_kinds)
+}
+
+/// The `ONLY` keyword if a snapshot query for a relation of this `pg_class.relkind` must exclude
+/// the relation's descendants, and nothing otherwise.
+fn only_keyword(relkind: Option<char>) -> Sql {
+    // A plain `FROM` on an ordinary table also reads the tables that inherit from it, and the
+    // replication stream attributes those rows to the children. A partitioned table holds no rows
+    // of its own, so it must not get `ONLY`.
+    //
+    // `None` (table missing upstream) doesn't get here: the COPY skips exports that fail
+    // `verify_schema`, and `collect_table_statistics` bails on the missing `pg_class` row first.
+    match relkind {
+        Some('r') => sql!("ONLY"),
+        _ => sql!(""),
+    }
+}
+
 /// Renders the snapshot dataflow. See the module documentation for more information.
 pub(crate) fn render<'scope>(
     scope: Scope<'scope, MzOffset>,
@@ -389,6 +434,7 @@ pub(crate) fn render<'scope>(
     snapshot.broadcast().connect_loop(feedback_handle);
 
     let is_snapshot_leader = config.responsible_for("snapshot_leader");
+    let slot_must_exist = super::slot_must_exist(&table_info);
 
     // A global view of all outputs that will be snapshot by all workers.
     let mut all_outputs = vec![];
@@ -467,7 +513,8 @@ pub(crate) fn render<'scope>(
 
             // The snapshot operator is responsible for creating the replication slot(s).
             // This first slot is the permanent slot that will be used for reading the replication
-            // stream.  A temporary slot is created further on to capture table snapshots.
+            // stream, created only if no export resumes from it. A temporary slot is created
+            // further on to capture table snapshots.
             let replication_client = if is_snapshot_leader {
                 tracing::info!(
                     %id,
@@ -480,14 +527,16 @@ pub(crate) fn render<'scope>(
                     .await?;
                 let main_slot = &connection.publication_details.slot;
 
-                tracing::info!(%id, "ensuring replication slot {main_slot} exists");
-                super::ensure_replication_slot(
-                    &client,
-                    main_slot,
-                    connection.failover,
-                    slot_creation_timeout,
-                )
-                .await?;
+                if !slot_must_exist {
+                    tracing::info!(%id, "ensuring replication slot {main_slot} exists");
+                    super::ensure_replication_slot(
+                        &client,
+                        main_slot,
+                        connection.failover,
+                        slot_creation_timeout,
+                    )
+                    .await?;
+                }
                 Some(client)
             } else {
                 None
@@ -534,22 +583,30 @@ pub(crate) fn render<'scope>(
                             &config.config.connection_context.ssh_tunnel_manager,
                         )
                         .await?;
+                    let main_slot = &connection.publication_details.slot;
                     let slot_metadata = super::fetch_slot_metadata(
                         &metadata_client,
-                        &connection.publication_details.slot,
+                        main_slot,
                         PG_FETCH_SLOT_RESUME_LSN_INTERVAL.get(config.config.config_set()),
                     )
-                    .await?;
-                    let prerequisites = if slot_metadata.invalidated {
-                        Err(DefiniteError::InvalidReplicationSlot)
-                    } else {
-                        ensure_replication_prerequisites(
-                            &metadata_client,
-                            &client,
-                            &connection,
-                            config.config.config_set(),
-                        )
-                        .await?
+                    .await;
+                    let prerequisites = match slot_metadata {
+                        Ok(slot_metadata) if slot_metadata.invalidated => {
+                            Err(DefiniteError::InvalidReplicationSlot)
+                        }
+                        Ok(_) => {
+                            ensure_replication_prerequisites(
+                                &metadata_client,
+                                &client,
+                                &connection,
+                                config.config.config_set(),
+                            )
+                            .await?
+                        }
+                        Err(TransientError::MissingReplicationSlot) if slot_must_exist => {
+                            Err(DefiniteError::ReplicationSlotMissing(main_slot.clone()))
+                        }
+                        Err(err) => Err(err)?,
                     };
                     if let Err(err) = prerequisites {
                         snapshot_handle.give(&snapshot_cap_set[0], Err(err));
@@ -591,9 +648,12 @@ pub(crate) fn render<'scope>(
                         table_oids.iter().map(|&oid| (oid, 0u64)).collect()
                     };
 
+                    let table_kinds = fetch_table_kinds(&client, &table_oids).await?;
+
                     report_snapshot_size(
                         &client,
                         &tables_to_snapshot,
+                        &table_kinds,
                         metrics,
                         &config,
                         &export_statistics,
@@ -629,6 +689,7 @@ pub(crate) fn render<'scope>(
                         snapshot_lsn,
                         upstream_info,
                         table_block_counts,
+                        table_kinds,
                     };
                     trace!(
                         %id,
@@ -960,9 +1021,11 @@ async fn snapshot_output(
         ),
         None => sql!("WHERE ctid >= '({},0)'::tid", ctid_range.start_block),
     };
+    let only = only_keyword(snapshot_info.table_kinds.get(&oid).copied());
     let query = sql!(
-        "COPY (SELECT {} FROM {}.{} {}) TO STDOUT (FORMAT TEXT, DELIMITER '\t')",
+        "COPY (SELECT {} FROM {} {}.{} {}) TO STDOUT (FORMAT TEXT, DELIMITER '\t')",
         column_list,
+        only,
         namespace,
         table,
         ctid_filter
@@ -1107,6 +1170,7 @@ fn decode_copy_row(data: &[u8], col_len: usize, row: &mut Row) -> Result<(), Def
 async fn report_snapshot_size(
     client: &Client,
     tables_to_snapshot: &BTreeMap<u32, BTreeMap<usize, SourceOutputInfo>>,
+    table_kinds: &BTreeMap<u32, char>,
     metrics: PgSnapshotMetrics,
     config: &RawSourceCreationConfig,
     export_statistics: &BTreeMap<(u32, usize), SourceStatistics>,
@@ -1131,6 +1195,7 @@ async fn report_snapshot_size(
             &info.desc.namespace,
             &info.desc.name,
             info.desc.oid,
+            table_kinds.get(&oid).copied(),
         )
         .await?;
         metrics.record_table_count_latency(table, stats.count_latency);
@@ -1154,6 +1219,7 @@ async fn collect_table_statistics(
     schema: &str,
     table: &str,
     oid: u32,
+    relkind: Option<char>,
 ) -> Result<TableStatistics, anyhow::Error> {
     use mz_ore::metrics::MetricsFutureExt;
     let mut stats = TableStatistics::default();
@@ -1177,7 +1243,8 @@ async fn collect_table_statistics(
     // problematic.
     if config.collect_strict_count && stats.count < 1_000_000 {
         let count_query = sql!(
-            "SELECT count(*) as count from {}.{}",
+            "SELECT count(*) as count from {} {}.{}",
+            only_keyword(relkind),
             Sql::ident(schema),
             Sql::ident(table)
         );

@@ -2,9 +2,15 @@
 
 ## Unreleased
 
+* Skip unsupported column constraints when creating materialized views. A column
+  with only unsupported constraints previously generated invalid SQL.
+
 * Fix `deploy_init` for a cluster whose query policy name contains a double
   quote when dbt-adapters 1.24.6 or later is installed. The quote was escaped
   twice, so creating the deployment cluster failed with `unknown query policy`.
+
+* Close connections that fail the Materialize version check so a retry cannot
+  reuse a rejected connection.
 
 ## 1.9.14 - 2026-11-17
 

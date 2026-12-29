@@ -1103,21 +1103,12 @@ impl<'a> Runner<'a> {
             .batch_execute("GRANT CREATE ON CLUSTER quickstart TO materialize")
             .await?;
 
-        // Some sqllogictests require more than the default amount of tables, so we increase the
-        // limit for all tests.
-        inner
-            .system_client
-            .simple_query("ALTER SYSTEM SET max_tables = 100")
-            .await?;
-
         if inner.enable_table_keys {
             inner
                 .system_client
                 .simple_query("ALTER SYSTEM SET unsafe_enable_table_keys = true")
                 .await?;
         }
-
-        inner.ensure_fixed_features().await?;
 
         inner.client = connect(inner.server_addr, None, None).await.unwrap();
         inner.system_client = connect(inner.internal_server_addr, Some("mz_system"), None)
@@ -1474,7 +1465,7 @@ impl<'a> RunnerInner<'a> {
             .unwrap();
         let client = connect(server_addr, None, None).await.unwrap();
 
-        let inner = RunnerInner {
+        Ok(RunnerInner {
             server_addr,
             internal_server_addr,
             password_server_addr,
@@ -1492,28 +1483,7 @@ impl<'a> RunnerInner<'a> {
             enable_table_keys: config.enable_table_keys,
             verbose: config.verbose,
             stdout: config.stdout,
-        };
-        inner.ensure_fixed_features().await?;
-
-        Ok(inner)
-    }
-
-    /// Set features that should be enabled regardless of whether reset-server was
-    /// called. These features may be set conditionally depending on the run configuration.
-    #[allow(clippy::disallowed_methods)]
-    async fn ensure_fixed_features(&self) -> Result<(), anyhow::Error> {
-        // We turn on enable_reduce_mfp_fusion, as we wish
-        // to get as much coverage of these features as we can.
-        // TODO(vmarcos): Remove this code when we retire this feature flag.
-        self.system_client
-            .execute("ALTER SYSTEM SET enable_reduce_mfp_fusion = on", &[])
-            .await?;
-
-        // Dangerous functions are useful for tests so we enable it for all tests.
-        self.system_client
-            .execute("ALTER SYSTEM SET unsafe_enable_unsafe_functions = on", &[])
-            .await?;
-        Ok(())
+        })
     }
 
     /// The connection records run on: the `user` directive's connection when

@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Tests of how a peek's responses from several replicas are merged.
+//! Tests of how responses from several replica parts are merged.
 
 use super::*;
 use std::num::NonZeroUsize;
@@ -72,4 +72,65 @@ fn peek_max_size_wins_over_row_iteration_limit_in_every_order() {
 
         assert_eq!(pending.response, expected, "{permutation:?}");
     }
+}
+
+fn subscribe_batch(id: GlobalId, lower: u64, upper: u64) -> ComputeResponse {
+    ComputeResponse::SubscribeResponse(
+        id,
+        SubscribeResponse::Batch(SubscribeBatch {
+            lower: Antichain::from_elem(lower.into()),
+            upper: Antichain::from_elem(upper.into()),
+            updates: Ok(Vec::new()),
+        }),
+    )
+}
+
+fn subscribe_dropped_at(id: GlobalId, frontier: u64) -> ComputeResponse {
+    ComputeResponse::SubscribeResponse(
+        id,
+        SubscribeResponse::DroppedAt(Antichain::from_elem(frontier.into())),
+    )
+}
+
+#[mz_ore::test]
+fn subscribe_dropped_at_waits_for_every_part() {
+    let id = GlobalId::Transient(1);
+    let mut state = <(ComputeCommand, ComputeResponse) as Partitionable<_, _>>::new(2);
+
+    assert!(
+        state
+            .absorb_response(0, subscribe_batch(id, 0, 5))
+            .is_none()
+    );
+    let progress = state.absorb_response(1, subscribe_batch(id, 0, 3));
+    assert!(
+        matches!(
+            &progress,
+            Some(Ok(ComputeResponse::SubscribeResponse(_, SubscribeResponse::Batch(b))))
+                if b.upper == Antichain::from_elem(3.into())
+        ),
+        "merged batch should advance to the slower part's upper: {progress:?}",
+    );
+
+    let first = state.absorb_response(0, subscribe_dropped_at(id, 5));
+    assert!(
+        first.is_none(),
+        "DroppedAt forwarded while part 1 still runs the subscribe: {first:?}",
+    );
+
+    let after_drop = state.absorb_response(1, subscribe_batch(id, 3, 7));
+    assert!(
+        after_drop.is_none(),
+        "batch forwarded after a part dropped the subscribe: {after_drop:?}",
+    );
+
+    let last = state.absorb_response(1, subscribe_dropped_at(id, 7));
+    assert!(
+        matches!(
+            &last,
+            Some(Ok(ComputeResponse::SubscribeResponse(_, SubscribeResponse::DroppedAt(f))))
+                if *f == Antichain::from_elem(3.into())
+        ),
+        "DroppedAt should follow the last part, at the last emitted upper: {last:?}",
+    );
 }

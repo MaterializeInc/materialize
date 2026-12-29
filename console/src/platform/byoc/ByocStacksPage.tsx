@@ -7,18 +7,19 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { Box, Button, Text, useTheme, VStack } from "@chakra-ui/react";
+import { Box, Button, HStack, Text, useTheme, VStack } from "@chakra-ui/react";
 import { createColumnHelper } from "@tanstack/react-table";
-import React from "react";
+import React, { useMemo } from "react";
 import { Link } from "react-router-dom";
 
 import { ByocStack } from "~/api/cloudGlobalApi";
 import ErrorBox from "~/components/ErrorBox";
-import StatusPill, { StatusPillProps } from "~/components/StatusPill";
 import { sortingFunctions } from "~/components/Table/tableColumnBuilders";
 import { TablePagination } from "~/components/Table/TablePagination";
 import { UniversalTable } from "~/components/Table/UniversalTable";
 import { useUniversalTable } from "~/components/Table/useUniversalTable";
+import TextLink from "~/components/TextLink";
+import { useNow } from "~/hooks/useNow";
 import { GlobeIcon } from "~/icons";
 import {
   MainContentContainer,
@@ -31,35 +32,36 @@ import {
   EmptyListWrapper,
   IconBox,
 } from "~/layouts/listPageComponents";
-import { BYOC_NEW_STACK_PATH } from "~/platform/routeHelpers";
+import {
+  BYOC_NEW_STACK_PATH,
+  byocStackGrantPath,
+  byocStackPath,
+} from "~/platform/routeHelpers";
 import { MaterializeTheme } from "~/theme";
 import { DATE_FORMAT, formatDate } from "~/utils/dateFormat";
 
+import { ByocStackStatusPill } from "./ByocStatusPill";
 import { useByocStacks } from "./queries";
-import { ByocStackStatus, deriveByocStackStatus } from "./setupStatus";
-
-const STATUS_PILLS: Record<
+import {
   ByocStackStatus,
-  { label: string; colorScheme: StatusPillProps["colorScheme"] }
-> = {
-  awaitingGrant: {
-    label: "Waiting for access grant",
-    colorScheme: "lightBlue",
-  },
-  provisioning: { label: "Provisioning", colorScheme: "blue" },
-  slow: { label: "Taking longer than expected", colorScheme: "yellow" },
-  updating: { label: "Updating", colorScheme: "blue" },
-  retrying: { label: "Retrying", colorScheme: "yellow" },
-  ready: { label: "Ready", colorScheme: "green" },
-  deleting: { label: "Deleting", colorScheme: "gray" },
-  unknown: { label: "Unknown", colorScheme: "gray" },
-};
+  deriveByocStackStatus,
+  stackLocation,
+  STATUS_CLOCK_MS,
+} from "./setupStatus";
+
+type ByocStackRow = ByocStack & { status: ByocStackStatus };
 
 const NameCell = ({ stack }: { stack: ByocStack }) => {
   const { colors } = useTheme<MaterializeTheme>();
   return (
     <VStack spacing="0" align="start" py="1">
-      <Text textStyle="text-ui-med">{stack.displayName ?? stack.name}</Text>
+      <TextLink
+        as={Link}
+        to={byocStackPath(stack.name)}
+        textStyle="text-ui-med"
+      >
+        {stack.displayName ?? stack.name}
+      </TextLink>
       {stack.displayName && (
         <Text textStyle="text-small" color={colors.foreground.secondary}>
           {stack.name}
@@ -69,7 +71,7 @@ const NameCell = ({ stack }: { stack: ByocStack }) => {
   );
 };
 
-const columnHelper = createColumnHelper<ByocStack>();
+const columnHelper = createColumnHelper<ByocStackRow>();
 
 const columns = [
   columnHelper.accessor((stack) => stack.displayName ?? stack.name, {
@@ -78,19 +80,31 @@ const columns = [
     sortingFn: "alphanumeric",
     cell: (info) => <NameCell stack={info.row.original} />,
   }),
-  columnHelper.accessor((stack) => ("gcp" in stack.cloud ? "GCP" : "AWS"), {
+  columnHelper.accessor((stack) => stackLocation(stack).cloud, {
     id: "cloud",
     header: "Cloud",
   }),
   columnHelper.accessor("region", { header: "Region" }),
-  columnHelper.accessor((stack) => deriveByocStackStatus(stack, new Date()), {
-    id: "status",
+  columnHelper.accessor("status", {
     header: "Status",
     // The statuses have no meaningful order.
     enableSorting: false,
     cell: (info) => {
-      const pill = STATUS_PILLS[info.getValue()];
-      return <StatusPill status={pill.label} colorScheme={pill.colorScheme} />;
+      const status = info.getValue();
+      return (
+        <HStack spacing="3">
+          <ByocStackStatusPill status={status} />
+          {status === "awaitingGrant" && (
+            <TextLink
+              as={Link}
+              to={byocStackGrantPath(info.row.original.name)}
+              textStyle="text-small"
+            >
+              Continue setup
+            </TextLink>
+          )}
+        </HStack>
+      );
     },
   }),
   columnHelper.accessor("createdAt", {
@@ -119,8 +133,17 @@ const ByocStacksEmptyState = () => (
 
 const ByocStacksList = () => {
   const { data: stacks, isPending, isError } = useByocStacks();
+  const now = useNow(STATUS_CLOCK_MS);
+  const rows = useMemo(
+    () =>
+      (stacks ?? []).map((stack) => ({
+        ...stack,
+        status: deriveByocStackStatus(stack, new Date(now)),
+      })),
+    [stacks, now],
+  );
   const table = useUniversalTable({
-    data: stacks ?? [],
+    data: rows,
     columns,
     initialSorting: [{ id: "createdAt", desc: true }],
   });

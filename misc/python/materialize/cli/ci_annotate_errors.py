@@ -91,8 +91,7 @@ ERROR_RE = re.compile(
     | cannot\ migrate\ from\ catalog
     | halting\ process: # Rust unwrap
     | fatal\ runtime\ error: # stack overflow
-    # glibc heap-consistency aborts: the process dies with SIGABRT and no
-    # Rust panic, so these lines are the only trace
+    # glibc heap-consistency aborts
     | (malloc|free|realloc|munmap_chunk)\(\):
     | double\ free\ or\ corruption
     | corrupted\ (size\ vs\.\ prev_size|double-linked\ list)
@@ -111,8 +110,11 @@ ERROR_RE = re.compile(
     | :\ ci-cleanup\ workflow\ failed
     | very\ slow\ coordinator\ message
     | malicious\ package: # ci/lint-malicious-deps.sh
-    # Only notifying on unexpected failures. INT, TRAP, BUS, FPE, SEGV, PIPE
-    | \ ANOM_ABEND\ .*\ sig=(2|5|7|8|11|13)
+    | \ ANOM_ABEND\ .* (
+        \ sig=(2|5|7|8|11|13) # INT, TRAP, BUS, FPE, SEGV, PIPE
+        # These binaries unwind on panic. comm can name a worker thread.
+        | \bexe="/usr/local/bin/(testdrive|balancerd)"\ .*\bsig=6\b
+      )
     # \s\S is any character including newlines, so this matches multiline strings
     # non-greedy using ? so that we don't match all the result comparison issues into one block
     | ----------\ RESULT\ COMPARISON\ ISSUE\ START\ ----------[\s\S]*?----------\ RESULT\ COMPARISON\ ISSUE\ END\ ------------

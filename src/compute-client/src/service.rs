@@ -270,7 +270,7 @@ impl PartitionedComputeState {
                 // If the frontier has advanced, it is time to announce subscribe progress. Unless
                 // we have already announced that the subscribe has been dropped, in which case we
                 // must keep quiet.
-                if old_frontier != new_frontier && !tracked.dropped {
+                if old_frontier != new_frontier && tracked.dropped_at.is_none() {
                     let updates = match &mut tracked.stashed_updates {
                         Ok(stashed_updates) => {
                             // Split each collection along the frontier, passing the prefix along.
@@ -307,26 +307,36 @@ impl PartitionedComputeState {
                 }
             }
             SubscribeResponse::DroppedAt(frontier) => {
+                if tracked.dropped_at.is_none() {
+                    // Until now every advance of the merged frontier was emitted, so it is the
+                    // upper of the last emitted batch.
+                    tracked.dropped_at = Some(tracked.frontiers.frontier().to_owned());
+                }
                 tracked
                     .frontiers
                     .update_iter(frontier.iter().map(|t| (t.clone(), -1)));
-
-                if tracked.dropped {
-                    None
-                } else {
-                    tracked.dropped = true;
-                    Some(ComputeResponse::SubscribeResponse(
-                        subscribe_id,
-                        SubscribeResponse::DroppedAt(frontier),
-                    ))
-                }
+                None
             }
         };
 
         if tracked.frontiers.frontier().is_empty() {
             // All shards have reported advancement to the empty frontier or dropping, so
             // we do not expect further updates for this subscribe.
-            self.pending_subscribes.remove(&subscribe_id);
+            let tracked = self
+                .pending_subscribes
+                .remove(&subscribe_id)
+                .expect("tracked above");
+
+            // The controller releases the replica's read holds on the subscribe's inputs when it
+            // receives `DroppedAt`. A part that has not dropped the subscribe yet may still open a
+            // reader at the subscribe's as-of, and fails if those inputs have compacted past it.
+            // So `DroppedAt` waits for the last part.
+            if let Some(frontier) = tracked.dropped_at {
+                return Some(ComputeResponse::SubscribeResponse(
+                    subscribe_id,
+                    SubscribeResponse::DroppedAt(frontier),
+                ));
+            }
         }
 
         emit_response
@@ -486,10 +496,11 @@ struct PendingSubscribe {
     stashed_updates: Result<Vec<UpdateCollection>, String>,
     /// The row size of stashed updates, for `max_result_size` checking.
     stashed_result_size: usize,
-    /// Whether we have already emitted a `DroppedAt` response for this subscribe.
+    /// The merged frontier when the first part reported `DroppedAt`, or `None` if no part has.
     ///
-    /// This field is used to ensure we emit such a response only once.
-    dropped: bool,
+    /// Once set, no further batches are emitted, and this frontier is sent as the merged
+    /// `DroppedAt` once every part has ended.
+    dropped_at: Option<Antichain<Timestamp>>,
 }
 
 impl PendingSubscribe {
@@ -503,7 +514,7 @@ impl PendingSubscribe {
             frontiers,
             stashed_updates: Ok(Vec::new()),
             stashed_result_size: 0,
-            dropped: false,
+            dropped_at: None,
         }
     }
 

@@ -258,10 +258,15 @@ id   creature      partition  offset
 
 > ALTER CONNECTION kafka_conn SET (broker = '${testdrive.kafka-addr}') WITH (validate = true);
 
+# Reconnecting the sources can take longer than the default 20s timeout.
+$ set-sql-timeout duration=60s
+
 > SELECT * FROM doin_upsert_tbl WHERE id = 3
 id creature
 -----------
 3  triceratops
+
+$ set-sql-timeout duration=default
 
 $ kafka-ingest format=avro topic=dbzupsert key-format=avro key-schema=${keyschema} schema=${schema} timestamp=7
 {"id": 3} {"before": {"row": {"id": 3, "creature": "triceratops"}}, "after": {"row": {"id": 3, "creature": "altered"}}, "op": "u", "source": {"file": "binlog11", "pos": 1, "row": 1, "snapshot": {"boolean": false}}}

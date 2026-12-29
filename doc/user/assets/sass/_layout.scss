@@ -100,6 +100,10 @@ table.inline-headings {
         font-size: rem(1.6);
         font-weight: 300;
 
+        body.dark & {
+            color: var(--sub);
+        }
+
         @media(max-width: 768px) {
             display: initial;
         }

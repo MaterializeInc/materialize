@@ -776,6 +776,12 @@ fn unary_samples() -> Vec<Sample<UnaryFunc>> {
             },
             record_type(),
         ),
+        unary(
+            CastRecordToJsonb {
+                cast_expr: column(0),
+            },
+            record_type(),
+        ),
         unary(RecordGet(1), record_type()),
         // The null-fallback wrapper around a cast. Its properties derive from
         // the wrapped function, so the samples cover the branches that differ:

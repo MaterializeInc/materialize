@@ -44,6 +44,10 @@ CREATE TABLE t_snapshot (f1 INTEGER);
 ALTER TABLE t_snapshot REPLICA IDENTITY FULL;
 INSERT INTO t_snapshot VALUES (1);
 
+CREATE TABLE t_renamed (f1 INTEGER, f2 INTEGER);
+ALTER TABLE t_renamed REPLICA IDENTITY FULL;
+INSERT INTO t_renamed VALUES (1, 1);
+
 CREATE TABLE t_live (f1 INTEGER);
 ALTER TABLE t_live REPLICA IDENTITY FULL;
 INSERT INTO t_live VALUES (1);
@@ -57,6 +61,7 @@ CREATE PUBLICATION mz_source FOR ALL TABLES;
 
 > CREATE TABLE t_relation FROM SOURCE mz_source (REFERENCE t_relation);
 > CREATE TABLE t_validated FROM SOURCE mz_source (REFERENCE t_validated);
+> CREATE TABLE t_renamed FROM SOURCE mz_source (REFERENCE t_renamed);
 > CREATE TABLE t_live FROM SOURCE mz_source (REFERENCE t_live);
 > COMMIT
 
@@ -65,6 +70,9 @@ CREATE PUBLICATION mz_source FOR ALL TABLES;
 
 > SELECT * FROM t_validated;
 1
+
+> SELECT * FROM t_renamed;
+1 1
 
 # The insert sends a Relation message that reveals the change. Without one, the
 # periodic schema validation finds it.
@@ -108,6 +116,14 @@ DELETE FROM t_relation;
 DELETE FROM t_validated;
 INSERT INTO t_live VALUES (3);
 
+# A column is renamed away and back. By the time the update is replayed the
+# upstream catalog matches the table again, but the update itself was written
+# without the column.
+$ postgres-execute connection=postgres://postgres:postgres@postgres
+ALTER TABLE t_renamed RENAME COLUMN f2 TO f3;
+UPDATE t_renamed SET f3 = 2;
+ALTER TABLE t_renamed RENAME COLUMN f3 TO f2;
+
 > ALTER CLUSTER storage SET (REPLICATION FACTOR 1)
 
 > SELECT * FROM t_live;
@@ -124,12 +140,16 @@ contains:incompatible schema change
 ! SELECT * FROM t_snapshot;
 contains:incompatible schema change
 
+! SELECT * FROM t_renamed;
+contains:column "f2" of table public.t_renamed is missing from the replication stream
+
 > SELECT name, write_frontier IS NULL
   FROM mz_internal.mz_frontiers
   JOIN mz_tables ON id = object_id
-  WHERE name IN ('t_relation', 't_validated', 't_snapshot', 't_live')
+  WHERE name IN ('t_relation', 't_validated', 't_snapshot', 't_renamed', 't_live')
 t_live false
 t_relation true
+t_renamed true
 t_snapshot true
 t_validated true
 

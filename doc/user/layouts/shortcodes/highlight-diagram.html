@@ -1,0 +1,34 @@
+{{- /*
+  Inlines an SVG from static/ and dims every element whose `data-part` does
+  not name one of the highlighted parts. A tutorial can repeat one diagram at
+  each step to show where the reader is.
+
+  Usage:
+    {{< highlight-diagram src="images/quickstart_architecture.svg" >}}
+    {{< highlight-diagram src="images/quickstart_architecture.svg" highlight="mv reuse" caption="This step builds site_status." >}}
+
+  `highlight` is a space-separated list of `data-part` values. Without it,
+  nothing is dimmed.
+*/ -}}
+{{- $id := printf "highlight-diagram-%d" .Ordinal -}}
+{{- $svg := readFile (path.Join "static" (.Get "src")) -}}
+{{- /* Every inline copy shares the page's id namespace, so a repeated
+  diagram's markers and symbols would resolve to the first copy's ids. */ -}}
+{{- $suffix := printf "-%s" $id -}}
+{{- $svg = replaceRE `(\sid|aria-labelledby)="([^"]+)"` (printf `$1="${2}%s"` $suffix) $svg -}}
+{{- $svg = replaceRE `url\(#([^)]+)\)` (printf `url(#${1}%s)` $suffix) $svg -}}
+{{- $svg = replaceRE `href="#([^"]+)"` (printf `href="#${1}%s"` $suffix) $svg -}}
+{{- $highlight := split (trim (.Get "highlight" | default "") " ") " " -}}
+<figure class="highlight-diagram" id="{{ $id }}">
+  {{- with (.Get "highlight") }}
+  {{- $not := "" -}}
+  {{- range $highlight -}}
+    {{- if . -}}{{- $not = printf `%s:not([data-part~="%s"])` $not . -}}{{- end -}}
+  {{- end }}
+  <style>#{{ $id }} [data-part]{{ $not | safeCSS }} { opacity: 0.25; }</style>
+  {{- end }}
+  {{ $svg | safeHTML }}
+  {{- with .Get "caption" }}
+  <figcaption>{{ . | markdownify }}</figcaption>
+  {{- end }}
+</figure>

@@ -61,7 +61,7 @@ the Business Source License, use of this software will be governed
         </plugin>
         <plugin>
           <artifactId>maven-surefire-plugin</artifactId>
-          <version>3.6.1</version>
+          <version>3.7.0</version>
         </plugin>
       </plugins>
     </pluginManagement>

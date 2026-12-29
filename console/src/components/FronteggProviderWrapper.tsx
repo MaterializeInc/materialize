@@ -19,7 +19,10 @@ import {
   type FronteggProviderProps,
 } from "~/external-library-wrappers/frontegg";
 import { AUTH_ROUTES } from "~/fronteggRoutes";
-import { fronteggAuthPageBackground, getFronteggTheme } from "~/theme";
+import {
+  fronteggAuthPageBackground,
+  getFronteggTheme,
+} from "~/theme/fronteggTheme";
 import { getAllowedRedirectOrigins } from "~/utils/redirectUrl";
 
 const buildFronteggProviderProps = (

@@ -456,6 +456,7 @@ def workflow_large_scale(c: Composition, parser: WorkflowArgumentParser) -> None
                 > CREATE SOURCE s1
                   FROM SQL SERVER CONNECTION mssql_connection;
                 > CREATE TABLE products FROM SOURCE s1 (REFERENCE products);
+                $ set-sql-timeout duration=30m
                 > SELECT COUNT(*) FROM products;
                 {num_rows}
                 """),

@@ -505,6 +505,8 @@ class PreflightCheckContinue(Scenario):
             ),
             Initialize(self),
             Manipulate(self, phase=1),
+            # TODO: Remove when DB-85 is fixed
+            Sleep(10),
             KillMz(
                 capture_logs=True
             ),  #  We always use True here otherwise docker-compose will lose the pre-upgrade logs
@@ -543,6 +545,8 @@ class PreflightCheckRollback(Scenario):
             ),
             Initialize(self),
             Manipulate(self, phase=1),
+            # TODO: Remove when DB-85 is fixed
+            Sleep(10),
             KillMz(
                 capture_logs=True
             ),  #  We always use True here otherwise docker-compose will lose the pre-upgrade logs

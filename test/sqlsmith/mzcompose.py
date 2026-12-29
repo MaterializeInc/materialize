@@ -265,7 +265,10 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
 
     new_errors: dict[frozenset[tuple[str, Any]], list[dict[str, Any]]] = {}
     for error in aggregate["errors"]:
-        if not is_known_error(error["message"]):
+        if "target replica failed or was dropped" in error["message"]:
+            timestamp = datetime.fromtimestamp(error["timestamp"], UTC)
+            print(f"--- Target replica failure at {timestamp}\nQuery: {error['query']}")
+        elif not is_known_error(error["message"]):
             frozen_key = frozenset(
                 {x: error[x] for x in ["type", "sqlstate", "message"]}.items()
             )

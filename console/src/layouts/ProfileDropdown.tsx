@@ -45,6 +45,7 @@ import { type AuthContextProps } from "~/external-library-wrappers/oidc";
 import { SUPPORT_CHAT_URL, SUPPORT_URL } from "~/externalUrls";
 import { AUTH_ROUTES } from "~/fronteggRoutes";
 import { useFlags } from "~/hooks/useFlags";
+import { endIntercomUserSession } from "~/hooks/useIntercom";
 import { useSelfManagedProfile } from "~/hooks/useSelfManagedProfile";
 import { NAV_HORIZONTAL_SPACING, NAV_HOVER_STYLES } from "~/layouts/constants";
 import docUrls from "~/mz-doc-urls.json";
@@ -194,10 +195,13 @@ const SignOutMenuItem = () => {
         return (
           <>
             <MenuDivider />
+            {/* A full page load, as Frontegg sometimes misses client-side
+                navigation. It skips the unmount that ends the Messenger session. */}
             <MenuItem
               fontWeight="medium"
-              as={RouterLink}
-              to={AUTH_ROUTES.logoutPath}
+              as="a"
+              href={AUTH_ROUTES.logoutPath}
+              onClick={endIntercomUserSession}
             >
               Sign out
             </MenuItem>

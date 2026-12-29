@@ -340,6 +340,7 @@ class Disruption:
     name: str
     disruption: Callable
     compaction_checks: list[AllowCompactionCheck]
+    leaves_replica_unavailable: bool = False
 
 
 disruptions = [
@@ -361,6 +362,7 @@ disruptions = [
     Disruption(
         name="create-invalid-replica",
         disruption=lambda c: create_invalid_replica(c),
+        leaves_replica_unavailable=True,
         compaction_checks=[
             ArrangedIntro("cluster1.replica2", "clusterd_2_1"),
         ],
@@ -376,6 +378,7 @@ disruptions = [
     Disruption(
         name="pause-one-clusterd",
         disruption=lambda c: c.pause("clusterd_1_1"),
+        leaves_replica_unavailable=True,
         compaction_checks=[
             ArrangedIntro("cluster1.replica2", "clusterd_2_1"),
         ],
@@ -383,6 +386,7 @@ disruptions = [
     Disruption(
         name="kill-replica",
         disruption=lambda c: c.kill("clusterd_1_1", "clusterd_1_2"),
+        leaves_replica_unavailable=True,
         compaction_checks=[
             ArrangedIntro("cluster1.replica2", "clusterd_2_1"),
         ],
@@ -479,17 +483,10 @@ def run_test(c: Composition, disruption: Disruption, id: int) -> None:
             user="mz_system",
         )
 
-        if any(
-            isinstance(check, ArrangedIntro) for check in disruption.compaction_checks
-        ):
-            # Replica-targeted introspection readers hold back compaction of
-            # logging indexes across the cluster if their target cannot advance.
-            # Disable both subscribes and curated metric sinks so ArrangedIntro
-            # can check compaction on healthy replicas when another is failing.
-            # This must happen before cluster creation, since disabling metric
-            # sinks does not remove sinks that are already installed.
-            #
-            # TODO(database-issues#8091): Isolate introspection read holds per replica.
+        if disruption.leaves_replica_unavailable:
+            # TODO(CPU-255): Readers on an unavailable replica can pin logging
+            # indexes on healthy replicas. Disable them before cluster creation
+            # because existing metric sinks keep their read holds.
             c.sql(
                 """
                 ALTER SYSTEM SET enable_introspection_subscribes = false;

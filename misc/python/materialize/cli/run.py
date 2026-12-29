@@ -404,8 +404,6 @@ def main() -> int:
             command += ["--test", test]
         command += args.args
         env["METADATA_BACKEND_URL"] = args.postgres
-        # some tests run into stack overflows
-        env["RUST_MIN_STACK"] = RUST_MIN_STACK
         dbconn = _connect_sql(args.postgres)
     else:
         raise UIError(f"unknown program {args.program}")

@@ -37,7 +37,8 @@ In addition to source data backups, you are responsible for backing up
 Materialize's own state: the metadata database and the object storage bucket.
 Follow [Backup and restore](/self-managed-deployments/backup-and-restore/),
 including turning on bucket versioning before Materialize first starts.
-Disaster recovery of the deployment is yours to plan and test.
+Disaster recovery of the deployment is yours to plan and test. See [Disaster
+recovery](/production-readiness/disaster-recovery/).
 
 ### Configuration and upgrades
 

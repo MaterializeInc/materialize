@@ -104,6 +104,70 @@ true
 > SELECT count(*) FROM supplier
 100
 
+# Partsupp and lineitem reference suppliers 1 to 100.
+> SELECT min(s_suppkey), max(s_suppkey) FROM supplier
+1 100
+
+> SELECT count(*) FROM partsupp LEFT JOIN supplier ON s_suppkey = ps_suppkey WHERE s_suppkey IS NULL
+0
+
+# (ps_partkey, ps_suppkey) is declared a key, so duplicates made plans that
+# rely on it return wrong results or errors.
+> SELECT ps_suppkey FROM partsupp WHERE ps_partkey = 1035
+6
+36
+41
+71
+
+# Grouping by the declared key would let the optimizer assume each count is 1.
+> SELECT count(*) FROM (
+    SELECT ps_partkey FROM partsupp
+    GROUP BY ps_partkey
+    HAVING count(*) <> 4 OR count(DISTINCT ps_suppkey) <> 4)
+0
+
+> SELECT count(*) > 0, count(*) FILTER (WHERE ps_partkey IS NULL)
+  FROM lineitem LEFT JOIN partsupp ON ps_partkey = l_partkey AND ps_suppkey = l_suppkey
+true 0
+
+# With few suppliers the TPC-H formula repeats suppliers within a part. With 10
+# suppliers it gives part 31 suppliers 2, 7, 2, 7.
+> CREATE SOURCE gen_small
+  IN CLUSTER ${arg.single-replica-cluster}
+  FROM LOAD GENERATOR TPCH (SCALE FACTOR .001, UP TO 100)
+> CREATE TABLE lineitem_small FROM SOURCE gen_small (REFERENCE lineitem);
+> CREATE TABLE partsupp_small FROM SOURCE gen_small (REFERENCE partsupp);
+
+> SELECT ps_suppkey FROM partsupp_small WHERE ps_partkey = 31
+2
+3
+7
+8
+
+> SELECT count(*) FROM (
+    SELECT ps_partkey FROM partsupp_small
+    GROUP BY ps_partkey
+    HAVING count(*) <> 4 OR count(DISTINCT ps_suppkey) <> 4)
+0
+
+> SELECT count(*) > 0, count(*) FILTER (WHERE ps_partkey IS NULL)
+  FROM lineitem_small LEFT JOIN partsupp_small ON ps_partkey = l_partkey AND ps_suppkey = l_suppkey
+true 0
+
+# With 3 suppliers each of the 70 parts has all of them.
+> CREATE SOURCE gen_tiny
+  IN CLUSTER ${arg.single-replica-cluster}
+  FROM LOAD GENERATOR TPCH (SCALE FACTOR .00035, UP TO 100)
+> CREATE TABLE partsupp_tiny FROM SOURCE gen_tiny (REFERENCE partsupp);
+
+> SELECT ps_suppkey, count(*), count(DISTINCT ps_partkey) FROM partsupp_tiny GROUP BY ps_suppkey
+1 70 70
+2 70 70
+3 70 70
+
+> DROP SOURCE gen_small CASCADE
+> DROP SOURCE gen_tiny CASCADE
+
 ##################
 # Output testing #
 ##################
@@ -188,7 +252,7 @@ true
             )
   ORDER BY
     s_acctbal DESC, n_name, s_name, p_partkey;
-5 values hashing to 746698506bf99abc24b74f03ffb7375a
+5 values hashing to b3bd5f8adc1fa57a7453200db018440e
 
 # Query 03
 > SELECT
@@ -264,7 +328,7 @@ true
       n_name
   ORDER BY
       revenue DESC;
-5 values hashing to 8e24fa90f7160fb0dc1e7bfaaa3e9c73
+5 values hashing to dca91bd79c6ed3add8824f2b5a8d03f7
 
 # Query 06
 > SELECT
@@ -318,7 +382,7 @@ true
       supp_nation,
       cust_nation,
       l_year;
-4 values hashing to 0ab7e162c0d17f7fbdebbcb6e6eb4e7f
+4 values hashing to dbb58f987a054228f1586249b2721a0a
 
 # Query 08
 > SELECT
@@ -393,7 +457,7 @@ true
   ORDER BY
       nation,
       o_year DESC;
-172 values hashing to b0fbcce5ec14e4786bb47cc6a365d7e3
+173 values hashing to 1c75ecd76f3215730caea3bebc3cd475
 
 # Query 10
 > SELECT
@@ -458,7 +522,7 @@ true
           )
   ORDER BY
       value DESC;
-103 values hashing to 2a4b6afc2de49adfe1cf81446d355cb1
+154 values hashing to 24bfe9cb93f06a41c7b23e560cb06ba2
 
 # Query 12
 > SELECT
@@ -550,7 +614,7 @@ true
       )
   ORDER BY
       s_suppkey;
-1 values hashing to cef6c8859cb05a1680529bf4b688bbdb
+1 values hashing to 9e8303c8b3865868589f81a278b839c1
 
 # Query 16
 > SELECT
@@ -583,7 +647,7 @@ true
       p_brand,
       p_type,
       p_size;
-309 values hashing to c4a6eb0207205cae9790096e7e4381d7
+309 values hashing to 56052ce25cb3626bb434bf1b77d699b9
 
 # Query 17
 > SELECT
@@ -716,7 +780,7 @@ true
       AND n_name = 'CANADA'
   ORDER BY
       s_name;
-2 values hashing to d093f99c74b217399be0eccc998662af
+0 values hashing to d41d8cd98f00b204e9800998ecf8427e
 
 # Query 21
 > SELECT
@@ -758,7 +822,7 @@ true
   ORDER BY
       numwait DESC,
       s_name;
-2 values hashing to fd48e843525a4c80b8fe0b7064b35254
+2 values hashing to db1192d6dd3917adecee80378a1e60b2
 
 # Query 22
 > SELECT
@@ -909,7 +973,7 @@ true
             )
   ORDER BY
     s_acctbal DESC, n_name, s_name, p_partkey;
-5 values hashing to 746698506bf99abc24b74f03ffb7375a
+5 values hashing to b3bd5f8adc1fa57a7453200db018440e
 
 # Query 03
 > SELECT
@@ -985,7 +1049,7 @@ true
       n_name
   ORDER BY
       revenue DESC;
-5 values hashing to 8e24fa90f7160fb0dc1e7bfaaa3e9c73
+5 values hashing to dca91bd79c6ed3add8824f2b5a8d03f7
 
 # Query 06
 > SELECT
@@ -1039,7 +1103,7 @@ true
       supp_nation,
       cust_nation,
       l_year;
-4 values hashing to 0ab7e162c0d17f7fbdebbcb6e6eb4e7f
+4 values hashing to dbb58f987a054228f1586249b2721a0a
 
 # Query 08
 > SELECT
@@ -1114,7 +1178,7 @@ true
   ORDER BY
       nation,
       o_year DESC;
-172 values hashing to b0fbcce5ec14e4786bb47cc6a365d7e3
+173 values hashing to 1c75ecd76f3215730caea3bebc3cd475
 
 # Query 10
 > SELECT
@@ -1179,7 +1243,7 @@ true
           )
   ORDER BY
       value DESC;
-103 values hashing to 2a4b6afc2de49adfe1cf81446d355cb1
+154 values hashing to 24bfe9cb93f06a41c7b23e560cb06ba2
 
 # Query 12
 > SELECT
@@ -1271,7 +1335,7 @@ true
       )
   ORDER BY
       s_suppkey;
-1 values hashing to cef6c8859cb05a1680529bf4b688bbdb
+1 values hashing to 9e8303c8b3865868589f81a278b839c1
 
 # Query 16
 > SELECT
@@ -1304,7 +1368,7 @@ true
       p_brand,
       p_type,
       p_size;
-309 values hashing to c4a6eb0207205cae9790096e7e4381d7
+309 values hashing to 56052ce25cb3626bb434bf1b77d699b9
 
 # Query 17
 > SELECT
@@ -1437,7 +1501,7 @@ true
       AND n_name = 'CANADA'
   ORDER BY
       s_name;
-2 values hashing to d093f99c74b217399be0eccc998662af
+0 values hashing to d41d8cd98f00b204e9800998ecf8427e
 
 # Query 21
 > SELECT
@@ -1479,7 +1543,7 @@ true
   ORDER BY
       numwait DESC,
       s_name;
-2 values hashing to fd48e843525a4c80b8fe0b7064b35254
+2 values hashing to db1192d6dd3917adecee80378a1e60b2
 
 # Query 22
 > SELECT

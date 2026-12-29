@@ -9,11 +9,10 @@
 
 //! Prometheus metrics for the MCP HTTP endpoints.
 //!
-//! Tracks request counts, tool call counts, and tool call durations,
-//! labeled by endpoint type (`agent` / `developer`) and either the
-//! JSON-RPC method name or the MCP tool name. The status label is one of
-//! the [`McpCallStatus`] variants: `ok`, a lifecycle outcome, or the
-//! `McpRequestError` error type (e.g. `ToolNotFound`) for failures.
+//! All metrics use the `endpoint_type` label (`agent`, `developer`, or `unified`).
+//! Request counts also record the JSON-RPC method, while tool call counts and
+//! durations record the tool name. Only the counters include a `status` label
+//! from [`McpCallStatus`].
 
 use mz_ore::metric;
 use mz_ore::metrics::MetricsRegistry;
