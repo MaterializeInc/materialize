@@ -29,6 +29,7 @@ import { AppConfigSwitch, CloudRuntimeConfig } from "~/config/AppConfigSwitch";
 import { useFlags } from "~/hooks/useFlags";
 import { useIntercomUnreadCount } from "~/hooks/useIntercom";
 import { useIsSuperUser } from "~/hooks/useIsSuperUser";
+import { QuickstartNavItem } from "~/platform/quickstart/QuickstartNavItem";
 import { shellPath, SUPPORT_PAGE_PATH } from "~/platform/routeHelpers";
 import {
   supportTicketsQueryOptions,
@@ -359,6 +360,7 @@ const NavMenuMobile = (props: {
       </VStack>
       <Spacer />
       <VStack align="stretch">
+        <QuickstartNavItem closeMenu={props.closeMenu} />
         <SupportNavItem closeMenu={props.closeMenu} />
         <FreeTrialNotice />
         <VStack>

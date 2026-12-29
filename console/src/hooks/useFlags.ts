@@ -12,6 +12,7 @@ import { useContext } from "react";
 import { LaunchDarklyContext } from "~/components/LaunchDarkly";
 import { flexibleDeploymentFlags } from "~/config/flexibleDeploymentFlags";
 import { useAppConfig } from "~/config/useAppConfig";
+import { isQuickstartForcedOn } from "~/platform/quickstart/flagOverride";
 
 export const useFlags = () => {
   const appConfig = useAppConfig();
@@ -21,7 +22,17 @@ export const useFlags = () => {
     if (!context) {
       throw new Error("useFlags must be used within LaunchDarklyProvider");
     }
-    return context.client.allFlags();
+    const flags = context.client.allFlags();
+    if (
+      isQuickstartForcedOn({
+        hostname: window.location.hostname,
+        isImpersonating: appConfig.isImpersonating,
+        requestedLocally: import.meta.env.VITE_QUICKSTART_GUIDE === "true",
+      })
+    ) {
+      return { ...flags, "quickstart-guide": true };
+    }
+    return flags;
   }
 
   return flexibleDeploymentFlags;

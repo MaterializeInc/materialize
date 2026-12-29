@@ -24,12 +24,17 @@ import * as React from "react";
 import { Link as RouterLink } from "react-router-dom";
 import { useResizeObserver } from "use-resize-observer";
 
+import useCanCreateObjects from "~/api/materialize/useCanCreateObjects";
 import ConnectDrawer from "~/components/connect/ConnectDrawer";
 import FreeTrialNotice from "~/components/FreeTrialNotice";
 import { MaterializeLogo } from "~/components/MaterializeLogo";
 import { AppConfigSwitch } from "~/config/AppConfigSwitch";
 import EnvironmentSelectField from "~/layouts/EnvironmentSelect";
 import ProfileDropdown from "~/layouts/ProfileDropdown";
+import {
+  QuickstartNavItem,
+  QuickstartProvider,
+} from "~/platform/quickstart/QuickstartNavItem";
 import { CloseIcon } from "~/svg/CloseIcon";
 import { HamburgerIcon } from "~/svg/HamburgerIcon";
 import { MaterializeTheme } from "~/theme";
@@ -157,7 +162,36 @@ export interface NavBarProps {
   accountOnly?: boolean;
 }
 
-export const NavBar = ({ isCollapsed, accountOnly }: NavBarProps) => {
+export const NavBar = (props: NavBarProps) =>
+  props.accountOnly ? (
+    <NavBarContent {...props} canCreate={false} />
+  ) : (
+    <RegionNavBar {...props} />
+  );
+
+const RegionNavBar = (props: NavBarProps) => {
+  const { results: canCreate } = useCanCreateObjects();
+  const returnFocusRef = React.useRef<HTMLButtonElement>(null);
+  return (
+    <QuickstartProvider canCreate={canCreate} returnFocusRef={returnFocusRef}>
+      <NavBarContent
+        {...props}
+        canCreate={canCreate}
+        returnFocusRef={returnFocusRef}
+      />
+    </QuickstartProvider>
+  );
+};
+
+const NavBarContent = ({
+  isCollapsed,
+  accountOnly,
+  canCreate,
+  returnFocusRef,
+}: NavBarProps & {
+  canCreate: boolean;
+  returnFocusRef?: React.RefObject<HTMLButtonElement>;
+}) => {
   const {
     isOpen: isConnectDrawerOpen,
     onClose: onCloseConnectDrawer,
@@ -207,6 +241,7 @@ export const NavBar = ({ isCollapsed, accountOnly }: NavBarProps) => {
           <NavBarHeader isCollapsed={isCollapsed} isMobile={isMobile}>
             {isMobile && (
               <IconButton
+                ref={returnFocusRef}
                 aria-label="Open navigation menu"
                 icon={isMobileNavOpen ? <CloseIcon /> : <HamburgerIcon />}
                 onClick={toggleMobileNav}
@@ -243,7 +278,12 @@ export const NavBar = ({ isCollapsed, accountOnly }: NavBarProps) => {
               />
             </Box>
           )}
-          {!accountOnly && <CreateObjectButton isCollapsed={isCollapsed} />}
+          {!accountOnly && (
+            <CreateObjectButton
+              isCollapsed={isCollapsed}
+              canCreate={canCreate}
+            />
+          )}
           <AppConfigSwitch
             cloudConfigElement={({ runtimeConfig }) => (
               <CloudNavMenu
@@ -267,6 +307,12 @@ export const NavBar = ({ isCollapsed, accountOnly }: NavBarProps) => {
           gap={{ base: "4", lg: "0" }}
           py={{ base: 0, lg: 2 }}
         >
+          {!isMobile && (
+            <QuickstartNavItem
+              isCollapsed={isCollapsed}
+              buttonRef={returnFocusRef}
+            />
+          )}
           {!isMobile && <SupportNavItem isCollapsed={isCollapsed} />}
           {!isMobile && (
             <AppConfigSwitch

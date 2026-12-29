@@ -19,6 +19,8 @@ export const disabledFlexibleDeploymentFlags: Record<string, boolean> = {
   "support-ticket-form-cns-201": false,
   // BYOC stacks are a Cloud global API feature.
   "byoc-setup-cdx-22": false,
+  // The guided quickstart is Cloud-only.
+  "quickstart-guide": false,
 };
 
 export const flexibleDeploymentFlags = new Proxy(
