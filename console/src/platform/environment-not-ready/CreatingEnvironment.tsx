@@ -29,13 +29,16 @@ import { useAppConfig } from "~/config/useAppConfig";
 import { User } from "~/external-library-wrappers/frontegg";
 import { SUPPORT_CHAT_URL } from "~/externalUrls";
 import dmFontsStylesheetUrl from "~/font/dm-fonts.css?url";
+import { useIsAccountSettingsOpen } from "~/hooks/useIsAccountSettingsOpen";
 import ProfileDropdown from "~/layouts/ProfileDropdown";
 import docUrls from "~/mz-doc-urls.json";
 import { regionPath } from "~/platform/routeHelpers";
+import { regionIdToSlug } from "~/store/cloudRegions";
 import {
   currentEnvironmentState,
   currentRegionIdAtom,
   Environment,
+  environmentsWithHealth,
   useRegionSlug,
 } from "~/store/environments";
 import { AUTH_FONTS, AUTH_TEXT_RENDERING } from "~/theme/authPage";
@@ -95,6 +98,14 @@ const CARD_BACKGROUND = [
   `linear-gradient(180deg, ${WS.cardTop}, ${WS.cardBottom}) padding-box`,
   `linear-gradient(180deg, ${WS.cardEdgeTop}, ${WS.cardEdgeMiddle} 45%, ${WS.cardEdgeFoot}) border-box`,
 ].join(", ");
+
+/**
+ * The dialog clips the menu, and is never shorter than its card. This fits
+ * below the button in both the card and the window.
+ */
+const PROFILE_MENU_HEIGHT = "min(600px, calc(100dvh - 80px))";
+/** Below Frontegg's Account settings, which are at 1300. */
+const BELOW_ACCOUNT_SETTINGS = 1200;
 
 const FOCUS_RING = `0 0 0 3px color-mix(in srgb, ${WS.purple200} 40%, transparent)`;
 const BUTTON_TRANSITION =
@@ -599,10 +610,13 @@ const ConsoleAction = ({
   isReady,
   consolePath,
   completedHere,
+  otherRegionId,
 }: {
   isReady: boolean;
   consolePath: string;
   completedHere: boolean;
+  /** One that works already, to go back to while this one is set up. */
+  otherRegionId: string | undefined;
 }) => (
   <>
     {isReady ? (
@@ -661,7 +675,22 @@ const ConsoleAction = ({
       textAlign="center"
       sx={{ [SHORT]: { marginTop: "8px" } }}
     >
-      {isReady && "Start with the SQL Shell quickstart."}
+      {isReady
+        ? "Start with the SQL Shell quickstart."
+        : otherRegionId && (
+            <Box
+              as={Link}
+              // Selects that region too.
+              to={regionPath(regionIdToSlug(otherRegionId))}
+              display="inline-block"
+              // Easier to tap, without taking more room.
+              padding="12px"
+              margin="-12px"
+              {...LINK_COLORS}
+            >
+              Go to {otherRegionId}
+            </Box>
+          )}
     </Text>
   </>
 );
@@ -893,6 +922,12 @@ const CreatingEnvironmentPage = ({
   const environment = previewEnvironment ?? realEnvironment;
   const regionId = useAtomValue(currentRegionIdAtom);
   const regionSlug = useRegionSlug();
+  const otherRegionId = [...(useAtomValue(environmentsWithHealth) ?? [])].find(
+    ([id, other]) =>
+      id !== regionId &&
+      other.state === "enabled" &&
+      other.status.health === "healthy",
+  )?.[0];
   const enabled = environment?.state === "enabled" ? environment : undefined;
   const stage = environment && getSetupStage(environment);
   const elapsedSeconds = useElapsedSeconds(
@@ -978,7 +1013,7 @@ const CreatingEnvironmentPage = ({
         zIndex="1"
         sx={{ [SHORT]: { top: "10px" }, [PHONE]: { right: "12px" } }}
       >
-        <ProfileDropdown isCollapsed />
+        <ProfileDropdown isCollapsed menuMaxHeight={PROFILE_MENU_HEIGHT} />
       </Box>
       <Flex
         direction="column"
@@ -1070,6 +1105,7 @@ const CreatingEnvironmentPage = ({
             <ConsoleAction
               isReady={isReady}
               consolePath={consolePath}
+              otherRegionId={otherRegionId}
               completedHere={completedHere}
             />
             <AgentAction
@@ -1103,6 +1139,9 @@ export const CreatingEnvironment = ({ user }: { user: User }) => {
   const regionId = useAtomValue(currentRegionIdAtom);
   // What the preview bar asks the page to draw. The store is left alone.
   const [preview, setPreview] = React.useState<Environment>();
+  // They open on top of this dialog, which would take the focus back.
+  const isInBackground = useIsAccountSettingsOpen();
+  const zIndex = isInBackground ? BELOW_ACCOUNT_SETTINGS : undefined;
   const appConfig = useAppConfig();
   const showsPreviewBar =
     appConfig.mode === "cloud" && appConfig.stackSwitcherEnabled;
@@ -1122,13 +1161,16 @@ export const CreatingEnvironment = ({ user }: { user: User }) => {
         closeOnEsc={false}
         closeOnOverlayClick={false}
         autoFocus={false}
+        trapFocus={!isInBackground}
+        useInert={!isInBackground}
+        {...(isInBackground && { blockScrollOnMount: false })}
         motionPreset="none"
         portalProps={{ containerRef: DIALOG_CONTAINER }}
       >
-        <ModalOverlay sx={overlayStyle()} />
+        <ModalOverlay sx={overlayStyle()} zIndex={zIndex} />
         <ModalContent
           aria-labelledby={SETUP_TITLE_ID}
-          containerProps={{ paddingY: { lg: "16px" } }}
+          containerProps={{ paddingY: { lg: "16px" }, zIndex }}
           marginY={{ base: "0", lg: "auto" }}
           width={{ base: "100%", lg: "fit-content" }}
           maxWidth={{ base: "100vw", lg: "calc(100% - 24px)" }}

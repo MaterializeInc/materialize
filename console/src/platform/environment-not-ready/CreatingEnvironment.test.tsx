@@ -113,6 +113,57 @@ describe("CreatingEnvironment", () => {
     expect(document.title).not.toMatch(/ready/i);
   });
 
+  it("links to a region that works while this one is set up", async () => {
+    await renderPage(creatingEnvironment);
+    await screen.findByText("Creating your environment.");
+    expect(
+      screen.queryByRole("link", { name: /^Go to/ }),
+    ).not.toBeInTheDocument();
+    const regions = (other: Environment) =>
+      act(() =>
+        getStore().set(
+          mergeEnvironmentsWithHealth,
+          new Map([
+            ["aws/us-east-1", creatingEnvironment as Environment],
+            ["aws/eu-west-1", other],
+          ]),
+        ),
+      );
+    await regions(enabledWith(booting));
+    expect(
+      screen.queryByRole("link", { name: /^Go to/ }),
+    ).not.toBeInTheDocument();
+    await regions(healthyEnvironment as Environment);
+    expect(
+      await screen.findByRole("link", { name: "Go to aws/eu-west-1" }),
+    ).toHaveAttribute("href", "/regions/aws-eu-west-1");
+  });
+
+  it("lets go of the focus while Account settings are open", async () => {
+    // As Frontegg draws it, next to the app.
+    const host = document.createElement("div");
+    host.id = "frontegg-admin-portal-container-default";
+    const root = host.attachShadow({ mode: "open" });
+    root.innerHTML = '<div class="frontegg-root-content"></div>';
+    document.body.append(host);
+    try {
+      await renderPage(creatingEnvironment);
+      await screen.findByText("Creating your environment.");
+      await waitFor(() => expect(host).toHaveAttribute("aria-hidden", "true"));
+      const settings = root.firstElementChild!;
+      settings.innerHTML = '<div role="dialog"><input /></div>';
+      await waitFor(() => expect(host).not.toHaveAttribute("aria-hidden"));
+      const input = root.querySelector("input")!;
+      input.focus();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(root.activeElement).toBe(input);
+      settings.replaceChildren();
+      await waitFor(() => expect(host).toHaveAttribute("aria-hidden", "true"));
+    } finally {
+      host.remove();
+    }
+  });
+
   it("moves to starting Materialize once the region is enabled", async () => {
     await renderPage(enabledWith(booting));
 
