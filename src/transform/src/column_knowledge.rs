@@ -428,6 +428,8 @@ impl ColumnKnowledge {
                                 knowledge
                             }
                             AggregateFunc::Count => DatumKnowledge::any(false),
+                            // The input Record is not NULL, even if the value in it is.
+                            AggregateFunc::StringAgg { .. } => DatumKnowledge::top(),
                             _ => {
                                 // The remaining aggregates are non-null if
                                 // their inputs are non-null. This is correct
