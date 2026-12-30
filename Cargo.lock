@@ -11621,7 +11621,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.29.0"
-source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=02ef78b345d26bf186e57b0aeee8f57f985cc681#02ef78b345d26bf186e57b0aeee8f57f985cc681"
+source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=b57d8f1c259af45b9d1ca2d09a621c3df0606629#b57d8f1c259af45b9d1ca2d09a621c3df0606629"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -11638,7 +11638,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.3.0+2.16.0"
-source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=02ef78b345d26bf186e57b0aeee8f57f985cc681#02ef78b345d26bf186e57b0aeee8f57f985cc681"
+source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=b57d8f1c259af45b9d1ca2d09a621c3df0606629#b57d8f1c259af45b9d1ca2d09a621c3df0606629"
 dependencies = [
  "cmake",
  "libc",
