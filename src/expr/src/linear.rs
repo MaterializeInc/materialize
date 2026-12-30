@@ -994,7 +994,7 @@ impl<E: OptimizableExpr> MapFilterProject<E> {
     /// );
     /// ```
     pub fn optimize(&mut self) {
-        if self.is_identity() {
+        if self.expressions.is_empty() && self.predicates.is_empty() {
             return;
         }
 
