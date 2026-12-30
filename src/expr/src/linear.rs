@@ -994,7 +994,9 @@ impl<E: OptimizableExpr> MapFilterProject<E> {
     /// );
     /// ```
     pub fn optimize(&mut self) {
-        if self.is_identity() {
+        // Not `is_identity`, which is false for a non-trivial projection. Without expressions and
+        // predicates there is nothing to optimize, whatever the projection is.
+        if self.expressions.is_empty() && self.predicates.is_empty() {
             return;
         }
 
