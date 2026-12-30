@@ -428,9 +428,7 @@ def get_variable_system_parameters(
             "enable_columnar_accumulable_diff", "true", ["true", "false"]
         ),
         VariableSystemParameter(
-            "enable_compute_correction_v2_spill",
-            Override("true", code_default="off"),
-            ["true", "false"],
+            "enable_compute_correction_v2_spill", "true", ["true", "false"]
         ),
         *(
             [
