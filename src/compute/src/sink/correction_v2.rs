@@ -813,6 +813,9 @@ fn merge_many<D: Data>(cursors: Vec<Cursor<D>>, depth: u8) -> Chain<D> {
         // Cursors split from one chain can share a chunk, whose handle is locked and read by the
         // first cursor on it only. A round runs per chunk crossing over every live cursor, so the
         // lookup is a hash map: a pairwise scan is quadratic in the cursor count per round.
+        //
+        // Keying by address is safe because `chunks` holds an `Rc` to every chunk until the round
+        // ends, so no address is freed and reused while the map is live.
         let mut first_on: HashMap<*const Chunk<D>, usize> = HashMap::with_capacity(chunks.len());
         let first: Vec<usize> = chunks
             .iter()
@@ -1907,8 +1910,14 @@ impl<D: Data> Chunk<D> {
         match pooled {
             None => ChunkRead::Resident(self.resident.get().expect("a taken body is materialized")),
             Some(handle) => match handle.read_in_place() {
-                Some(read) => ChunkRead::InPlace(read),
+                Some(read) => {
+                    #[cfg(test)]
+                    tests::IN_PLACE_READS.with(|reads| reads.set(reads.get() + 1));
+                    ChunkRead::InPlace(read)
+                }
                 None => {
+                    #[cfg(test)]
+                    tests::COPIED_READS.with(|reads| reads.set(reads.get() + 1));
                     let mut words = Vec::new();
                     handle.read_into(&mut words);
                     ChunkRead::Copied(words)
@@ -2300,6 +2309,8 @@ fn refs_cmp<D: Data>(a: (Timestamp, Ref<'_, D>), b: (Timestamp, Ref<'_, D>)) -> 
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use mz_ore::metrics::MetricsRegistry;
     use mz_persist_client::cfg::PersistConfig;
     use mz_persist_client::metrics::Metrics;
@@ -2308,6 +2319,13 @@ mod tests {
 
     use super::*;
     use crate::sink::correction::CorrectionV1;
+
+    // Counts of the pooled reads [`Chunk::read`] served on this thread, by whether the body was
+    // read in its slot or copied out.
+    thread_local! {
+        pub(super) static IN_PLACE_READS: Cell<u64> = const { Cell::new(0) };
+        pub(super) static COPIED_READS: Cell<u64> = const { Cell::new(0) };
+    }
 
     #[mz_ore::test]
     fn chain_builder_update_count_matches_items() {
@@ -3141,6 +3159,15 @@ mod tests {
         let materialized = |chunks: &[Rc<Chunk<i64>>]| {
             chunks.iter().filter(|c| c.resident.get().is_some()).count()
         };
+        // A copied read leaves nothing in `resident`, so only the counters see it.
+        let merge_in_place = |cursors: Vec<Cursor<i64>>, depth: u8| {
+            IN_PLACE_READS.set(0);
+            COPIED_READS.set(0);
+            let merged = merge_cursors(cursors, depth);
+            assert!(IN_PLACE_READS.get() > 0, "no chunk was read in place");
+            assert_eq!(COPIED_READS.get(), 0, "a chunk was copied out of its slot");
+            merged
+        };
 
         with_spill_pool(|| {
             let cursors: Vec<_> = [chain_of(0), chain_of(1)]
@@ -3148,7 +3175,7 @@ mod tests {
                 .filter_map(Chain::into_cursor)
                 .collect();
             let inputs = input_chunks(&cursors);
-            let merged = merge_cursors(cursors, 1);
+            let merged = merge_in_place(cursors, 1);
             let expected: Vec<_> = times
                 .clone()
                 .flat_map(|t| (0..per_time).map(move |d| (d, Timestamp::from(t), Diff::ONE)))
@@ -3171,7 +3198,7 @@ mod tests {
                 .count();
             assert!(distinct < inputs.len(), "split cursors share chunks");
             let split_materialized = materialized(&inputs);
-            let merged = merge_cursors(runs, 0);
+            let merged = merge_in_place(runs, 0);
             let mut expected: Vec<_> = times
                 .clone()
                 .flat_map(|t| {
