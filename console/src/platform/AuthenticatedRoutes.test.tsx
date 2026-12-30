@@ -7,7 +7,10 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { screen } from "@testing-library/react";
+import { act, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useAtomValue } from "jotai";
+import { http, HttpResponse } from "msw";
 import React from "react";
 
 import { buildCloudOrganizationsResponse } from "~/api/mocks/cloudGlobalApiHandlers";
@@ -19,6 +22,11 @@ import {
   type ITeamUserPermission,
   useAuthUser,
 } from "~/external-library-wrappers/frontegg";
+import EnvironmentSelect from "~/layouts/EnvironmentSelect";
+import {
+  currentRegionIdAtom,
+  environmentsWithHealth,
+} from "~/store/environments";
 import {
   healthyEnvironment,
   renderComponent,
@@ -35,9 +43,31 @@ vi.mock("~/components/AppInitializer", () => ({
 vi.mock("~/layouts/BaseLayout", () => ({
   BaseLayout: ({ children }: React.PropsWithChildren) => children,
 }));
-vi.mock("~/platform/query-history/QueryHistoryRoutes", () => ({
-  default: () => <div>Query History</div>,
+// A region page that suspends forever in `mockSlowRegion.id`, so a test can
+// see what stays on screen while a newly selected region loads.
+const mockSlowRegion = vi.hoisted(() => ({
+  id: undefined as string | undefined,
+  promise: new Promise<never>(() => {}),
 }));
+vi.mock("~/platform/query-history/QueryHistoryRoutes", () => {
+  const RegionPage = () => {
+    const regionId = useAtomValue(currentRegionIdAtom);
+    if (regionId === mockSlowRegion.id) throw mockSlowRegion.promise;
+    return (
+      <>
+        <div>Query History</div>
+        <div>Showing {regionId as string}</div>
+      </>
+    );
+  };
+  return {
+    default: () => (
+      <React.Suspense fallback={<div>Loading region page</div>}>
+        <RegionPage />
+      </React.Suspense>
+    ),
+  };
+});
 vi.mock("~/platform/support/SupportPage", () => ({
   default: () => <div>Support page</div>,
 }));
@@ -127,6 +157,91 @@ describe("AuthenticatedRoutes", () => {
     expect(screen.queryByText("Usage page")).not.toBeInTheDocument();
   });
 
+  it("leaves the blocked notice for Enable region once the organization is unblocked", async () => {
+    const organization = {
+      id: "org_id",
+      name: "Test Organization",
+      blocked: true,
+      onboarded: true,
+      trialExpiresAt: null,
+      subscription: { type: "on-demand", marketplace: "direct" },
+    } as const;
+    server.use(buildCloudOrganizationsResponse({ payload: organization }));
+    vi.useFakeTimers({
+      shouldAdvanceTime: true,
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    try {
+      await renderHomeWithPermissions(["materialize.database.access"]);
+      expect(
+        await screen.findByText(
+          "Your Materialize plan has lapsed or is upgrading",
+        ),
+      ).toBeVisible();
+      // NOTE: The notice's own organization query refetches on mount. Staying
+      // blocked through a full interval keeps that refetch from passing the
+      // test without a poll.
+      await act(() => vi.advanceTimersByTimeAsync(5_000));
+      expect(
+        screen.getByText("Your Materialize plan has lapsed or is upgrading"),
+      ).toBeVisible();
+
+      server.use(
+        buildCloudOrganizationsResponse({
+          payload: { ...organization, blocked: false },
+        }),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(5_000));
+
+      expect(
+        await screen.findByText(
+          "Where would you like to run your Materialize environment?",
+        ),
+      ).toBeVisible();
+      expect(
+        screen.queryByText("Your Materialize plan has lapsed or is upgrading"),
+      ).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not poll the organization while it is unblocked", async () => {
+    let organizationRequests = 0;
+    server.use(
+      http.get("*/api/organization", () => {
+        organizationRequests += 1;
+        return HttpResponse.json({
+          id: "org_id",
+          name: "Test Organization",
+          blocked: false,
+          onboarded: true,
+          trialExpiresAt: null,
+          subscription: { type: "on-demand", marketplace: "direct" },
+        });
+      }),
+    );
+    vi.useFakeTimers({
+      shouldAdvanceTime: true,
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    try {
+      await renderHomeWithPermissions(["materialize.database.access"]);
+      expect(
+        await screen.findByText(
+          "Where would you like to run your Materialize environment?",
+        ),
+      ).toBeVisible();
+      const requestsAfterLoad = organizationRequests;
+
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+
+      expect(organizationRequests).toBe(requestsAfterLoad);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("renders query history in self-managed deployments", async () => {
     await renderComponent(<AuthenticatedRoutes />, {
       initialRouterEntries: [
@@ -143,6 +258,49 @@ describe("AuthenticatedRoutes", () => {
     });
 
     expect(await screen.findByText("Query History")).toBeVisible();
+  });
+
+  it("replaces the previous region's page while the newly selected region loads", async () => {
+    mockSlowRegion.id = "aws/eu-west-1";
+    vi.mocked(useAuthUser).mockReturnValue(dummyValidUser);
+    const startPath = "/regions/aws-us-east-1/query-history";
+    // NOTE: EnvironmentSelect builds the new path from window.location, which
+    // the test's memory router doesn't update.
+    window.history.replaceState({}, "", startPath);
+    const user = userEvent.setup();
+    try {
+      await renderComponent(
+        <>
+          <EnvironmentSelect user={dummyValidUser} />
+          <AuthenticatedRoutes />
+        </>,
+        {
+          initialRouterEntries: [startPath],
+          initializeState: ({ set }) => {
+            set(appConfigAtom, new CloudAppConfig());
+            set(currentRegionIdAtom, "aws/us-east-1");
+            set(
+              environmentsWithHealth,
+              new Map([
+                ["aws/us-east-1", healthyEnvironment],
+                ["aws/eu-west-1", healthyEnvironment],
+              ]),
+            );
+          },
+        },
+      );
+      expect(await screen.findByText("Showing aws/us-east-1")).toBeVisible();
+
+      await user.click(screen.getByLabelText("Environment"));
+      await user.click(await screen.findByText("aws/eu-west-1"));
+
+      expect(await screen.findByText("Loading region page")).toBeVisible();
+      expect(
+        screen.queryByText("Showing aws/us-east-1"),
+      ).not.toBeInTheDocument();
+    } finally {
+      mockSlowRegion.id = undefined;
+    }
   });
 
   it("renders the support page in Cloud", async () => {

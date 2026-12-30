@@ -9,7 +9,7 @@
 
 import { Flex, FlexProps, Tooltip, useTheme } from "@chakra-ui/react";
 import { Box, BoxProps, HStack, VStack } from "@chakra-ui/react";
-import { useAtom, useAtomValue } from "jotai";
+import { useAtom } from "jotai";
 import React from "react";
 import { Link as RouterLink, useLocation } from "react-router-dom";
 
@@ -17,7 +17,7 @@ import {
   currentEnvironmentState,
   isEnvironmentReady,
 } from "~/store/environments";
-import { isCurrentOrganizationBlockedAtom } from "~/store/organization";
+import { useIsCurrentOrganizationBlocked } from "~/store/organization";
 import { MaterializeTheme } from "~/theme";
 
 import { NAV_HOVER_STYLES } from "../constants";
@@ -163,7 +163,7 @@ export const HideIfEnvironmentDisabled = ({
   forceShow?: boolean;
 }) => {
   const [currentEnvironment] = useAtom(currentEnvironmentState);
-  const isOrganizationBlocked = useAtomValue(isCurrentOrganizationBlockedAtom);
+  const isOrganizationBlocked = useIsCurrentOrganizationBlocked();
   const accountOnly = React.useContext(AccountOnlyNavContext);
 
   if (
