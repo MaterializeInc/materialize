@@ -921,6 +921,12 @@ metrics:
     the largest size class.
   source: src/timely-util/src/pool_config/metrics.rs
   visibility: internal
+- name: mz_column_pool_pinned_bytes
+  help: >-
+    Bytes of chunks lent out of their slots for reads in place, resident but not
+    evictable.
+  source: src/timely-util/src/pool_config/metrics.rs
+  visibility: internal
 - name: mz_column_pool_resident_bytes
   help: Uncompressed bytes resident in the buffer pool.
   source: src/timely-util/src/pool_config/metrics.rs

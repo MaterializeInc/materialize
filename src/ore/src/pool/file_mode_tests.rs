@@ -1558,3 +1558,33 @@ fn parked_extents_return_once_their_class_fits() {
     drop(parked);
     assert_drained(&pool);
 }
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)]
+fn a_chunk_whose_extent_is_demoting_does_not_pin() {
+    let (_dir, pool) = file_pool(256 << 20, 64 << 20);
+    pool.set_rss_target(1 << 30);
+    let orig = payload(SMALL, 11);
+    let handle = insert(&pool, &orig);
+    pool.evict(&handle);
+    assert_eq!(read_admit(&handle), orig);
+    assert_eq!(handle.residency(), Residency::BackedResident);
+    assert!(handle.file_slot().is_none(), "the extent is in the arena");
+    let slot = Rc::new(std::cell::RefCell::new(Some(handle)));
+    let in_hook = Rc::clone(&slot);
+    arm_demotion_hook(move || {
+        let handle = in_hook.borrow_mut().take().expect("handle");
+        let handle = handle
+            .into_pinned()
+            .expect_err("the demoter owns the extent until its commit");
+        *in_hook.borrow_mut() = Some(handle);
+    });
+    // Lowering the RSS target demotes the backed chunk's extent inline.
+    pool.set_rss_target(0);
+    let handle = slot.borrow_mut().take().expect("handle");
+    assert!(handle.file_slot().is_some(), "the demotion committed");
+    let pinned = handle.into_pinned().expect("resident and not demoting");
+    assert_eq!(pinned.words(), orig.as_slice());
+    drop(pinned);
+    assert_drained(&pool);
+}

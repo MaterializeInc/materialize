@@ -69,6 +69,7 @@ mod testing;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -313,6 +314,10 @@ enum Residency {
     /// Larger than the largest size class; held as a plain heap allocation,
     /// always resident. A prototype limitation, not a design state.
     Oversize,
+    /// Resident in its slot and lent out by [`ChunkHandle::into_pinned`] for
+    /// in-place reads until the handle drops. Nothing evicts, backs, or
+    /// steals the slot, and its bytes leave the budget's evictable set.
+    Pinned,
 }
 
 /// Snapshot of pool counters.
@@ -340,6 +345,9 @@ pub struct PoolStats {
     /// Compressed bytes of extents read back while their chunk was evicted,
     /// by the chunk's depth band.
     pub extent_bytes_read_by_band: [u64; DEPTH_BANDS],
+    /// Uncompressed bytes of chunks lent out by [`ChunkHandle::into_pinned`],
+    /// included in `resident_bytes` but not evictable.
+    pub pinned_bytes: u64,
     /// Evictions handed to spill threads.
     pub spill_scheduled: u64,
     /// Compressions cancelled because the chunk was freed while queued or
@@ -485,6 +493,7 @@ struct Counters {
     extent_bytes_read_by_band: [AtomicU64; DEPTH_BANDS],
     resident_bytes: AtomicU64,
     typed_resident_bytes: AtomicU64,
+    pinned_bytes: AtomicU64,
     oversize_bytes: AtomicU64,
     warm_bytes: AtomicU64,
     warm_reuses: AtomicU64,
@@ -1221,6 +1230,7 @@ impl Pool {
                 .map(|b| b.load(Ordering::Relaxed)),
             resident_bytes: c.resident_bytes.load(Ordering::Relaxed),
             typed_resident_bytes: c.typed_resident_bytes.load(Ordering::Relaxed),
+            pinned_bytes: c.pinned_bytes.load(Ordering::Relaxed),
             oversize_bytes: c.oversize_bytes.load(Ordering::Relaxed),
             warm_bytes: c.warm_bytes.load(Ordering::Relaxed),
             warm_reuses: c.warm_reuses.load(Ordering::Relaxed),
@@ -1454,8 +1464,7 @@ impl PoolInner {
                 let budget = self.budget_bytes.load(Ordering::Relaxed);
                 let ceiling = budget.saturating_add(insert_slack(budget).max(len));
                 let next = cur.checked_add(len)?;
-                let oversize = self.counters.oversize_bytes.load(Ordering::Relaxed);
-                (next.saturating_sub(oversize) <= ceiling).then_some(next)
+                (next.saturating_sub(self.unevictable_bytes()) <= ceiling).then_some(next)
             })
             .is_ok()
     }
@@ -1503,14 +1512,26 @@ impl PoolInner {
 
     /// Bytes budget enforcement can actually reclaim: resident bytes minus
     /// heap-backed (oversize and class-exhaustion) chunks, which hold no
-    /// slot and can never be evicted. Enforcing against raw resident bytes
-    /// would, once unevictable bytes alone exceed the budget, compress
-    /// every slotted chunk on arrival forever.
+    /// slot and can never be evicted, and minus pinned chunks. Enforcing
+    /// against raw resident bytes would, once unevictable bytes alone exceed
+    /// the budget, compress every slotted chunk on arrival forever.
     fn evictable_bytes(&self) -> u64 {
         self.counters
             .resident_bytes
             .load(Ordering::Relaxed)
-            .saturating_sub(self.counters.oversize_bytes.load(Ordering::Relaxed))
+            .saturating_sub(self.unevictable_bytes())
+    }
+
+    /// Resident bytes no eviction can release: oversize chunks on the heap
+    /// and pinned chunks. Admission and enforcement both leave them out of
+    /// the budget. Were admission to count them, it would refuse chunks the
+    /// enforcer sees room for, and inserts would compress inline on the
+    /// calling thread with the pool under budget.
+    fn unevictable_bytes(&self) -> u64 {
+        self.counters
+            .oversize_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.counters.pinned_bytes.load(Ordering::Relaxed))
     }
 
     fn enforce_budget_inner(&self) {
@@ -1568,7 +1589,10 @@ impl PoolInner {
                 };
                 if state.freed {
                     false
-                } else if matches!(state.residency, Residency::Evicted | Residency::Oversize) {
+                } else if matches!(
+                    state.residency,
+                    Residency::Evicted | Residency::Oversize | Residency::Pinned
+                ) {
                     // Nothing to evict: drop the entry. A chunk re-enters
                     // the queue only when it becomes resident again (insert
                     // or re-admission), so the queue stays proportional to
@@ -1646,7 +1670,10 @@ impl PoolInner {
                     .evictions_cheap
                     .fetch_add(1, Ordering::Relaxed);
             }
-            Residency::WriteInFlight | Residency::Evicted | Residency::Oversize => return,
+            Residency::WriteInFlight
+            | Residency::Evicted
+            | Residency::Oversize
+            | Residency::Pinned => return,
         }
         // `release_slot`'s precondition holds: the state lock is held and
         // `!freed` was checked above under it.
@@ -1818,7 +1845,7 @@ impl PoolInner {
                     continue;
                 }
                 match state.residency {
-                    Residency::Evicted | Residency::Oversize => {
+                    Residency::Evicted | Residency::Oversize | Residency::Pinned => {
                         continue;
                     }
                     Residency::UnbackedResident => {
@@ -2118,11 +2145,11 @@ impl PoolInner {
             .resident_bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 // Loaded inside the closure so a CAS retry sees oversize
-                // frees that landed since the last attempt.
-                let oversize = self.counters.oversize_bytes.load(Ordering::Relaxed);
+                // and pinned frees that landed since the last attempt.
                 let next = cur.checked_add(len_bytes)?;
-                (next.saturating_sub(oversize) <= self.budget_bytes.load(Ordering::Relaxed))
-                    .then_some(next)
+                (next.saturating_sub(self.unevictable_bytes())
+                    <= self.budget_bytes.load(Ordering::Relaxed))
+                .then_some(next)
             })
             .is_ok();
         if reserved {
@@ -2201,7 +2228,7 @@ impl PoolInner {
                 match state.residency {
                     // Entries for non-resident chunks drop, as in
                     // enforcement.
-                    Residency::Evicted | Residency::Oversize => continue,
+                    Residency::Evicted | Residency::Oversize | Residency::Pinned => continue,
                     Residency::UnbackedResident | Residency::WriteInFlight => {
                         self.queue(band).push_back(weak);
                         continue;
@@ -2225,9 +2252,8 @@ impl PoolInner {
                     .resident_bytes
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                         let next = cur.checked_add(admitted_len)?.saturating_sub(victim_len);
-                        let oversize = self.counters.oversize_bytes.load(Ordering::Relaxed);
                         (next <= cur
-                            || next.saturating_sub(oversize)
+                            || next.saturating_sub(self.unevictable_bytes())
                                 <= self.budget_bytes.load(Ordering::Relaxed))
                         .then_some(next)
                     })
@@ -2269,13 +2295,9 @@ impl PoolInner {
     }
 
     /// Slot bytes reserved above `budget` by insertions that outran
-    /// enforcement, at most [`insert_slack`]. Oversize payloads live on the
-    /// heap and are excluded, as in [`PoolInner::reserve_insert`].
+    /// enforcement, at most [`insert_slack`], over the evictable bytes.
     fn insert_slack_in_use(&self, budget: u64) -> u64 {
-        let resident = self.counters.resident_bytes.load(Ordering::Relaxed);
-        let oversize = self.counters.oversize_bytes.load(Ordering::Relaxed);
-        resident
-            .saturating_sub(oversize)
+        self.evictable_bytes()
             .saturating_sub(budget)
             .min(insert_slack(budget))
     }
@@ -3062,7 +3084,10 @@ impl ChunkHandle {
                     }
                 }
             }
-            Residency::UnbackedResident | Residency::BackedResident | Residency::WriteInFlight => {
+            Residency::UnbackedResident
+            | Residency::BackedResident
+            | Residency::WriteInFlight
+            | Residency::Pinned => {
                 match (state.slot, state.typed.as_deref()) {
                     (Some(slot), _) => {
                         // SAFETY: the slot belongs to this chunk while the
@@ -3142,7 +3167,8 @@ impl ChunkHandle {
                 Residency::BackedResident
                 | Residency::WriteInFlight
                 | Residency::Evicted
-                | Residency::Oversize => None,
+                | Residency::Oversize
+                | Residency::Pinned => None,
             };
             if body.is_some() {
                 let len_bytes = u64::cast_from(self.meta.len_bytes());
@@ -3237,6 +3263,84 @@ impl Drop for ChunkHandle {
                     .fetch_sub(len_bytes, Ordering::Relaxed);
                 state.oversize = None;
             }
+            Residency::Pinned => {
+                // The `PinnedChunk` that lent the slot owns this handle, so
+                // its borrow of the slot ends before this drop runs.
+                pool.counters
+                    .pinned_bytes
+                    .fetch_sub(len_bytes, Ordering::Relaxed);
+                pool.release_resident(&self.meta, &mut state);
+            }
+        }
+    }
+}
+
+/// A chunk lent out of its pool slot for reads in place, from
+/// [`ChunkHandle::into_pinned`]. Dropping it frees the chunk.
+#[derive(Debug)]
+pub struct PinnedChunk {
+    handle: ChunkHandle,
+    /// The start of the handle's slot.
+    words: NonNull<u64>,
+}
+
+// SAFETY: `words` points into the slot of the chunk `handle` owns. The slot
+// stays mapped and is never written or recycled while the chunk is pinned:
+// eviction, backing and slot stealing skip `Residency::Pinned`, chunks are
+// immutable after insert, and only the handle's drop releases the slot. So
+// the words may be read from any thread for as long as `self` lives.
+unsafe impl Send for PinnedChunk {}
+// SAFETY: as for `Send`; shared access only ever reads the words.
+unsafe impl Sync for PinnedChunk {}
+
+impl PinnedChunk {
+    /// The chunk's words, read in place from its slot.
+    pub fn words(&self) -> &[u64] {
+        // SAFETY: per the `Send` impl, the slot holds `len` immutable words
+        // for as long as `self` lives.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr(), self.handle.meta.len) }
+    }
+}
+
+impl ChunkHandle {
+    /// Lends the chunk's slot out for reads in place, for a consumer that
+    /// reads the chunk to the end and then drops it. Returns the handle back
+    /// unless the chunk sits in a slot, resident and not being written:
+    /// an evicted, in-flight, typed or oversize chunk, or one whose extent
+    /// is moving to file, is read with [`ChunkHandle::take`] instead.
+    ///
+    /// Pinning drops any extent copy, since the chunk now leaves the pool
+    /// only by being freed.
+    pub fn into_pinned(self) -> Result<PinnedChunk, ChunkHandle> {
+        let pool = &self.meta.pool;
+        let words = {
+            let mut state = self.meta.state();
+            // A demoting extent stays with its demoter until the commit, which
+            // expects to find it, so the chunk cannot drop its extent and pin.
+            let demoting = state.extent.as_ref().is_some_and(Extent::is_demoting);
+            match (state.residency, state.slot) {
+                (Residency::UnbackedResident | Residency::BackedResident, Some(slot))
+                    if !demoting =>
+                {
+                    if state.residency == Residency::BackedResident {
+                        pool.release_extent(&mut state);
+                    }
+                    state.residency = Residency::Pinned;
+                    pool.counters
+                        .pinned_bytes
+                        .fetch_add(u64::cast_from(self.meta.len_bytes()), Ordering::Relaxed);
+                    let start = pool.region_of(&self.meta).slot_ptr(slot).cast::<u64>();
+                    Some(NonNull::new(start).expect("slot pointers are non-null"))
+                }
+                _ => None,
+            }
+        };
+        match words {
+            Some(words) => Ok(PinnedChunk {
+                handle: self,
+                words,
+            }),
+            None => Err(self),
         }
     }
 }
@@ -3744,6 +3848,79 @@ mod tests {
         drop(idle);
         drop(handle);
         assert_eq!(pool.stats().resident_bytes, 0);
+    }
+
+    #[mz_ore::test]
+    fn a_pinned_chunk_is_read_in_place_and_never_evicted() {
+        let pool = test_pool(256 << 20);
+        let orig = payload(SMALL, 21);
+        let handle = insert(&pool, &mut orig.clone());
+        let pinned = handle.into_pinned().expect("a resident chunk pins");
+        assert_eq!(pinned.words(), &orig[..]);
+        let len_bytes = u64::cast_from(orig.len() * WORD_BYTES);
+        assert_eq!(pool.stats().pinned_bytes, len_bytes);
+
+        // A second, evictable chunk puts the pool over budget, so enforcement
+        // walks the queue past the pinned one.
+        let other = insert(&pool, &mut payload(SMALL, 24));
+        pool.set_budget(0);
+        assert_eq!(other.residency(), Residency::Evicted);
+        assert_eq!(pool.stats().evictions_compress, 1, "only the other chunk");
+        assert!(!pool.back_step(), "a pinned chunk is not backed");
+        assert_eq!(pinned.words(), &orig[..], "enforcement left the slot alone");
+
+        drop((pinned, other));
+        let stats = pool.stats();
+        assert_eq!((stats.resident_bytes, stats.pinned_bytes), (0, 0));
+    }
+
+    #[mz_ore::test]
+    fn pinned_bytes_leave_the_budget_to_inserts() {
+        let pool = test_pool(4 * SMALL * WORD_BYTES);
+        let pinned: Vec<_> = (0..4)
+            .map(|seed| {
+                insert(&pool, &mut payload(SMALL, 30 + seed))
+                    .into_pinned()
+                    .expect("a resident chunk pins")
+            })
+            .collect();
+        let inserted: Vec<_> = (0..4)
+            .map(|seed| insert(&pool, &mut payload(SMALL, 40 + seed)))
+            .collect();
+        let stats = pool.stats();
+        assert_eq!(stats.direct_extent_inserts, 0, "the budget had room");
+        assert_eq!(stats.evictions_compress, 0);
+        assert!(
+            inserted
+                .iter()
+                .all(|h| h.residency() == Residency::UnbackedResident)
+        );
+        drop((pinned, inserted));
+    }
+
+    #[mz_ore::test]
+    fn an_evicted_chunk_does_not_pin() {
+        let pool = test_pool(256 << 20);
+        let orig = payload(SMALL, 22);
+        let handle = insert(&pool, &mut orig.clone());
+        pool.evict(&handle);
+        let handle = handle
+            .into_pinned()
+            .expect_err("an evicted chunk has no slot to lend");
+        assert_eq!(read(&handle), orig);
+        assert_eq!(pool.stats().pinned_bytes, 0);
+    }
+
+    #[mz_ore::test]
+    fn pinning_a_backed_chunk_drops_its_extent() {
+        let pool = test_pool(256 << 20);
+        let orig = payload(SMALL, 23);
+        let handle = insert(&pool, &mut orig.clone());
+        assert!(pool.back_step(), "one chunk is backable");
+        assert_eq!(handle.residency(), Residency::BackedResident);
+        let pinned = handle.into_pinned().expect("a backed chunk is resident");
+        assert_eq!(pinned.words(), &orig[..]);
+        assert_eq!(pool.stats().extent_resident_bytes, 0);
     }
 
     #[mz_ore::test]
