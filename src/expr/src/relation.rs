@@ -955,16 +955,11 @@ impl MirRelationExpr {
         self.visit_pre_post(
             &mut |e: &MirRelationExpr| -> Option<Vec<&MirRelationExpr>> {
                 match &e {
-                    MirRelationExpr::Let { body, .. } => {
-                        // Do not traverse the value sub-graph, since it's not relevant for
-                        // determining the arity of Let operators.
-                        Some(vec![&*body])
+                    // These operators inherit their arity from a single child.
+                    MirRelationExpr::Let { body, .. } | MirRelationExpr::LetRec { body, .. } => {
+                        Some(vec![body])
                     }
-                    MirRelationExpr::LetRec { body, .. } => {
-                        // Do not traverse the value sub-graph, since it's not relevant for
-                        // determining the arity of Let operators.
-                        Some(vec![&*body])
-                    }
+                    MirRelationExpr::Union { base, .. } => Some(vec![base]),
                     MirRelationExpr::Project { .. } | MirRelationExpr::Reduce { .. } => {
                         // No further traversal is required; these operators know their arity.
                         Some(Vec::new())
@@ -974,16 +969,10 @@ impl MirRelationExpr {
             },
             &mut |e: &MirRelationExpr| {
                 match &e {
-                    MirRelationExpr::Let { .. } => {
-                        let body_arity = arity_stack.pop().unwrap();
-                        arity_stack.push(0);
-                        arity_stack.push(body_arity);
-                    }
-                    MirRelationExpr::LetRec { values, .. } => {
-                        let body_arity = arity_stack.pop().unwrap();
-                        arity_stack.extend(std::iter::repeat(0).take(values.len()));
-                        arity_stack.push(body_arity);
-                    }
+                    // The only child visited already left the result on the stack.
+                    MirRelationExpr::Let { .. }
+                    | MirRelationExpr::LetRec { .. }
+                    | MirRelationExpr::Union { .. } => return,
                     MirRelationExpr::Project { .. } | MirRelationExpr::Reduce { .. } => {
                         arity_stack.push(0);
                     }
@@ -4166,6 +4155,15 @@ mod tests {
     use crate::explain::HumanizedExplain;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn union_arity_in_join() {
+        let typ = ReprRelationType::new(vec![ReprScalarType::Int64.nullable(false); 2]);
+        let input = MirRelationExpr::global_get(GlobalId::User(1), typ.clone());
+        let union = MirRelationExpr::union_many(vec![input.clone(); 3], typ);
+        let join = MirRelationExpr::join(vec![input.project(vec![1]), union], vec![]);
+        assert_eq!(join.arity(), 3);
+    }
 
     #[mz_ore::test]
     fn test_row_set_finishing_as_text() {
