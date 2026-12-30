@@ -9,8 +9,8 @@
 
 //! Profile-specific file override resolution.
 //!
-//! Files can be named `name#<profile>.sql` to override `name.sql` when a
-//! particular profile is active. The `#` delimiter is split on the **last**
+//! Files can be named `name#<tag>.sql` to override `name.sql` when the active
+//! profile is called `<tag>`. The `#` delimiter is split on the **last**
 //! occurrence (`rsplit_once`).
 //!
 //! ## Resolution Algorithm
@@ -23,15 +23,18 @@
 //!    group (e.g., two defaults, or two overrides for the same profile) are
 //!    rejected with `LoadError::DuplicateProfileObject`.
 //!
-//! Callers select the active variant themselves by checking
-//! `overrides.get(profile).or(default.as_ref())`.
+//! 3. **Resolve** the active variant with [`resolve_variant`], which takes the
+//!    active profile's override and falls back to the default file.
 //!
 //! **Key Insight:** `#` cannot appear in a SQL identifier, so a well-formed
 //! variant filename contains exactly one `#`. This lets object names freely
 //! contain underscores: `my_pg_conn#staging` → `("my_pg_conn", "staging")`.
 
-use crate::project::error::LoadError;
-use std::collections::BTreeMap;
+use crate::project::error::{LoadError, ProjectError, ValidationError, ValidationErrors};
+use crate::project::syntax::parser::{
+    LocatedStatement, parse_inactive_variant, parse_statements_with_context,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Split a file stem into `(object_name, optional_profile)`.
@@ -47,6 +50,24 @@ pub(crate) fn parse_file_stem(stem: &str) -> (&str, Option<&str>) {
     (stem, None)
 }
 
+/// Pick the active variant from `(tag, value)` pairs, where a `None` tag is the
+/// default file. Returns `None` if no tag matches `profile` and there is no
+/// default.
+pub(crate) fn resolve_variant<'a, T>(
+    profile: Option<&str>,
+    variants: impl IntoIterator<Item = (Option<&'a str>, T)>,
+) -> Option<T> {
+    let mut default = None;
+    for (tag, value) in variants {
+        match tag {
+            None => default = Some(value),
+            Some(_) if tag == profile => return Some(value),
+            Some(_) => {}
+        }
+    }
+    default
+}
+
 /// All files for a single object name, grouped by profile.
 #[derive(Debug, Clone)]
 pub(crate) struct ObjectFiles {
@@ -56,6 +77,111 @@ pub(crate) struct ObjectFiles {
     pub default: Option<PathBuf>,
     /// Profile-specific override files, keyed by profile name
     pub overrides: BTreeMap<String, PathBuf>,
+}
+
+impl ObjectFiles {
+    /// Every file for this object with its tag, default first.
+    pub(crate) fn variants(&self) -> impl Iterator<Item = (Option<&str>, &PathBuf)> {
+        let default = self.default.iter().map(|path| (None, path));
+        let overrides = self
+            .overrides
+            .iter()
+            .map(|(tag, path)| (Some(tag.as_str()), path));
+        default.chain(overrides)
+    }
+}
+
+/// Load the active definition of every object in an infrastructure directory
+/// (`clusters/`, `roles/`, `network-policies/`).
+///
+/// `classify` validates the statements of one file. It runs on inactive
+/// variants too, except those that use variables the active profile does not
+/// define. Returns an empty vec if `directory` doesn't exist.
+pub(crate) fn load_definitions<D>(
+    directory: &Path,
+    profile: Option<&str>,
+    variables: &BTreeMap<String, String>,
+    classify: impl Fn(&str, &Path, Vec<LocatedStatement>) -> Result<D, Vec<ValidationError>>,
+) -> Result<Vec<D>, ProjectError> {
+    if !directory.exists() {
+        return Ok(vec![]);
+    }
+
+    if !directory.is_dir() {
+        return Err(LoadError::RootNotDirectory {
+            path: directory.to_path_buf(),
+        }
+        .into());
+    }
+
+    let mut definitions = Vec::new();
+    let mut errors = Vec::new();
+
+    for object_files in collect_all_sql_files(directory)? {
+        let active_path = resolve_variant(profile, object_files.variants());
+        for (_, path) in object_files.variants() {
+            let is_active = Some(path) == active_path;
+            let sql = std::fs::read_to_string(path).map_err(|e| LoadError::FileReadFailed {
+                path: path.clone(),
+                source: e,
+            })?;
+            let statements = if is_active {
+                parse_statements_with_context(&sql, path.clone(), variables, true)?
+            } else {
+                match parse_inactive_variant(&sql, path.clone(), variables)? {
+                    Some(statements) => statements,
+                    None => continue,
+                }
+            };
+            match classify(&object_files.name, path, statements) {
+                Ok(definition) if is_active => definitions.push(definition),
+                Ok(_) => {}
+                Err(errs) => errors.extend(errs),
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(ValidationErrors::new(errors).into());
+    }
+
+    Ok(definitions)
+}
+
+/// Find override files whose tag is not in `known_profiles`.
+///
+/// Covers every directory that supports overrides. Unreadable directories are
+/// skipped, since loading the project reports those.
+pub(crate) fn unknown_override_files(
+    root: &Path,
+    known_profiles: &BTreeSet<String>,
+) -> Vec<PathBuf> {
+    let subdirectories = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect()
+    };
+    let schemas = subdirectories(&root.join("models"))
+        .into_iter()
+        .flat_map(|database| subdirectories(&database));
+    let infrastructure = ["clusters", "roles", "network-policies"]
+        .into_iter()
+        .map(|name| root.join(name));
+
+    let mut unknown: Vec<PathBuf> = schemas
+        .chain(infrastructure)
+        .filter_map(|dir| collect_all_sql_files(&dir).ok())
+        .flatten()
+        .flat_map(|files| files.overrides)
+        .filter(|(tag, _)| !known_profiles.contains(tag))
+        .map(|(_, path)| path)
+        .collect();
+    unknown.sort();
+    unknown
 }
 
 /// Collect all `.sql` files from a directory grouped by object name without resolving.

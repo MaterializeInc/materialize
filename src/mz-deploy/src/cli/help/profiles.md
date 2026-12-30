@@ -216,16 +216,23 @@ then the staging suffix stacks on top:
 - `profile_suffix = "_staging"` + staging suffix `_a` →
   `foo` → `foo_staging` → `foo_staging_a`
 
-## Per-profile SQL variables
+## SQL variables
 
-Variables let you parameterize SQL files with values that differ per profile,
-using psql-compatible syntax. Define variables in `project.toml`:
+Variables let you parameterize SQL files, using psql-compatible syntax. Define
+them in `project.toml`. The top-level `[variables]` section applies to every
+profile, and a profile can override its values or add more:
 
 ```toml
+[variables]
+cluster = "compute"
+pg_host = "replica.internal"
+
 [staging.variables]
-cluster = "staging_cluster"
 pg_host = "staging-replica.internal"
 ```
+
+Here `staging` uses its own `pg_host` and the shared `cluster`. Because of this
+section, a profile cannot be configured under the name `variables`.
 
 Then reference them in any SQL file:
 
@@ -248,9 +255,8 @@ If a SQL file references a variable that is not defined for the active
 profile, compilation fails with an error listing all undefined variables.
 
 `compile`, `test`, and `explain` work without an active profile when
-your SQL doesn't reference any `:variables` and you haven't configured
-`profile_suffix`. As soon as a variable is referenced (or a profile is
-explicitly selected), the active profile is required.
+your SQL only references variables from the shared `[variables]` section. A
+variable that only profiles define needs an active profile.
 
 ## Per-profile secret configuration
 
@@ -273,7 +279,8 @@ used when resolving secrets from AWS Secrets Manager via the
 
 SQL files can be specialized per profile using the naming convention
 `name#<profile>.sql` (note the **hash**). When a profile is active, its
-override replaces the default file of the same object name.
+override replaces the default file of the same object name. The whole file
+is replaced, including indexes, grants, comments, and unit tests.
 
 ### Naming convention
 
@@ -288,22 +295,23 @@ name may freely contain underscores. For example,
 
 ### Resolution rules
 
-- **All variants are validated:** Every profile variant of an object is
-  loaded and validated at compile time, not just the active one. Invalid
-  SQL in a non-active variant is still a compile error.
-- **Profile match wins:** If both `name.sql` and `name#<profile>.sql`
-  exist and that profile is active, the profile variant is used. Other
-  variants are validated but not included in the compiled output.
+- **Profile match wins:** The override for the active profile is used if it
+  exists. Otherwise the default file is used.
+- **Columns must match:** `mz-deploy compile` checks every profile and
+  requires all variants of an object to produce the same column names, types,
+  and order. Commands that work with a single profile only parse the variants
+  it does not use.
 - **Type consistency enforced:** All variants of an object must share the
   same primary statement type. For example, if `conn.sql` is a
   `CREATE CONNECTION`, then `conn#staging.sql` must also be a
   `CREATE CONNECTION`. A type mismatch is a compile error.
-- **No overrides for views or materialized views:** Views and materialized
-  views cannot have profile-specific overrides. Use per-profile SQL
-  variables instead (see above).
 - **Profile-only files are valid:** A file like `secret#staging.sql` with
   no corresponding `secret.sql` default is loaded when `staging` is active
-  and skipped for all other profiles.
+  and skipped for all other profiles. Omitting the default file is a way to
+  make every environment state its own definition. A new profile without one
+  fails to compile if anything reads the object.
+- **Unknown profiles are warnings:** An override whose profile has no section
+  in `project.toml` is probably a typo, so `compile` warns about it.
 - **Duplicates are errors:** Two files resolving to the same object name
   for the same profile (e.g., two `conn.sql` defaults) produce an error.
 
@@ -311,8 +319,7 @@ name may freely contain underscores. For example,
 
 Profile file overrides apply to all SQL object directories:
 
-- `models/` — sources, sinks, tables, connections (not views or materialized
-  views — see restriction above)
+- `models/` — every object type, including views and materialized views
 - `clusters/` — cluster definitions
 - `roles/` — role definitions
 - `network-policies/` — network policy definitions

@@ -15,7 +15,7 @@
 //!
 //! - [`Profile`] — Resolved connection details (host, port, credentials).
 //! - [`ProfilesConfig`] — All profiles loaded from a single `profiles.toml`.
-//! - [`ProjectSettings`] — Per-project config: active profile name, optional
+//! - [`ProjectSettings`] — Per-project config: profile sections, optional
 //!   Materialize version / Docker image override, and an optional `dependencies`
 //!   array of fully qualified `database.schema.object` names that this project
 //!   reads from but does not own.
@@ -31,6 +31,9 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::project::ir::object_id::ObjectId;
+use crate::project::syntax::profile_files::unknown_override_files;
+use crate::project::syntax::variables::resolve_variables;
+use crate::types::{SHARED_LOCK_FILE, profile_lock_file};
 
 /// Repository path for the Materialize Docker image, without a tag.
 const DOCKER_IMAGE_BASE: &str = "materialize/materialized";
@@ -69,7 +72,8 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub security: SecurityConfig,
     /// psql-style variables resolved in SQL files before parsing.
-    /// Defined per profile as `[<profile>.variables]` in `project.toml`.
+    /// Defined per profile as `[<profile>.variables]` in `project.toml`, on top
+    /// of the shared `[variables]`.
     #[serde(default)]
     pub variables: BTreeMap<String, String>,
     /// When true, treat the target as if RBAC is disabled: skip all role
@@ -91,11 +95,13 @@ pub struct ProfileConfig {
 #[derive(Debug, Deserialize, Clone)]
 pub struct ProjectSettings {
     pub mz_version: Option<String>,
-
+    /// Variables shared by all profiles, from the top-level `[variables]`
+    /// section. A profile's own `variables` take precedence.
+    #[serde(default)]
+    variables: BTreeMap<String, String>,
     #[serde(flatten)]
     pub profiles: BTreeMap<String, ProfileConfig>,
     /// Raw dependency strings from the `dependencies` array in `project.toml`.
-    /// Each entry must be a fully qualified `database.schema.object` name.
     #[serde(default, rename = "dependencies")]
     raw_dependencies: Vec<String>,
 }
@@ -164,22 +170,25 @@ impl ProjectSettings {
         }
     }
 
-    /// Returns the profile config for the given profile name.
+    /// Returns the config for the given profile, or for no profile, with the
+    /// shared variables merged in.
     ///
     /// Falls back to `ProfileConfig::default()` if no entry exists, except for
     /// the built-in [`EMULATOR_PROFILE_NAME`] profile, which defaults to
     /// `emulator = true`. A user-defined entry of the same name wins.
-    pub fn config_for_profile(&self, profile_name: &str) -> ProfileConfig {
-        if let Some(config) = self.profiles.get(profile_name) {
-            return config.clone();
+    pub fn config_for_profile(&self, profile_name: Option<&str>) -> ProfileConfig {
+        let section = profile_name.and_then(|name| self.profiles.get(name));
+        let mut config = section.cloned().unwrap_or_else(|| ProfileConfig {
+            emulator: profile_name == Some(EMULATOR_PROFILE_NAME),
+            ..Default::default()
+        });
+        for (name, value) in &self.variables {
+            config
+                .variables
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
         }
-        if profile_name == EMULATOR_PROFILE_NAME {
-            return ProfileConfig {
-                emulator: true,
-                ..Default::default()
-            };
-        }
-        ProfileConfig::default()
+        config
     }
 
     /// Returns the profile suffix for the given profile name, if configured.
@@ -196,21 +205,35 @@ impl ProjectSettings {
         }
     }
 
-    /// Parse and validate the `dependencies` array from `project.toml`.
+    /// Resolve the `dependencies` array from `project.toml` for one profile.
     ///
-    /// Each entry must be a fully qualified `database.schema.object` name.
-    /// Returns `ConfigError::InvalidDependency` for entries that are not
-    /// three-dot-separated parts, and `ConfigError::DuplicateDependency` if
-    /// the same object appears more than once.
-    pub fn validate_dependencies(&self) -> Result<BTreeSet<ObjectId>, ConfigError> {
+    /// Each entry must be a fully qualified `database.schema.object` name once
+    /// its psql-style variables are substituted. Entries that name the same
+    /// object are rejected, unless a variable is what makes them equal, since
+    /// they can differ under another profile.
+    pub fn resolve_dependencies(
+        &self,
+        variables: &BTreeMap<String, String>,
+    ) -> Result<BTreeSet<ObjectId>, ConfigError> {
         let mut seen = BTreeSet::new();
+        let mut seen_literal = BTreeSet::new();
         for entry in &self.raw_dependencies {
-            let id = entry
-                .parse::<ObjectId>()
-                .map_err(|_| ConfigError::InvalidDependency {
+            let resolved = resolve_variables(entry, variables);
+            if let Some(variable) = resolved.unresolved.first() {
+                return Err(ConfigError::UndefinedDependencyVariable {
                     entry: entry.clone(),
-                })?;
-            if !seen.insert(id) {
+                    variable: variable.name.clone(),
+                });
+            }
+            let id =
+                resolved
+                    .sql
+                    .parse::<ObjectId>()
+                    .map_err(|_| ConfigError::InvalidDependency {
+                        entry: entry.clone(),
+                    })?;
+            seen.insert(id.clone());
+            if resolved.substitutions.is_empty() && !seen_literal.insert(id) {
                 return Err(ConfigError::DuplicateDependency {
                     entry: entry.clone(),
                 });
@@ -265,6 +288,10 @@ pub enum ConfigError {
         "invalid dependency '{entry}': expected a fully qualified 'database.schema.object' name"
     )]
     InvalidDependency { entry: String },
+    #[error(
+        "dependency '{entry}' uses variable '{variable}', which is not defined for the active profile or in [variables]"
+    )]
+    UndefinedDependencyVariable { entry: String, variable: String },
     #[error(
         "duplicate dependency '{entry}': each object may appear at most once in 'dependencies'"
     )]
@@ -607,26 +634,26 @@ impl ProfilesConfig {
 /// Constructed once in `main.rs` from CLI args + `project.toml` + `profiles.toml`,
 /// then passed to every command. Commands extract what they need (`directory`,
 /// `profile_name`, `profile_suffix`, `docker_image`, `connection()`, `profile_config`,
-/// `dependencies`).
+/// `dependencies()`).
 ///
 /// `profile_name` is `None` for commands that don't require a connection
 /// (`compile`, `test`, `explain`) when no profile is set. In that mode
-/// `profile_config` is the default (no variables, no suffix), and any SQL
+/// `profile_config` holds only the shared variables, and any SQL
 /// referencing an unresolved variable will fail with a hint to set a profile.
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// Project root directory (from --directory, default ".").
     pub directory: PathBuf,
-    /// Resolved profile name (CLI --profile overrides project.toml default).
-    /// `None` when no profile is configured and the command doesn't require one.
+    /// Active profile name (CLI --profile overrides `.mzprofile`). `None` when
+    /// no profile is configured and the command doesn't require one.
     pub profile_name: Option<String>,
     /// Resolved Docker image for the ephemeral container used by `test` and `explain`.
     pub docker_image: String,
     /// Per-profile config (security, profile_suffix) — used for SecretResolver.
-    /// Default-constructed (empty variables, no suffix) when `profile_name` is `None`.
+    /// Holds only the shared variables when `profile_name` is `None`.
     pub profile_config: ProfileConfig,
-    /// Validated external dependencies declared in `project.toml`.
-    pub dependencies: BTreeSet<ObjectId>,
+    /// The whole of `project.toml`, including inactive profiles.
+    project_settings: ProjectSettings,
     /// Database connection profile. None for commands that don't connect (compile, test).
     connection: Option<Profile>,
 }
@@ -637,7 +664,7 @@ impl Settings {
     /// `needs_connection` controls whether a connection profile is loaded from
     /// `profiles.toml`. Commands like `compile` and `test` don't need one and
     /// will succeed with no profile selected; in that case `profile_name`
-    /// is `None` and `profile_config` is default.
+    /// is `None` and `profile_config` holds only the shared variables.
     pub fn load(
         directory: PathBuf,
         cli_profile: Option<&str>,
@@ -661,17 +688,12 @@ impl Settings {
             },
         };
 
-        let profile_config = match &profile_name {
-            Some(name) => project_settings.config_for_profile(name),
-            None => ProfileConfig::default(),
-        };
+        let profile_config = project_settings.config_for_profile(profile_name.as_deref());
 
         let docker_image = match docker_image_override {
             Some(image) => image.to_string(),
             None => project_settings.docker_image(),
         };
-
-        let dependencies = project_settings.validate_dependencies()?;
 
         let connection = if needs_connection {
             // Safe to unwrap: if we got here with needs_connection, profile_name is Some.
@@ -688,7 +710,7 @@ impl Settings {
             profile_name,
             docker_image,
             profile_config,
-            dependencies,
+            project_settings,
             connection,
         })
     }
@@ -696,6 +718,58 @@ impl Settings {
     /// The active profile name, if one is set.
     pub fn profile_name(&self) -> Option<&str> {
         self.profile_name.as_deref()
+    }
+
+    /// The same project with `name` as the active profile and no connection.
+    pub fn for_profile(&self, name: &str) -> Settings {
+        Settings {
+            directory: self.directory.clone(),
+            profile_name: Some(name.to_string()),
+            docker_image: self.docker_image.clone(),
+            profile_config: self.project_settings.config_for_profile(Some(name)),
+            project_settings: self.project_settings.clone(),
+            connection: None,
+        }
+    }
+
+    /// The names of all profile sections in `project.toml`.
+    pub fn profile_sections(&self) -> Vec<String> {
+        self.project_settings.profiles.keys().cloned().collect()
+    }
+
+    /// External dependencies declared in `project.toml`, with the active
+    /// profile's variables substituted.
+    pub fn dependencies(&self) -> Result<BTreeSet<ObjectId>, ConfigError> {
+        self.project_settings.resolve_dependencies(self.variables())
+    }
+
+    /// Where `lock` writes the column types it reads for the active profile.
+    ///
+    /// Without a section in `project.toml`, nothing in the project can depend on
+    /// which profile is active except file overrides, so those profiles share
+    /// `types.lock`. That also lets `compile` run with no profile selected.
+    pub fn types_lock_path(&self) -> PathBuf {
+        let file = match self.profile_name() {
+            Some(name) if self.project_settings.profiles.contains_key(name) => {
+                profile_lock_file(name)
+            }
+            _ => SHARED_LOCK_FILE.to_string(),
+        };
+        self.directory.join(file)
+    }
+
+    /// Override files whose tag matches neither a section of `project.toml` nor
+    /// the active profile, which usually means a typo in the file name.
+    pub fn unknown_override_files(&self) -> Vec<PathBuf> {
+        let known = self
+            .project_settings
+            .profiles
+            .keys()
+            .chain(&self.profile_name)
+            .cloned()
+            .chain([EMULATOR_PROFILE_NAME.to_string()])
+            .collect();
+        unknown_override_files(&self.directory, &known)
     }
 
     /// Profile suffix applied to both database and cluster names (e.g., `"_staging"`).
@@ -730,6 +804,113 @@ impl Settings {
 mod tests {
     use super::*;
 
+    fn load_toml(toml: &str) -> Result<ProjectSettings, ConfigError> {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("project.toml"), toml).unwrap();
+        ProjectSettings::load(dir.path())
+    }
+
+    #[mz_ore::test]
+    fn shared_variables_apply_to_every_profile() {
+        let settings = load_toml(
+            r#"
+            dependencies = [":core_db.contract.a"]
+            [variables]
+            core_db = "core"
+            tz = "UTC"
+            [uk.variables]
+            tz = "Europe/London"
+            [us]
+            "#,
+        )
+        .unwrap();
+        for (profile, tz) in [
+            (Some("uk"), "Europe/London"),
+            (Some("us"), "UTC"),
+            (Some("no_section"), "UTC"),
+            (Some(EMULATOR_PROFILE_NAME), "UTC"),
+            (None, "UTC"),
+        ] {
+            let variables = settings.config_for_profile(profile).variables;
+            assert_eq!(variables["tz"], tz, "{profile:?}");
+            assert_eq!(variables["core_db"], "core", "{profile:?}");
+            settings.resolve_dependencies(&variables).unwrap();
+        }
+        assert!(!settings.profiles.contains_key("variables"));
+    }
+
+    #[mz_ore::test]
+    fn dependencies_substitute_profile_variables() {
+        let settings = load_toml(
+            r#"
+            dependencies = [":core_db.contract.a", "core.contract.a"]
+            [prod.variables]
+            core_db = "core"
+            [env_b.variables]
+            core_db = "core_env_b"
+            [other]
+            "#,
+        )
+        .unwrap();
+        let resolve = |profile: &str| -> Result<Vec<String>, ConfigError> {
+            let config = settings.config_for_profile(Some(profile));
+            let ids = settings.resolve_dependencies(&config.variables)?;
+            Ok(ids.iter().map(|id| id.to_string()).collect())
+        };
+        assert_eq!(resolve("prod").unwrap(), ["core.contract.a"]);
+        assert_eq!(
+            resolve("env_b").unwrap(),
+            ["core.contract.a", "core_env_b.contract.a"]
+        );
+        assert!(matches!(
+            resolve("other"),
+            Err(ConfigError::UndefinedDependencyVariable { .. })
+        ));
+    }
+
+    #[mz_ore::test]
+    fn only_profiles_with_a_section_get_their_own_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("project.toml"), "[uk]\n").unwrap();
+        let lock_file = |profile| {
+            let settings =
+                Settings::load(dir.path().to_path_buf(), profile, None, false, None).unwrap();
+            let path = settings.types_lock_path();
+            path.file_name().unwrap().to_str().unwrap().to_string()
+        };
+        assert_eq!(lock_file(Some("uk")), "types.uk.lock");
+        assert_eq!(lock_file(Some("default")), "types.lock");
+        assert_eq!(lock_file(None), "types.lock");
+    }
+
+    #[mz_ore::test]
+    fn unknown_override_files_reports_only_unmatched_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("project.toml"), "[uk]\n").unwrap();
+        for file in [
+            "models/app/public/v.sql",
+            "models/app/public/v#uk.sql",
+            "models/app/public/v#ukk.sql",
+            "models/app/public/v#active.sql",
+            "models/app/public/v#emulator.sql",
+            "roles/r#typo.sql",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let settings =
+            Settings::load(root.to_path_buf(), Some("active"), None, false, None).unwrap();
+        assert_eq!(
+            settings.unknown_override_files(),
+            [
+                root.join("models/app/public/v#ukk.sql"),
+                root.join("roles/r#typo.sql")
+            ]
+        );
+    }
+
     #[mz_ore::test]
     fn test_profile_config_deserializes_profile_suffix() {
         let toml = r#"
@@ -738,7 +919,7 @@ mod tests {
             profile_suffix = "_staging"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("staging");
+        let config = settings.config_for_profile(Some("staging"));
         assert_eq!(config.profile_suffix.as_deref(), Some("_staging"));
     }
 
@@ -750,7 +931,7 @@ mod tests {
             emulator = true
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("local");
+        let config = settings.config_for_profile(Some("local"));
         assert!(config.emulator);
     }
 
@@ -762,14 +943,14 @@ mod tests {
             profile_suffix = "_staging"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("staging");
+        let config = settings.config_for_profile(Some("staging"));
         assert!(!config.emulator);
     }
 
     #[mz_ore::test]
     fn test_builtin_emulator_config_defaults_emulator_true() {
         let settings: ProjectSettings = toml::from_str("").unwrap();
-        let config = settings.config_for_profile(EMULATOR_PROFILE_NAME);
+        let config = settings.config_for_profile(Some(EMULATOR_PROFILE_NAME));
         assert!(config.emulator);
     }
 
@@ -781,7 +962,7 @@ mod tests {
             profile_suffix = "_local"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile(EMULATOR_PROFILE_NAME);
+        let config = settings.config_for_profile(Some(EMULATOR_PROFILE_NAME));
         // The user's entry wins, so `emulator` is whatever they set (default false).
         assert!(!config.emulator);
         assert_eq!(config.profile_suffix.as_deref(), Some("_local"));
@@ -795,7 +976,7 @@ mod tests {
             aws_profile = "prod-aws"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("prod");
+        let config = settings.config_for_profile(Some("prod"));
         assert!(config.profile_suffix.is_none());
         assert_eq!(config.security.aws_profile(), Some("prod-aws"));
     }
@@ -838,7 +1019,7 @@ mod tests {
             profile_suffix = "_prod"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("prod");
+        let config = settings.config_for_profile(Some("prod"));
         assert_eq!(config.profile_suffix.as_deref(), Some("_prod"));
         assert_eq!(config.security.aws_profile(), None);
     }
@@ -852,7 +1033,7 @@ mod tests {
             pg_host = "staging-replica.internal"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("staging");
+        let config = settings.config_for_profile(Some("staging"));
         assert_eq!(
             config.variables.get("cluster").map(|s| s.as_str()),
             Some("staging_cluster")
@@ -871,7 +1052,7 @@ mod tests {
             profile_suffix = "_prod"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("prod");
+        let config = settings.config_for_profile(Some("prod"));
         assert!(config.variables.is_empty());
     }
 
@@ -880,7 +1061,7 @@ mod tests {
         let toml = r#"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let config = settings.config_for_profile("nonexistent");
+        let config = settings.config_for_profile(Some("nonexistent"));
         assert!(config.variables.is_empty());
     }
 
@@ -894,7 +1075,7 @@ mod tests {
             ]
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let deps = settings.validate_dependencies().unwrap();
+        let deps = settings.resolve_dependencies(&BTreeMap::new()).unwrap();
         assert_eq!(deps.len(), 2);
         assert!(deps.iter().any(|d| d.object() == "customers"));
         assert!(deps.iter().any(|d| d.object() == "orders"));
@@ -905,7 +1086,12 @@ mod tests {
         let toml = r#"
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        assert!(settings.validate_dependencies().unwrap().is_empty());
+        assert!(
+            settings
+                .resolve_dependencies(&BTreeMap::new())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[mz_ore::test]
@@ -914,7 +1100,7 @@ mod tests {
             dependencies = ["public.orders"]
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let err = settings.validate_dependencies().unwrap_err();
+        let err = settings.resolve_dependencies(&BTreeMap::new()).unwrap_err();
         assert!(matches!(err, ConfigError::InvalidDependency { .. }));
     }
 
@@ -927,7 +1113,7 @@ mod tests {
             ]
         "#;
         let settings: ProjectSettings = toml::from_str(toml).unwrap();
-        let err = settings.validate_dependencies().unwrap_err();
+        let err = settings.resolve_dependencies(&BTreeMap::new()).unwrap_err();
         assert!(matches!(err, ConfigError::DuplicateDependency { .. }));
     }
 
@@ -1107,7 +1293,7 @@ mod tests {
     fn validate_dependencies_accepts_user_three_part() {
         let settings: ProjectSettings =
             toml::from_str(r#"dependencies = ["materialize.public.foo"]"#).unwrap();
-        let deps = settings.validate_dependencies().unwrap();
+        let deps = settings.resolve_dependencies(&BTreeMap::new()).unwrap();
         assert_eq!(deps.len(), 1);
         let dep = deps.iter().next().unwrap();
         assert_eq!(dep.database(), Some("materialize"));
@@ -1120,7 +1306,7 @@ mod tests {
         let settings: ProjectSettings =
             toml::from_str(r#"dependencies = ["mz_catalog.mz_objects", "pg_catalog.pg_class"]"#)
                 .unwrap();
-        let deps = settings.validate_dependencies().unwrap();
+        let deps = settings.resolve_dependencies(&BTreeMap::new()).unwrap();
         assert_eq!(deps.len(), 2);
         for dep in &deps {
             assert_eq!(dep.database(), None);
@@ -1130,14 +1316,14 @@ mod tests {
     #[mz_ore::test]
     fn validate_dependencies_rejects_non_system_two_part() {
         let settings: ProjectSettings = toml::from_str(r#"dependencies = ["public.foo"]"#).unwrap();
-        let err = settings.validate_dependencies().unwrap_err();
+        let err = settings.resolve_dependencies(&BTreeMap::new()).unwrap_err();
         assert!(matches!(err, ConfigError::InvalidDependency { .. }));
     }
 
     #[mz_ore::test]
     fn validate_dependencies_rejects_one_part() {
         let settings: ProjectSettings = toml::from_str(r#"dependencies = ["foo"]"#).unwrap();
-        let err = settings.validate_dependencies().unwrap_err();
+        let err = settings.resolve_dependencies(&BTreeMap::new()).unwrap_err();
         assert!(matches!(err, ConfigError::InvalidDependency { .. }));
     }
 
@@ -1146,7 +1332,7 @@ mod tests {
         let settings: ProjectSettings =
             toml::from_str(r#"dependencies = ["mz_catalog.mz_objects", "mz_catalog.mz_objects"]"#)
                 .unwrap();
-        let err = settings.validate_dependencies().unwrap_err();
+        let err = settings.resolve_dependencies(&BTreeMap::new()).unwrap_err();
         assert!(matches!(err, ConfigError::DuplicateDependency { .. }));
     }
 }

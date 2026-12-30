@@ -26,6 +26,15 @@ dependencies = [
 ]
 ```
 
+An entry can use [SQL variables](/developer-tools/mz-deploy/profiles/#sql-variables),
+so each environment can read from its own upstream:
+
+```toml
+dependencies = [
+    ":core_db.public.customers",
+]
+```
+
 Tables and sources that your project manages (created via `apply`) are
 auto-discovered and do not need to be declared.
 
@@ -48,9 +57,15 @@ mz-deploy lock
 This connects to your Materialize instance, fetches schemas, and writes
 `types.lock`.
 
-- Commit `types.lock` to version control.
+A profile that has a section in `project.toml` gets its own lock file, named
+`types.<profile>.lock`. Its suffix and variables can change which objects it
+reads, so one file cannot describe every environment. Profiles without a section
+share `types.lock`, which is also the fallback for a profile whose own file does
+not exist.
+
+- Commit all lock files to version control.
 - Re-run `mz-deploy lock` when external schemas change.
-- Without `types.lock`, `compile` cannot verify column names and types.
+- Without a lock file, `compile` cannot verify column names and types.
 
 ## Compile and validate
 
@@ -62,11 +77,25 @@ mz-deploy compile
 
 - Parses all SQL files.
 - Resolves inter-object dependencies (topological sort).
-- Type-checks every statement using `types.lock`.
+- Type-checks every statement using the lock file.
 - Skips unchanged objects via incremental caching.
 
 What it catches: parse errors, circular dependencies, type mismatches, and
 missing dependencies.
+
+If `project.toml` has profile sections, `compile` checks each of them. It also
+checks that objects with [per-profile files](/developer-tools/mz-deploy/profiles/#per-profile-file-overrides)
+have the same columns in every profile. `stage` and `apply` only look at the
+profile you deploy to, so run `compile` in CI first.
+
+Add a section for every profile you deploy, even an empty one such as `[prod]`.
+CI cannot check a profile that `project.toml` does not mention.
+
+To check a single profile, name it:
+
+```bash
+mz-deploy compile --profile staging
+```
 
 ```bash
 mz-deploy compile -v

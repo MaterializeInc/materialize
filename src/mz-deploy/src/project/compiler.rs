@@ -86,10 +86,11 @@ mod object_validation;
 pub(crate) mod typecheck;
 
 use super::error::{LoadError, ProjectError, ValidationError, ValidationErrors};
+use crate::project::ir::object_id::ObjectId;
 use crate::project::ir::{compiled, graph};
 use crate::project::syntax::input;
-use crate::project::syntax::parser::parse_statements_with_context;
-use crate::project::syntax::profile_files::collect_all_sql_files;
+use crate::project::syntax::parser::{parse_inactive_variant, parse_statements_with_context};
+use crate::project::syntax::profile_files::{collect_all_sql_files, resolve_variant};
 use crate::verbose;
 use cache::BuildArtifact;
 use cache::build_artifact::{CompiledObjectArtifact, CompiledObjectArtifactData, ObjectStateRow};
@@ -239,11 +240,11 @@ enum ObjectPlanResult {
 pub(crate) fn compile_sync<P: AsRef<Path>>(
     fs: &crate::fs::FileSystem,
     root: P,
-    profile: Option<&str>,
+    active_profile: Option<&str>,
     profile_suffix: Option<&str>,
     variables: &BTreeMap<String, String>,
 ) -> Result<graph::Project, ProjectError> {
-    compile_sync_with_stats(fs, root, profile, profile_suffix, variables)
+    compile_sync_with_stats(fs, root, active_profile, profile_suffix, variables)
         .map(|(project, _)| project)
 }
 
@@ -266,20 +267,36 @@ pub(crate) fn compile_sync<P: AsRef<Path>>(
 fn compile_sync_with_stats<P: AsRef<Path>>(
     fs: &crate::fs::FileSystem,
     root: P,
-    profile: Option<&str>,
+    active_profile: Option<&str>,
     profile_suffix: Option<&str>,
     variables: &BTreeMap<String, String>,
 ) -> Result<(graph::Project, CompileStats), ProjectError> {
-    // Internally we keep the profile name as a plain `&str` (empty when no
-    // profile is selected) and carry the "is a profile set?" bit separately
-    // for error display. The empty string can't collide with a real profile
-    // name (validation rejects it) and produces a stable cache namespace.
-    let profile_set = profile.is_some();
-    let profile = profile.unwrap_or("");
+    // The empty string can't collide with a real profile name (validation
+    // rejects it) and produces a stable cache namespace.
+    let profile_set = active_profile.is_some();
+    let profile = active_profile.unwrap_or("");
     let root = root.as_ref();
     let mut db =
         BuildArtifact::open(root, profile, profile_suffix, variables).map_err(LoadError::from)?;
     let discovery = discover_project(fs, root, profile_suffix, variables, profile_set, &mut db)?;
+
+    let other_profile_objects = discovery
+        .object_descriptors
+        .iter()
+        .filter(|d| {
+            let tags = d.variants.iter().map(|v| (v.profile.as_deref(), ()));
+            resolve_variant(active_profile, tags).is_none()
+        })
+        .map(|d| {
+            let id = ObjectId::new(
+                d.db_name.clone(),
+                d.schema_name.clone(),
+                d.object_name.clone(),
+            );
+            let tags = d.variants.iter().filter_map(|v| v.profile.clone());
+            (id, tags.collect())
+        })
+        .collect();
 
     let variant_paths: BTreeSet<PathBuf> = discovery
         .object_descriptors
@@ -382,9 +399,8 @@ fn compile_sync_with_stats<P: AsRef<Path>>(
                     descriptor,
                     object_key,
                     fingerprint,
-                    profile,
+                    active_profile,
                     variables,
-                    profile_set,
                     &miss_file_entries,
                 )
             })
@@ -438,6 +454,7 @@ fn compile_sync_with_stats<P: AsRef<Path>>(
     }
 
     let mut project = graph::Project::from(compiled_project);
+    project.other_profile_objects = other_profile_objects;
     project.compile_dirty = miss_keys.iter().filter_map(|k| k.parse().ok()).collect();
 
     // Advisory persist for LSP consumption — failure is logged, not fatal.
@@ -832,11 +849,18 @@ enum ObjectCompileFailure {
 /// This function is pure (no database writes) and runs in parallel via rayon.
 fn compile_object_uncached(
     descriptor: ObjectDescriptor,
-    profile: &str,
+    active_profile: Option<&str>,
     variables: &BTreeMap<String, String>,
-    profile_set: bool,
     file_entries: &BTreeMap<PathBuf, String>,
 ) -> Result<Option<CachedTypedObject>, ObjectCompileFailure> {
+    let active_path = resolve_variant(
+        active_profile,
+        descriptor
+            .variants
+            .iter()
+            .map(|v| (v.profile.as_deref(), &v.path)),
+    )
+    .cloned();
     let mut variants = Vec::new();
     for variant in descriptor.variants {
         let sql = file_entries.get(&variant.path).cloned().ok_or_else(|| {
@@ -847,9 +871,18 @@ fn compile_object_uncached(
                 .into(),
             )
         })?;
-        let statements =
+        let statements = if Some(&variant.path) == active_path.as_ref() {
+            let profile_set = active_profile.is_some();
             parse_statements_with_context(&sql, variant.path.clone(), variables, profile_set)
-                .map_err(|err| ObjectCompileFailure::Project(err.into()))?;
+                .map(Some)
+        } else {
+            parse_inactive_variant(&sql, variant.path.clone(), variables)
+        };
+        let Some(statements) =
+            statements.map_err(|err| ObjectCompileFailure::Project(err.into()))?
+        else {
+            continue;
+        };
         variants.push(input::ObjectVariant {
             path: variant.path,
             profile: variant.profile,
@@ -869,7 +902,7 @@ fn compile_object_uncached(
         variants,
     };
 
-    match compiled::DatabaseObject::validate(raw_object, profile) {
+    match compiled::DatabaseObject::validate(raw_object, active_profile) {
         Ok(Some(typed_object)) => Ok(Some(CachedTypedObject {
             db_name: descriptor.db_name,
             schema_name: descriptor.schema_name,
@@ -890,13 +923,12 @@ fn compile_object(
     descriptor: ObjectDescriptor,
     object_key: String,
     fingerprint: String,
-    profile: &str,
+    active_profile: Option<&str>,
     variables: &BTreeMap<String, String>,
-    profile_set: bool,
     file_entries: &BTreeMap<PathBuf, String>,
 ) -> ObjectCompileResult {
     let compiled =
-        match compile_object_uncached(descriptor, profile, variables, profile_set, file_entries) {
+        match compile_object_uncached(descriptor, active_profile, variables, file_entries) {
             Ok(compiled) => compiled,
             Err(ObjectCompileFailure::Validation(errs)) => {
                 return ObjectCompileResult::ValidationErr(errs);

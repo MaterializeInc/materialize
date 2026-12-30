@@ -81,6 +81,7 @@
 
 use crate::project::compiler::cache::ProjectCache;
 use crate::project::ir::object_id::ObjectId;
+use crate::project::syntax::profile_files::parse_file_stem;
 use crate::types::{ColumnType, ObjectKind, Types};
 use mz_sql_lexer::keywords::KEYWORDS;
 use ropey::Rope;
@@ -135,7 +136,10 @@ fn resolve_context<'a>(
     let file_object = file_uri
         .to_file_path()
         .ok()
-        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .and_then(|p| {
+            let stem = p.file_stem()?.to_string_lossy();
+            Some(parse_file_stem(&stem).0.to_string())
+        })
         .and_then(|object_name| {
             let file_object_id =
                 ObjectId::new(default_db.clone(), default_schema.clone(), object_name);
@@ -808,7 +812,7 @@ mod tests {
         .unwrap();
         let cache = build_cache(&root);
 
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
         let uri = Url::from_file_path(root.path().join("models/mydb/public/foo.sql")).unwrap();
         let items = object_completions(&cache, Some(&types_cache), &uri, root.path(), &no_prefix());
 
@@ -1025,7 +1029,7 @@ mod tests {
             )],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         let uri = Url::from_file_path(root.path().join("models/mydb/compute/v.sql")).unwrap();
         let items = column_completions(&cache, Some(&types_cache), &uri, root.path(), &no_prefix());
@@ -1061,7 +1065,7 @@ mod tests {
             )],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         let prefix = PrefixContext { dots: 0, text: "i" };
         let uri = Url::from_file_path(root.path().join("models/mydb/compute/v.sql")).unwrap();
@@ -1122,7 +1126,7 @@ mod tests {
             ],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         let uri = Url::from_file_path(root.path().join("models/mydb/compute/v.sql")).unwrap();
         let items = column_completions(&cache, Some(&types_cache), &uri, root.path(), &no_prefix());
@@ -1158,7 +1162,7 @@ mod tests {
             )],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         // "storage.foo" qualified with schema — 2 parts resolves to (default_db, schema, object).
         let prefix = PrefixContext {
@@ -1203,7 +1207,7 @@ mod tests {
             )],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         let prefix = PrefixContext {
             dots: 2,
@@ -1247,7 +1251,7 @@ mod tests {
             )],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         let prefix = PrefixContext {
             dots: 3,
@@ -1296,7 +1300,7 @@ mod tests {
             ],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         // "other" is not a dependency of "v" — qualified as schema.object.
         let prefix = PrefixContext {
@@ -1331,7 +1335,7 @@ mod tests {
         // types.lock exists but has no columns for foo.
         write_types_lock(root.path(), &[]);
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         // Must use schema-qualified since foo is in storage schema, not compute.
         let prefix = PrefixContext {
@@ -1370,7 +1374,7 @@ mod tests {
             )],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         // Uppercase "I" should match "id".
         let prefix = PrefixContext {
@@ -1419,7 +1423,7 @@ mod tests {
             )],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         let uri = Url::from_file_path(root.path().join("models/mydb/compute/v.sql")).unwrap();
         let items = column_completions(&cache, Some(&types_cache), &uri, root.path(), &no_prefix());
@@ -1459,7 +1463,7 @@ mod tests {
             )],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         let uri = Url::from_file_path(root.path().join("models/mydb/compute/v.sql")).unwrap();
         let col_items =
@@ -1511,7 +1515,7 @@ mod tests {
             )],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         // Typing "o." should resolve via alias to orders.
         let prefix = PrefixContext {
@@ -1556,7 +1560,7 @@ mod tests {
             )],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         // Typing "orders." should resolve via bare table name.
         let prefix = PrefixContext {
@@ -1607,7 +1611,7 @@ mod tests {
             ],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         // "other" is not a dependency — alias resolves to it but dep check fails.
         let prefix = PrefixContext {
@@ -1648,7 +1652,7 @@ mod tests {
             ],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         let uri = Url::from_file_path(root.path().join("models/mydb/compute/v.sql")).unwrap();
 
@@ -1705,7 +1709,7 @@ mod tests {
             )],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         // Lowercase "o." should match uppercase alias "O".
         let prefix = PrefixContext {
@@ -1735,7 +1739,7 @@ mod tests {
             &[("mydb", "storage", "t", "table", &[("id", "integer", false)])],
         );
         let cache = build_cache(&root);
-        let types_cache = crate::types::load_types_lock(root.path()).unwrap();
+        let types_cache = crate::types::load_types_lock(root.path(), None).unwrap();
 
         // CREATE TABLE has no query — alias map is empty, falls back to normal behavior.
         // "t." with 1 dot resolves to ObjectId(mydb, storage, t) via fallback.
