@@ -4,6 +4,10 @@ targets = [
     "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
 ]
+# libduckdb-sys's build script downloads DuckDB with ureq, whose `rustls`
+# feature selects ring. It runs at build time only and is not linked into any
+# binary, so keep it out of the ring ban below.
+exclude = ["ureq"]
 
 [bans]
 multiple-versions = "deny"
@@ -162,7 +166,7 @@ skip = [
     # gcp_auth → hyper-rustls → rustls-native-certs pulls newer versions
     # while native-tls still pulls older versions.
     { name = "core-foundation", version = "0.10.1" },
-    # aws-lc-rs (via jsonwebtoken 10) and ring pull different `untrusted`.
+    # aws-lc-rs and rustls-webpki pull different `untrusted`.
     { name = "untrusted", version = "0.7.1" },
     # Held back by lazy_static 1.5.1.
     { name = "spin", version = "0.9.9" },
@@ -266,8 +270,6 @@ wrappers = [
     "tracing-log",
     "tracing",
     "tungstenite",
-    "ureq",
-    "ureq-proto",
     "zopfli",
 ]
 
@@ -298,6 +300,10 @@ wrappers = [
 # builds.
 [[bans.deny]]
 name = "bzip2-sys"
+
+# Use aws-lc-rs, the rustls provider `mz_ore::crypto` installs.
+[[bans.deny]]
+name = "ring"
 
 # We shouldn't manually vendor `protoc`, instead rely on it through `mz-build-tools`.
 [[bans.deny]]
@@ -354,13 +360,6 @@ allow = [
 ]
 # copyleft is denied by default
 private = { ignore = true }
-[[licenses.clarify]]
-name = "ring"
-expression = "ISC"
-license-files = [
-    { path = "LICENSE", hash = 0xbd0eed23 }
-]
-
 [sources]
 unknown-git = "deny"
 unknown-registry = "deny"
