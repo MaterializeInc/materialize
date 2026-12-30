@@ -567,6 +567,9 @@ impl MirRelationExpr {
                 rows: Ok(rows),
                 typ,
             } => {
+                if rows.is_empty() || (rows.len() == 1 && rows[0].1 == Diff::ONE) {
+                    return vec![vec![]];
+                }
                 let n_cols = typ.arity();
                 // If the `i`th entry is `Some`, then we have not yet observed non-uniqueness in the `i`th column.
                 let mut unique_values_per_col = vec![Some(BTreeSet::<Datum>::default()); n_cols];
@@ -582,22 +585,18 @@ impl MirRelationExpr {
                         }
                     }
                 }
-                if rows.len() == 0 || (rows.len() == 1 && rows[0].1 == Diff::ONE) {
-                    vec![vec![]]
-                } else {
-                    // XXX - Multi-column keys are not detected.
-                    typ.keys
-                        .iter()
-                        .cloned()
-                        .chain(
-                            unique_values_per_col
-                                .into_iter()
-                                .enumerate()
-                                .filter(|(_idx, unique_vals)| unique_vals.is_some())
-                                .map(|(idx, _)| vec![idx]),
-                        )
-                        .collect()
-                }
+                // XXX - Multi-column keys are not detected.
+                typ.keys
+                    .iter()
+                    .cloned()
+                    .chain(
+                        unique_values_per_col
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(_idx, unique_vals)| unique_vals.is_some())
+                            .map(|(idx, _)| vec![idx]),
+                    )
+                    .collect()
             }
             Constant { rows: Err(_), typ } | Get { typ, .. } => typ.keys.clone(),
             Threshold { .. } | ArrangeBy { .. } => input_keys.next().unwrap().clone(),
@@ -4220,6 +4219,16 @@ mod tests {
 
         let r = finishing.finish_incremental_inner(batch, max_result_size);
         assert!(r.unwrap_err().contains("total result exceeds max size"));
+    }
+
+    #[mz_ore::test]
+    fn constant_empty_key_depends_on_multiplicity() {
+        let typ = ReprRelationType::new(vec![ReprScalarType::Int64.nullable(false)]);
+        let one = MirRelationExpr::constant(vec![vec![Datum::Int64(1)]], typ.clone());
+        assert_eq!(one.typ().keys, vec![Vec::<usize>::new()]);
+        let repeated =
+            MirRelationExpr::constant_diff(vec![(vec![Datum::Int64(1)], Diff::from(2))], typ);
+        assert!(repeated.typ().keys.is_empty());
     }
 }
 
