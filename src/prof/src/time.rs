@@ -16,7 +16,7 @@
 use std::os::raw::c_int;
 
 use anyhow::bail;
-use pprof::ProfilerGuard;
+use pprof::ProfilerGuardBuilder;
 use pprof_util::{StackProfile, WeightedStack};
 use tokio::time::{self, Duration};
 
@@ -36,7 +36,15 @@ pub async unsafe fn prof_time(
         bail!("Sub-microsecond intervals are not supported.");
     }
     let sample_freq = c_int::try_from(sample_freq)?;
-    let pg = ProfilerGuard::new(sample_freq)?;
+    // NOTE: A sample that lands while libgcc's unwinder jumps to a landing pad
+    // sees unwind tables that no longer match the stack, and unwinding it
+    // segfaults. The blocklist matches substrings of every loaded object's full
+    // path, the executable's included, and only covers libgcc_s if it is loaded
+    // as a shared object.
+    let pg = ProfilerGuardBuilder::default()
+        .frequency(sample_freq)
+        .blocklist(&["libgcc_s.so"])
+        .build()?;
     time::sleep(total_time).await;
     let builder = pg.report();
     let report = builder.build_unresolved()?;
