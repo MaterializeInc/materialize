@@ -130,6 +130,9 @@ pub fn format_str(
         // does.
         Some(l) => {
             let l = usize::cast_from(l.into_u32());
+            if s.len() <= l {
+                return Ok(s);
+            }
             match s.char_indices().nth(l) {
                 None => s,
                 Some((idx, _)) => {
@@ -152,6 +155,17 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn varchar_length_counts_characters() {
+        let length = Some(VarCharMaxLength(3));
+        for value in ["", "abc", "aé", "aé日"] {
+            assert_eq!(format_str(value, length, true).unwrap(), value);
+        }
+        assert_eq!(format_str("aé日 ", length, true).unwrap(), "aé日");
+        assert_eq!(format_str("aé日x", length, false).unwrap(), "aé日");
+        assert!(format_str("aé日x", length, true).is_err());
+    }
 
     proptest! {
         #[mz_ore::test]
