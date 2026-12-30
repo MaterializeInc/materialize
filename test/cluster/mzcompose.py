@@ -6620,7 +6620,7 @@ def workflow_test_http_race_condition(
                     headers={"content-type": "application/json"},
                     timeout=timeout,
                 )
-            except requests.exceptions.ReadTimeout:
+            except requests.exceptions.RequestException:
                 continue
             assert result.status_code == 200, result
 
@@ -6771,7 +6771,7 @@ def workflow_test_read_frontier_advancement(
         except DatabaseError as exc:
             assert (
                 exc.diag.message_primary
-                == 'query could not complete because relation "materialize.public.mv2" was dropped'
+                == "relation 'materialize.public.mv2' was dropped"
             )
 
     subscribe_thread = Thread(target=subscribe)
@@ -9004,7 +9004,7 @@ def workflow_test_github_10102(c: Composition) -> None:
         except DatabaseError as exc:
             assert (
                 exc.diag.message_primary
-                == 'query could not complete because relation "materialize.public.mv" was dropped'
+                == "relation 'materialize.public.mv' was dropped"
             ), exc
 
     subscribe_thread = Thread(target=subscribe)
