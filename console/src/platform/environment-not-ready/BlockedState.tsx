@@ -20,6 +20,7 @@ import { useAtomValue } from "jotai";
 import React, { PropsWithChildren } from "react";
 import { Link } from "react-router-dom";
 
+import { useSegment } from "~/analytics/segment";
 import {
   canManageBilling,
   hasEnvironmentWritePermission,
@@ -33,7 +34,10 @@ import { AppConfigSwitch } from "~/config/AppConfigSwitch";
 import { User } from "~/external-library-wrappers/frontegg";
 import { useFlags } from "~/hooks/useFlags";
 import docUrls from "~/mz-doc-urls.json";
-import { currentEnvironmentState } from "~/store/environments";
+import {
+  currentEnvironmentState,
+  numTotalEnvironmentsState,
+} from "~/store/environments";
 import { MaterializeTheme } from "~/theme";
 
 const BlockedContent = ({
@@ -96,7 +100,23 @@ function useNetworkPolicyBlock(): NetworkBlockedDetails | null {
   return null;
 }
 
+/**
+ * This notice replaces every region page, so an organization that is blocked
+ * before enabling its first region never reaches the Enable region page.
+ */
+const useTrackBlockedFromFirstRegion = () => {
+  const { track } = useSegment();
+  const hasNoRegions = useAtomValue(numTotalEnvironmentsState) === 0;
+  const hasTracked = React.useRef(false);
+  React.useEffect(() => {
+    if (!hasNoRegions || hasTracked.current) return;
+    hasTracked.current = true;
+    track("Enable Region Unavailable", { reason: "organization_blocked" });
+  }, [hasNoRegions, track]);
+};
+
 const BlockedStateContent = ({ user }: { user: User }) => {
+  useTrackBlockedFromFirstRegion();
   const { colors } = useTheme<MaterializeTheme>();
   const { organization } = useCurrentOrganization();
   const isTrialCustomer = organization?.subscription?.type === "evaluation";

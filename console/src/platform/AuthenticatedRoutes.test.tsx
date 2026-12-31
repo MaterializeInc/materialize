@@ -82,6 +82,11 @@ vi.mock("~/hooks/useFlags", () => ({
   useFlags: () => mockFlags,
 }));
 
+const mockTrack = vi.hoisted(() => vi.fn());
+vi.mock("~/analytics/segment", () => ({
+  useSegment: () => ({ track: mockTrack }),
+}));
+
 const SELF_MANAGED_REGION_ID = "local/flexible-deployment";
 const SELF_MANAGED_REGION_SLUG = "local-flexible-deployment";
 
@@ -100,6 +105,7 @@ describe("AuthenticatedRoutes", () => {
 
   afterEach(() => {
     vi.mocked(useAuthUser).mockReset();
+    mockTrack.mockClear();
   });
 
   const renderHomeWithPermissions = (keys: string[]) => {
@@ -185,6 +191,9 @@ describe("AuthenticatedRoutes", () => {
       expect(
         screen.getByText("Your Materialize plan has lapsed or is upgrading"),
       ).toBeVisible();
+      expect(mockTrack.mock.calls).toEqual([
+        ["Enable Region Unavailable", { reason: "organization_blocked" }],
+      ]);
 
       server.use(
         buildCloudOrganizationsResponse({

@@ -29,6 +29,11 @@ import {
 
 import BlockedState from "./BlockedState";
 
+const mockTrack = vi.hoisted(() => vi.fn());
+vi.mock("~/analytics/segment", () => ({
+  useSegment: () => ({ track: mockTrack }),
+}));
+
 const renderBlockedState = (initializeState: InitializeStateFn) => {
   renderComponent(<BlockedState />, { initializeState });
 };
@@ -105,6 +110,8 @@ describe("BlockedState", () => {
       }),
     );
     expect(await screen.findByText("Your trial has ended")).toBeVisible();
+    // The organization already has a region.
+    expect(mockTrack).not.toHaveBeenCalled();
   });
 
   it("displays a network policy blocked state for IPv4 users", async () => {

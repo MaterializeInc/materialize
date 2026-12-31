@@ -40,7 +40,6 @@ interface Props extends ButtonProps {
   regionId: string | null;
   createRegion: CreateRegion;
   creatingRegionId?: string;
-  tenantIsBlocked?: boolean;
   user: User;
 }
 
@@ -91,15 +90,10 @@ const CreateEnvironmentModal = ({
   );
 };
 
-type DisabledReason =
-  | "not_admin"
-  | "organization_blocked"
-  | "max_environments"
-  | "no_region_selected";
+type DisabledReason = "not_admin" | "max_environments" | "no_region_selected";
 
 const DISABLED_MESSAGES: Record<DisabledReason, string> = {
   not_admin: "Only admins can enable new regions.",
-  organization_blocked: "Your organization is blocked.",
   max_environments:
     "You have already enabled the maximum allowed number of regions for your account. Contact support to raise your limit.",
   no_region_selected: "Select a region to continue.",
@@ -127,7 +121,6 @@ const CreateEnvironmentButton = (props: Props) => {
     regionId: selectedRegionId,
     creatingRegionId,
     createRegion,
-    tenantIsBlocked,
     ...buttonProps
   } = props;
 
@@ -139,7 +132,6 @@ const CreateEnvironmentButton = (props: Props) => {
   let disabledReason: DisabledReason | undefined;
   if (creatingThisRegion) disabledReason = undefined;
   else if (!canWriteEnvironments) disabledReason = "not_admin";
-  else if (tenantIsBlocked) disabledReason = "organization_blocked";
   else if (exceededMaxEnvironments) disabledReason = "max_environments";
   else if (selectedRegionId === null) disabledReason = "no_region_selected";
 

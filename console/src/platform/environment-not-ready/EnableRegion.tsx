@@ -28,7 +28,6 @@ import {
   currentRegionIdAtom,
   useEnvironmentsWithHealth,
 } from "~/store/environments";
-import { useIsCurrentOrganizationBlocked } from "~/store/organization";
 import { MaterializeTheme } from "~/theme";
 
 import ContactSalesCta from "./ContactSalesCta";
@@ -47,7 +46,6 @@ const EnableRegionContent = ({ user }: { user: User }) => {
   const { creatingRegionId, createRegion } = useCreateEnvironment();
   const [currentRegionId] = useAtom(currentRegionIdAtom);
   const [cloudRegions] = useAtom(cloudRegionsSelector);
-  const isOrganizationBlocked = useIsCurrentOrganizationBlocked();
   const flags = useFlags();
 
   const availableRegions = Array.from(cloudRegions.keys());
@@ -136,7 +134,6 @@ const EnableRegionContent = ({ user }: { user: User }) => {
               regionId={selectedRegion}
               createRegion={createRegion}
               creatingRegionId={creatingRegionId}
-              tenantIsBlocked={isOrganizationBlocked}
               size="md"
               variant="primary"
               user={user}
@@ -201,7 +198,6 @@ const EnableRegionContent = ({ user }: { user: User }) => {
               regionId={currentRegionId}
               createRegion={createRegion}
               creatingRegionId={creatingRegionId}
-              tenantIsBlocked={isOrganizationBlocked}
               size="lg"
               user={user}
             />
