@@ -158,9 +158,12 @@ where
         + 'static,
 {
     fn debug_json(&self) -> serde_json::Value {
-        let l = serde_json::to_value(&self.lower).expect("valid json");
-        let u = serde_json::to_value(&self.upper).expect("valid json");
-        serde_json::json!({"lower": l, "upper": u})
+        // `INSPECT SHARD` returns this as `jsonb`, which can't hold every float as a number.
+        let to_json = |bound: &T| match serde_json::to_value(bound).expect("valid json") {
+            serde_json::Value::Number(n) if n.is_f64() => n.to_string().into(),
+            value => value,
+        };
+        serde_json::json!({"lower": to_json(&self.lower), "upper": to_json(&self.upper)})
     }
 
     fn into_columnar_stats(self) -> ColumnarStats {
