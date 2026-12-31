@@ -14,7 +14,9 @@ import { useAtom, useSetAtom } from "jotai";
 import retry from "p-retry";
 import React from "react";
 
+import { useSegment } from "~/analytics/segment";
 import { createRegion } from "~/api/cloudGlobalApi";
+import { OpenApiFetchError } from "~/api/OpenApiFetchError";
 import { cloudRegionsSelector } from "~/store/cloudRegions";
 import {
   currentRegionIdAtom,
@@ -30,6 +32,7 @@ export type CreateRegion = (regionId: string) => Promise<void>;
 const useCreateEnvironment = () => {
   const [creatingRegionId, setCreatingRegionId] = React.useState<string>();
 
+  const { track } = useSegment();
   const toast = useToast({ position: "top" });
   const [cloudRegions] = useAtom(cloudRegionsSelector);
   const setCurrentRegion = useSetAtom(currentRegionIdAtom);
@@ -50,6 +53,7 @@ const useCreateEnvironment = () => {
           // 5 tries total, no backoff
           { retries: 4, minTimeout: 0, factor: 1 },
         );
+        track("Enable Region Succeeded", { regionId });
         // A poll already in flight may still report the region as disabled.
         await queryClient.cancelQueries({
           queryKey: environmentQueryKeys.allEnvironmentHealth(),
@@ -58,6 +62,10 @@ const useCreateEnvironment = () => {
       } catch (error) {
         Sentry.captureException(error);
         console.error(error);
+        track("Enable Region Failed", {
+          regionId,
+          status: error instanceof OpenApiFetchError ? error.status : undefined,
+        });
         setCreatingRegionId(undefined);
         toast({
           title: "Failed to enable region.",
@@ -65,7 +73,7 @@ const useCreateEnvironment = () => {
         });
       }
     },
-    [cloudRegions, markCreating, queryClient, setCurrentRegion, toast],
+    [cloudRegions, markCreating, queryClient, setCurrentRegion, toast, track],
   );
 
   const [newEnvironment] = useAtom(

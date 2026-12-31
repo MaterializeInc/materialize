@@ -12,6 +12,7 @@ import { useAtom } from "jotai";
 import React from "react";
 import { Link, Navigate } from "react-router-dom";
 
+import { useSegment } from "~/analytics/segment";
 import { hasDatabaseAccessPermission } from "~/api/auth";
 import ErrorBox from "~/components/ErrorBox";
 import { RegionSelectorForm } from "~/components/RegionSelectorForm";
@@ -42,6 +43,7 @@ const LoadingState = () => (
 const EnableRegionContent = ({ user }: { user: User }) => {
   const { colors } = useTheme<MaterializeTheme>();
   const environments = useEnvironmentsWithHealth();
+  const { track } = useSegment();
   const { creatingRegionId, createRegion } = useCreateEnvironment();
   const [currentRegionId] = useAtom(currentRegionIdAtom);
   const [cloudRegions] = useAtom(cloudRegionsSelector);
@@ -119,7 +121,10 @@ const EnableRegionContent = ({ user }: { user: User }) => {
         <VStack spacing={8} alignItems="flex-start" width="100%">
           <RegionSelectorForm
             options={availableRegions}
-            onChange={setSelectedRegion}
+            onChange={(regionId) => {
+              setSelectedRegion(regionId);
+              track("Enable Region Selected", { regionId });
+            }}
           />
           <HStack
             alignItems="flex-end"

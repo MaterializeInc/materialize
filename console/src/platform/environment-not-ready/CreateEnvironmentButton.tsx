@@ -25,6 +25,7 @@ import {
 import { useAtom } from "jotai";
 import React from "react";
 
+import { useSegment } from "~/analytics/segment";
 import { hasEnvironmentWritePermission } from "~/api/auth";
 import { Modal } from "~/components/Modal";
 import { User } from "~/external-library-wrappers/__mocks__/frontegg";
@@ -90,6 +91,20 @@ const CreateEnvironmentModal = ({
   );
 };
 
+type DisabledReason =
+  | "not_admin"
+  | "organization_blocked"
+  | "max_environments"
+  | "no_region_selected";
+
+const DISABLED_MESSAGES: Record<DisabledReason, string> = {
+  not_admin: "Only admins can enable new regions.",
+  organization_blocked: "Your organization is blocked.",
+  max_environments:
+    "You have already enabled the maximum allowed number of regions for your account. Contact support to raise your limit.",
+  no_region_selected: "Select a region to continue.",
+};
+
 /*
  * Button that creates an environment for given region.
  * Creation is handled by the useCreateEnvironment hook,
@@ -98,6 +113,9 @@ const CreateEnvironmentModal = ({
  */
 const CreateEnvironmentButton = (props: Props) => {
   const flags = useFlags();
+  const { colors } = useTheme<MaterializeTheme>();
+  const { track } = useSegment();
+  const messageId = React.useId();
   const canWriteEnvironments = hasEnvironmentWritePermission(props.user);
   const [numTotalEnvironments] = useAtom(numTotalEnvironmentsState);
   const {
@@ -118,7 +136,24 @@ const CreateEnvironmentButton = (props: Props) => {
     numTotalEnvironments !== undefined &&
     numTotalEnvironments >= flags["max-environments"];
 
+  let disabledReason: DisabledReason | undefined;
+  if (creatingThisRegion) disabledReason = undefined;
+  else if (!canWriteEnvironments) disabledReason = "not_admin";
+  else if (tenantIsBlocked) disabledReason = "organization_blocked";
+  else if (exceededMaxEnvironments) disabledReason = "max_environments";
+  else if (selectedRegionId === null) disabledReason = "no_region_selected";
+
+  const trackedReason = React.useRef<DisabledReason>(undefined);
+  React.useEffect(() => {
+    // Every visit starts with no region selected, so that isn't worth an event.
+    if (!disabledReason || disabledReason === "no_region_selected") return;
+    if (trackedReason.current === disabledReason) return;
+    trackedReason.current = disabledReason;
+    track("Enable Region Unavailable", { reason: disabledReason });
+  }, [disabledReason, track]);
+
   const onClick = () => {
+    track("Enable Region Clicked", { regionId: selectedRegionId });
     // Unless this is the first region for the organization, ask for additional
     // confirmation that the user intends to enable the region, to minimize the
     // chance of a user accidentally accruing charges for an unnecessary region.
@@ -131,32 +166,32 @@ const CreateEnvironmentButton = (props: Props) => {
 
   return (
     <>
-      <Button
-        alignSelf="flex-end"
-        {...buttonProps}
-        isLoading={creatingThisRegion}
-        spinner={<Spinner size="sm" />}
-        variant="primary"
-        isDisabled={
-          selectedRegionId == null ||
-          !canWriteEnvironments ||
-          !!creatingThisRegion ||
-          !!tenantIsBlocked ||
-          exceededMaxEnvironments
-        }
-        onClick={onClick}
-        title={
-          !canWriteEnvironments
-            ? "Only admins can enable new regions."
-            : exceededMaxEnvironments
-              ? "You have already enabled the maximum allowed number of regions for your account. Contact support to raise your limit."
-              : selectedRegionId
-                ? `Enable ${selectedRegionId}`
-                : "Please select a region"
-        }
-      >
-        Get started with Materialize
-      </Button>
+      <VStack alignSelf="flex-end" alignItems="flex-start" spacing="2">
+        {/* Keeps its line when empty, so the button doesn't move on selection. */}
+        <Text
+          id={messageId}
+          textStyle="text-small"
+          color={colors.foreground.secondary}
+          // Wraps to the width of the button.
+          width="min-content"
+          minWidth="100%"
+          minHeight="4"
+        >
+          {disabledReason && DISABLED_MESSAGES[disabledReason]}
+        </Text>
+        <Button
+          {...buttonProps}
+          isLoading={creatingThisRegion}
+          spinner={<Spinner size="sm" />}
+          variant="primary"
+          isDisabled={!!disabledReason || creatingThisRegion}
+          onClick={onClick}
+          title={disabledReason ? undefined : `Enable ${selectedRegionId}`}
+          aria-describedby={disabledReason ? messageId : undefined}
+        >
+          Get started with Materialize
+        </Button>
+      </VStack>
       {isConfirmOpen && (
         <CreateEnvironmentModal
           regionId={selectedRegionId}

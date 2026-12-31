@@ -1,0 +1,169 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { http, HttpResponse } from "msw";
+import React from "react";
+
+import server from "~/api/mocks/server";
+import { dummyValidUser } from "~/external-library-wrappers/__mocks__/frontegg";
+import {
+  type ITeamUserPermission,
+  User,
+} from "~/external-library-wrappers/frontegg";
+import {
+  disabledEnvironment,
+  renderComponent,
+  setFakeEnvironment,
+} from "~/test/utils";
+
+import EnableRegion from "./EnableRegion";
+
+const { mockTrack, mockFlags } = vi.hoisted(() => ({
+  mockTrack: vi.fn(),
+  mockFlags: {} as Record<string, number>,
+}));
+vi.mock("~/analytics/segment", () => ({
+  useSegment: () => ({ track: mockTrack }),
+}));
+vi.mock("~/hooks/useFlags", () => ({
+  useFlags: () => mockFlags,
+}));
+
+const REGION_ID = "aws/us-east-1";
+
+const memberUser: User = {
+  ...dummyValidUser,
+  permissions: [
+    { key: "materialize.environment.read" },
+    { key: "materialize.database.access" },
+  ] as ITeamUserPermission[],
+};
+
+const renderEnableRegion = (user: User = dummyValidUser) =>
+  renderComponent(<EnableRegion user={user} />, {
+    initializeState: ({ set }) =>
+      setFakeEnvironment(set, REGION_ID, disabledEnvironment),
+  });
+
+const findButton = () =>
+  screen.findByRole("button", { name: "Get started with Materialize" });
+
+const respondToEnableRegion = (status: number) => {
+  let requests = 0;
+  server.use(
+    http.patch("*/api/region/:cloudProvider/:region", () => {
+      requests += 1;
+      return HttpResponse.json({}, { status });
+    }),
+  );
+  return () => requests;
+};
+
+const enableRegion = async () => {
+  const user = userEvent.setup();
+  await renderEnableRegion();
+  await user.click(await screen.findByLabelText(REGION_ID));
+  await user.click(await findButton());
+};
+
+describe("EnableRegion", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    mockTrack.mockClear();
+    delete mockFlags["max-environments"];
+  });
+
+  it("asks for a region until one is selected", async () => {
+    const user = userEvent.setup();
+    await renderEnableRegion();
+
+    const button = await findButton();
+    expect(button).toBeDisabled();
+    expect(button).toHaveAccessibleDescription("Select a region to continue.");
+    expect(screen.getByText("Select a region to continue.")).toBeVisible();
+    expect(mockTrack).not.toHaveBeenCalled();
+
+    await user.click(screen.getByLabelText(REGION_ID));
+
+    expect(button).toBeEnabled();
+    expect(
+      screen.queryByText("Select a region to continue."),
+    ).not.toBeInTheDocument();
+    expect(mockTrack.mock.calls).toEqual([
+      ["Enable Region Selected", { regionId: REGION_ID }],
+    ]);
+  });
+
+  it("tells a member why they can't enable a region, and tracks it once", async () => {
+    const user = userEvent.setup();
+    await renderEnableRegion(memberUser);
+
+    expect(await findButton()).toBeDisabled();
+    expect(
+      screen.getByText("Only admins can enable new regions."),
+    ).toBeVisible();
+
+    await user.click(screen.getByLabelText(REGION_ID));
+
+    expect(await findButton()).toBeDisabled();
+    expect(
+      mockTrack.mock.calls.filter(
+        ([event]) => event === "Enable Region Unavailable",
+      ),
+    ).toEqual([["Enable Region Unavailable", { reason: "not_admin" }]]);
+  });
+
+  it("tells the user when the region limit is reached", async () => {
+    mockFlags["max-environments"] = 0;
+    await renderEnableRegion();
+
+    expect(await findButton()).toBeDisabled();
+    expect(
+      screen.getByText("maximum allowed number of regions", { exact: false }),
+    ).toBeVisible();
+    expect(mockTrack).toHaveBeenCalledWith("Enable Region Unavailable", {
+      reason: "max_environments",
+    });
+  });
+
+  it("tracks the click and the successful request", async () => {
+    respondToEnableRegion(200);
+    await enableRegion();
+
+    await waitFor(() =>
+      expect(mockTrack).toHaveBeenCalledWith("Enable Region Succeeded", {
+        regionId: REGION_ID,
+      }),
+    );
+    expect(mockTrack).toHaveBeenCalledWith("Enable Region Clicked", {
+      regionId: REGION_ID,
+    });
+    expect(mockTrack).not.toHaveBeenCalledWith(
+      "Enable Region Failed",
+      expect.anything(),
+    );
+  });
+
+  it("tracks one failure once every retry has failed", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const requestCount = respondToEnableRegion(500);
+    await enableRegion();
+
+    expect(await screen.findByText("Failed to enable region.")).toBeVisible();
+    expect(requestCount()).toBe(5);
+    expect(
+      mockTrack.mock.calls.filter(
+        ([event]) => event === "Enable Region Failed",
+      ),
+    ).toEqual([["Enable Region Failed", { regionId: REGION_ID, status: 500 }]]);
+    expect(await findButton()).toBeEnabled();
+  });
+});
