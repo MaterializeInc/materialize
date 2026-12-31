@@ -4700,11 +4700,15 @@ async fn test_password_auth_alter_role() {
         .start()
         .await;
 
+    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel();
     let mz_system_client = server
         .connect()
         .no_tls()
         .user("mz_system")
         .password("mz_system_password")
+        .notice_callback(move |n| {
+            let _ = notice_tx.send(n);
+        })
         .await
         .unwrap();
     mz_system_client
@@ -4818,6 +4822,10 @@ async fn test_password_auth_alter_role() {
         .execute("ALTER ROLE foo WITH NOLOGIN", &[])
         .await
         .unwrap();
+    // Password logins check the attribute, so there is no notice about it.
+    for message in drain_notices(&mz_system_client, &mut notice_rx).await {
+        assert!(!message.contains("NOLOGIN"), "unexpected: {message}");
+    }
 
     {
         assert_err!(server.connect().no_tls().user("foo").password("baz").await);
@@ -5325,6 +5333,30 @@ async fn test_session_auth_does_not_override_credentials() {
     .await;
 }
 
+/// Returns the messages of all notices sent to `client` so far, given the
+/// receiving end of its notice callback.
+///
+/// Notices are delivered in order but in the background, so this provokes a
+/// known notice and reads up to it.
+#[allow(clippy::disallowed_methods)]
+async fn drain_notices(
+    client: &tokio_postgres::Client,
+    notice_rx: &mut tokio::sync::mpsc::UnboundedReceiver<tokio_postgres::error::DbError>,
+) -> Vec<String> {
+    client.batch_execute("COMMIT").await.unwrap();
+    let mut messages = Vec::new();
+    loop {
+        let notice = tokio::time::timeout(Duration::from_secs(30), notice_rx.recv())
+            .await
+            .expect("timed out waiting for notice")
+            .expect("notice channel closed");
+        if notice.message() == "there is no transaction in progress" {
+            return messages;
+        }
+        messages.push(notice.message().to_string());
+    }
+}
+
 /// Tests that auto-provisioning a role via Frontegg authentication records
 /// `auto_provision_source = 'frontegg'` in `mz_audit_events`.
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
@@ -5467,6 +5499,73 @@ async fn test_auth_autoprovision_frontegg_audit_log() {
         details["auto_provision_source"].is_null(),
         "manually created role should have no auto_provision_source in audit log"
     );
+
+    // Frontegg logins don't check the login attribute, so NOLOGIN is recorded
+    // with a notice.
+    admin_client
+        .batch_execute(&format!(
+            "GRANT CREATEROLE ON SYSTEM TO \"{frontegg_user}\""
+        ))
+        .await
+        .unwrap();
+    let connect = || {
+        server
+            .connect()
+            .ssl_mode(SslMode::Require)
+            .user(frontegg_user)
+            .password(frontegg_password)
+            .with_tls(make_insecure_tls())
+    };
+    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel();
+    let client = connect()
+        .notice_callback(move |n| {
+            let _ = notice_tx.send(n);
+        })
+        .await
+        .unwrap();
+    client
+        .batch_execute(&format!("ALTER ROLE \"{frontegg_user}\" NOLOGIN"))
+        .await
+        .unwrap();
+    client
+        .batch_execute("CREATE ROLE nologin_role NOLOGIN")
+        .await
+        .unwrap();
+    // A failed statement and LOGIN don't send the notice.
+    client
+        .batch_execute("CREATE ROLE nologin_role NOLOGIN")
+        .await
+        .unwrap_err();
+    client
+        .batch_execute("ALTER ROLE nologin_role LOGIN")
+        .await
+        .unwrap();
+    let notices: Vec<_> = drain_notices(&client, &mut notice_rx)
+        .await
+        .into_iter()
+        .filter(|message| message.contains("NOLOGIN"))
+        .collect();
+    assert_eq!(
+        notices,
+        [frontegg_user, "nologin_role"].map(|name| format!(
+            "NOLOGIN is recorded for role \"{name}\" but does not prevent it from logging in to \
+             this environment"
+        ))
+    );
+
+    let can_login: bool = admin_client
+        .query_one(
+            "SELECT rolcanlogin FROM mz_roles WHERE name = $1",
+            &[&frontegg_user],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!can_login);
+
+    // The user can still connect.
+    let client = connect().await.unwrap();
+    client.batch_execute("SELECT 1").await.unwrap();
 }
 
 /// Tests that auto-provisioning a role via OIDC authentication records
@@ -5681,6 +5780,32 @@ async fn test_auth_oidc_non_login_role() {
         }],
     )
     .await;
+
+    // OIDC logins check the attribute, so there is no notice about NOLOGIN,
+    // although password authentication is disabled.
+    admin_client
+        .batch_execute(&format!("GRANT CREATEROLE ON SYSTEM TO \"{oidc_user}\""))
+        .await
+        .unwrap();
+    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel();
+    let client = server
+        .connect()
+        .ssl_mode(SslMode::Require)
+        .user(oidc_user)
+        .password(&jwt_token)
+        .notice_callback(move |n| {
+            let _ = notice_tx.send(n);
+        })
+        .with_tls(make_insecure_tls())
+        .await
+        .unwrap();
+    client
+        .batch_execute("CREATE ROLE nologin_role NOLOGIN")
+        .await
+        .unwrap();
+    for message in drain_notices(&client, &mut notice_rx).await {
+        assert!(!message.contains("NOLOGIN"), "unexpected: {message}");
+    }
 }
 
 /// Fetches the role names a user is a member of, sorted alphabetically.

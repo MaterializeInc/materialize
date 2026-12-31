@@ -240,6 +240,15 @@ SELECT name, rolcanlogin FROM mz_roles WHERE name = 'foo'
 ----
 foo false
 
+# The attribute can be changed back.
+statement ok
+ALTER ROLE foo WITH LOGIN
+
+query TB rowsort
+SELECT name, rolcanlogin FROM mz_roles WHERE name = 'foo'
+----
+foo true
+
 statement error non inherit roles not yet supported
 ALTER ROLE foo NOINHERIT
 
@@ -344,6 +353,18 @@ query TT
 SHOW ROLES LIKE 'f%'
 ----
 foo (empty)
+
+# CREATE ROLE ... NOLOGIN is accepted without password authentication.
+statement ok
+CREATE ROLE nologin_role NOLOGIN
+
+query TB
+SELECT name, rolcanlogin FROM mz_roles WHERE name = 'nologin_role'
+----
+nologin_role false
+
+statement ok
+DROP ROLE nologin_role
 
 # Enable password authentication in the system.
 simple conn=mz_system,user=mz_system

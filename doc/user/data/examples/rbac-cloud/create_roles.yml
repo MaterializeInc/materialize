@@ -13,10 +13,15 @@
   description: |
      - Materialize Cloud does not support the `NOINHERIT` option for `CREATE
      ROLE`.
-     - Materialize Cloud does not support the `LOGIN` and `SUPERUSER` attributes
-       for `CREATE ROLE`.  See [Organization
+     - Materialize Cloud does not support the `SUPERUSER` attribute for `CREATE
+       ROLE`.  See [Organization
        roles](/security/cloud/users-service-accounts/#organization-roles)
        instead.
+     - Materialize Cloud records the `LOGIN` and `NOLOGIN` attributes for
+       `CREATE ROLE`, but they do not control who can log in. `NOLOGIN` does not
+       prevent a role from logging in, and Materialize returns a warning if you
+       set it. To manage who can log in, see [Users and service
+       accounts](/security/cloud/users-service-accounts/).
      - Materialize Cloud does not use role attributes to determine a role's
      ability to create top level objects such as databases and other roles.
      Instead, Materialize uses system level privileges. See [GRANT

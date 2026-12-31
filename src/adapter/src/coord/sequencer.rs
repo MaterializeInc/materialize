@@ -200,9 +200,14 @@ impl Coordinator {
                     ctx.retire(result);
                 }
                 Plan::CreateRole(plan) => {
+                    let nologin_notice =
+                        Self::nologin_notice(ctx.session(), &plan.name, plan.attributes.login);
                     let result = self
                         .sequence_create_role(Some(ctx.session().conn_id()), plan)
                         .await;
+                    if result.is_ok() {
+                        ctx.session().add_notices(nologin_notice);
+                    }
                     if let Some(notice) = self.should_emit_rbac_notice(ctx.session()) {
                         ctx.session().add_notice(notice);
                     }
