@@ -750,6 +750,8 @@
         *Value:* `text`. Required.
 
         S3 Tables Iceberg catalog URL: `https://s3tables.<region>.amazonaws.com/iceberg`
+
+        In Materialize Cloud, the URL must resolve to a public address.
     - name: "`WAREHOUSE`"
       description: |
         *Value:* `text`. Required.
@@ -823,6 +825,8 @@
 
         The catalog's Iceberg REST endpoint, the path the catalog serves `/v1/`
         under. Consult your catalog's documentation for the exact URL.
+
+        In Materialize Cloud, the URL must resolve to a public address.
     - name: "`WAREHOUSE`"
       description: |
         *Value:* `text`. Optional.

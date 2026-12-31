@@ -94,6 +94,7 @@ use crate::errors::{ContextCreationError, CsrConnectError};
 pub mod aws;
 pub mod gcp;
 mod iceberg_credentials;
+mod iceberg_http;
 pub mod inline;
 pub mod string_or_secret;
 
@@ -964,12 +965,29 @@ impl IcebergCatalogConnection<InlinedConnection> {
         }
     }
 
+    /// Returns an error if external addresses are enforced and the catalog URL is not external.
+    ///
+    /// The cause is part of the message, rather than a source, because callers report only the
+    /// outermost message.
+    async fn validate_uri(&self, enforce_external_addresses: bool) -> Result<(), anyhow::Error> {
+        if enforce_external_addresses {
+            iceberg_http::ensure_external_url(&self.uri)
+                .await
+                .map_err(|e| anyhow!("invalid Iceberg catalog URL {}: {e}", self.uri))?;
+        }
+        Ok(())
+    }
+
     async fn connect_s3tables(
         &self,
         s3tables: &S3TablesRestIcebergCatalog,
         storage_configuration: &StorageConfiguration,
         in_task: InTask,
     ) -> Result<Arc<dyn Catalog>, anyhow::Error> {
+        let enforce_external_addresses =
+            ENFORCE_EXTERNAL_ADDRESSES.get(storage_configuration.config_set());
+        self.validate_uri(enforce_external_addresses).await?;
+
         let secret_reader = &storage_configuration.connection_context.secrets_reader;
         let aws_ref = &s3tables.aws_connection;
 
@@ -1019,9 +1037,9 @@ impl IcebergCatalogConnection<InlinedConnection> {
             // SDK defaults. The endpoint is still validated so a forbidden
             // one is rejected rather than silently ignored.
             AwsAuth::AssumeRole(assume_role) => {
-                aws_ref.connection.validate_endpoint(
-                    ENFORCE_EXTERNAL_ADDRESSES.get(storage_configuration.config_set()),
-                )?;
+                aws_ref
+                    .connection
+                    .validate_endpoint(enforce_external_addresses)?;
                 assume_role
                     .prefetch_credentials(
                         &storage_configuration.connection_context,
@@ -1045,7 +1063,7 @@ impl IcebergCatalogConnection<InlinedConnection> {
                         &storage_configuration.connection_context,
                         aws_ref.connection_id,
                         in_task,
-                        ENFORCE_EXTERNAL_ADDRESSES.get(storage_configuration.config_set()),
+                        enforce_external_addresses,
                     )
                     .await
                     .with_context(|| {
@@ -1064,7 +1082,7 @@ impl IcebergCatalogConnection<InlinedConnection> {
             }
         };
 
-        let authenticator = Arc::new(Sigv4Authenticator {
+        let mut authenticator: Arc<dyn RequestAuthenticator> = Arc::new(Sigv4Authenticator {
             provider: credentials_provider.clone(),
             region: aws_region.clone(),
             signing_name: "s3tables".to_string(),
@@ -1084,8 +1102,17 @@ impl IcebergCatalogConnection<InlinedConnection> {
             customized_credential_load,
         });
 
-        let catalog = RestCatalogBuilder::default()
-            .with_storage_factory(storage_factory)
+        let mut catalog = RestCatalogBuilder::default().with_storage_factory(storage_factory);
+        if enforce_external_addresses {
+            authenticator = Arc::new(iceberg_http::ExternalAddressAuthenticator::new(
+                authenticator,
+            ));
+            catalog = catalog.with_client(
+                iceberg_http::external_only_client()
+                    .context("failed to build Iceberg catalog HTTP client")?,
+            );
+        }
+        let catalog = catalog
             .with_authenticator(authenticator)
             .load("IcebergCatalog", props.into_iter().collect())
             .await
@@ -1180,6 +1207,10 @@ impl IcebergCatalogConnection<InlinedConnection> {
         in_task: InTask,
         table: Option<&TableIdent>,
     ) -> Result<Arc<dyn Catalog>, anyhow::Error> {
+        let enforce_external_addresses =
+            ENFORCE_EXTERNAL_ADDRESSES.get(storage_configuration.config_set());
+        self.validate_uri(enforce_external_addresses).await?;
+
         let mut props = BTreeMap::from([(
             REST_CATALOG_PROP_URI.to_string(),
             self.uri.to_string().clone(),
@@ -1191,12 +1222,17 @@ impl IcebergCatalogConnection<InlinedConnection> {
 
         // One client for catalog requests, OAuth token requests, and credential refreshes, so all
         // three share a connection pool. `iceberg-rust` would otherwise default to its own.
-        let client = reqwest_0_12::Client::new();
+        let client = if enforce_external_addresses {
+            iceberg_http::external_only_client()
+                .context("failed to build Iceberg catalog HTTP client")?
+        } else {
+            reqwest_0_12::Client::new()
+        };
 
         // Catalog auth is configured through a combination of `props` and `.with_authenticator(...)`,
         // which happen at different stages of the [`RestCatalogBuilder`] -> [`RestCatalog`]
         // construction pipeline.
-        let (storage_factory, custom_authenticator) = match &rest.auth {
+        let (storage_factory, authenticator) = match &rest.auth {
             IcebergCatalogAuth::OAuth {
                 credential,
                 scope,
@@ -1216,24 +1252,20 @@ impl IcebergCatalogConnection<InlinedConnection> {
                     // against, say, a cloud metadata endpoint. Resolve it and reject private
                     // addresses, the same check every other host we dial directly gets.
                     //
-                    // NOTE: the resolved addresses are only checked, not pinned. The catalog
-                    // client offers no hook to dial a pre-resolved address, so a name that
-                    // resolves differently between this check and the request slips through.
-                    // Kafka and Confluent Schema Registry connections do pin theirs.
+                    // When external addresses are enforced, `client` checks hostnames again as it
+                    // connects. This check covers IP literals, which `client` cannot, and names
+                    // the option at fault.
                     let url = Url::parse(server_url).with_context(|| {
                         format!("invalid OAUTH2 SERVER URL for Iceberg catalog: {server_url}")
                     })?;
                     let host = url.host_str().ok_or_else(|| {
                         anyhow!("OAUTH2 SERVER URL for Iceberg catalog has no host: {server_url}")
                     })?;
-                    resolve_address(
-                        host,
-                        ENFORCE_EXTERNAL_ADDRESSES.get(storage_configuration.config_set()),
-                    )
-                    .await
-                    .with_context(|| {
-                        format!("OAUTH2 SERVER URL for Iceberg catalog is not resolvable to an external address: {server_url}")
-                    })?;
+                    resolve_address(host, enforce_external_addresses)
+                        .await
+                        .with_context(|| {
+                            format!("OAUTH2 SERVER URL for Iceberg catalog is not resolvable to an external address: {server_url}")
+                        })?;
 
                     props.insert(
                         REST_CATALOG_PROP_OAUTH2_SERVER_URI.to_string(),
@@ -1319,7 +1351,7 @@ impl IcebergCatalogConnection<InlinedConnection> {
                     // NOTE: We construct our own OAuth authenticator for the Catalog client instead of using the one built in.
                     // This means we ignore auth overrides from `/v1/config` (e.g. `oauth2-server-uri`).
                     // This is okay because users can set these configs from Mz SQL.
-                    Some(iceberg_catalog_rest::BearerTokenAuthenticator::new(token)),
+                    iceberg_catalog_rest::BearerTokenAuthenticator::new(token),
                 )
             }
             IcebergCatalogAuth::Gcp(gcp_connection_reference) => {
@@ -1361,7 +1393,7 @@ impl IcebergCatalogConnection<InlinedConnection> {
                     // OpenDAL already preferred the vended token over a credential file, and a
                     // loader only keeps that token from expiring.
                     Self::gcs_storage_factory(endpoint, &client, &token, &headers),
-                    Some(iceberg_catalog_rest::BearerTokenAuthenticator::new(token)),
+                    iceberg_catalog_rest::BearerTokenAuthenticator::new(token),
                 )
             }
         };
@@ -1376,13 +1408,16 @@ impl IcebergCatalogConnection<InlinedConnection> {
             );
         }
 
-        let mut catalog = RestCatalogBuilder::default()
-            .with_storage_factory(Arc::new(storage_factory))
-            .with_client(client);
-        if let Some(auth) = custom_authenticator {
-            catalog = catalog.with_authenticator(Arc::new(auth));
+        let mut authenticator: Arc<dyn RequestAuthenticator> = Arc::new(authenticator);
+        if enforce_external_addresses {
+            authenticator = Arc::new(iceberg_http::ExternalAddressAuthenticator::new(
+                authenticator,
+            ));
         }
-        let catalog = catalog
+        let catalog = RestCatalogBuilder::default()
+            .with_storage_factory(Arc::new(storage_factory))
+            .with_client(client)
+            .with_authenticator(authenticator)
             .load("IcebergCatalog", props.into_iter().collect())
             .await
             .map_err(|e| anyhow!("failed to create Iceberg catalog: {e}"))?;
@@ -1404,7 +1439,11 @@ impl IcebergCatalogConnection<InlinedConnection> {
 
         // If we can list namespaces, the connection is valid.
         catalog.list_namespaces(None).await.map_err(|e| {
-            ConnectionValidationError::Other(anyhow!("failed to list namespaces: {e}"))
+            // Keep the source chain. `iceberg::Error` displays only its direct source, which hides
+            // why the HTTP client refused a request.
+            ConnectionValidationError::Other(
+                anyhow::Error::from(e).context("failed to list namespaces"),
+            )
         })?;
 
         Ok(())
