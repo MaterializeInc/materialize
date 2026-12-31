@@ -115,22 +115,15 @@ impl ChangeSet {
         let changed_objects = find_changed_objects(old_snapshot, new_snapshot);
 
         // Step 2: Extract base facts from project
-        let base_facts = extract_base_facts(project);
+        let mut base_facts = extract_base_facts(project);
 
-        // Step 3: Run Datalog fixed-point computation
-        let (dirty_stmts, dirty_clusters, dirty_schemas) =
-            compute_dirty_datalog(&changed_objects, &base_facts, forced_dirty_schemas);
-
-        // Step 4: Separate replacement objects into new vs changed
+        // Step 3: Separate replacement objects into new vs changed
         // - New: use blue-green swap. Includes objects not in old snapshot OR objects whose
         //   old schema was not Replacement (e.g., transitioning from Objects to Replacement)
         // - Changed: use CREATE REPLACEMENT. Only for objects that existed in old snapshot
         //   AND whose old schema was already Replacement kind.
-        let (new_replacement_objects, changed_replacement_objects) = dirty_stmts
-            .iter()
-            .filter(|obj| base_facts.is_replacement.contains(*obj))
-            .cloned()
-            .partition(|obj| {
+        let (swapped, in_place): (BTreeSet<_>, BTreeSet<_>) =
+            base_facts.is_replacement.into_iter().partition(|obj| {
                 !old_snapshot.objects.contains_key(obj)
                     || old_snapshot
                         .schemas
@@ -141,6 +134,14 @@ impl ChangeSet {
                         .copied()
                         != Some(DeploymentKind::Replacement)
             });
+        // Swapped objects are dropped, so their dependents must be redeployed.
+        base_facts.is_replacement = in_place;
+
+        // Step 4: Run Datalog fixed-point computation
+        let (dirty_stmts, dirty_clusters, dirty_schemas) =
+            compute_dirty_datalog(&changed_objects, &base_facts, forced_dirty_schemas);
+        let new_replacement_objects = &swapped & &dirty_stmts;
+        let changed_replacement_objects = &base_facts.is_replacement & &dirty_stmts;
 
         ChangeSet {
             changed_objects: changed_objects.into_iter().collect(),
@@ -1351,7 +1352,7 @@ mod tests {
         };
 
         // Project now treats the schema as replacement
-        let project = build_project(
+        let mut project = build_project(
             "db",
             "analytics",
             vec![(
@@ -1360,6 +1361,15 @@ mod tests {
             )],
             true, // is_replacement
         );
+
+        // A dependent in another schema, in neither snapshot and thus unchanged
+        let dependent = ObjectId::new("db".into(), "report".into(), "dependent".into());
+        let stmt = parse_materialized_view("CREATE MATERIALIZED VIEW dependent AS SELECT 1");
+        let report = build_project("db", "report", vec![(dependent.clone(), stmt)], false);
+        project.databases.extend(report.databases);
+        project
+            .dependency_graph
+            .insert(dependent.clone(), BTreeSet::from([obj_id.clone()]));
 
         let changeset = ChangeSet::from_deployment_snapshot_comparison(
             &old_snapshot,
@@ -1376,6 +1386,10 @@ mod tests {
         assert!(
             !changeset.changed_replacement_objects.contains(&obj_id),
             "Object transitioning from Objects->Replacement schema should NOT use CREATE REPLACEMENT"
+        );
+        assert!(
+            changeset.objects_to_deploy.contains(&dependent),
+            "Dependent of a swapped object should be redeployed"
         );
     }
 
