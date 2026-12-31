@@ -1,0 +1,38 @@
+#!/bin/sh
+
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+#
+# cc — a C compiler wrapper that gives each C library listed below a heap of
+# its own, see arena.h. `xcompile.cargo` installs it as `CC`.
+#
+# Cargo sets CARGO_PKG_NAME for a build script, and the compilers that the
+# script starts inherit it, also through CMake and make. MZ_C_ARENA_CC is the
+# compiler to run.
+
+case "${CARGO_PKG_NAME:-}" in
+    aws-lc-sys) arena=aws_lc ;;
+    liblzma-sys) arena=lzma ;;
+    libz-sys) arena=zlib ;;
+    lz4-sys) arena=lz4 ;;
+    openssl-sys) arena=openssl ;;
+    rdkafka-sys) arena=rdkafka ;;
+    zstd-sys) arena=zstd ;;
+    *) arena= ;;
+esac
+
+# Without -fno-builtin, GCC merges a malloc and a memset into a call to the
+# process's calloc, which the header cannot redirect.
+if [ -n "$arena" ]; then
+    set -- -include "${0%/*}/arena.h" "-DMZ_C_ARENA=$arena" \
+        -fno-builtin-malloc -fno-builtin-calloc -fno-builtin-realloc \
+        -fno-builtin-free -fno-builtin-strdup -fno-builtin-strndup "$@"
+fi
+
+exec "${MZ_C_ARENA_CC:-cc}" "$@"
