@@ -47,8 +47,12 @@ const memberUser: User = {
   ] as ITeamUserPermission[],
 };
 
-const renderEnableRegion = (user: User = dummyValidUser) =>
+const renderEnableRegion = (
+  user: User = dummyValidUser,
+  path = "/environment-not-ready/enable-region",
+) =>
   renderComponent(<EnableRegion user={user} />, {
+    initialRouterEntries: [path],
     initializeState: ({ set }) =>
       setFakeEnvironment(set, REGION_ID, disabledEnvironment),
   });
@@ -132,6 +136,20 @@ describe("EnableRegion", () => {
     expect(mockTrack).toHaveBeenCalledWith("Enable Region Unavailable", {
       reason: "max_environments",
     });
+  });
+
+  it.each([
+    ["a member", memberUser],
+    ["the region limit", dummyValidUser],
+  ])("does not track %s while a region is being set up", async (_, user) => {
+    mockFlags["max-environments"] = 0;
+    await renderEnableRegion(
+      user,
+      "/environment-not-ready/creating-environment",
+    );
+
+    expect(await findButton()).toBeDisabled();
+    expect(mockTrack).not.toHaveBeenCalled();
   });
 
   it("tracks the click and the successful request", async () => {

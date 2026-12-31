@@ -24,6 +24,7 @@ import {
 } from "@chakra-ui/react";
 import { useAtom } from "jotai";
 import React from "react";
+import { useMatch } from "react-router-dom";
 
 import { useSegment } from "~/analytics/segment";
 import { hasEnvironmentWritePermission } from "~/api/auth";
@@ -31,6 +32,7 @@ import { Modal } from "~/components/Modal";
 import { User } from "~/external-library-wrappers/__mocks__/frontegg";
 import { useFlags } from "~/hooks/useFlags";
 import { CreateRegion } from "~/platform/environment-not-ready/useCreateEnvironment";
+import { environmentNotReadyPath } from "~/platform/routeHelpers";
 import { numTotalEnvironmentsState } from "~/store/environments";
 import { MaterializeTheme } from "~/theme";
 
@@ -135,14 +137,19 @@ const CreateEnvironmentButton = (props: Props) => {
   else if (exceededMaxEnvironments) disabledReason = "max_environments";
   else if (selectedRegionId === null) disabledReason = "no_region_selected";
 
+  // The region is already being set up, so nobody is being stopped here.
+  const isSettingUp = !!useMatch(
+    `${environmentNotReadyPath}/creating-environment`,
+  );
   const trackedReason = React.useRef<DisabledReason>(undefined);
   React.useEffect(() => {
+    if (isSettingUp) return;
     // Every visit starts with no region selected, so that isn't worth an event.
     if (!disabledReason || disabledReason === "no_region_selected") return;
     if (trackedReason.current === disabledReason) return;
     trackedReason.current = disabledReason;
     track("Enable Region Unavailable", { reason: disabledReason });
-  }, [disabledReason, track]);
+  }, [disabledReason, isSettingUp, track]);
 
   const onClick = () => {
     track("Enable Region Clicked", { regionId: selectedRegionId });
