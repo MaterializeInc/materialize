@@ -22,7 +22,6 @@ export {
 } from "~/external-library-wrappers/frontegg";
 export {
   type AuthActions,
-  type AuthPageRoutes,
   type AuthState,
   type User,
   UserVerifiedOriginTypes,
@@ -91,12 +90,6 @@ export const useAuthActions = vi.fn(() => ({
 }));
 
 export const useAuthUser = vi.fn(() => dummyValidUser);
-
-export const useAuthRoutes = vi.fn(() => ({
-  authenticatedUrl: "/",
-  loginUrl: "/account/login",
-  logoutUrl: "/account/logout",
-}));
 
 export const MOCK_ACCESS_TOKEN = "mock-access-token";
 // ContextHolder is a global object that allows access to the Frontegg Redux store.
