@@ -181,6 +181,7 @@ class EnvironmentdStatefulSet(K8sStatefulSet):
         minio_namespace: str = DEFAULT_K8S_NAMESPACE,
         cockroach_namespace: str = DEFAULT_K8S_NAMESPACE,
         apply_node_selectors: bool = False,
+        env: dict[str, str] | None = None,
     ) -> None:
         self.instance_identity = instance_identity
         self.tag = tag
@@ -188,7 +189,7 @@ class EnvironmentdStatefulSet(K8sStatefulSet):
         self.coverage_mode = coverage_mode
         self.sanitizer_mode = sanitizer_mode
         self.log_filter = log_filter
-        self.env: dict[str, str] = {}
+        self.env: dict[str, str] = dict(env or {})
         self.extra_args: list[str] = []
         self.minio_namespace = minio_namespace
         self.cockroach_namespace = cockroach_namespace

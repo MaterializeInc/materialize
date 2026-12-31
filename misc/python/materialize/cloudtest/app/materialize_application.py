@@ -87,9 +87,8 @@ class MaterializeApplication(CloudtestApplicationBase):
             log_filter=log_filter,
             coverage_mode=self.coverage_mode(),
             apply_node_selectors=self.apply_node_selectors,
+            env={"MZ_KAFKA_IO_ENDPOINT": "kafkad:19747"} if self.kafka_io_test else None,
         )
-        if self.kafka_io_test:
-            environmentd.env["MZ_KAFKA_IO_ENDPOINT"] = "kafkad:19747"
         return [
             # Run first so it's available for Debezium, which gives up too quickly otherwise
             *redpanda_resources(apply_node_selectors=self.apply_node_selectors),
