@@ -443,7 +443,7 @@ md-5 = "0.11.0"
 memchr = "2.8.3"
 mime = "0.3.16"
 murmur2 = "0.1.0"
-mysql_async = { version = "0.37.1", default-features = false, features = ["aws-lc-rs", "binlog", "chrono", "minimal", "rustls-tls", "tls12", "tracing"] }
+mysql_async = { version = "0.37.1", default-features = false, features = ["aws-lc-rs", "binlog", "chrono", "minimal-rust", "rustls-tls", "tls12", "tracing"] }
 # Held back: 0.2.16+ bumps `security-framework` to 3.x, `core-foundation` to
 # 0.10, and `openssl-probe` to 0.2, which duplicates with our direct deps in
 # the `mz` CLI and with `system-configuration` (used by `hyper-util`).
