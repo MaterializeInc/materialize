@@ -9,6 +9,7 @@
 
 import { useToast } from "@chakra-ui/react";
 import * as Sentry from "@sentry/react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useAtom, useSetAtom } from "jotai";
 import retry from "p-retry";
 import React from "react";
@@ -17,6 +18,8 @@ import { createRegion } from "~/api/cloudGlobalApi";
 import { cloudRegionsSelector } from "~/store/cloudRegions";
 import {
   currentRegionIdAtom,
+  environmentQueryKeys,
+  markRegionCreating,
   maybeEnvironmentForRegion,
 } from "~/store/environments";
 import { assert } from "~/util";
@@ -30,6 +33,8 @@ const useCreateEnvironment = () => {
   const toast = useToast({ position: "top" });
   const [cloudRegions] = useAtom(cloudRegionsSelector);
   const setCurrentRegion = useSetAtom(currentRegionIdAtom);
+  const markCreating = useSetAtom(markRegionCreating);
+  const queryClient = useQueryClient();
 
   const createRegionCallback = React.useCallback(
     async (regionId: string) => {
@@ -45,6 +50,11 @@ const useCreateEnvironment = () => {
           // 5 tries total, no backoff
           { retries: 4, minTimeout: 0, factor: 1 },
         );
+        // A poll already in flight may still report the region as disabled.
+        await queryClient.cancelQueries({
+          queryKey: environmentQueryKeys.allEnvironmentHealth(),
+        });
+        markCreating(regionId);
       } catch (error) {
         Sentry.captureException(error);
         console.error(error);
@@ -55,7 +65,7 @@ const useCreateEnvironment = () => {
         });
       }
     },
-    [cloudRegions, setCurrentRegion, toast],
+    [cloudRegions, markCreating, queryClient, setCurrentRegion, toast],
   );
 
   const [newEnvironment] = useAtom(

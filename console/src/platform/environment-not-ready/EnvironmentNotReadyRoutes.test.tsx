@@ -86,11 +86,14 @@ describe("EnvironmentNotReadyRoutes", () => {
         { exact: false },
       ),
     ).toBeVisible();
-    expect(
-      screen.getByText("Every new region starts with a default", {
-        exact: false,
-      }),
-    ).toBeVisible();
+    const quickstartText = screen.getByText(
+      "Every new region starts with a default",
+      { exact: false },
+    );
+    expect(quickstartText).toBeVisible();
+    expect(quickstartText).toHaveTextContent(
+      "default M.1-pico quickstart cluster",
+    );
     expect(screen.getByRole("link", { name: "baseline cost" })).toHaveAttribute(
       "href",
       expect.stringContaining("billing"),

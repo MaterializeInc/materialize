@@ -43,6 +43,16 @@ pub fn cgroup_memory_limit_bytes() -> Option<usize> {
     cgroup_memory_max().filter(|&limit| limit < host)
 }
 
+/// Whether this process's cgroup v2 is barred from using swap.
+///
+/// `false` does not mean the process can swap: the host may have no swap
+/// device, and cgroup v1 limits are not consulted.
+pub fn cgroup_forbids_swap() -> bool {
+    crate::cgroup::CgroupV2::detect()
+        .and_then(|cgroup| cgroup.read_u64("memory.swap.max"))
+        .is_some_and(|max| max == 0)
+}
+
 #[cfg(target_os = "linux")]
 fn host_memory_bytes() -> Option<usize> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;

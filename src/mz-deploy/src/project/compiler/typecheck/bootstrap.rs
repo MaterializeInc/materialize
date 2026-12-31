@@ -80,7 +80,11 @@ pub(super) fn bootstrap_catalog(
         if id.database().is_none() {
             continue;
         }
-        runtime.create_stub_table(id, columns)?;
+        // Read the columns back from the catalog, because a lock file can spell a
+        // type differently (`integer` instead of `int4`).
+        if let Some(desc) = runtime.create_stub_table(id, columns)? {
+            base_columns.insert(id.clone(), relation_desc_to_columns(&desc));
+        }
     }
 
     if !errors.is_empty() {

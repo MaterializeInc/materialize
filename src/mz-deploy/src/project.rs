@@ -111,6 +111,108 @@ pub(crate) async fn plan(
 mod plan_tests {
     use super::*;
 
+    /// Write `files` under `models/app/public/` of a new project.
+    fn project_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("models/app/public");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.path().join("project.toml"), "").unwrap();
+        for (name, sql) in files {
+            std::fs::write(dir.join(name), sql).unwrap();
+        }
+        root
+    }
+
+    fn compile(
+        root: &tempfile::TempDir,
+        profile: Option<&str>,
+        variables: &[(&str, &str)],
+    ) -> Result<ir::graph::Project, error::ProjectError> {
+        let variables = variables
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        plan_sync(
+            &crate::fs::FileSystem::new(),
+            root.path(),
+            profile,
+            None,
+            &variables,
+        )
+    }
+
+    /// The SQL of the project's only object.
+    fn only_stmt(project: &ir::graph::Project) -> String {
+        let objects: Vec<_> = project.iter_objects().collect();
+        assert_eq!(objects.len(), 1);
+        objects[0].typed_object.stmt.to_string()
+    }
+
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+    #[mz_ore::test]
+    fn view_override_wins_over_the_default_file() {
+        let root = project_with(&[
+            ("v.sql", "CREATE VIEW v AS SELECT 'default' AS a;"),
+            ("v#uk.sql", "CREATE VIEW v AS SELECT 'uk' AS a;"),
+            ("v#us.sql", "CREATE VIEW v AS SELECT 'us' AS a;"),
+        ]);
+        for (profile, expected) in [
+            (Some("uk"), "'uk'"),
+            (Some("au"), "'default'"),
+            (None, "'default'"),
+        ] {
+            let project = compile(&root, profile, &[]).unwrap();
+            assert!(only_stmt(&project).contains(expected), "{profile:?}");
+        }
+    }
+
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+    #[mz_ore::test]
+    fn undefined_variable_fails_only_the_active_variant() {
+        let root = project_with(&[
+            ("v.sql", "CREATE VIEW v AS SELECT 'default' AS a;"),
+            ("v#uk.sql", "CREATE VIEW v AS SELECT :'uk_only' AS a;"),
+        ]);
+        let au = compile(&root, Some("au"), &[]).unwrap();
+        assert!(only_stmt(&au).contains("'default'"));
+
+        let err = compile(&root, Some("uk"), &[]).unwrap_err();
+        assert!(err.to_string().contains("uk_only"), "{err}");
+        let uk = compile(&root, Some("uk"), &[("uk_only", "x")]).unwrap();
+        assert!(only_stmt(&uk).contains("'x'"));
+    }
+
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+    #[mz_ore::test]
+    fn view_override_cannot_change_statement_type() {
+        let root = project_with(&[
+            ("v.sql", "CREATE VIEW v AS SELECT 1 AS a;"),
+            (
+                "v#uk.sql",
+                "CREATE MATERIALIZED VIEW v IN CLUSTER c AS SELECT 1 AS a;",
+            ),
+        ]);
+        assert!(compile(&root, Some("au"), &[]).is_err());
+    }
+
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+    #[mz_ore::test]
+    fn object_without_matching_variant_is_recorded_with_its_tags() {
+        let root = project_with(&[
+            ("v#uk.sql", "CREATE VIEW v AS SELECT 1 AS a;"),
+            ("v#us.sql", "CREATE VIEW v AS SELECT 2 AS a;"),
+        ]);
+        let project = compile(&root, Some("au"), &[]).unwrap();
+        assert_eq!(project.iter_objects().count(), 0);
+        assert_eq!(
+            project.other_profile_objects,
+            BTreeMap::from([(
+                "app.public.v".parse().unwrap(),
+                vec!["uk".to_string(), "us".to_string()]
+            )])
+        );
+    }
+
     /// Overlay content replaces what's on disk: a project whose disk SQL would
     /// fail to parse compiles cleanly when an overlay provides valid SQL for
     /// the same file.

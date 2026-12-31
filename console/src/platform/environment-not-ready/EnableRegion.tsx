@@ -8,7 +8,7 @@
 // by the Apache License, Version 2.0.
 
 import { HStack, Spinner, Text, useTheme, VStack } from "@chakra-ui/react";
-import { useAtom, useAtomValue } from "jotai";
+import { useAtom } from "jotai";
 import React from "react";
 import { Link, Navigate } from "react-router-dom";
 
@@ -27,7 +27,7 @@ import {
   currentRegionIdAtom,
   useEnvironmentsWithHealth,
 } from "~/store/environments";
-import { isCurrentOrganizationBlockedAtom } from "~/store/organization";
+import { useIsCurrentOrganizationBlocked } from "~/store/organization";
 import { MaterializeTheme } from "~/theme";
 
 import ContactSalesCta from "./ContactSalesCta";
@@ -59,7 +59,7 @@ const EnableRegionContent = ({
       })
     : loadedEnvironments;
   const [cloudRegions] = useAtom(cloudRegionsSelector);
-  const isOrganizationBlocked = useAtomValue(isCurrentOrganizationBlockedAtom);
+  const isOrganizationBlocked = useIsCurrentOrganizationBlocked();
   const flags = useFlags();
 
   const availableRegions = Array.from(cloudRegions.keys());
@@ -109,8 +109,9 @@ const EnableRegionContent = ({
             fontSize="16px"
             color={colors.foreground.secondary}
           >
-            Every new region starts with a default <code>25cc</code> quickstart
-            cluster for trying out Materialize. This cluster accrues a{" "}
+            Every new region starts with a default <code>M.1-pico</code>{" "}
+            quickstart cluster for trying out Materialize. This cluster accrues
+            a{" "}
             <TextLink
               href={docUrls["/docs/administration/billing/"]}
               target="_blank"

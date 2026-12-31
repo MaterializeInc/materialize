@@ -33,7 +33,7 @@ order-monitoring/
 │   └── order_reader.sql           # Role definition
 ├── network-policies/              # Network policy definitions
 ├── project.toml                   # Project configuration
-├── types.lock                     # Column schemas (generated)
+├── types.lock                     # Column schemas (generated, one per profile section)
 ├── README.md
 └── .gitignore
 ```

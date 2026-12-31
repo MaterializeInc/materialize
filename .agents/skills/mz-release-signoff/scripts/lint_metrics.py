@@ -187,7 +187,7 @@ REFERENCE_NAME_COUNTS = {
     "SKILL.md": 18,
     "adapter.md": 35,
     "compute.md": 31,
-    "persist.md": 84,
+    "persist.md": 85,
     "reference-dashboards.md": 26,
     "sources-and-sinks.md": 63,
 }

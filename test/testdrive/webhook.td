@@ -132,6 +132,23 @@ $ webhook-append database=materialize schema=public name=webhook_json_with_heade
 > SELECT body FROM webhook_json_with_headers WHERE headers -> 'app' = 'string';
 "\"Hellö String\""
 
+# Numbers should keep their digits. One that is out of range for jsonb should be rejected, because
+# reading it back would panic.
+$ http-request method=POST url=${testdrive.materialize-http-url}/api/webhook/materialize/public/webhook_json_with_headers content-type=application/json accept-additional-status-codes=400
+{"number": 1e39}
+
+$ webhook-append database=materialize schema=public name=webhook_json_with_headers content-type=application/json
+{"number": 833880300058083.2}
+
+> SELECT body FROM webhook_json_with_headers WHERE body ? 'number';
+"{\"number\":833880300058083.2}"
+
+$ webhook-append database=materialize schema=public name=webhook_json_with_headers content-type=application/json
+{"integer": 18446744073709551616}
+
+> SELECT body FROM webhook_json_with_headers WHERE body ? 'integer';
+"{\"integer\":18446744073709551616}"
+
 ! SELECT * FROM webhook_json_with_headers;
 contains: no binary output function available for type map
 

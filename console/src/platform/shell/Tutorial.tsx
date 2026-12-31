@@ -750,13 +750,14 @@ SELECT w2.seller as flipper_id,
        w2.amount AS sold_amount,
        w1.amount AS purchased_amount,
        w2.amount - w1.amount AS diff_amount,
-       datediff('days', w2.bid_time, w1.bid_time)
+       datediff('days', w1.bid_time, w2.bid_time)
           AS timeframe_days
 FROM winning_bids AS w1
 JOIN winning_bids AS w2
   ON w1.buyer = w2.seller AND w1.item = w2.item
 WHERE w2.amount > w1.amount
-  AND datediff('days',w2.bid_time,w1.bid_time) < 8
+  AND w2.bid_time > w1.bid_time
+  AND datediff('days', w1.bid_time, w2.bid_time) < 8
 ;`}
                 title="Create a view flip_activities"
               />

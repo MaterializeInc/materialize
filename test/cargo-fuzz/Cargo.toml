@@ -55,8 +55,8 @@ chrono-tz = { git = "https://github.com/MaterializeInc/chrono-tz.git", rev = "14
 # Waiting on https://github.com/MaterializeInc/serde-value/pull/35.
 serde-value = { git = "https://github.com/MaterializeInc/serde-value.git", rev = "a84c6b71825efaffb332c0d19f18c2bdf9ee7b40" }
 
-rdkafka = { git = "https://github.com/MaterializeInc/rust-rdkafka.git", rev = "be92f7bddfbef9aa80519a15514e133b61e540a6" }
-rdkafka-sys = { git = "https://github.com/MaterializeInc/rust-rdkafka.git", rev = "be92f7bddfbef9aa80519a15514e133b61e540a6" }
+rdkafka = { git = "https://github.com/MaterializeInc/rust-rdkafka.git", rev = "b57d8f1c259af45b9d1ca2d09a621c3df0606629" }
+rdkafka-sys = { git = "https://github.com/MaterializeInc/rust-rdkafka.git", rev = "b57d8f1c259af45b9d1ca2d09a621c3df0606629" }
 
 # v0.37.1 plus the upstream rustls verifier fixes for `skip_domain_validation`
 # and `accept_invalid_certs` (blackbeam/mysql_async#408, #409). Drop this patch
@@ -73,3 +73,11 @@ tiberius = { git = "https://github.com/MaterializeInc/tiberius", rev="64ca594cc2
 iceberg = { git = "https://github.com/MaterializeInc/iceberg-rust.git", rev = "9e252ad09e27950d2f3cbc7e2da0d1f5255731a0" }
 iceberg-catalog-rest = { git = "https://github.com/MaterializeInc/iceberg-rust.git", rev = "9e252ad09e27950d2f3cbc7e2da0d1f5255731a0" }
 iceberg-storage-opendal = { git = "https://github.com/MaterializeInc/iceberg-rust.git", rev = "9e252ad09e27950d2f3cbc7e2da0d1f5255731a0" }
+
+# jq() has to be deterministic, because a retraction evaluates the program
+# again. The fork compares integers with floats exactly and hides the sign of
+# NaN from math functions. It also ends a `range` whose float step rounds away,
+# which the exact comparison would otherwise let run forever.
+jaq-core = { git = "https://github.com/MaterializeInc/jaq.git", rev = "4b4cb2dfad902267756f8474a68d8584b28b2315" }
+jaq-std = { git = "https://github.com/MaterializeInc/jaq.git", rev = "4b4cb2dfad902267756f8474a68d8584b28b2315" }
+jaq-json = { git = "https://github.com/MaterializeInc/jaq.git", rev = "4b4cb2dfad902267756f8474a68d8584b28b2315" }

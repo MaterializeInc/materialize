@@ -10,8 +10,9 @@
 //! psql-style variable resolution for SQL files.
 //!
 //! Resolves `:foo`, `:'foo'`, and `:"foo"` syntax in raw SQL text before
-//! it reaches the SQL parser. Variables are defined per-profile in
-//! `[<profile>.variables]` in `project.toml`.
+//! it reaches the SQL parser. Variables are defined in
+//! `project.toml`, in `[variables]` for all profiles and in
+//! `[<profile>.variables]` for one.
 //!
 //! ## Variable Syntax
 //!
@@ -25,7 +26,7 @@
 //!
 //! 1. Variables are looked up in the `BTreeMap<String, String>` passed to
 //!    [`resolve_variables`]. This map is populated from `project.toml`'s
-//!    `[<profile>.variables]` section.
+//!    `[variables]` and `[<profile>.variables]` sections.
 //! 2. If a referenced variable has no definition, it is left as-is in the
 //!    output and an [`UnresolvedVariable`] (with byte offset and length) is
 //!    recorded in `ResolvedSql::unresolved`. Each occurrence is tracked

@@ -142,6 +142,9 @@ enum Command {
     /// Parses all SQL files, validates dependencies, and type-checks SQL
     /// locally. This is useful for local development and CI/CD pipelines
     /// to catch errors before deployment.
+    ///
+    /// Checks every profile in project.toml, and that objects with profile
+    /// variants have the same columns in each. Pass --profile to check one.
     #[command(
         hide = true,
         after_help = "Run 'mz-deploy help compile' for a detailed usage guide."
@@ -946,9 +949,15 @@ async fn run(args: Args) -> Result<(), CliError> {
                     "--output json is not supported for the 'compile' command".to_string(),
                 ));
             }
-            cli::commands::compile::run(&settings, true)
-                .await
-                .map(|_| ())
+            // An explicit profile (flag or environment variable) narrows the
+            // check. The default from `.mzprofile` does not.
+            if global.profile.is_some() {
+                cli::commands::compile::run(&settings, true)
+                    .await
+                    .map(|_| ())
+            } else {
+                cli::commands::compile::run_all_profiles(&settings).await
+            }
         }
         Command::Clean => {
             let settings = load_settings(false)?;

@@ -8,8 +8,13 @@
 // by the Apache License, Version 2.0.
 
 import * as Sentry from "@sentry/react";
-import { useSuspenseQuery } from "@tanstack/react-query";
+import {
+  useQuery,
+  useQueryClient,
+  useSuspenseQuery,
+} from "@tanstack/react-query";
 import { add, Duration, formatDuration, sub } from "date-fns";
+import { millisecondsInSecond } from "date-fns/constants";
 import deepEqual from "fast-deep-equal";
 import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
 import { unwrap } from "jotai/utils";
@@ -345,8 +350,12 @@ export const updateEnviromentState = (
 };
 
 export const environmentQueryKeys = {
+  allEnvironmentHealth: () =>
+    [buildGlobalQueryKey("environmentHealth")] as const,
   environmentHealth: (cloudRegions: Map<string, CloudRegion>) =>
-    [buildGlobalQueryKey("environmentHealth"), cloudRegions] as const,
+    [...environmentQueryKeys.allEnvironmentHealth(), cloudRegions] as const,
+  environmentSpinUp: (regionIds: string[]) =>
+    [buildGlobalQueryKey("environmentSpinUp"), regionIds] as const,
 };
 
 /**
@@ -380,6 +389,34 @@ export const mergeEnvironmentsWithHealth = atom(
   },
 );
 
+/** Applies poll results for some regions and keeps the rest of the map. */
+export const mergeSpinningUpEnvironments = atom(
+  null,
+  (get, set, polled: EnvironmentsWithHealth) => {
+    const previous = get(environmentsWithHealth);
+    if (!previous) return;
+    set(
+      mergeEnvironmentsWithHealth,
+      new Map(
+        [...previous].map(([regionId, environment]) => [
+          regionId,
+          polled.get(regionId) ?? environment,
+        ]),
+      ),
+    );
+  },
+);
+
+/** Records a successful enable region request ahead of the next poll. */
+export const markRegionCreating = atom(null, (get, set, regionId: string) => {
+  const previous = get(environmentsWithHealth);
+  if (previous?.get(regionId)?.state !== "disabled") return;
+  set(
+    environmentsWithHealth,
+    new Map(previous).set(regionId, { state: "creating", errors: [] }),
+  );
+});
+
 // Interval used while bootstrapping, before any environment is healthy.
 const BOOTSTRAP_POLL_INTERVAL_MS = 5_000;
 
@@ -411,7 +448,7 @@ export const usePollEnvironmentHealth = (options: {
   // useSuspenseQuery to re-throw. mergeEnvironments is a stable useSetAtom
   // reference.
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
-  useSuspenseQuery({
+  useSuspenseQuery<EnvironmentsWithHealth>({
     queryKey: [
       ...environmentQueryKeys.environmentHealth(cloudRegions),
       canAccessDatabase,
@@ -425,7 +462,7 @@ export const usePollEnvironmentHealth = (options: {
         : allEnvironmentsHealthy(query.state.data)
           ? options.intervalMs
           : BOOTSTRAP_POLL_INTERVAL_MS,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       return Sentry.startSpan(
         {
           name: "poll-environment-health",
@@ -438,10 +475,78 @@ export const usePollEnvironmentHealth = (options: {
             appConfig,
             canAccessDatabase,
           });
-          mergeEnvironments(result);
+          // The spin-up watcher cancels this poll when it sees a region become
+          // ready, because a response from before that would undo it.
+          if (!signal.aborted) mergeEnvironments(result);
           return result;
         },
       );
+    },
+  });
+};
+
+// Interval used for a region whose environment is being created or is booting.
+// Every tick waited here delays showing a new environment as ready.
+const SPIN_UP_POLL_INTERVAL_MS = millisecondsInSecond;
+
+// A normal start takes well under two minutes of polls. One still going after
+// that is likely stuck, so it is left to usePollEnvironmentHealth.
+const SPIN_UP_MAX_POLLS = 120;
+
+const isSpinningUp = (environment: Environment) =>
+  environment.state === "creating" ||
+  (environment.state === "enabled" && environment.status.health === "booting");
+
+/**
+ * Polls the regions whose environment is being created or is booting, so a new
+ * environment shows as ready without waiting for usePollEnvironmentHealth.
+ */
+export const useWatchSpinningUpEnvironments = (options: {
+  canAccessDatabase: boolean;
+}) => {
+  const { canAccessDatabase } = options;
+  const queryClient = useQueryClient();
+  const mergeSpinningUp = useSetAtom(mergeSpinningUpEnvironments);
+  const cloudRegions = useAtomValue(cloudRegionsSelector);
+  const appConfig = useAtomValue(appConfigAtom);
+  const environments = useAtomValue(environmentsWithHealth);
+  const spinningUpRegionIds = [...(environments ?? [])]
+    .filter(([_regionId, environment]) => isSpinningUp(environment))
+    .map(([regionId]) => regionId);
+
+  // appConfig is excluded from the key for the reason given in
+  // usePollEnvironmentHealth.
+  // eslint-disable-next-line @tanstack/query/exhaustive-deps
+  useQuery({
+    queryKey: environmentQueryKeys.environmentSpinUp(spinningUpRegionIds),
+    enabled: canAccessDatabase && spinningUpRegionIds.length > 0,
+    // Dropping the query once nothing is spinning up restarts the poll count
+    // for the next environment.
+    gcTime: 0,
+    refetchInterval: (query) =>
+      query.state.dataUpdateCount < SPIN_UP_MAX_POLLS
+        ? SPIN_UP_POLL_INTERVAL_MS
+        : false,
+    queryFn: async ({ signal }) => {
+      const polled = await fetchEnvironmentsWithHealth({
+        cloudRegions: new Map(
+          [...cloudRegions].filter(([regionId]) =>
+            spinningUpRegionIds.includes(regionId),
+          ),
+        ),
+        appConfig,
+        canAccessDatabase,
+      });
+      // React Query aborts this fetch when the set of regions changes, which
+      // means another poll has already moved one of them on.
+      if (signal.aborted) return polled;
+      if ([...polled.values()].some(isEnvironmentReady)) {
+        await queryClient.cancelQueries({
+          queryKey: environmentQueryKeys.allEnvironmentHealth(),
+        });
+      }
+      mergeSpinningUp(polled);
+      return polled;
     },
   });
 };

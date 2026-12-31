@@ -345,20 +345,23 @@ impl UpsertKey {
         Self::from_iter(key.map(|r| r.iter()))
     }
 
-    pub fn from_value(value: Result<&Row, &UpsertError>, key_indices: &[usize]) -> Self {
+    fn value_key(key_indices: Vec<usize>) -> impl Fn(&Row) -> Self {
         thread_local! {
-            /// A thread-local datum cache used to calculate hashes
             static VALUE_DATUMS: RefCell<DatumVec> = RefCell::new(DatumVec::new());
         }
-        VALUE_DATUMS.with(|value_datums| {
-            let mut value_datums = value_datums.borrow_mut();
-            let value = value.map(|v| value_datums.borrow_with(v));
-            let key = match value {
-                Ok(ref datums) => Ok(key_indices.iter().map(|&idx| datums[idx])),
-                Err(err) => Err(err),
-            };
-            Self::from_iter(key)
-        })
+        // Debezium keys can be anywhere in the row and in any order.
+        let limit = key_indices.iter().max().map_or(0, |idx| idx + 1);
+        let is_prefix = key_indices.iter().copied().eq(0..limit);
+        move |value| {
+            VALUE_DATUMS.with_borrow_mut(|scratch| {
+                let datums = scratch.borrow_with_limit(value, limit);
+                if is_prefix {
+                    Self::from_datums(Ok(&datums[..limit]))
+                } else {
+                    Self::from_iter(Ok(key_indices.iter().map(|&idx| datums[idx])))
+                }
+            })
+        }
     }
 
     pub fn from_iter<'a, 'b>(
@@ -387,10 +390,14 @@ impl UpsertKey {
                 Err(UpsertError::KeyDecode(err)) => Err(Datum::Bytes(&err.raw)),
                 Err(UpsertError::NullKey(_)) => Err(Datum::Null),
             };
-            let mut hasher = DigestHasher(KeyHash::new());
-            key.hash(&mut hasher);
-            Self(hasher.0.finalize().into())
+            Self::from_datums(key)
         })
+    }
+
+    fn from_datums(key: Result<&[Datum<'_>], Datum<'_>>) -> Self {
+        let mut hasher = DigestHasher(KeyHash::new());
+        key.hash(&mut hasher);
+        Self(hasher.0.finalize().into())
     }
 }
 
@@ -462,13 +469,8 @@ pub(crate) fn key_persist_feedback<'scope, T>(
 where
     T: Timestamp,
 {
-    let keyed_ok = {
-        let key_indices = key_indices.clone();
-        ok.map(move |row| {
-            let key = UpsertKey::from_value(Ok(&row), &key_indices);
-            (key, Ok(row))
-        })
-    };
+    let value_key = UpsertKey::value_key(key_indices);
+    let keyed_ok = ok.map(move |row| (value_key(&row), Ok(row)));
     let keyed_err = err.flat_map(move |err| {
         let err = match err {
             DataflowError::EnvelopeError(err) => match *err {
@@ -477,7 +479,7 @@ where
             },
             _ => return None,
         };
-        let key = UpsertKey::from_value(Err(&err), &key_indices);
+        let key = UpsertKey::from_key(Err(&err));
         Some((key, Err(err)))
     });
     keyed_ok.concat(keyed_err)

@@ -14,8 +14,8 @@ import Alert from "~/components/Alert";
 const CreateEnvironmentWarning = () => {
   const message = (
     <>
-      New regions include a <code>25cc</code> quickstart cluster. You will be
-      billed for this cluster until you connect to the region and drop it.
+      New regions include an <code>M.1-pico</code> quickstart cluster. You will
+      be billed for this cluster until you connect to the region and drop it.
     </>
   );
 

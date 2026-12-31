@@ -35,9 +35,9 @@ Cluster     | Size      | Replication factor | Credits per hour
 ------------|-----------|--------------------|-----------------
 `ingest`    | `50cc`    | 1                  | 0.5
 `compute`   | `50cc`    | 2                  | 1 (0.5 each)
-`quickstart`| `25cc`    | 1                  | 0.25
+`quickstart`| `M.1-pico`| 1                  | 0.09
 
-In this case, your credit consumption rate would be 1.75 credits per hour, which
+In this case, your credit consumption rate would be 1.59 credits per hour, which
 is under the rate limit of 4 credits per hour.
 
 ### How long does a free trial last?
@@ -62,12 +62,12 @@ SELECT sum(s.credits_per_hour) AS credit_consumption_rate
 
 For example, if you start your free trial by following the [getting started guide](/get-started/quickstart),
 or if you otherwise only use the pre-installed `quickstart` cluster
-(`25cc`), you will end up consuming `.25` credit per hour:
+(`M.1-pico`), you will end up consuming `.09` credit per hour:
 
 ```nofmt
  credit_consumption_rate
 -------------------------
-                     .25
+                     .09
 (1 row)
 ```
 

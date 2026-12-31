@@ -242,10 +242,8 @@ impl<'a, 'row> JsonbPacker<'a, 'row> {
 
     /// Packs a [`serde_json::Value`].
     pub fn pack_serde_json(self, val: serde_json::Value) -> Result<(), serde_json::Error> {
-        let mut commands = vec![];
-        Collector(&mut commands).deserialize(val)?;
-        pack(self.packer, &commands);
-        Ok(())
+        // Deserializing from `val` itself turns some numbers into `f64`, which changes them.
+        self.pack_str(&val.to_string())
     }
 
     /// Parses and packs a JSON-formatted byte slice.
@@ -417,12 +415,6 @@ impl<'a, 'de> Visitor<'de> for Collector<'a, 'de> {
     where
         E: de::Error,
     {
-        self.0.push(Command::Numeric(OrderedDecimal(value.into())));
-        Ok(())
-    }
-
-    #[inline]
-    fn visit_f64<E>(self, value: f64) -> Result<(), E> {
         self.0.push(Command::Numeric(OrderedDecimal(value.into())));
         Ok(())
     }

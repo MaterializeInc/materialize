@@ -33,6 +33,7 @@
 
 use crate::project::compiler::cache::ProjectCache;
 use crate::project::ir::object_id::ObjectId;
+use crate::project::syntax::profile_files::parse_file_stem;
 use std::path::Path;
 use tower_lsp::lsp_types::{DocumentSymbol, Range, SymbolKind, Url};
 
@@ -59,7 +60,7 @@ pub(super) fn document_symbols(
         Err(_) => return Vec::new(),
     };
     let object_name = match file_path.file_stem().and_then(|s| s.to_str()) {
-        Some(name) => name.to_string(),
+        Some(stem) => parse_file_stem(stem).0.to_string(),
         None => return Vec::new(),
     };
 

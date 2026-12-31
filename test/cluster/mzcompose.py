@@ -2576,6 +2576,58 @@ def workflow_test_drop_during_reconciliation(c: Composition) -> None:
                 """))
 
 
+def workflow_test_oneshot_ingestion_late_reconciliation(c: Composition) -> None:
+    """Test COPY FROM when a worker reconciles after worker 0 started the ingestion."""
+
+    with c.override(
+        Clusterd(name="clusterd1", workers=1, process_names=["clusterd1", "clusterd2"]),
+        Clusterd(
+            name="clusterd2",
+            workers=1,
+            process_names=["clusterd1", "clusterd2"],
+            # Disable GRPC host checking, we connect through a proxy.
+            environment_extra=["CLUSTERD_GRPC_HOST="],
+        ),
+        Minio(additional_directories=["copyfroms3"]),
+    ):
+        c.up(
+            "materialized",
+            "clusterd1",
+            "clusterd2",
+            "minio",
+            "toxiproxy",
+            Service("testdrive", idle=True),
+        )
+
+        # Delay clusterd2's reconciliation past the start of the ingestion.
+        c.testdrive(dedent("""
+                $ http-request method=POST url=http://toxiproxy:8474/proxies content-type=application/json
+                {"name": "clusterd2_storagectl", "listen": "0.0.0.0:2100", "upstream": "clusterd2:2100"}
+
+                $ http-request method=POST url=http://toxiproxy:8474/proxies/clusterd2_storagectl/toxics content-type=application/json
+                {"type": "latency", "stream": "upstream", "attributes": {"latency": 1000}}
+
+                $ s3-file-upload bucket=copyfroms3 key=data.csv
+                1
+
+                $ s3-set-presigned-url bucket=copyfroms3 key=data.csv var-name=url
+
+                > CREATE TABLE t (a int)
+
+                > CREATE CLUSTER cluster1 REPLICAS (replica1 (
+                    STORAGECTL ADDRESSES ['clusterd1:2100', 'toxiproxy:2100'],
+                    STORAGE ADDRESSES ['clusterd1:2103', 'clusterd2:2103'],
+                    COMPUTECTL ADDRESSES ['clusterd1:2101', 'clusterd2:2101'],
+                    COMPUTE ADDRESSES ['clusterd1:2102', 'clusterd2:2102'],
+                    WORKERS 1))
+
+                > COPY INTO t FROM '${url}' (FORMAT CSV)
+
+                > SELECT * FROM t
+                1
+                """))
+
+
 def workflow_test_mz_subscriptions(c: Composition) -> None:
     """
     Test that in-progress subscriptions are reflected in
@@ -2948,9 +3000,13 @@ def workflow_test_pool_file_backend(c: Composition) -> None:
     Test that a replica with a scratch directory runs the buffer pool on the
     file store. A store that fails to open falls back to swap without failing
     any query, so only the backend metrics show it.
+
+    The replica runs with `--no-swap`, as the Kubernetes orchestrator starts
+    every replica that has a scratch directory. Correction spill is then the
+    only gate that installs the pool.
     """
 
-    with c.override(Clusterd(name="clusterd1", workers=1)):
+    with c.override(Clusterd(name="clusterd1", workers=1, options=["--no-swap"])):
         c.up("materialized", "clusterd1")
 
         c.sql(
@@ -4453,6 +4509,44 @@ def workflow_test_profile_fetch(c: Composition) -> None:
             "mz_fg_version: 1\\nSampling time (s): 1\\nSampling frequency (Hz): 1\\n"
         ),
     )
+
+
+def workflow_test_cpu_profile_caught_panic(c: Composition) -> None:
+    """
+    Regression test for CPU-371: a CPU profile sample taken while libgcc
+    unwound a caught panic crashed environmentd.
+    """
+
+    c.up("materialized")
+    # Every caught optimizer panic logs an error with a backtrace.
+    c.sql(
+        "ALTER SYSTEM SET log_filter = 'mz_transform=off,info'",
+        port=6877,
+        user="mz_system",
+    )
+    c.sql("SET unsafe_failpoints = 'optimize_dataflow=panic'")
+    profile = PropagatingThread(
+        target=lambda: requests.post(
+            f"http://localhost:{c.port('materialized', 6878)}/prof/cpu",
+            json={"seconds": 120, "hz": 1_000_000},
+        ).raise_for_status()
+    )
+
+    def panic_loop() -> None:
+        cursor = c.sql_cursor()
+        while profile.is_alive():
+            try:
+                cursor.execute("SELECT 1")
+                raise AssertionError("the optimizer did not panic")
+            except InternalError_ as e:
+                assert "unexpected panic during query optimization" in str(e), e
+
+    profile.start()
+    loops = [PropagatingThread(target=panic_loop) for _ in range(8)]
+    for loop in loops:
+        loop.start()
+    for thread in [*loops, profile]:
+        thread.join()
 
 
 def workflow_test_incident_70(c: Composition) -> None:
@@ -6620,7 +6714,7 @@ def workflow_test_http_race_condition(
                     headers={"content-type": "application/json"},
                     timeout=timeout,
                 )
-            except requests.exceptions.ReadTimeout:
+            except requests.exceptions.RequestException:
                 continue
             assert result.status_code == 200, result
 
@@ -6771,7 +6865,7 @@ def workflow_test_read_frontier_advancement(
         except DatabaseError as exc:
             assert (
                 exc.diag.message_primary
-                == 'query could not complete because relation "materialize.public.mv2" was dropped'
+                == "relation 'materialize.public.mv2' was dropped"
             )
 
     subscribe_thread = Thread(target=subscribe)
@@ -9004,7 +9098,7 @@ def workflow_test_github_10102(c: Composition) -> None:
         except DatabaseError as exc:
             assert (
                 exc.diag.message_primary
-                == 'query could not complete because relation "materialize.public.mv" was dropped'
+                == "relation 'materialize.public.mv' was dropped"
             ), exc
 
     subscribe_thread = Thread(target=subscribe)

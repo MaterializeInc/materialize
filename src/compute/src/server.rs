@@ -1036,9 +1036,6 @@ impl<'w> Worker<'w> {
         // and creating new dataflows, in addition to standard peek and compaction commands.
         // The result should be the same as if dropping all dataflows and running `new_commands`.
         let mut todo_commands = Vec::new();
-        // We only have a compute history if we are in an initialized state
-        // (i.e. after a `CreateInstance`).
-        // If this is not the case, just copy `new_commands` into `todo_commands`.
         if let Some(compute_state) = &mut self.compute_state {
             // Reduce the installed commands.
             // Importantly, act as if all peeks may have been retired (as we cannot know otherwise).
@@ -1287,7 +1284,12 @@ impl<'w> Worker<'w> {
                 }
             }
         } else {
-            todo_commands.clone_from(&new_commands);
+            // On a fresh worker, handle_compute_command records exactly this
+            // history. Only reconciliation produces a different command stream.
+            for command in new_commands {
+                self.handle_command(command);
+            }
+            return Ok(());
         }
 
         // Execute the commands to bring us to `new_commands`.
@@ -1295,12 +1297,11 @@ impl<'w> Worker<'w> {
             self.handle_command(command);
         }
 
-        // Overwrite `self.command_history` to reflect `new_commands`.
-        // It is possible that there still isn't a compute state yet.
+        // Record the controller's commands, excluding local reconciliation work.
         if let Some(compute_state) = &mut self.compute_state {
             let mut command_history = ComputeCommandHistory::new(self.metrics.for_history());
-            for command in new_commands.iter() {
-                command_history.push(command.clone());
+            for command in new_commands {
+                command_history.push(command);
             }
             compute_state.command_history = command_history;
         }

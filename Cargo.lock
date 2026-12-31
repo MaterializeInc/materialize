@@ -3705,7 +3705,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
- "libz-sys",
  "miniz_oxide 0.9.1",
  "zlib-rs",
 ]
@@ -5160,8 +5159,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "jaq-core"
 version = "3.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "723ad9253808e95daa2d10ad5b258ac4e65c07003e223e08d1d8734c2942d606"
+source = "git+https://github.com/MaterializeInc/jaq.git?rev=4b4cb2dfad902267756f8474a68d8584b28b2315#4b4cb2dfad902267756f8474a68d8584b28b2315"
 dependencies = [
  "dyn-clone",
  "once_cell",
@@ -5171,8 +5169,7 @@ dependencies = [
 [[package]]
 name = "jaq-json"
 version = "2.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4be2f53207ffb1313a2d2ad819cfa8bfaa7936cb85a110eda10fd5da822cec94"
+source = "git+https://github.com/MaterializeInc/jaq.git?rev=4b4cb2dfad902267756f8474a68d8584b28b2315#4b4cb2dfad902267756f8474a68d8584b28b2315"
 dependencies = [
  "bstr",
  "bytes",
@@ -5190,8 +5187,7 @@ dependencies = [
 [[package]]
 name = "jaq-std"
 version = "3.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56b378d4f7587d332111a92608348db6d6b9b8f7cb5ee1d2bd162ec715d7c5bf"
+source = "git+https://github.com/MaterializeInc/jaq.git?rev=4b4cb2dfad902267756f8474a68d8584b28b2315#4b4cb2dfad902267756f8474a68d8584b28b2315"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -11621,7 +11617,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.29.0"
-source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=be92f7bddfbef9aa80519a15514e133b61e540a6#be92f7bddfbef9aa80519a15514e133b61e540a6"
+source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=b57d8f1c259af45b9d1ca2d09a621c3df0606629#b57d8f1c259af45b9d1ca2d09a621c3df0606629"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -11638,7 +11634,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.3.0+2.16.0"
-source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=be92f7bddfbef9aa80519a15514e133b61e540a6#be92f7bddfbef9aa80519a15514e133b61e540a6"
+source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=b57d8f1c259af45b9d1ca2d09a621c3df0606629#b57d8f1c259af45b9d1ca2d09a621c3df0606629"
 dependencies = [
  "cmake",
  "libc",

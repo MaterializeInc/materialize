@@ -134,6 +134,8 @@ ERROR_RE = re.compile(
     # sql logic tests
     | Rewrite\ SLT\ files\ locally\ with:\ [\s\S]*? ^EOF$
     | ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s+thread\ '.*?'\ panicked\ at\ .*\n.*
+    # Python only prints an exception that ends a thread, the test can still pass
+    | ^Exception\ in\ thread\ .*:\nTraceback[\s\S]*? ^\w
     # rdkafka assertions
     | Assertion\ `.*'\ failed\.
     | Invalid\ data\ in\ source\ errors,\ saw\ retractions

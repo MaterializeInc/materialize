@@ -7,14 +7,16 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+import { useQueryClient } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { useAtomValue } from "jotai";
-import { http, HttpResponse } from "msw";
+import { delay, http, HttpResponse } from "msw";
 
 import { buildRegionQueryKey } from "~/api/buildQueryKeySchema";
 import NetworkPolicyError from "~/api/materialize/NetworkPolicyError";
 import { buildCloudRegionsReponse } from "~/api/mocks/cloudGlobalApiHandlers";
 import {
+  buildCreateRegionResponse,
   buildEnabledRegionReponse,
   buildNetworkErrorRegionResponse,
   buildPendingRegionResponse,
@@ -24,26 +26,33 @@ import {
   badRequestHandler,
   successfulHealthCheckResponse,
 } from "~/api/mocks/materializeHandlers";
+import { useSetInitialRegion } from "~/hooks/useSetInitialRegion";
 import { getStore, resetStore } from "~/jotai";
+import useCreateEnvironment from "~/platform/environment-not-ready/useCreateEnvironment";
 import {
   createProviderWrapper,
+  creatingEnvironment,
   defaultRegionId,
+  disabledEnvironment,
   healthyEnvironment,
   setFakeEnvironment,
 } from "~/test/utils";
 import { parseDbVersion } from "~/version/api";
 
 import server from "../api/mocks/server";
+import { SELECTED_REGION_KEY } from "./cloudRegions";
 import {
   currentEnvironmentState,
   currentRegionIdAtom,
   EnabledEnvironment,
   EnvironmentError,
   environmentMeetsVersion,
+  environmentQueryKeys,
   EnvironmentsWithHealth,
   environmentsWithHealth,
   fetchEnvironmentHealth,
   usePollEnvironmentHealth,
+  useWatchSpinningUpEnvironments,
 } from "./environments";
 import { isFocusedState } from "./focus";
 
@@ -707,6 +716,305 @@ describe("store/environments", () => {
             }),
           }),
         );
+      });
+    });
+  });
+
+  describe("useWatchSpinningUpEnvironments", () => {
+    const US_EAST = defaultRegionId;
+    const EU_WEST = "aws/eu-west-1";
+
+    beforeEach(async () => {
+      Wrapper = await createProviderWrapper();
+      getStore().set(environmentsWithHealth, undefined);
+    });
+
+    const enabledRegionResponse = (regionInfo: object = {}) =>
+      HttpResponse.json({
+        regionState: "enabled",
+        regionInfo: {
+          sqlAddress: enabledEnvironment.sqlAddress,
+          httpAddress: enabledEnvironment.httpAddress,
+          resolvable: true,
+          upToDate: "True",
+          enabledAt: "2022-11-11T00:20:14Z",
+          ...regionInfo,
+        },
+      });
+    const creatingRegionResponse = () =>
+      HttpResponse.json({ regionState: "enablement-pending" }, { status: 202 });
+    const bootingRegionResponse = () =>
+      enabledRegionResponse({
+        resolvable: false,
+        enabledAt: new Date().toISOString(),
+      });
+
+    /** Serves each region from `respond` and counts requests per region. */
+    const serveRegions = (respond: (regionId: string) => Response) => {
+      const requests: Record<string, number> = { [US_EAST]: 0, [EU_WEST]: 0 };
+      server.use(
+        http.get("*/api/region/:cloudProvider/:region", ({ params }) => {
+          const regionId = `${params.cloudProvider}/${params.region}`;
+          requests[regionId] += 1;
+          return respond(regionId);
+        }),
+        successfulHealthCheckResponse,
+      );
+      return requests;
+    };
+
+    /** Renders the full poll and the watcher, and waits for the first poll. */
+    const renderPolling = async () => {
+      const store = getStore();
+      const rendered = renderHook(
+        () => {
+          usePollEnvironmentHealth({
+            intervalMs: 30_000,
+            canAccessDatabase: true,
+          });
+          useWatchSpinningUpEnvironments({ canAccessDatabase: true });
+          return {
+            queryClient: useQueryClient(),
+            createEnvironment: useCreateEnvironment(),
+          };
+        },
+        { wrapper: Wrapper },
+      );
+      // set focused, otherwise we won't poll
+      act(() => store.set(isFocusedState, true));
+      await waitFor(() => {
+        expect(store.get(environmentsWithHealth)).toBeTruthy();
+      });
+      return rendered;
+    };
+
+    const environment = (regionId: string) =>
+      getStore().get(environmentsWithHealth)?.get(regionId);
+    const healthy = expect.objectContaining({
+      state: "enabled",
+      status: expect.objectContaining({ health: "healthy" }),
+    });
+
+    /** Records every state the store holds for a region from now on. */
+    const recordStates = (regionId: string) => {
+      const states: string[] = [];
+      getStore().sub(environmentsWithHealth, () => {
+        const next = environment(regionId);
+        if (next) states.push(next.state);
+      });
+      return states;
+    };
+
+    it.each([
+      ["being created", creatingRegionResponse],
+      ["booting", bootingRegionResponse],
+    ])(
+      "picks up a healthy environment within seconds of it %s",
+      async (_name, spinningUpResponse) => {
+        serveRegions(spinningUpResponse);
+        await renderPolling();
+
+        serveRegions(() => enabledRegionResponse());
+
+        // Shorter than the 5 second bootstrap interval.
+        await waitFor(() => expect(environment(US_EAST)).toEqual(healthy), {
+          timeout: 3_000,
+        });
+      },
+    );
+
+    it.each([
+      ["is created", creatingRegionResponse],
+      ["boots", bootingRegionResponse],
+    ])(
+      "leaves a healthy region to the full poll while another %s",
+      async (_name, spinningUpResponse) => {
+        const requests = serveRegions((regionId) =>
+          regionId === US_EAST ? enabledRegionResponse() : spinningUpResponse(),
+        );
+        await renderPolling();
+
+        await act(() => delay(2_500));
+
+        expect(requests[EU_WEST]).toBeGreaterThanOrEqual(3);
+        expect(requests[US_EAST]).toBe(1);
+        expect(environment(US_EAST)).toEqual(healthy);
+      },
+    );
+
+    it("stops polling a new environment every second once it is healthy", async () => {
+      serveRegions(creatingRegionResponse);
+      await renderPolling();
+      const requests = serveRegions(() => enabledRegionResponse());
+      await waitFor(() => expect(environment(EU_WEST)).toEqual(healthy), {
+        timeout: 3_000,
+      });
+      const requestsWhenHealthy = { ...requests };
+
+      await act(() => delay(2_500));
+
+      expect(requests).toEqual(requestsWhenHealthy);
+    });
+
+    it("leaves an environment that is still starting after two minutes to the full poll", async () => {
+      vi.useFakeTimers({
+        toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+        shouldAdvanceTime: true,
+      });
+      const requests = serveRegions(creatingRegionResponse);
+      await renderPolling();
+      // Steps the clock a second at a time and lets each request finish.
+      const advanceSeconds = async (seconds: number) => {
+        for (let second = 0; second < seconds; second++) {
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1_000);
+            await new Promise((resolve) => setImmediate(resolve));
+          });
+        }
+      };
+      try {
+        await advanceSeconds(150);
+        const requestsAfterSpinUp = requests[US_EAST];
+        expect(requestsAfterSpinUp).toBeGreaterThan(100);
+
+        await advanceSeconds(20);
+
+        // The full poll asks every 5 seconds while no environment is healthy.
+        expect(requests[US_EAST] - requestsAfterSpinUp).toBeLessThanOrEqual(5);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps a user without a saved region in the first region while another boots", async () => {
+      resetStore();
+      window.localStorage.removeItem(SELECTED_REGION_KEY);
+      const requests = serveRegions((regionId) =>
+        regionId === US_EAST
+          ? enabledRegionResponse()
+          : bootingRegionResponse(),
+      );
+      const store = getStore();
+      renderHook(
+        () => {
+          usePollEnvironmentHealth({
+            intervalMs: 30_000,
+            canAccessDatabase: true,
+          });
+          useWatchSpinningUpEnvironments({ canAccessDatabase: true });
+          useSetInitialRegion();
+        },
+        { wrapper: await createProviderWrapper({ store }) },
+      );
+      await waitFor(async () => {
+        expect(await store.get(currentRegionIdAtom)).toBe(defaultRegionId);
+      });
+
+      await act(() => delay(1_500));
+
+      expect(requests[EU_WEST]).toBeGreaterThanOrEqual(2);
+      expect(await store.get(currentRegionIdAtom)).toBe(defaultRegionId);
+      expect([...(store.get(environmentsWithHealth)?.keys() ?? [])]).toEqual([
+        US_EAST,
+        EU_WEST,
+      ]);
+    });
+
+    it("ignores a full poll's late result after the environment became healthy", async () => {
+      serveRegions((regionId) =>
+        regionId === US_EAST
+          ? creatingRegionResponse()
+          : enabledRegionResponse(),
+      );
+      const { result } = await renderPolling();
+      expect(environment(US_EAST)).toEqual(creatingEnvironment);
+
+      // The full poll asks about us-east-1 first, and its answer arrives after
+      // the watcher has seen the environment healthy.
+      let lateAnswerSent = false;
+      serveRegions(() => enabledRegionResponse());
+      server.use(
+        http.get(
+          "*/api/region/aws/us-east-1",
+          async () => {
+            await delay(1_500);
+            lateAnswerSent = true;
+            return creatingRegionResponse();
+          },
+          { once: true },
+        ),
+      );
+      void result.current.queryClient.refetchQueries({
+        queryKey: environmentQueryKeys.allEnvironmentHealth(),
+      });
+
+      await waitFor(() => expect(environment(US_EAST)).toEqual(healthy), {
+        timeout: 1_400,
+      });
+      const statesAfterHealthy = recordStates(US_EAST);
+      await waitFor(() => expect(lateAnswerSent).toBe(true), {
+        timeout: 3_000,
+      });
+      await act(() => delay(100));
+
+      expect(statesAfterHealthy).not.toContain("creating");
+      expect(environment(US_EAST)).toEqual(healthy);
+    });
+
+    it("ignores the watcher's late result after a full poll saw the environment healthy", async () => {
+      // The watcher's first request about us-east-1 answers late.
+      let regionRequests = 0;
+      let lateAnswerSent = false;
+      server.use(
+        http.get("*/api/region/aws/us-east-1", async () => {
+          regionRequests += 1;
+          if (regionRequests === 1) return creatingRegionResponse();
+          if (regionRequests === 2) {
+            await delay(1_000);
+            lateAnswerSent = true;
+            return creatingRegionResponse();
+          }
+          return enabledRegionResponse();
+        }),
+        http.get("*/api/region/aws/eu-west-1", () => enabledRegionResponse()),
+        successfulHealthCheckResponse,
+      );
+      const { result } = await renderPolling();
+      await waitFor(() => expect(regionRequests).toBe(2));
+
+      await act(() =>
+        result.current.queryClient.refetchQueries({
+          queryKey: environmentQueryKeys.allEnvironmentHealth(),
+        }),
+      );
+      expect(environment(US_EAST)).toEqual(healthy);
+      const statesAfterHealthy = recordStates(US_EAST);
+      await waitFor(() => expect(lateAnswerSent).toBe(true), {
+        timeout: 3_000,
+      });
+      await act(() => delay(100));
+
+      expect(statesAfterHealthy).not.toContain("creating");
+      expect(environment(US_EAST)).toEqual(healthy);
+    });
+
+    it("watches a region as soon as the Console creates it next to a healthy one", async () => {
+      let created = false;
+      serveRegions((regionId) =>
+        regionId === US_EAST || created
+          ? enabledRegionResponse()
+          : new HttpResponse(null, { status: 204 }),
+      );
+      server.use(buildCreateRegionResponse());
+      const { result } = await renderPolling();
+      expect(environment(EU_WEST)).toEqual(disabledEnvironment);
+
+      created = true;
+      await act(() => result.current.createEnvironment.createRegion(EU_WEST));
+
+      // Far shorter than the 30 second steady interval.
+      await waitFor(() => expect(environment(EU_WEST)).toEqual(healthy), {
+        timeout: 3_000,
       });
     });
   });
