@@ -42,11 +42,11 @@ const LoadingState = () => (
 const EnableRegionContent = ({ user }: { user: User }) => {
   const { colors } = useTheme<MaterializeTheme>();
   const environments = useEnvironmentsWithHealth();
-  const { track } = useSegment();
   const { creatingRegionId, createRegion } = useCreateEnvironment();
   const [currentRegionId] = useAtom(currentRegionIdAtom);
   const [cloudRegions] = useAtom(cloudRegionsSelector);
   const flags = useFlags();
+  const { track } = useSegment();
 
   const availableRegions = Array.from(cloudRegions.keys());
 
