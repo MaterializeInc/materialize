@@ -154,6 +154,10 @@ class ServiceConfig(TypedDict, total=False):
     TODO(benesch): this should use a nested TypedDict.
     """
 
+    memswap_limit: str
+    """Limit on memory plus swap. When equal to the memory limit, the container
+    gets no swap."""
+
     ulimits: dict[str, Any]
     """Override the default ulimits for a container."""
 

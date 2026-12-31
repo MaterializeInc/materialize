@@ -120,8 +120,12 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
             return
 
         # The profiling endpoints this exercises are backed by jemalloc, which
-        # sanitizer builds drop, so there is nothing to fetch there.
-        if name == "test-profile-fetch" and sanitizer_enabled():
+        # sanitizer builds drop, so there is nothing to fetch there. The
+        # adaptive pool budget reads the heap from jemalloc, so it never starts.
+        if (
+            name in ("test-profile-fetch", "test-pool-adaptive-budget-without-swap")
+            and sanitizer_enabled()
+        ):
             ui.warn(f"Skipping {name} under a sanitizer: build has no jemalloc")
             return
 
@@ -3055,6 +3059,78 @@ def workflow_test_pool_file_backend(c: Composition) -> None:
         assert fallback == 0, f"file store fell back to swap: {fallback}"
         capacity = metrics.get_value("mz_column_pool_extent_file_capacity_bytes")
         assert capacity > 0, f"file store has no capacity: {capacity}"
+
+
+def workflow_test_pool_adaptive_budget_without_swap(c: Composition) -> None:
+    """
+    Test that the buffer pool keeps its static budget on a replica whose cgroup
+    forbids swap. The replica runs without `--no-swap`, as on a Kubernetes size
+    with `swap_enabled: true` whose node provides no swap.
+    """
+
+    # Docker sets `memory.swap.max` to the difference between the two limits.
+    without_swap = Clusterd(name="clusterd1", workers=1, memory="2g")
+    without_swap.config["memswap_limit"] = "2g"
+    with_swap = Clusterd(name="clusterd2", workers=1, memory="2g")
+    with_swap.config["memswap_limit"] = "4g"
+
+    def metrics(clusterd: str) -> Metrics:
+        return Metrics(
+            c.exec(clusterd, "curl", "localhost:6878/metrics", capture=True).stdout
+        )
+
+    with c.override(without_swap, with_swap):
+        c.up("materialized", "clusterd1", "clusterd2")
+
+        for clusterd, forbidden in [("clusterd1", True), ("clusterd2", False)]:
+            swap_max = c.exec(
+                clusterd, "cat", "/sys/fs/cgroup/memory.swap.max", capture=True
+            ).stdout.strip()
+            assert (swap_max == "0") == forbidden, f"{clusterd}: {swap_max}"
+
+        # The upsert flags install the pool on both replicas. The file store
+        # would exempt them, since `Clusterd` passes a scratch directory.
+        c.sql(
+            """
+            ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;
+            ALTER SYSTEM SET enable_upsert_v2 = true;
+            ALTER SYSTEM SET enable_upsert_paged_spill = true;
+            ALTER SYSTEM SET enable_column_paged_batcher_file_extents = false;
+            ALTER SYSTEM SET column_paged_batcher_adaptive_budget = true;
+            """,
+            port=6877,
+            user="mz_system",
+        )
+        for i in (1, 2):
+            c.sql(f"""
+                CREATE CLUSTER cluster{i} REPLICAS (replica1 (
+                    STORAGECTL ADDRESSES ['clusterd{i}:2100'],
+                    STORAGE ADDRESSES ['clusterd{i}:2103'],
+                    COMPUTECTL ADDRESSES ['clusterd{i}:2101'],
+                    COMPUTE ADDRESSES ['clusterd{i}:2102'],
+                    WORKERS 1
+                ));
+                """)
+
+        def pool_installed(clusterd: str) -> bool:
+            return metrics(clusterd).get_value("mz_column_pool_budget_bytes") > 0
+
+        def adaptive_heap(clusterd: str) -> float:
+            return metrics(clusterd).get_value("mz_column_pool_adaptive_heap_bytes")
+
+        for _ in range(60):
+            if pool_installed("clusterd1") and adaptive_heap("clusterd2") > 0:
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError(
+                "pool missing without swap, or adaptive budget not running with swap"
+            )
+
+        # The controller reads the heap every 250 ms once it runs.
+        time.sleep(2)
+        heap = adaptive_heap("clusterd1")
+        assert heap == 0, f"adaptive budget runs without swap, heap {heap}"
 
 
 def workflow_test_replica_metrics(c: Composition) -> None:
