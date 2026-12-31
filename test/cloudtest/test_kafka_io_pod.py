@@ -18,6 +18,7 @@ import yaml
 
 from materialize.cloudtest.app.materialize_application import MaterializeApplication
 
+
 def test_kafka_io_pod(mz: MaterializeApplication) -> None:
     """Ingest through the worker, lose it, then resume without duplicates."""
     if not mz.kafka_io_test:
@@ -42,6 +43,12 @@ def test_kafka_io_pod(mz: MaterializeApplication) -> None:
         mz.kubectl("apply", "-f", str(path))
     try:
         mz.kubectl("rollout", "status", "deployment/kafkad", "--timeout=120s")
+        cluster_id = mz.get_cluster_id("quickstart")
+        endpoint = mz.get_pod_value(
+            cluster_id,
+            '{.items[*].spec.containers[*].env[?(@.name=="MZ_KAFKA_IO_ENDPOINT")].value}',
+        ).strip()
+        assert endpoint == "kafkad:19747", f"Unexpected Kafka I/O endpoint: {endpoint!r}"
         seed = 98123
         mz.testdrive.run(
             input=dedent("""
@@ -59,11 +66,17 @@ def test_kafka_io_pod(mz: MaterializeApplication) -> None:
 
                 > SELECT count(*), count(DISTINCT data) FROM io_tbl
                 1000 1000
+
+                > SELECT count(*) FROM mz_internal.mz_source_status_history h
+                  JOIN mz_objects o ON h.source_id = o.id
+                  WHERE o.name IN ('io_src', 'io_tbl') AND h.error LIKE '%Kafka I/O%';
+                0
                 """),
             seed=seed,
         )
-        # Keep the worker absent long enough to observe a source error. This
-        # distinguishes remote consumption from accidental native fallback.
+        # A halting error can be superseded by a starting status during a
+        # retry. Require a new recorded RPC error while the worker is absent
+        # to distinguish remote consumption from accidental native fallback.
         worker_name = mz.kubectl(
             "get", "pod", "-l", "app=kafkad", "-o", "jsonpath={.items[0].metadata.name}"
         ).strip()
@@ -71,8 +84,9 @@ def test_kafka_io_pod(mz: MaterializeApplication) -> None:
         mz.kubectl("wait", "--for=delete", f"pod/{worker_name}", "--timeout=120s")
         mz.testdrive.run(
             input=dedent("""
-                > SELECT count(*) > 0 FROM mz_internal.mz_source_statuses
-                  WHERE name IN ('io_src', 'io_tbl') AND error LIKE '%Kafka I/O%';
+                > SELECT count(*) > 0 FROM mz_internal.mz_source_status_history h
+                  JOIN mz_objects o ON h.source_id = o.id
+                  WHERE o.name IN ('io_src', 'io_tbl') AND h.error LIKE '%Kafka I/O%';
                 true
 
                 $ kafka-ingest format=bytes topic=io-prototype repeat=1000
