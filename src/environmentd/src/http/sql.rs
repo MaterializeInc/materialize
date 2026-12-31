@@ -348,6 +348,9 @@ pub enum WebSocketAuth {
     },
 }
 
+/// How long to wait for a client to take part in closing its WebSocket.
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn run_ws(state: WsState, user: Option<ExistingUser>, peer_addr: IpAddr, mut ws: WebSocket) {
     let mut client = match init_ws(state, user, peer_addr, &mut ws).await {
         Ok(client) => client,
@@ -370,7 +373,47 @@ async fn run_ws(state: WsState, user: Option<ExistingUser>, peer_addr: IpAddr, m
         }
     };
 
-    // Successful auth, send startup messages.
+    let mut frontegg_session = client.frontegg_session.take();
+    select! {
+        // Check expiry first, so that no request starts once the session has expired.
+        biased;
+
+        // A Frontegg session expires when a refresh fails, for example because the user lost
+        // database access. Without this the socket keeps running SQL with the privileges the
+        // last successful refresh granted. As in pgwire, expiry races against everything the
+        // session does, so it also interrupts a statement in progress, such as a `SUBSCRIBE`.
+        _ = frontegg_session_expired(&mut frontegg_session) => {}
+        _ = run_ws_session(client, &mut ws) => return,
+    }
+
+    // The `select!` dropped the `run_ws_session` future and the client it owns, which terminates
+    // the adapter session. Don't call `SessionClient::terminate` instead. It needs the `Session`,
+    // which the coordinator may hold while it executes a statement.
+    //
+    // Drain the socket after sending the close message, because closing a TCP connection with
+    // unread data resets it, and the client may then never see the message. The timeout bounds how
+    // long a client that doesn't read, or doesn't stop sending, keeps the socket open.
+    let _ = time::timeout(WS_CLOSE_TIMEOUT, async {
+        ws.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Policy.into(),
+            reason: "authentication expired".into(),
+        })))
+        .await?;
+        while let Some(Ok(_)) = ws.recv().await {}
+        Ok::<_, axum::Error>(())
+    })
+    .await;
+}
+
+/// Serves an authenticated WebSocket until the client disconnects or the session times out.
+///
+/// Takes ownership of `client`, so that dropping the returned future terminates the adapter
+/// session, along with its transaction and any `SUBSCRIBE`. If the coordinator holds the `Session`
+/// at that point, it terminates the session once the statement it is executing finishes. `ws`
+/// stays usable: messages are queued on it whole, so a dropped future never leaves a partial one
+/// behind.
+async fn run_ws_session(mut client: AuthedClient, ws: &mut WebSocket) {
+    // Send startup messages.
     let mut msgs = Vec::new();
     let session = client.client.session();
     for var in session.vars().notify_set() {
@@ -396,7 +439,7 @@ async fn run_ws(state: WsState, user: Option<ExistingUser>, peer_addr: IpAddr, m
 
     // Send any notices that might have been generated on startup.
     let notices = session.drain_notices();
-    if let Err(err) = forward_notices(&mut ws, notices).await {
+    if let Err(err) = forward_notices(ws, notices).await {
         debug!("failed to forward notices to WebSocket, {err:?}");
         return;
     }
@@ -414,20 +457,7 @@ async fn run_ws(state: WsState, user: Option<ExistingUser>, peer_addr: IpAddr, m
                 // only sending errors as responses to requests.
                 let _ = ws.recv().await;
                 let err = Error::from(AdapterError::from(timeout));
-                let _ = send_ws_response(&mut ws, WebSocketResponse::Error(err.into())).await;
-                return;
-            },
-            // A Frontegg session expires when a refresh fails, for example because the user lost
-            // database access. Without this the socket keeps running SQL with the privileges the
-            // last successful refresh granted.
-            _ = frontegg_session_expired(&mut client.frontegg_session) => {
-                client.client.terminate().await;
-                let _ = ws
-                    .send(Message::Close(Some(CloseFrame {
-                        code: CloseCode::Policy.into(),
-                        reason: "authentication expired".into(),
-                    })))
-                    .await;
+                let _ = send_ws_response(ws, WebSocketResponse::Error(err.into())).await;
                 return;
             },
             message = ws.recv() => message,
@@ -459,7 +489,7 @@ async fn run_ws(state: WsState, user: Option<ExistingUser>, peer_addr: IpAddr, m
         };
 
         // Figure out if we need to send an error, any notices, but always the ready message.
-        let err = match run_ws_request(req, &mut client, &mut ws).await {
+        let err = match run_ws_request(req, &mut client, ws).await {
             Ok(()) => None,
             Err(err) => Some(WebSocketResponse::Error(err.into())),
         };
@@ -473,17 +503,17 @@ async fn run_ws(state: WsState, user: Option<ExistingUser>, peer_addr: IpAddr, m
         let ws_response = || async {
             // First respond with any error that might have occurred.
             if let Some(e_resp) = err {
-                send_ws_response(&mut ws, e_resp).await?;
+                send_ws_response(ws, e_resp).await?;
             }
 
             // Then forward along any notices we generated.
             let notices = client.client.session().drain_notices();
-            forward_notices(&mut ws, notices).await?;
+            forward_notices(ws, notices).await?;
 
             // Finally, respond that we're ready for the next query.
             let ready =
                 WebSocketResponse::ReadyForQuery(client.client.session().transaction_code().into());
-            send_ws_response(&mut ws, ready).await?;
+            send_ws_response(ws, ready).await?;
 
             Ok::<_, Error>(())
         };

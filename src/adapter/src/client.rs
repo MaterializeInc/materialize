@@ -1294,18 +1294,20 @@ impl SessionClient {
     /// Terminates the client session.
     pub async fn terminate(&mut self) {
         let conn_id = self.session().conn_id().clone();
-        let res = self
-            .send_without_session(|tx| Command::Terminate {
-                conn_id,
-                tx: Some(tx),
-            })
-            .await;
+        // Prevent any communication with Coordinator after session is terminated. Take the client
+        // before waiting for the response, so that dropping this future while it waits doesn't
+        // leave `Drop` to terminate the session a second time.
+        let inner = self.inner.take().expect("inner invariant violated");
+        let (tx, rx) = oneshot::channel();
+        inner.send(Command::Terminate {
+            conn_id,
+            tx: Some(tx),
+        });
+        let res = rx.await.expect("sender dropped");
         if let Err(e) = res {
             // Nothing we can do to handle a failed terminate so we just log and ignore it.
             error!("Unable to terminate session: {e:?}");
         }
-        // Prevent any communication with Coordinator after session is terminated.
-        self.inner = None;
     }
 
     /// Returns a mutable reference to the session bound to this client.

@@ -20,7 +20,7 @@ use std::net::{IpAddr, Ipv4Addr, TcpStream};
 use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
@@ -101,6 +101,64 @@ where
     let stream =
         TcpStream::connect(format!("{}:{}", uri.host().unwrap(), uri.port().unwrap())).unwrap();
     connector.connect(uri.host().unwrap(), stream).unwrap()
+}
+
+/// Opens a SQL WebSocket over TLS and sends `auth` as its first message.
+fn open_ws(
+    server: &test_util::TestServer,
+    auth: &WebSocketAuth,
+) -> tungstenite::WebSocket<impl Read + Write + use<>> {
+    let uri = Uri::builder()
+        .scheme("wss")
+        .authority(&*format!(
+            "{}:{}",
+            Ipv4Addr::LOCALHOST,
+            server.http_local_addr().port()
+        ))
+        .path_and_query("/api/experimental/sql")
+        .build()
+        .unwrap();
+    let stream = make_ws_tls(&uri, |b| Ok(b.set_verify(SslVerifyMode::NONE)));
+    let (mut ws, _resp) = tungstenite::client(ClientRequestBuilder::new(uri), stream).unwrap();
+    ws.send(Message::Text(serde_json::to_string(auth).unwrap().into()))
+        .unwrap();
+    ws
+}
+
+/// Reads from `ws` until the server closes it, and returns the close frame. The server pings during
+/// a statement, so without a deadline this would loop forever if the server kept the socket open.
+fn read_ws_close(ws: &mut tungstenite::WebSocket<impl Read + Write>) -> CloseFrame {
+    let start = Instant::now();
+    loop {
+        if let Message::Close(frame) = ws.read().unwrap() {
+            return frame.expect("server sends a close frame");
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(6 * EXPIRES_IN_SECS),
+            "server did not close the WebSocket"
+        );
+    }
+}
+
+/// Waits until exactly `expected` `SUBSCRIBE`s are running.
+#[allow(clippy::disallowed_methods)]
+async fn wait_for_subscribes(client: &tokio_postgres::Client, expected: i64) {
+    Retry::default()
+        .max_duration(Duration::from_secs(30))
+        .retry_async(|_| async move {
+            let count: i64 = client
+                .query_one("SELECT count(*) FROM mz_internal.mz_subscriptions", &[])
+                .await
+                .unwrap()
+                .get(0);
+            if count == expected {
+                Ok(())
+            } else {
+                Err(format!("expected {expected} subscribes, got {count}"))
+            }
+        })
+        .await
+        .unwrap();
 }
 
 // Use two error types because some tests need to retry certain errors because
@@ -559,28 +617,36 @@ async fn test_auth_expiry() {
         .await
         .unwrap();
 
-    let ws_uri = Uri::builder()
-        .scheme("wss")
-        .authority(&*format!(
-            "{}:{}",
-            Ipv4Addr::LOCALHOST,
-            server.http_local_addr().port()
-        ))
-        .path_and_query("/api/experimental/sql")
-        .build()
+    let admin_client = server.connect().internal().await.unwrap();
+    admin_client
+        .batch_execute("CREATE TABLE materialize.public.t (a int)")
+        .await
         .unwrap();
-    let ws_stream = make_ws_tls(&ws_uri, |b| Ok(b.set_verify(SslVerifyMode::NONE)));
-    let (mut ws, _resp) =
-        tungstenite::client(ClientRequestBuilder::new(ws_uri.clone()), ws_stream).unwrap();
+    admin_client
+        .batch_execute("GRANT SELECT ON TABLE materialize.public.t TO PUBLIC")
+        .await
+        .unwrap();
+
     let ws_auth = WebSocketAuth::Basic {
         user: frontegg_user.to_string(),
         password: Password(frontegg_password.to_string()),
         options: BTreeMap::new(),
     };
-    ws.send(Message::Text(
-        serde_json::to_string(&ws_auth).unwrap().into(),
-    ))
-    .unwrap();
+    let mut idle_ws = open_ws(&server, &ws_auth);
+    // A socket with a statement in progress for as long as the session lasts.
+    let mut subscribe_ws = open_ws(&server, &ws_auth);
+    subscribe_ws
+        .send(Message::Text(
+            r#"{"query": "SUBSCRIBE materialize.public.t"}"#.into(),
+        ))
+        .unwrap();
+    wait_for_subscribes(&admin_client, 1).await;
+    // Read this socket for as long as the statement runs, as a real client would. Otherwise the
+    // server's pings queue up, and answering them after the server has closed the socket fails.
+    let subscribe_close = mz_ore::task::spawn_blocking(
+        || "read-subscribe-ws",
+        move || read_ws_close(&mut subscribe_ws),
+    );
 
     assert_eq!(
         pg_client
@@ -602,6 +668,8 @@ async fn test_auth_expiry() {
             .get::<_, String>(0),
         frontegg_user
     );
+    // Successful refreshes leave the statement running.
+    wait_for_subscribes(&admin_client, 1).await;
 
     // Disable responding to requests.
     frontegg_server.enable_auth.store(false, Ordering::Relaxed);
@@ -614,12 +682,12 @@ async fn test_auth_expiry() {
             .await
             .is_err()
     );
-    let close = loop {
-        if let Message::Close(frame) = ws.read().unwrap() {
-            break frame;
-        }
-    };
-    assert_eq!(close.unwrap().reason, "authentication expired");
+    for close in [read_ws_close(&mut idle_ws), subscribe_close.await] {
+        assert_eq!(close.code, CloseCode::Policy);
+        assert_eq!(close.reason, "authentication expired");
+    }
+    // The interrupted statement is gone from the adapter too.
+    wait_for_subscribes(&admin_client, 0).await;
 }
 
 #[allow(clippy::unit_arg)]
