@@ -1094,6 +1094,22 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
         });
 
         let mut env = vec![];
+        // Development-only Kafka I/O pod experiment. Keep the replica's setting
+        // in the generated workload so reconciliations do not remove it.
+        if standard_labels
+            .get("app")
+            .is_some_and(|app| app == "clusterd")
+        {
+            match std::env::var("MZ_KAFKA_IO_ENDPOINT") {
+                Ok(endpoint) => env.push(EnvVar {
+                    name: "MZ_KAFKA_IO_ENDPOINT".into(),
+                    value: Some(endpoint),
+                    ..Default::default()
+                }),
+                Err(std::env::VarError::NotPresent) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         if self.config.coverage {
             env.push(EnvVar {
                 name: "LLVM_PROFILE_FILE".to_string(),

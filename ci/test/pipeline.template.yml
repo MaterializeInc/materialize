@@ -653,6 +653,33 @@ steps:
     agents:
       queue: linux-aarch64-small
 
+  - id: kafka-io-pod-prototype
+    topics: [kafka]
+    label: Kafka I/O pod prototype (ARM64)
+    if: "build.pull_request.id != null"
+    depends_on: build-aarch64
+    timeout_in_minutes: 40
+    inputs:
+      - src/kafka-util/**
+      - src/storage/src/source/kafka.rs
+      - src/orchestrator-kubernetes/**
+      - misc/kafka-io-prototype/**
+      - misc/python/materialize/cloudtest/**
+      - test/cloudtest/conftest.py
+      - test/cloudtest/test_kafka_io_pod.py
+      - ci/test/pipeline.template.yml
+      - ci/plugins/cloudtest/**
+    plugins:
+      - ./ci/plugins/cloudtest:
+          args:
+            - --no-test-parallelism
+            - --kafka-io-pod
+            - test/cloudtest/test_kafka_io_pod.py
+    agents:
+      queue: linux-aarch64
+    coverage: skip
+    sanitizer: skip
+
   - id: cluster-isolation
     topics: [kafka, kafka-sink]
     label: Cluster isolation

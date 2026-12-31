@@ -34,6 +34,7 @@ def mz(pytestconfig: pytest.Config) -> MaterializeApplication:
         release_mode=(not pytestconfig.getoption("dev")),
         aws_region=pytestconfig.getoption("aws_region", None),
         log_filter=pytestconfig.getoption("log_filter", None),
+        kafka_io_test=pytestconfig.getoption("kafka_io_pod"),
         apply_node_selectors=bool(
             pytestconfig.getoption("apply_node_selectors", None) or False
         ),
@@ -57,6 +58,11 @@ def aws_region(pytestconfig: pytest.Config) -> Any:
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--dev", action="store_true")
+    parser.addoption(
+        "--kafka-io-pod",
+        action="store_true",
+        help="Opt in to the separate Kafka I/O worker prototype",
+    )
     parser.addoption(
         "--aws-region",
         action="store",
