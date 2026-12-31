@@ -161,6 +161,7 @@ describe("AuthenticatedRoutes", () => {
       ),
     ).toBeVisible();
     expect(screen.queryByText("Usage page")).not.toBeInTheDocument();
+    expect(mockTrack).not.toHaveBeenCalled();
   });
 
   it("leaves the blocked notice for Enable region once the organization is unblocked", async () => {

@@ -23,6 +23,7 @@ import { Link } from "react-router-dom";
 import { useSegment } from "~/analytics/segment";
 import {
   canManageBilling,
+  hasDatabaseAccessPermission,
   hasEnvironmentWritePermission,
   useCurrentOrganization,
 } from "~/api/auth";
@@ -104,9 +105,11 @@ function useNetworkPolicyBlock(): NetworkBlockedDetails | null {
  * This notice replaces every region page, so an organization that is blocked
  * before enabling its first region never reaches the Enable region page.
  */
-const useTrackBlockedFromFirstRegion = () => {
+const useTrackBlockedFromFirstRegion = (user: User) => {
   const { track } = useSegment();
-  const hasNoRegions = useAtomValue(numTotalEnvironmentsState) === 0;
+  const numRegions = useAtomValue(numTotalEnvironmentsState);
+  // Without database access, every region is reported as disabled.
+  const hasNoRegions = hasDatabaseAccessPermission(user) && numRegions === 0;
   const hasTracked = React.useRef(false);
   React.useEffect(() => {
     if (!hasNoRegions || hasTracked.current) return;
@@ -116,7 +119,7 @@ const useTrackBlockedFromFirstRegion = () => {
 };
 
 const BlockedStateContent = ({ user }: { user: User }) => {
-  useTrackBlockedFromFirstRegion();
+  useTrackBlockedFromFirstRegion(user);
   const { colors } = useTheme<MaterializeTheme>();
   const { organization } = useCurrentOrganization();
   const isTrialCustomer = organization?.subscription?.type === "evaluation";
