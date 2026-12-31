@@ -10,6 +10,7 @@
 //! Introspection hooks for jemalloc.
 
 use mz_alloc_track::AllocatorHooks;
+use tikv_jemalloc_ctl::{epoch, raw, stats};
 
 pub(crate) const HOOKS: AllocatorHooks = AllocatorHooks {
     name: "jemalloc",
@@ -20,8 +21,31 @@ pub(crate) const HOOKS: AllocatorHooks = AllocatorHooks {
 fn stats() -> String {
     let mut buf = Vec::new();
     match tikv_jemalloc_ctl::stats_print::stats_print(&mut buf, Default::default()) {
-        Ok(()) => String::from_utf8_lossy(&buf).into_owned(),
+        Ok(()) => format!("{}{}", cached_summary(), String::from_utf8_lossy(&buf)),
         Err(e) => format!("jemalloc stats unavailable: {e}"),
+    }
+}
+
+/// Splits jemalloc's allocated bytes into thread caches and the rest.
+///
+/// jemalloc counts regions in its thread caches as allocated although the
+/// program has freed them or never received them, so its total exceeds the
+/// tracker's live estimate. In a local debug build they were 29% of an
+/// idle environmentd's total.
+fn cached_summary() -> String {
+    let read = || -> Result<(usize, usize), tikv_jemalloc_ctl::Error> {
+        epoch::advance()?;
+        // SAFETY: the mallctl is a `size_t`, and 4096 is `MALLCTL_ARENAS_ALL`.
+        let cached = unsafe { raw::read::<usize>(b"stats.arenas.4096.tcache_bytes\0") }?;
+        Ok((stats::allocated::read()?, cached))
+    };
+    match read() {
+        Ok((allocated, cached)) => format!(
+            "allocated: {allocated} bytes, of which {cached} are free in thread caches, \
+             leaving {} in use\n",
+            allocated.saturating_sub(cached),
+        ),
+        Err(e) => format!("thread cache size unavailable: {e}\n"),
     }
 }
 
@@ -40,4 +64,20 @@ fn collect() {
             0,
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    #[mz_ore::test]
+    fn stats_count_freed_memory_in_thread_caches() {
+        const SIZE: usize = 16 << 10;
+        drop(std::hint::black_box(vec![vec![1u8; SIZE]; 8]));
+        let summary = super::cached_summary();
+        let cached: usize = summary
+            .split_once("of which ")
+            .and_then(|(_, rest)| rest.split_once(' '))
+            .and_then(|(bytes, _)| bytes.parse().ok())
+            .expect("summary reports the thread caches");
+        assert!(cached >= SIZE, "{summary}");
+    }
 }
