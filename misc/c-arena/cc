@@ -27,10 +27,18 @@ case "${CARGO_PKG_NAME:-}" in
     *) arena= ;;
 esac
 
+# The libraries that can switch to the hardened allocator when the process
+# starts, see the `hardened` backend in arena.h.
+case "$arena" in
+    rdkafka) backend=hardened ;;
+    *) backend=jemalloc_arena ;;
+esac
+
 # Without -fno-builtin, GCC merges a malloc and a memset into a call to the
 # process's calloc, which the header cannot redirect.
 if [ -n "$arena" ]; then
     set -- -include "${0%/*}/arena.h" "-DMZ_C_ARENA=$arena" \
+        "-DMZ_C_ARENA_BACKEND=$backend" \
         -fno-builtin-malloc -fno-builtin-calloc -fno-builtin-realloc \
         -fno-builtin-free -fno-builtin-strdup -fno-builtin-strndup "$@"
 fi
