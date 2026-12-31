@@ -198,7 +198,7 @@ where
                             count == 1.into(),
                             "unexpected multiple entries for the same key in persist trace"
                         );
-                        let prev = old_values.insert(*key, decode_upsert_value(val.iter()));
+                        let prev = old_values.insert(*key, decode_upsert_value(val));
                         assert!(
                             prev.is_none(),
                             "unexpected multiple values for the same key in persist trace"
@@ -252,7 +252,7 @@ where
                         } else {
                             inserts += 1;
                         }
-                        let new_val = decode_upsert_value(row.iter());
+                        let new_val = decode_upsert_value(row);
                         let size = upsert_value_byte_len(&new_val);
                         output_handle
                             .give_fueled(output_cap, (new_val, ts, Diff::ONE), size)

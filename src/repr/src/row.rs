@@ -3063,6 +3063,16 @@ impl<'a> IntoIterator for DatumList<'a> {
     }
 }
 
+impl DatumListIter<'_> {
+    /// Copies the remaining datums into a row without advancing the iterator.
+    pub fn to_row(&self) -> Row {
+        // The iterator only advances by whole datums, so the suffix is a valid row.
+        Row {
+            data: CompactBytes::new(self.data),
+        }
+    }
+}
+
 impl<'a> Iterator for DatumListIter<'a> {
     type Item = Datum<'a>;
     fn next(&mut self) -> Option<Self::Item> {
