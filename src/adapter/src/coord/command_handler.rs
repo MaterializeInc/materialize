@@ -65,7 +65,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::client::truncate_sql_for_logging;
 use crate::command::{
-    CatalogSnapshot, Command, ExecuteResponse, Response, SASLChallengeResponse,
+    CatalogSnapshot, Command, ExecuteResponse, LoginRole, Response, SASLChallengeResponse,
     SASLVerifyProofResponse, StartupResponse, SuperuserAttribute,
 };
 use crate::coord::appends::{PendingWriteTxn, UserWriteResponder, WriteResult};
@@ -637,19 +637,26 @@ impl Coordinator {
 
     fn handle_role_can_login(
         &self,
-        tx: oneshot::Sender<Result<(), AdapterError>>,
+        tx: oneshot::Sender<Result<LoginRole, AdapterError>>,
         role_name: String,
     ) {
-        let result =
-            match role_login_status(self.catalog().try_get_role_by_name(role_name.as_str())) {
-                RoleLoginStatus::NotFound => Err(AdapterError::AuthenticationError(
-                    AuthenticationError::RoleNotFound,
-                )),
-                RoleLoginStatus::NonLogin => Err(AdapterError::AuthenticationError(
-                    AuthenticationError::NonLogin,
-                )),
-                RoleLoginStatus::CanLogin => Ok(()),
-            };
+        let role = self.catalog().try_get_role_by_name(role_name.as_str());
+        let result = match (role_login_status(role), role) {
+            (RoleLoginStatus::CanLogin, Some(role)) => Ok(LoginRole {
+                role_id: role.id,
+                password_updated_at: self
+                    .catalog()
+                    .try_get_role_auth_by_id(&role.id)
+                    .filter(|auth| auth.password_hash.is_some())
+                    .map(|auth| auth.updated_at),
+            }),
+            (RoleLoginStatus::NonLogin, _) => Err(AdapterError::AuthenticationError(
+                AuthenticationError::NonLogin,
+            )),
+            (RoleLoginStatus::NotFound, _) | (_, None) => Err(AdapterError::AuthenticationError(
+                AuthenticationError::RoleNotFound,
+            )),
+        };
         let _ = tx.send(result);
     }
 
@@ -964,19 +971,23 @@ impl Coordinator {
         if self.catalog().try_get_role_by_name(&user.name).is_none() {
             // If the user has made it to this point, that means they have been fully authenticated.
             // This includes preventing any user, except a pre-defined set of system users, from
-            // connecting to an internal port. Therefore it's ok to always create a new role for the
-            // user.
+            // connecting to an internal port. Therefore it's ok to create a new role for the user,
+            // unless the authenticator checks credentials stored with the role.
             let mut attributes = RoleAttributesRaw::new();
             // When auto-provisioning, we store the authenticator that was used to provision the role.
             attributes.auto_provision_source = match user.authenticator_kind {
                 Some(AuthenticatorKind::Oidc) => Some(AutoProvisionSource::Oidc),
                 Some(AuthenticatorKind::Frontegg) => Some(AutoProvisionSource::Frontegg),
                 Some(AuthenticatorKind::None) => Some(AutoProvisionSource::None),
-                _ => {
-                    warn!(
-                        "auto-provisioning role with unexpected authenticator kind: {:?}",
-                        user.authenticator_kind
-                    );
+                // These authenticators only succeed for a role that exists, so the role was
+                // dropped after authentication. Creating it again would undo the drop.
+                Some(AuthenticatorKind::Password | AuthenticatorKind::Sasl) => {
+                    return Err(AdapterError::AuthenticationError(
+                        AuthenticationError::RoleNotFound,
+                    ));
+                }
+                None => {
+                    warn!("auto-provisioning role with unknown authenticator kind");
                     None
                 }
             };

@@ -41,6 +41,7 @@ use mz_sql::session::vars::{OwnedVarInput, SystemVars};
 use mz_sql_parser::ast::{AlterObjectRenameStatement, AlterOwnerStatement, DropObjectsStatement};
 use mz_storage_types::sources::Timeline;
 use mz_timestamp_oracle::TimestampOracle;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use uuid::Uuid;
 
@@ -122,7 +123,7 @@ pub enum Command {
     },
 
     CheckRoleCanLogin {
-        tx: oneshot::Sender<Result<(), AdapterError>>,
+        tx: oneshot::Sender<Result<LoginRole, AdapterError>>,
         role_name: String,
     },
 
@@ -577,6 +578,18 @@ pub struct StartupResponse {
     /// Whether the coordinator is in read-only mode (e.g. during 0dt upgrades).
     /// The frontend path must reject mutations when this is true.
     pub read_only: bool,
+}
+
+/// The role and password that a login refers to.
+///
+/// Two values for the same role name differ if the role was dropped and
+/// recreated, or if its password was set or cleared, in between.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginRole {
+    pub role_id: RoleId,
+    /// When the role's current password was set, in milliseconds since the Unix
+    /// epoch. `None` if the role has no password.
+    pub password_updated_at: Option<u64>,
 }
 
 #[derive(Derivative)]

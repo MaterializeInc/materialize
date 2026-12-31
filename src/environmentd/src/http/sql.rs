@@ -31,7 +31,7 @@ use mz_adapter::session::{EndTransactionAction, TransactionStatus};
 use mz_adapter::statement_logging::{StatementEndedExecutionReason, StatementExecutionStrategy};
 use mz_adapter::{
     AdapterError, AdapterNotice, ExecuteContextGuard, ExecuteResponse, ExecuteResponseKind,
-    ExecutionTime, PeekResponseUnary, SessionClient, verify_datum_desc,
+    ExecutionTime, LoginRole, PeekResponseUnary, SessionClient, verify_datum_desc,
 };
 use mz_auth::password::Password;
 use mz_catalog::memory::objects::{Cluster, ClusterReplica};
@@ -59,8 +59,8 @@ use tungstenite::protocol::frame::coding::CloseCode;
 
 use crate::http::prometheus::PrometheusSqlQuery;
 use crate::http::{
-    AuthError, AuthedClient, AuthedUser, MAX_REQUEST_SIZE, WsState, ensure_session_unexpired,
-    init_ws, maybe_get_authenticated_session,
+    AuthError, AuthedClient, AuthedUser, MAX_REQUEST_SIZE, WsState, ensure_session_valid, init_ws,
+    maybe_get_authenticated_session,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -296,8 +296,9 @@ pub enum ExistingUser {
     /// `x_materialize_user_header_auth` middleware
     XMaterializeUserHeader(AuthedUser),
     /// An AuthedUser provided by an authenticated session
-    /// established via [`crate::http::handle_login`].
-    Session(AuthedUser),
+    /// established via [`crate::http::handle_login`], and the role and password
+    /// as of that login.
+    Session(AuthedUser, LoginRole),
 }
 
 pub(crate) async fn handle_sql_ws(
@@ -314,8 +315,10 @@ pub(crate) async fn handle_sql_ws(
         None => {
             let session = maybe_get_authenticated_session(session.as_ref()).await;
             if let Some((session, session_data)) = session {
-                let user = ensure_session_unexpired(session, session_data).await?;
-                Some(ExistingUser::Session(user))
+                let login_role = session_data.login_role.clone();
+                let user =
+                    ensure_session_valid(session, session_data, &state.adapter_client_rx).await?;
+                Some(ExistingUser::Session(user, login_role))
             } else {
                 None
             }

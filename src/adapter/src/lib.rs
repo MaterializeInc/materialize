@@ -66,7 +66,7 @@ pub use crate::peek_client::PeekClient;
 
 pub use crate::client::{Client, Handle, SessionClient};
 pub use crate::command::{
-    CopyFromStdinWriter, ExecuteResponse, ExecuteResponseKind, StartupResponse,
+    CopyFromStdinWriter, ExecuteResponse, ExecuteResponseKind, LoginRole, StartupResponse,
 };
 pub use crate::coord::ExecuteContext;
 pub use crate::coord::ExecuteContextExtra;

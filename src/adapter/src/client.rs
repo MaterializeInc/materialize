@@ -56,8 +56,8 @@ use uuid::Uuid;
 
 use crate::catalog::Catalog;
 use crate::command::{
-    CatalogDump, CatalogSnapshot, Command, CopyFromStdinWriter, ExecuteResponse, Response,
-    SASLChallengeResponse, SASLVerifyProofResponse, SuperuserAttribute,
+    CatalogDump, CatalogSnapshot, Command, CopyFromStdinWriter, ExecuteResponse, LoginRole,
+    Response, SASLChallengeResponse, SASLVerifyProofResponse, SuperuserAttribute,
 };
 use crate::config::{ScopedParameters, ScopedParametersScope, SystemParameterFrontend};
 use crate::coord::read_then_write::DependencyPolicy;
@@ -229,8 +229,9 @@ impl Client {
         Ok((response, Authenticated))
     }
 
-    /// Checks if a role exists and has the `LOGIN` attribute.
-    pub async fn role_can_login(&self, role_name: &str) -> Result<(), AdapterError> {
+    /// Checks if a role exists and has the `LOGIN` attribute, and returns its
+    /// current identity.
+    pub async fn role_can_login(&self, role_name: &str) -> Result<LoginRole, AdapterError> {
         let (tx, rx) = oneshot::channel();
         self.send(Command::CheckRoleCanLogin {
             role_name: role_name.to_string(),
