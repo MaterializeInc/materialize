@@ -702,6 +702,8 @@ class CargoPreImage(PreImage):
             flags += "antithesis"
         if not xcompile.c_arenas_enabled():
             flags += "no-c-arenas"
+        elif not xcompile.c_arena_tcache_enabled():
+            flags += "no-c-arena-tcache"
         flags.sort()
         return ",".join(flags)
 

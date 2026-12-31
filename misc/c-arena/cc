@@ -33,6 +33,10 @@ if [ -n "$arena" ]; then
     set -- -include "${0%/*}/arena.h" "-DMZ_C_ARENA=$arena" \
         -fno-builtin-malloc -fno-builtin-calloc -fno-builtin-realloc \
         -fno-builtin-free -fno-builtin-strdup -fno-builtin-strndup "$@"
+    # MZ_C_ARENA_TCACHE=0 takes the thread caches out of the arenas.
+    if [ "${MZ_C_ARENA_TCACHE:-1}" = 0 ]; then
+        set -- -DMZ_C_ARENA_TCACHE=0 "$@"
+    fi
 fi
 
 exec "${MZ_C_ARENA_CC:-cc}" "$@"

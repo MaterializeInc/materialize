@@ -206,6 +206,15 @@ def c_arenas_enabled() -> bool:
     return os.getenv("CI_C_ARENAS", "1") != "0"
 
 
+def c_arena_tcache_enabled() -> bool:
+    """Whether those heaps have thread caches.
+
+    `CI_C_ARENA_TCACHE=0` turns them off, and every allocation and free of
+    such a library then takes a lock of its arena.
+    """
+    return os.getenv("CI_C_ARENA_TCACHE", "1") != "0"
+
+
 def _c_arena_rev() -> str:
     """Return a hash of the files in `misc/c-arena`."""
     hash = hashlib.sha256()
@@ -227,10 +236,12 @@ def _wrap_cc(cc: str | None) -> list[str]:
     # does track `CFLAGS`, so the hash in them recompiles the C libraries when
     # either file changes.
     script = (
-        'cc=$0 rev=$1; shift; exec env MZ_C_ARENA_CC="$cc" '
-        'CC="$PWD/misc/c-arena/cc" CFLAGS="$CFLAGS -DMZ_C_ARENA_REV=$rev" "$@"'
+        'cc=$0 rev=$1 tcache=$2; shift 2; exec env MZ_C_ARENA_CC="$cc" '
+        'MZ_C_ARENA_TCACHE="$tcache" CC="$PWD/misc/c-arena/cc" '
+        'CFLAGS="$CFLAGS -DMZ_C_ARENA_REV=$rev-$tcache" "$@"'
     )
-    return ["sh", "-c", script, cc, _c_arena_rev()]
+    tcache = "1" if c_arena_tcache_enabled() else "0"
+    return ["sh", "-c", script, cc, _c_arena_rev(), tcache]
 
 
 def tool(
