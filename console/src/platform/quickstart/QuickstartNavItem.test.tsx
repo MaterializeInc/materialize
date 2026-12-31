@@ -7,11 +7,15 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 
+import { queryKeys as authQueryKeys } from "~/api/auth";
+import { buildCloudOrganizationsResponse } from "~/api/mocks/cloudGlobalApiHandlers";
+import server from "~/api/mocks/server";
 import { useFlags } from "~/hooks/useFlags";
+import { getQueryClient } from "~/queryClient";
 import { LoadedEnvironment } from "~/store/environments";
 import {
   creatingEnvironment,
@@ -101,5 +105,38 @@ describe("QuickstartNavItem", () => {
       );
       unmount();
     }
+  });
+
+  it("goes and comes back with a block, without a reload", async () => {
+    const respond = (blocked: boolean) =>
+      server.use(
+        buildCloudOrganizationsResponse({
+          payload: {
+            id: "org_id",
+            name: "Test Organization",
+            blocked,
+            onboarded: true,
+            trialExpiresAt: null,
+            subscription: { type: "on-demand", marketplace: "direct" },
+          },
+        }),
+      );
+    const refetch = () =>
+      act(() =>
+        getQueryClient().refetchQueries({
+          queryKey: authQueryKeys.currentOrganization(),
+        }),
+      );
+    const item = () => screen.queryByRole("button", { name: "Quickstart" });
+
+    respond(false);
+    await renderItem(true, healthyEnvironment);
+    await waitFor(() => expect(item()).toBeVisible());
+    respond(true);
+    await refetch();
+    await waitFor(() => expect(item()).not.toBeInTheDocument());
+    respond(false);
+    await refetch();
+    await waitFor(() => expect(item()).toBeVisible());
   });
 });
