@@ -115,6 +115,7 @@ pub mod aws_source;
 pub mod http_source;
 
 mod util;
+mod xz;
 
 /// Render a dataflow to do a "oneshot" ingestion.
 ///

@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
 use tokio_util::io::StreamReader;
 
+use crate::oneshot_source::xz::XzDecoder;
 use crate::oneshot_source::{
     Encoding, OneshotFormat, OneshotObject, OneshotSource, StorageErrorX, StorageErrorXKind,
 };
@@ -144,7 +145,7 @@ impl OneshotFormat for CsvDecoder {
                     Box::pin(decoder)
                 }
                 Encoding::Xz => {
-                    let decoder = async_compression::tokio::bufread::XzDecoder::new(stream_reader);
+                    let decoder = XzDecoder::new(stream_reader);
                     Box::pin(decoder)
                 }
                 Encoding::Zstd => {

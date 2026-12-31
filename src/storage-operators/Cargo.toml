@@ -28,6 +28,7 @@ futures.workspace = true
 glob.workspace = true
 http.workspace = true
 itertools.workspace = true
+lzma-rust2.workspace = true
 mz-aws-util = { path = "../aws-util" }
 mz-arrow-util = { path = "../arrow-util" }
 mz-expr = { path = "../expr" }

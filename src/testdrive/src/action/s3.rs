@@ -10,6 +10,7 @@
 // The metadata for Arrow `Field` type requires `std::collections::HashMap`, which is disallowed.
 #[allow(clippy::disallowed_types)]
 use std::collections::HashMap;
+use std::io;
 use std::pin::Pin;
 use std::str;
 use std::sync::Arc;
@@ -29,7 +30,7 @@ use arrow::datatypes::{DataType, Field, IntervalDayTime, IntervalUnit, Schema, T
 use arrow::record_batch::RecordBatch;
 use arrow::util::display::ArrayFormatter;
 use arrow::util::display::FormatOptions;
-use async_compression::tokio::bufread::{BzEncoder, GzipEncoder, XzEncoder, ZstdEncoder};
+use async_compression::tokio::bufread::{BzEncoder, GzipEncoder, ZstdEncoder};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{BrotliLevel, Compression as ParquetCompression, GzipLevel, ZstdLevel};
@@ -37,9 +38,9 @@ use parquet::file::properties::WriterProperties;
 use regex::Regex;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::action::file::Compression;
 use crate::action::file::Contents;
 use crate::action::file::build_compression;
+use crate::action::file::{Compression, compress_xz};
 use crate::action::{ControlFlow, State};
 use crate::parser::BuiltinCommand;
 
@@ -239,7 +240,7 @@ pub async fn run_upload(
         Compression::None => Box::pin(&body[..]),
         Compression::Gzip => Box::pin(GzipEncoder::new(&body[..])),
         Compression::Bzip2 => Box::pin(BzEncoder::new(&body[..])),
-        Compression::Xz => Box::pin(XzEncoder::new(&body[..])),
+        Compression::Xz => Box::pin(io::Cursor::new(compress_xz(&body)?)),
         Compression::Zstd => Box::pin(ZstdEncoder::new(&body[..])),
     };
     let mut content = vec![];

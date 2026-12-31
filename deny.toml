@@ -299,6 +299,10 @@ wrappers = [
 [[bans.deny]]
 name = "bzip2-sys"
 
+# Same for xz. Use lzma-rust2 instead of the C liblzma that `liblzma-sys` builds.
+[[bans.deny]]
+name = "liblzma-sys"
+
 # We shouldn't manually vendor `protoc`, instead rely on it through `mz-build-tools`.
 [[bans.deny]]
 name = "protobuf-src"

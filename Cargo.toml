@@ -295,7 +295,7 @@ arrow = { version = "58.4.1", default-features = false }
 arrow-ipc = "58.4.1"
 askama = { version = "0.16.1", default-features = false, features = ["config", "derive", "serde_json", "std"] }
 assert_cmd = "2.2.2"
-async-compression = { version = "0.4.27", features = ["bzip2", "gzip", "tokio", "xz", "zstd"] }
+async-compression = { version = "0.4.27", features = ["bzip2", "gzip", "tokio", "zstd"] }
 async-stream = "0.3.6"
 async-trait = "0.1.89"
 aws-config = { version = "1.12.0", default-features = false, features = ["sso"] }
@@ -437,6 +437,8 @@ lgalloc = "0.6.0"
 libc = "0.2.186"
 lru = "0.19.0"
 lz4_flex = { version = "0.14.0", default-features = false, features = ["frame", "std"] }
+# Without the `optimization` feature the crate forbids unsafe code.
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz"] }
 maplit = "1.0.2"
 mappings = "0.8.0"
 md-5 = "0.11.0"
