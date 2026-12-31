@@ -600,6 +600,19 @@ where
         Err(e) => return conn.send(e.into_response(Severity::Fatal)).await,
     };
 
+    // The check before authentication only covers the requested name. Privileges
+    // come from the session's role, so check that before accepting the login.
+    let role_id = adapter_client.session().role_metadata().authenticated_role;
+    if allowed_roles == AllowedRoles::Normal && !role_id.is_user() {
+        let msg = format!(
+            "unauthorized login to user '{}'",
+            adapter_client.session().user().name
+        );
+        return conn
+            .send(ErrorResponse::fatal(SqlState::INSUFFICIENT_PRIVILEGE, msg))
+            .await;
+    }
+
     // Make the startup parameters the session's default values, so that RESET
     // and DISCARD ALL restore them rather than the server defaults. This
     // matches PostgreSQL, where client-supplied startup parameters take
