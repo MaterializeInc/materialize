@@ -20,6 +20,38 @@ Starting with the v26.1.0 release, Materialize releases on a weekly schedule for
 both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for details.
 {{</ note >}}
 
+## v26.57.0
+*Released to Materialize Cloud: 2027-01-07* <br>
+*Released to Materialize Self-Managed: 2027-01-08* <br>
+
+### Improvements {#v26.57-improvements}
+- **Per-profile view definitions in `mz-deploy`**: A project can now give a view or materialized view a `name#<profile>.sql` override, share a top-level `[variables]` section across profiles, keep a lock file per profile, and have `compile` check every profile at once, so one project can deploy different logic to different regions.
+- **Materialized view sinks spill under memory pressure by default**: Correction buffers for materialized view sinks now spill to the process buffer pool, and the pool's budget grows into the heap's free headroom, without setting any flag; this has been on in Materialize Cloud since v26.55 and now reaches Self-Managed deployments, on replicas that have swap and run under a cgroup memory limit.
+- **Per-environment node placement**: The `Materialize` resource accepts `environmentdNodeSelector`, `environmentdTolerations`, `clusterdNodeSelector`, and `clusterdTolerations`, so each environment can be placed on its own node pool instead of sharing the operator's process-wide settings (<red>*Materialize Self-Managed only*</red>).
+- **Kafka source errors name the schema that failed**: When a Kafka source cannot fetch a writer schema, its status now reports the schema id or version that failed to resolve alongside the registry's error, and a watermark fetch failure reports the full cause chain instead of only the top-level message.
+- **Faster Console pages on environments with many objects**: The Console's arrangement memory, workflow graph, and non-running sources queries now join their object ids instead of listing them inline, which cut a 2,000-id arrangement memory query from about 4,756 ms to about 207 ms in a local measurement.
+- **New regions show as ready sooner**: While an environment is being created or is booting, the Console now polls that region every second instead of every 5 to 30 seconds, which cut the delay between the region API reporting a second region ready and the Console showing it from as much as 15.5 s to under a second, measured in a headless browser against a simulated region API.
+
+### Bug Fixes {#v26.57-bug-fixes}
+- Fixed `string_agg` over a `NOT NULL` column being typed `NOT NULL` where it can still return `NULL` — for a group whose rows are all rejected by a `FILTER`, and for an empty window frame — which panicked a replica on the first `NULL` in a materialized view, made `IS NULL` return false, and failed `COALESCE` with an internal error; such a column becomes nullable on upgrade, which stalls an existing Iceberg sink on the view with a schema mismatch.
+- Fixed Materialize storing JSON numbers that cannot be read back, and rejecting integers that do not fit in 64 bits, which affected webhooks and Avro sources carrying JSON in a map or a reordered field; numbers already stored are not repaired, an out-of-range one still panics on read, and an Avro upsert key whose digits changed no longer matches its stored row after the upgrade.
+- Fixed a PostgreSQL source table including rows from the upstream table's inheritance children at snapshot time, where later changes to those rows were never applied; tables created before the fix keep the extra rows and must be recreated to remove them.
+- Fixed a PostgreSQL source crash-looping its replica when a publication column list omits an ingested column, or when a column was renamed upstream and back while the source was behind; the affected table now reports a permanent error naming the missing columns, and the source's other tables keep ingesting.
+- Fixed a PostgreSQL source stalling and restarting indefinitely when its replication slot was dropped upstream or lost to a base-backup rebuild; it now fails with `replication slot "<name>" does not exist` and seals its tables, so downstream objects can be replaced.
+- Fixed new Iceberg sinks writing a `jsonb` string scalar as its bare contents rather than as JSON, so `'"hello"'::jsonb` landed in the table as `hello` and `'"123"'::jsonb` was indistinguishable from the number `123`; existing sinks keep the old encoding, and picking up the fix means dropping the Iceberg table and recreating the sink.
+- Fixed `jq` object lookups finding a different entry on each evaluation when a float key equals two integer keys, which left rows in a materialized view after its input was deleted, and fixed `sort` panicking on such numbers.
+- Fixed `to_jsonb` of a `NULL` record returning an object of JSON nulls instead of SQL `NULL`, or instead of JSON null inside an array, list, or record.
+- Fixed a read in a transaction that created an object, such as `BEGIN; CREATE SOURCE s FROM LOAD GENERATOR AUCTION; SELECT * FROM s`, aborting `environmentd`; such reads are now refused before planning.
+- Fixed `COPY FROM` never completing when a worker reconciled after another had already started a new ingestion and dropped its part of the dataflow.
+- Fixed a panic caught while a CPU profile was being captured crashing `environmentd` or `clusterd`.
+- Fixed the TPC-H load generator drawing the same supplier twice for a part, although `(ps_partkey, ps_suppkey)` is declared a key, which made plans that rely on that key return wrong results or fail with "Invalid data in source"; existing sources keep their old `partsupp` rows and must be recreated.
+- Fixed `mz-deploy promote` dropping a changed materialized view's dependents in other schemas, on the first deployment after a schema was set to `SET api = stable`.
+- Fixed the MCP server's tool descriptions rounding the maximum response size up, so they overstated the size a response may reach, and its hints suggesting read tools when both are disabled.
+- Fixed the MCP server accepting a blank or whitespace-only cluster override, and returning an error for a legacy ping request.
+- Fixed the Console offering Create New with a permission error for an organization that is blocked or has no environment, and keeping the blocked screen until a reload after the organization was unblocked.
+- Fixed signing out of the Console sometimes leaving a blank `/account/logout` page with the session still active, until the page was reloaded.
+- Fixed pressing Enter in a Console confirmation dialog running a destructive action, such as deleting an app password, without the required confirmation text.
+
 ## v26.56.0
 *Released to Materialize Self-Managed: 2026-12-23* <br>
 

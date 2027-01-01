@@ -5,6 +5,11 @@ columns:
   - column: Release date
   - column: Notes
 rows:
+  - Materialize Operator: v26.57
+    orchestratord version: v26.57
+    environmentd version: v26.57
+    Release date: "2027-01-08"
+    Notes: "See [v26.57 release notes](/releases/#v26570)"
   - Materialize Operator: v26.56
     orchestratord version: v26.56
     environmentd version: v26.56
