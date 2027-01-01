@@ -225,6 +225,49 @@ describe("EnableRegion", () => {
     ]);
   });
 
+  it.each([
+    ["a member", memberUser, undefined, "not_admin"],
+    ["the region limit", dummyValidUser, 0, "max_environments"],
+  ])(
+    "tracks the view before the reason for %s",
+    async (_, user, maxEnvironments, reason) => {
+      if (maxEnvironments !== undefined) {
+        mockFlags["max-environments"] = maxEnvironments;
+      }
+      await renderEnableRegion(user);
+
+      expect(await findButton()).toBeDisabled();
+      expect(mockTrack.mock.calls).toEqual([
+        ["Enable Region Viewed", undefined],
+        ["Enable Region Unavailable", { reason }],
+      ]);
+    },
+  );
+
+  it("doesn't claim the region limit is reached until every status is known", async () => {
+    mockFlags["max-environments"] = 1;
+    await renderEnableRegion(dummyValidUser, unknownEnvironment);
+
+    const button = await findButton();
+    expect(button).toBeDisabled();
+    expect(button).toHaveAccessibleDescription(
+      /couldn't check the status of your other regions/,
+    );
+    expect(mockTrack.mock.calls).toEqual([
+      ["Enable Region Unavailable", { reason: "region_status_unknown" }],
+    ]);
+
+    act(() =>
+      getStore().set(
+        environmentsWithHealth,
+        withOtherRegion(healthyEnvironment),
+      ),
+    );
+
+    expect(button).toBeDisabled();
+    expect(button).toHaveAccessibleDescription(/maximum allowed number/);
+  });
+
   it("asks for confirmation before enabling an additional region", async () => {
     const user = userEvent.setup();
     const requestCount = respondToEnableRegion(200);

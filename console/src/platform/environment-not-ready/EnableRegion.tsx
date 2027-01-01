@@ -69,7 +69,8 @@ const EnableRegionContent = ({ user }: { user: User }) => {
     canAccessDatabase &&
     Array.from(environments.values()).every((e) => e.state === "disabled");
 
-  React.useEffect(() => {
+  // A layout effect, so that it's sent before the button's events.
+  React.useLayoutEffect(() => {
     if (!canAccessDatabase) {
       trackOnce("Enable Region Unavailable", { reason: "no_database_access" });
     } else if (showsRegionPicker) {

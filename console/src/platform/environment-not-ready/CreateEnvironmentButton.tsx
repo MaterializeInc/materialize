@@ -22,7 +22,7 @@ import {
   useTheme,
   VStack,
 } from "@chakra-ui/react";
-import { useAtom } from "jotai";
+import { useAtom, useAtomValue } from "jotai";
 import React from "react";
 
 import { useSegment } from "~/analytics/segment";
@@ -32,7 +32,10 @@ import { Modal } from "~/components/Modal";
 import { User } from "~/external-library-wrappers/__mocks__/frontegg";
 import { useFlags } from "~/hooks/useFlags";
 import { CreateRegion } from "~/platform/environment-not-ready/useCreateEnvironment";
-import { numTotalEnvironmentsState } from "~/store/environments";
+import {
+  environmentsWithHealth,
+  numTotalEnvironmentsState,
+} from "~/store/environments";
 import { MaterializeTheme } from "~/theme";
 
 import CreateEnvironmentWarning from "./CreateEnvironmentWarning";
@@ -93,12 +96,18 @@ const CreateEnvironmentModal = ({
   );
 };
 
-type DisabledReason = "not_admin" | "max_environments" | "no_region_selected";
+type DisabledReason =
+  | "not_admin"
+  | "max_environments"
+  | "region_status_unknown"
+  | "no_region_selected";
 
 const DISABLED_MESSAGES: Record<DisabledReason, string> = {
   not_admin: "Only admins can enable new regions.",
   max_environments:
     "You have already enabled the maximum allowed number of regions for your account. Contact support to raise your limit.",
+  region_status_unknown:
+    "We couldn't check the status of your other regions. Try again in a few minutes.",
   no_region_selected: "Select a region to continue.",
 };
 
@@ -132,11 +141,20 @@ const CreateEnvironmentButton = (props: Props) => {
   const exceededMaxEnvironments =
     numTotalEnvironments !== undefined &&
     numTotalEnvironments >= flags["max-environments"];
+  // Regions with an unknown status count toward the limit, but may be disabled.
+  const environments = useAtomValue(environmentsWithHealth);
+  const numUnknownEnvironments = Array.from(
+    environments?.values() ?? [],
+  ).filter((environment) => environment.state === "unknown").length;
+  const isLimitConfirmed =
+    numTotalEnvironments !== undefined &&
+    numTotalEnvironments - numUnknownEnvironments >= flags["max-environments"];
 
   let disabledReason: DisabledReason | undefined;
   if (creatingThisRegion) disabledReason = undefined;
   else if (!canWriteEnvironments) disabledReason = "not_admin";
-  else if (exceededMaxEnvironments) disabledReason = "max_environments";
+  else if (isLimitConfirmed) disabledReason = "max_environments";
+  else if (exceededMaxEnvironments) disabledReason = "region_status_unknown";
   else if (selectedRegionId === null) disabledReason = "no_region_selected";
 
   React.useEffect(() => {
