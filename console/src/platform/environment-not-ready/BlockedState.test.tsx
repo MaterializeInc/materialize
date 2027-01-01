@@ -31,7 +31,8 @@ import BlockedState from "./BlockedState";
 
 const mockTrack = vi.hoisted(() => vi.fn());
 vi.mock("~/analytics/segment", () => ({
-  useSegment: () => ({ track: mockTrack }),
+  // Like the real one, `track` can change between renders.
+  useSegment: () => ({ track: (...args: unknown[]) => mockTrack(...args) }),
 }));
 
 const renderBlockedState = (initializeState: InitializeStateFn) => {

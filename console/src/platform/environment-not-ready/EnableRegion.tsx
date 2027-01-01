@@ -10,9 +10,10 @@
 import { HStack, Spinner, Text, useTheme, VStack } from "@chakra-ui/react";
 import { useAtom } from "jotai";
 import React from "react";
-import { Link, Navigate } from "react-router-dom";
+import { Link, Navigate, useMatch } from "react-router-dom";
 
 import { useSegment } from "~/analytics/segment";
+import { useTrackOnce } from "~/analytics/useTrackOnce";
 import { hasDatabaseAccessPermission } from "~/api/auth";
 import ErrorBox from "~/components/ErrorBox";
 import { RegionSelectorForm } from "~/components/RegionSelectorForm";
@@ -22,7 +23,11 @@ import { useFlags } from "~/hooks/useFlags";
 import docUrls from "~/mz-doc-urls.json";
 import CreateEnvironmentButton from "~/platform/environment-not-ready/CreateEnvironmentButton";
 import useCreateEnvironment from "~/platform/environment-not-ready/useCreateEnvironment";
-import { BYOC_PATH, homePagePath } from "~/platform/routeHelpers";
+import {
+  BYOC_PATH,
+  environmentNotReadyPath,
+  homePagePath,
+} from "~/platform/routeHelpers";
 import { cloudRegionsSelector, regionIdToSlug } from "~/store/cloudRegions";
 import {
   currentRegionIdAtom,
@@ -47,6 +52,11 @@ const EnableRegionContent = ({ user }: { user: User }) => {
   const [cloudRegions] = useAtom(cloudRegionsSelector);
   const flags = useFlags();
   const { track } = useSegment();
+  // Behind the setup dialog, nobody is viewing this page or being stopped here.
+  const isSettingUp = !!useMatch(
+    `${environmentNotReadyPath}/creating-environment`,
+  );
+  const trackOnce = useTrackOnce({ isPaused: isSettingUp });
 
   const availableRegions = Array.from(cloudRegions.keys());
 
@@ -54,7 +64,20 @@ const EnableRegionContent = ({ user }: { user: User }) => {
     null,
   );
 
-  if (!hasDatabaseAccessPermission(user)) {
+  const canAccessDatabase = hasDatabaseAccessPermission(user);
+  const showsRegionPicker =
+    canAccessDatabase &&
+    Array.from(environments.values()).every((e) => e.state === "disabled");
+
+  React.useEffect(() => {
+    if (!canAccessDatabase) {
+      trackOnce("Enable Region Unavailable", { reason: "no_database_access" });
+    } else if (showsRegionPicker) {
+      trackOnce("Enable Region Viewed");
+    }
+  }, [canAccessDatabase, showsRegionPicker, trackOnce]);
+
+  if (!canAccessDatabase) {
     return (
       <VStack spacing={4} align="flex-start" maxWidth="500px">
         <Text as="h1" textStyle="heading-lg">
@@ -71,7 +94,7 @@ const EnableRegionContent = ({ user }: { user: User }) => {
     );
   }
 
-  if (Array.from(environments.values()).every((e) => e.state === "disabled")) {
+  if (showsRegionPicker) {
     return (
       <VStack
         spacing={10}
@@ -134,6 +157,7 @@ const EnableRegionContent = ({ user }: { user: User }) => {
               regionId={selectedRegion}
               createRegion={createRegion}
               creatingRegionId={creatingRegionId}
+              trackOnce={trackOnce}
               size="md"
               variant="primary"
               user={user}
@@ -198,6 +222,7 @@ const EnableRegionContent = ({ user }: { user: User }) => {
               regionId={currentRegionId}
               createRegion={createRegion}
               creatingRegionId={creatingRegionId}
+              trackOnce={trackOnce}
               size="lg"
               user={user}
             />

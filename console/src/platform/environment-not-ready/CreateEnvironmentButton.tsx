@@ -24,15 +24,14 @@ import {
 } from "@chakra-ui/react";
 import { useAtom } from "jotai";
 import React from "react";
-import { useMatch } from "react-router-dom";
 
 import { useSegment } from "~/analytics/segment";
+import { type TrackOnce } from "~/analytics/useTrackOnce";
 import { hasEnvironmentWritePermission } from "~/api/auth";
 import { Modal } from "~/components/Modal";
 import { User } from "~/external-library-wrappers/__mocks__/frontegg";
 import { useFlags } from "~/hooks/useFlags";
 import { CreateRegion } from "~/platform/environment-not-ready/useCreateEnvironment";
-import { environmentNotReadyPath } from "~/platform/routeHelpers";
 import { numTotalEnvironmentsState } from "~/store/environments";
 import { MaterializeTheme } from "~/theme";
 
@@ -42,6 +41,8 @@ interface Props extends ButtonProps {
   regionId: string | null;
   createRegion: CreateRegion;
   creatingRegionId?: string;
+  // Comes from the page, because this button remounts when the layout changes.
+  trackOnce: TrackOnce;
   user: User;
 }
 
@@ -123,6 +124,7 @@ const CreateEnvironmentButton = (props: Props) => {
     regionId: selectedRegionId,
     creatingRegionId,
     createRegion,
+    trackOnce,
     ...buttonProps
   } = props;
 
@@ -137,26 +139,23 @@ const CreateEnvironmentButton = (props: Props) => {
   else if (exceededMaxEnvironments) disabledReason = "max_environments";
   else if (selectedRegionId === null) disabledReason = "no_region_selected";
 
-  // The region is already being set up, so nobody is being stopped here.
-  const isSettingUp = !!useMatch(
-    `${environmentNotReadyPath}/creating-environment`,
-  );
-  const trackedReason = React.useRef<DisabledReason>(undefined);
   React.useEffect(() => {
-    if (isSettingUp) return;
     // Every visit starts with no region selected, so that isn't worth an event.
     if (!disabledReason || disabledReason === "no_region_selected") return;
-    if (trackedReason.current === disabledReason) return;
-    trackedReason.current = disabledReason;
-    track("Enable Region Unavailable", { reason: disabledReason });
-  }, [disabledReason, isSettingUp, track]);
+    trackOnce("Enable Region Unavailable", { reason: disabledReason });
+  }, [disabledReason, trackOnce]);
+
+  const isFirstRegion = numTotalEnvironments === 0;
 
   const onClick = () => {
-    track("Enable Region Clicked", { regionId: selectedRegionId });
+    track("Enable Region Clicked", {
+      regionId: selectedRegionId,
+      isFirstRegion,
+    });
     // Unless this is the first region for the organization, ask for additional
     // confirmation that the user intends to enable the region, to minimize the
     // chance of a user accidentally accruing charges for an unnecessary region.
-    if (numTotalEnvironments === 0) {
+    if (isFirstRegion) {
       createRegion(selectedRegionId!);
     } else {
       onConfirmOpen();

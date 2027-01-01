@@ -20,7 +20,7 @@ import { useAtomValue } from "jotai";
 import React, { PropsWithChildren } from "react";
 import { Link } from "react-router-dom";
 
-import { useSegment } from "~/analytics/segment";
+import { useTrackOnce } from "~/analytics/useTrackOnce";
 import {
   canManageBilling,
   hasDatabaseAccessPermission,
@@ -106,16 +106,17 @@ function useNetworkPolicyBlock(): NetworkBlockedDetails | null {
  * before enabling its first region never reaches the Enable region page.
  */
 const useTrackBlockedFromFirstRegion = (user: User) => {
-  const { track } = useSegment();
+  const trackOnce = useTrackOnce();
   const numRegions = useAtomValue(numTotalEnvironmentsState);
   // Without database access, every region is reported as disabled.
   const hasNoRegions = hasDatabaseAccessPermission(user) && numRegions === 0;
-  const hasTracked = React.useRef(false);
   React.useEffect(() => {
-    if (!hasNoRegions || hasTracked.current) return;
-    hasTracked.current = true;
-    track("Enable Region Unavailable", { reason: "organization_blocked" });
-  }, [hasNoRegions, track]);
+    if (hasNoRegions) {
+      trackOnce("Enable Region Unavailable", {
+        reason: "organization_blocked",
+      });
+    }
+  }, [hasNoRegions, trackOnce]);
 };
 
 const BlockedStateContent = ({ user }: { user: User }) => {
