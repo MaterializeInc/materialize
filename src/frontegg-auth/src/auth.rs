@@ -307,7 +307,11 @@ impl Authenticator {
                 }
             }
         };
-        request.await
+        let handle = request.await?;
+        // The request may be shared between logins, so validate the user here for
+        // each of them.
+        validate_user(&handle.ident.user, expected_user)?;
+        Ok(handle)
     }
 
     /// Validates an access token, returning the validated claims.
@@ -980,5 +984,62 @@ mod tests {
             claims.groups("roles"),
             Some(vec!["analytics".to_string(), "engineering".to_string()])
         );
+    }
+
+    /// A login that joins a pending session must match that session's user.
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_method` on OS `linux`
+    async fn joining_pending_session_validates_user() {
+        let authenticator = Authenticator::new(
+            AuthenticatorConfig {
+                admin_api_token_url: String::new(),
+                decoding_key: DecodingKey::from_secret(&[]),
+                tenant_id: None,
+                now: mz_ore::now::SYSTEM_TIME.clone(),
+                refresh_drop_lru_size: DEFAULT_REFRESH_DROP_LRU_CACHE_SIZE,
+                refresh_drop_factor: DEFAULT_REFRESH_DROP_FACTOR,
+            },
+            Client::default(),
+            &MetricsRegistry::new(),
+        );
+        let app_password = AppPassword {
+            client_id: Uuid::new_v4(),
+            secret_key: Uuid::new_v4(),
+        };
+        let (_external_metadata_tx, external_metadata_rx) = watch::channel(ExternalUserMetadata {
+            user_id: Uuid::new_v4(),
+            admin: false,
+        });
+        let (_groups_tx, groups_rx) = watch::channel(None);
+        let handle = AuthSessionHandle {
+            ident: Arc::new(AuthSessionIdent {
+                user: "alice".into(),
+                tenant_id: Uuid::new_v4(),
+            }),
+            external_metadata_rx,
+            groups_rx,
+            authenticator: Arc::clone(&authenticator.inner),
+            app_password,
+        };
+        let request: Pin<Box<AuthFuture>> = Box::pin(async move { Ok(handle) });
+        authenticator
+            .inner
+            .active_sessions
+            .lock()
+            .expect("lock poisoned")
+            .insert(app_password, AuthSession::Pending(request.shared()));
+
+        let password = app_password.to_string();
+        let err = authenticator
+            .authenticate("bob", &password, None)
+            .await
+            .expect_err("user does not match");
+        assert!(matches!(err, Error::WrongUser), "{err:?}");
+
+        let (handle, _) = authenticator
+            .authenticate("alice", &password, None)
+            .await
+            .expect("user matches");
+        assert_eq!(handle.user(), "alice");
     }
 }
