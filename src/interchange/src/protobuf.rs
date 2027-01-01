@@ -82,6 +82,28 @@ pub fn validate_descriptor_depth(bytes: &[u8]) -> Result<(), anyhow::Error> {
     validate_depth(bytes, MAX_DESCRIPTOR_DEPTH)
 }
 
+/// Rejects an encoded `desc` message that would decode more than
+/// `MAX_DESCRIPTOR_DEPTH` levels deep. The types of a source can't be recursive,
+/// but unknown groups can be nested in it to any depth.
+fn validate_message_depth(bytes: &[u8], desc: &MessageDescriptor) -> Result<(), anyhow::Error> {
+    // Every level takes at least one byte, so a short message needs no walk.
+    if bytes.len() < MAX_DESCRIPTOR_DEPTH {
+        return Ok(());
+    }
+    let mut walk = DepthWalk {
+        buf: bytes,
+        max_depth: MAX_DESCRIPTOR_DEPTH,
+        options: None,
+    };
+    match walk.fields(Some(desc), 0, Frame::Message(bytes.len()), 1) {
+        Err(Stop::TooDeep) => {
+            bail!("protobuf message nests deeper than {MAX_DESCRIPTOR_DEPTH} levels")
+        }
+        // The decoder reports malformed input.
+        Ok(_) | Err(Stop::Malformed) => Ok(()),
+    }
+}
+
 fn validate_depth(bytes: &[u8], max_depth: usize) -> Result<(), anyhow::Error> {
     let too_deep = || anyhow!("protobuf descriptors nest deeper than {max_depth} levels");
     let wkt = DescriptorPool::global();
@@ -201,7 +223,15 @@ impl DepthWalk<'_> {
                     Kind::Message(message) => Some(message),
                     _ => None,
                 });
-            match key & 7 {
+            // prost-reflect reads a map field as length-delimited, whatever
+            // wire type its key has. Only the end of a group comes first.
+            let is_map = message.as_ref().is_some_and(|m| m.is_map_entry());
+            let wire_type = match (key & 7, frame) {
+                (4, Frame::Group(_)) => 4,
+                (0..=5, _) if is_map => 2,
+                (wire_type, _) => wire_type,
+            };
+            match wire_type {
                 0 => pos = read_varint(self.buf, pos)?.1,
                 1 => pos = self.skip(pos, 8)?,
                 5 => pos = self.skip(pos, 4)?,
@@ -339,6 +369,7 @@ impl Decoder {
             let (_schema_id, adjusted_bytes) = crate::confluent::extract_protobuf_header(bytes)?;
             bytes = adjusted_bytes;
         }
+        validate_message_depth(bytes, &self.descriptors.message_descriptor)?;
         let message = DynamicMessage::decode(self.descriptors.message_descriptor.clone(), bytes)?;
         let mut packer = self.row.packer();
         pack_message(&mut packer, &message)?;
@@ -631,5 +662,39 @@ mod tests {
 
         let bytes = nested_messages(MAX_DESCRIPTOR_DEPTH - 1, "M");
         assert!(validate_descriptor_depth(&bytes).is_err());
+    }
+
+    #[mz_ore::test]
+    fn deeply_nested_message() {
+        let descriptors =
+            DecodedDescriptors::from_bytes(&nested_messages(1, "M"), ".M".into()).unwrap();
+        let mut decoder = Decoder::new(descriptors, false).unwrap();
+
+        // Unknown groups (field 15) next to each other, then inside each other.
+        decoder.decode(&[0x7b, 0x7c].repeat(100_000)).unwrap();
+        let nested = [vec![0x7b; 100_000], vec![0x7c; 100_000]].concat();
+        let err = decoder.decode(&nested).unwrap_err();
+        assert!(err.to_string().contains("nests deeper"), "{err}");
+    }
+
+    #[mz_ore::test]
+    fn map_field_with_any_wire_type() {
+        // `fields` (1) of a `Struct` is a map, and its values are in field 2.
+        let desc = DescriptorPool::global()
+            .get_message_by_name("google.protobuf.Struct")
+            .expect("well-known type");
+        let message = |wire_type: u8, levels: usize| {
+            let groups = [vec![0x7b; levels], vec![0x7c; levels]].concat();
+            let mut entry = vec![];
+            put_bytes(&mut entry, 2, &groups);
+            let mut message = vec![(1 << 3) | wire_type];
+            encode_varint(u64::try_from(entry.len()).expect("fits"), &mut message);
+            message.extend(&entry);
+            message
+        };
+        for wire_type in 0..=5 {
+            assert!(validate_message_depth(&message(wire_type, 200), &desc).is_ok());
+            assert!(validate_message_depth(&message(wire_type, 300), &desc).is_err());
+        }
     }
 }
