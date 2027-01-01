@@ -1125,6 +1125,11 @@ pub fn create_new_client_config(
         config.set("debug", "all");
     }
 
+    // librdkafka pushes client metrics to brokers that subscribe to them
+    // (KIP-714) unless told not to. We collect our own client statistics and
+    // have no reason to send them to a broker we do not operate.
+    config.set("enable.metrics.push", "false");
+
     if timeout_config.keepalive {
         config.set("socket.keepalive.enable", "true");
     }
