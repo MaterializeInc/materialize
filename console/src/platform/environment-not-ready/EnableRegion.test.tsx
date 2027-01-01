@@ -163,8 +163,10 @@ describe("EnableRegion", () => {
     );
 
     expect(await screen.findByText("Welcome to Materialize")).toBeVisible();
-    expect(trackedCalls("Enable Region Unavailable")).toEqual([
+    // The view comes second here, because the picker appeared second.
+    expect(mockTrack.mock.calls).toEqual([
       ["Enable Region Unavailable", { reason: "not_admin" }],
+      ["Enable Region Viewed", undefined],
     ]);
   });
 
@@ -266,6 +268,11 @@ describe("EnableRegion", () => {
 
     expect(button).toBeDisabled();
     expect(button).toHaveAccessibleDescription(/maximum allowed number/);
+    // Once per reason, so the one that was found later isn't lost.
+    expect(mockTrack.mock.calls).toEqual([
+      ["Enable Region Unavailable", { reason: "region_status_unknown" }],
+      ["Enable Region Unavailable", { reason: "max_environments" }],
+    ]);
   });
 
   it("asks for confirmation before enabling an additional region", async () => {
