@@ -42,7 +42,7 @@
     "@date-fns/utc": "^2.1.1",
     "@emotion/react": "^11.14.0",
     "@emotion/styled": "^11.14.1",
-    "@fontsource/roboto-mono": "^5.3.0",
+    "@fontsource/roboto-mono": "^6.0.0",
     "@frontegg/react": "^7.2.0",
     "@hookform/resolvers": "^7.0.1",
     "@intercom/messenger-js-sdk": "^0.0.20",
