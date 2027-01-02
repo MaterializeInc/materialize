@@ -20,8 +20,10 @@ import { useAtomValue } from "jotai";
 import React, { PropsWithChildren } from "react";
 import { Link } from "react-router-dom";
 
+import { useTrackOnce } from "~/analytics/useTrackOnce";
 import {
   canManageBilling,
+  hasDatabaseAccessPermission,
   hasEnvironmentWritePermission,
   useCurrentOrganization,
 } from "~/api/auth";
@@ -33,7 +35,10 @@ import { AppConfigSwitch } from "~/config/AppConfigSwitch";
 import { User } from "~/external-library-wrappers/frontegg";
 import { useFlags } from "~/hooks/useFlags";
 import docUrls from "~/mz-doc-urls.json";
-import { currentEnvironmentState } from "~/store/environments";
+import {
+  currentEnvironmentState,
+  numTotalEnvironmentsState,
+} from "~/store/environments";
 import { MaterializeTheme } from "~/theme";
 
 const BlockedContent = ({
@@ -96,7 +101,26 @@ function useNetworkPolicyBlock(): NetworkBlockedDetails | null {
   return null;
 }
 
+/**
+ * This notice replaces every region page, so an organization that is blocked
+ * before enabling its first region never reaches the Enable region page.
+ */
+const useTrackBlockedFromFirstRegion = (user: User) => {
+  const trackOnce = useTrackOnce();
+  const numRegions = useAtomValue(numTotalEnvironmentsState);
+  // Without database access, every region is reported as disabled.
+  const hasNoRegions = hasDatabaseAccessPermission(user) && numRegions === 0;
+  React.useEffect(() => {
+    if (hasNoRegions) {
+      trackOnce("Enable Region Unavailable", {
+        reason: "organization_blocked",
+      });
+    }
+  }, [hasNoRegions, trackOnce]);
+};
+
 const BlockedStateContent = ({ user }: { user: User }) => {
+  useTrackBlockedFromFirstRegion(user);
   const { colors } = useTheme<MaterializeTheme>();
   const { organization } = useCurrentOrganization();
   const isTrialCustomer = organization?.subscription?.type === "evaluation";

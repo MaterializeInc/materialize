@@ -82,6 +82,12 @@ vi.mock("~/hooks/useFlags", () => ({
   useFlags: () => mockFlags,
 }));
 
+const mockTrack = vi.hoisted(() => vi.fn());
+vi.mock("~/analytics/segment", () => ({
+  // Like the real one, `track` can change between renders.
+  useSegment: () => ({ track: (...args: unknown[]) => mockTrack(...args) }),
+}));
+
 const SELF_MANAGED_REGION_ID = "local/flexible-deployment";
 const SELF_MANAGED_REGION_SLUG = "local-flexible-deployment";
 
@@ -100,6 +106,7 @@ describe("AuthenticatedRoutes", () => {
 
   afterEach(() => {
     vi.mocked(useAuthUser).mockReset();
+    mockTrack.mockClear();
   });
 
   const renderHomeWithPermissions = (keys: string[]) => {
@@ -155,6 +162,7 @@ describe("AuthenticatedRoutes", () => {
       ),
     ).toBeVisible();
     expect(screen.queryByText("Usage page")).not.toBeInTheDocument();
+    expect(mockTrack).not.toHaveBeenCalled();
   });
 
   it("leaves the blocked notice for Enable region once the organization is unblocked", async () => {
@@ -185,6 +193,9 @@ describe("AuthenticatedRoutes", () => {
       expect(
         screen.getByText("Your Materialize plan has lapsed or is upgrading"),
       ).toBeVisible();
+      expect(mockTrack.mock.calls).toEqual([
+        ["Enable Region Unavailable", { reason: "organization_blocked" }],
+      ]);
 
       server.use(
         buildCloudOrganizationsResponse({
