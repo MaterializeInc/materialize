@@ -5821,7 +5821,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
 dependencies = [
  "cc",
- "libc",
  "pkg-config",
  "vcpkg",
 ]
@@ -11617,7 +11616,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.29.0"
-source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=b57d8f1c259af45b9d1ca2d09a621c3df0606629#b57d8f1c259af45b9d1ca2d09a621c3df0606629"
+source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=07860e09b88844738609fdd662be88009e809a98#07860e09b88844738609fdd662be88009e809a98"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -11634,14 +11633,17 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.3.0+2.16.0"
-source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=b57d8f1c259af45b9d1ca2d09a621c3df0606629#b57d8f1c259af45b9d1ca2d09a621c3df0606629"
+source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=07860e09b88844738609fdd662be88009e809a98#07860e09b88844738609fdd662be88009e809a98"
 dependencies = [
  "cmake",
  "libc",
- "libz-sys",
+ "lz4_flex 0.13.1",
  "num_enum 0.5.11",
  "openssl-sys",
  "pkg-config",
+ "snap",
+ "twox-hash",
+ "zlib-rs",
  "zstd-sys",
 ]
 
