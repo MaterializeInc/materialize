@@ -67,6 +67,10 @@ export interface ConnectorStatisticsGraphProps<GDP extends GraphDataPoint> {
     label: string | undefined,
     yAxisUnit: ByteUnit | null,
   ) => string | undefined;
+  /** Overrides the last data point as the current value. Null for none. */
+  currentValue?: number | null;
+  /** Shown in place of the current value while there is none. */
+  noDataNote?: string;
 }
 
 const yTickCount = 4;
@@ -74,11 +78,19 @@ const yTickCount = 4;
 export const ConnectorStatisticsGraph = <GDP extends GraphDataPoint>(
   props: ConnectorStatisticsGraphProps<GDP>,
 ) => {
+  const { colors } = useTheme<MaterializeTheme>();
   const yAxisInBytes = props.yAxisUnitType === "bytes";
+  const currentValue =
+    props.currentValue !== undefined
+      ? props.currentValue
+      : props.data.length === 0
+        ? null
+        : (props.data.at(-1)?.[props.currentValueKey] ?? 0);
 
   const {
     min: minY,
     max: maxY,
+    dataMax,
     ticks: yTicks,
     unit: yAxisUnit,
   } = React.useMemo(() => {
@@ -99,10 +111,16 @@ export const ConnectorStatisticsGraph = <GDP extends GraphDataPoint>(
     return {
       min: alignedMin,
       max: alignedMax,
+      dataMax: max,
       unit: yAxisInBytes ? largestPossibleByteUnit(max) : null,
       ticks,
     };
   }, [props.data, props.lines, yAxisInBytes]);
+
+  // The current value can exceed everything plotted.
+  const currentValueUnit = yAxisInBytes
+    ? largestPossibleByteUnit(Math.max(dataMax, currentValue ?? 0))
+    : null;
 
   const xTickCount = 3;
   const xTicks = React.useMemo(() => {
@@ -142,11 +160,17 @@ export const ConnectorStatisticsGraph = <GDP extends GraphDataPoint>(
           </HStack>
         </VStack>
         <Box>
-          <CurrentValue
-            value={props.data.at(-1)?.[props.currentValueKey] ?? 0}
-            yAxisUnit={yAxisUnit}
-            unitLabel={props.unitLabel}
-          />
+          {props.noDataNote && currentValue === null ? (
+            <Text textStyle="text-small" color={colors.foreground.secondary}>
+              {props.noDataNote}
+            </Text>
+          ) : (
+            <CurrentValue
+              value={currentValue ?? 0}
+              yAxisUnit={currentValueUnit}
+              unitLabel={props.unitLabel}
+            />
+          )}
         </Box>
       </HStack>
       <Box height="180px" width="100%">

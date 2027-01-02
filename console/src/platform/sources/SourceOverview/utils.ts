@@ -61,3 +61,15 @@ export function bucketAggregator(
       offsetDeltaValues.length > 0 ? Math.max(...offsetDeltaValues) : null,
   };
 }
+
+/**
+ * The lag card's current lag, or undefined to fall back to the graph, as a
+ * failed refresh keeps showing its last result.
+ */
+export function currentIngestionLag(
+  stats: { offsetDelta: number | null } | undefined,
+  isRefetchError: boolean,
+): number | null | undefined {
+  if (!stats || isRefetchError) return undefined;
+  return stats.offsetDelta;
+}

@@ -27,6 +27,7 @@ import OverviewHeader from "../connectors/OverviewHeader";
 import { SourceListResponse, useCurrentSourceStatistics } from "./queries";
 import { SnapshotProgress } from "./SourceOverview/SnapshotProgress";
 import { SourceStatistics } from "./SourceOverview/SourceStatistics";
+import { currentIngestionLag } from "./SourceOverview/utils";
 
 export interface SourceOverviewProps {
   sourcesResponse: SourceListResponse;
@@ -39,6 +40,7 @@ export const SourceOverview = ({ source }: { source: Source }) => {
   );
   const {
     data: { rows },
+    isRefetchError,
   } = useCurrentSourceStatistics({ sourceId: source.id });
   const stats = rows.at(0);
 
@@ -73,6 +75,8 @@ export const SourceOverview = ({ source }: { source: Source }) => {
             <SourceStatistics
               source={source}
               timePeriodMinutes={timePeriodMinutes}
+              currentOffsetDelta={currentIngestionLag(stats, isRefetchError)}
+              currentLagUnavailable={isRefetchError}
             />
           </VStack>
           <Stack
