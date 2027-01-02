@@ -1199,8 +1199,8 @@ __metadata:
   linkType: hard
 
 "@hookform/resolvers@npm:^7.0.1":
-  version: 7.0.27
-  resolution: "@hookform/resolvers@npm:7.0.27"
+  version: 7.1.0
+  resolution: "@hookform/resolvers@npm:7.1.0"
   dependencies:
     "@standard-schema/utils": "npm:^0.3.0"
   peerDependencies:
@@ -1210,7 +1210,7 @@ __metadata:
     ajv-errors: ^3.0.0
     ajv-formats: ^2.1.1 || ^3.0.0
     arktype: ^2.0.0 || ^3.0.0
-    ata-validator: ^1.23.0
+    ata-validator: ^1.23.0 || ^2.0.0-0
     class-transformer: ">=0.4.0"
     class-validator: ">=0.12.0"
     computed-types: ^1.0.0
@@ -1220,7 +1220,7 @@ __metadata:
     io-ts: ^2.0.0
     joi: ^17.0.0 || ^18.0.0
     nope-validator: ">=0.12.0"
-    react-hook-form: ^7.55.0
+    react-hook-form: ^7.55.0 || ^8.0.0-0
     superstruct: ">=0.12.0"
     typanion: ^3.3.2
     typebox: ^1.0.0
@@ -1275,7 +1275,7 @@ __metadata:
       optional: true
     zod:
       optional: true
-  checksum: 10c0/61f1e935275e3e03a7c8027e7ace3871f2806f1a35189fba7678723a01bda805829590e20c4968da1a802cc41a7390f1b848b956a26e275643929b9dbb8e37f7
+  checksum: 10c0/593f2c9f40ccbee4278760864a7f5fd427fa07e7b0def6cfbfa20cddc4a448b96bd71c4ab19bbd57272ab12eb1b1d77360171d954c88a260741157edbb28e40e
   languageName: node
   linkType: hard
 
