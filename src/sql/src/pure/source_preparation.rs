@@ -8,8 +8,10 @@
 // by the Apache License, Version 2.0.
 
 use std::collections::BTreeMap;
+use std::iter;
 use std::sync::{Arc, OnceLock};
 
+use mz_repr::strconv;
 use mz_storage_types::configuration::StorageConfiguration;
 
 use super::{
@@ -365,9 +367,17 @@ impl<'a> Cursor<'a> {
                     };
                     csr_connection.seed = Some(seed.clone());
                 }
+                // A seed can also come from the statement itself.
+                if let Some(seed) = &csr_connection.seed {
+                    for schema in iter::once(&seed.value).chain(&seed.key) {
+                        validate_protobuf_schema(&schema.schema)?;
+                    }
+                }
+            }
+            Format::Protobuf(ProtobufSchema::InlineSchema { schema, .. }) => {
+                validate_protobuf_schema(&schema.schema)?;
             }
             Format::Avro(AvroSchema::InlineSchema { .. })
-            | Format::Protobuf(ProtobufSchema::InlineSchema { .. })
             | Format::Bytes
             | Format::Regex(_)
             | Format::Json { .. }
@@ -376,6 +386,19 @@ impl<'a> Cursor<'a> {
         }
         Ok(())
     }
+}
+
+/// Rejects a hex-encoded protobuf descriptor set too deeply nested to decode.
+///
+/// Stored sources skip this when they are planned again, so it must run before
+/// a schema is first stored.
+fn validate_protobuf_schema(schema: &str) -> Result<(), PlanError> {
+    // Planning reports bytes that fail to parse.
+    if let Ok(bytes) = strconv::parse_bytes(schema) {
+        mz_interchange::protobuf::validate_descriptor_depth(&bytes)
+            .map_err(|e| sql_err!("invalid protobuf schema: {e:#}"))?;
+    }
+    Ok(())
 }
 
 pub(super) async fn purify(
