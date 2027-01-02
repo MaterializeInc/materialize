@@ -3530,6 +3530,7 @@ class FlipFlagsAction(Action):
             "enable_introspection_subscribes",
             "plan_insights_notice_fast_path_clusters_optimize_duration",
             "enable_expression_cache",
+            "enable_pinned_plans",
             "pinned_plan_write_retry_max_duration",
             "enable_password_auth",
             "enable_mcp_agent",

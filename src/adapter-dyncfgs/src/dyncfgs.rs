@@ -142,6 +142,16 @@ pub const ENABLE_EXPRESSION_CACHE: Config<bool> = Config::new(
     ParameterScope::Environment,
 );
 
+/// Whether to store the plans of new indexes and materialized views durably
+/// and check them against the store at boot.
+pub const ENABLE_PINNED_PLANS: Config<bool> = Config::new(
+    "enable_pinned_plans",
+    true,
+    "Store the plans of indexes and materialized views durably. Read at \
+     startup, so changing it takes effect on the next restart.",
+    ParameterScope::Environment,
+);
+
 /// How long the pinned plan store retries one batch of writes before dropping it.
 pub const PINNED_PLAN_WRITE_RETRY_MAX_DURATION: Config<Duration> = Config::new(
     "pinned_plan_write_retry_max_duration",
@@ -582,6 +592,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&ENABLE_INTROSPECTION_SUBSCRIBES)
         .add(&PLAN_INSIGHTS_NOTICE_FAST_PATH_CLUSTERS_OPTIMIZE_DURATION)
         .add(&ENABLE_EXPRESSION_CACHE)
+        .add(&ENABLE_PINNED_PLANS)
         .add(&PINNED_PLAN_WRITE_RETRY_MAX_DURATION)
         .add(&ENABLE_PASSWORD_AUTH)
         .add(&READ_THEN_WRITE_MAX_DEPENDENCIES)

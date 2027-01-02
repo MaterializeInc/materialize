@@ -1589,6 +1589,15 @@
       "dyncfg": false
     },
     {
+      "name": "enable_pinned_plans",
+      "typeName": "boolean",
+      "default": "on",
+      "description": "Store the plans of indexes and materialized views durably. Read at startup, so changing it takes effect on the next restart.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "enable_postgres_sink",
       "typeName": "boolean",
       "default": "off",
