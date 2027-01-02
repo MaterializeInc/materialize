@@ -139,6 +139,10 @@ An active AWS account with appropriate permissions to create:
 
 {{< yaml-table data="self_managed/license_key" >}}
 
+## Reference the modules in your own Terraform
+
+{{% self-managed/terraform-module-source "aws/modules/eks" %}}
+
 ## Getting started: Simple example
 
 {{< note >}}
