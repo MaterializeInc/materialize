@@ -676,6 +676,7 @@ class CargoPreImage(PreImage):
         """
         inputs: set[str] = set()
         inputs |= git.expand_globs(Path("."), "ci/builder/**")
+        inputs |= git.expand_globs(Path("."), "misc/c-arena/**")
         inputs.add("Cargo.toml")
         inputs.add("Cargo.lock")
         if Path(".cargo/config").exists():
@@ -699,6 +700,10 @@ class CargoPreImage(PreImage):
             flags += self.rd.sanitizer.value
         if self.rd.antithesis:
             flags += "antithesis"
+        if not xcompile.c_arenas_enabled():
+            flags += "no-c-arenas"
+        elif not xcompile.c_arena_tcache_enabled():
+            flags += "no-c-arena-tcache"
         flags.sort()
         return ",".join(flags)
 

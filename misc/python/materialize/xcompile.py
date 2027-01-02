@@ -9,6 +9,7 @@
 
 """Support for cross-compiling to Linux."""
 
+import hashlib
 import os
 import platform
 import sys
@@ -163,9 +164,17 @@ def cargo(
 
     env.update({"RUSTFLAGS": " ".join(rustflags)})
 
+    # A build that sets `CFLAGS` itself, such as a sanitizer build, does not
+    # use jemalloc. The macOS cross build is left alone, it is only used for
+    # development.
+    c_arena_cc = None
+    if c_arenas_enabled() and sys.platform != "darwin" and "CFLAGS" not in env:
+        c_arena_cc = env.pop("CC", "cc")
+
     return [
         *_enter_builder(arch, channel),
         *_append_cflags(extra_cflags),
+        *_wrap_cc(c_arena_cc),
         "env",
         *(f"{k}={v}" for k, v in env.items()),
         "cargo",
@@ -186,6 +195,53 @@ def _append_cflags(flags: list[str]) -> list[str]:
     # The flags travel as `$0`, outside the script, so they need no quoting.
     script = 'exec env CFLAGS="$CFLAGS $0" CXXFLAGS="$CXXFLAGS $0" "$@"'
     return ["sh", "-c", script, " ".join(flags)]
+
+
+def c_arenas_enabled() -> bool:
+    """Whether the C libraries listed in `misc/c-arena/cc` get a heap of their own.
+
+    `CI_C_ARENAS=0` turns this off. The name has the `CI_` prefix so that
+    `bin/ci-builder` forwards it into the builder.
+    """
+    return os.getenv("CI_C_ARENAS", "1") != "0"
+
+
+def c_arena_tcache_enabled() -> bool:
+    """Whether those heaps have thread caches.
+
+    `CI_C_ARENA_TCACHE=0` turns them off, and every allocation and free of
+    such a library then takes a lock of its arena.
+    """
+    return os.getenv("CI_C_ARENA_TCACHE", "1") != "0"
+
+
+def _c_arena_rev() -> str:
+    """Return a hash of the files in `misc/c-arena`."""
+    hash = hashlib.sha256()
+    for path in sorted((MZ_ROOT / "misc" / "c-arena").iterdir()):
+        hash.update(path.read_bytes())
+    return hash.hexdigest()[:16]
+
+
+def _wrap_cc(cc: str | None) -> list[str]:
+    """Construct a command prefix that compiles C through `misc/c-arena/cc`.
+
+    `cc` is the compiler that the wrapper runs. A shell resolves the wrapper's
+    path, because build scripts run in their crate's directory and the
+    repository can be mounted at a different path inside the ci-builder.
+    """
+    if cc is None:
+        return []
+    # Cargo does not track the wrapper or the header it includes. The cc crate
+    # does track `CFLAGS`, so the hash in them recompiles the C libraries when
+    # either file changes.
+    script = (
+        'cc=$0 rev=$1 tcache=$2; shift 2; exec env MZ_C_ARENA_CC="$cc" '
+        'MZ_C_ARENA_TCACHE="$tcache" CC="$PWD/misc/c-arena/cc" '
+        'CFLAGS="$CFLAGS -DMZ_C_ARENA_REV=$rev-$tcache" "$@"'
+    )
+    tcache = "1" if c_arena_tcache_enabled() else "0"
+    return ["sh", "-c", script, cc, _c_arena_rev(), tcache]
 
 
 def tool(
