@@ -34,6 +34,9 @@ the catalog hosting them:
   which authenticates with OAuth2 client credentials and writes with
   catalog-vended storage credentials.
 
+To choose a cluster size for the sink, see [Iceberg sink
+performance](/export-data/performance/#iceberg-sinks).
+
 ## Consume an Iceberg sink
 
 A sink created with `MODE APPEND` writes a changelog rather than current state,
