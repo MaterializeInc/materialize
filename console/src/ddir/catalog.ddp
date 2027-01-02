@@ -1,0 +1,4 @@
+input objects : (int, (int, int, int));
+input cluster : (int, int);
+input kinds : (int, int);
+output members = objects(i, (c, t, r)) * cluster(c, _) * kinds(t, _) |- (i, r);

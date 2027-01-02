@@ -31,9 +31,11 @@ const timestampLit = (date: string) => sql<Date>`${sql.lit(date)}::timestamptz`;
 export function buildClusterHydrationEpisodesQuery({
   clusterId,
   startDate,
+  lookbackMinutes,
 }: {
   clusterId: string;
   startDate: string;
+  lookbackMinutes?: number;
 }) {
   return (
     queryBuilder
@@ -53,7 +55,11 @@ export function buildClusterHydrationEpisodesQuery({
       // Rows recorded before 26.43 have no process id, peaks taken across
       // processes, and counts that include introspection dataflows.
       .where("process_id", "is not", null)
-      .where("finished_at", ">=", timestampLit(startDate))
+      .where(
+        lookbackMinutes === undefined
+          ? sql<boolean>`finished_at >= ${timestampLit(startDate)}`
+          : sql<boolean>`finished_at + INTERVAL ${sql.lit(lookbackMinutes + " minutes")} >= mz_now()`,
+      )
       .groupBy(["replica_id", "started_at"])
   );
 }
@@ -68,6 +74,7 @@ export async function fetchClusterHydrationEpisodes({
   requestOptions?: RequestInit;
 }) {
   const res = await executeSqlV2({
+    live: true,
     queries: buildClusterHydrationEpisodesQuery(params).compile(),
     queryKey,
     requestOptions,
@@ -215,6 +222,7 @@ export async function fetchReplicaObjectHydrations({
   requestOptions?: RequestInit;
 }): Promise<LiveObjectHydration[]> {
   const res = await executeSqlV2({
+    live: true,
     queries: buildReplicaObjectHydrationsQuery().compile(),
     queryKey,
     requestOptions,
@@ -267,6 +275,7 @@ export async function fetchEpisodeObjectHydrations({
   requestOptions?: RequestInit;
 }) {
   const res = await executeSqlV2({
+    live: true,
     queries: buildEpisodeObjectHydrationsQuery(params).compile(),
     queryKey,
     requestOptions,

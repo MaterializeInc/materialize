@@ -1,0 +1,91 @@
+.ddir-results {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.ddir-results > div:first-child,
+.ddir-results footer {
+  display: flex;
+  align-items: center;
+  padding: 8px 12px;
+  flex-wrap: wrap;
+}
+.ddir-results input {
+  min-width: 100px;
+  background: transparent;
+  margin-right: auto;
+  padding: 4px;
+}
+.ddir-results footer span {
+  white-space: pre;
+  font-variant-numeric: tabular-nums;
+}
+.ddir-results footer span:last-of-type {
+  margin-right: auto;
+}
+.ddir-results button {
+  padding: 4px 8px;
+  font-weight: 500;
+  border-radius: 5px;
+}
+.ddir-results button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.ddir-results button:enabled:hover,
+.ddir-results [aria-pressed="true"] {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.ddir-results > div:nth-child(2) {
+  overflow: auto;
+  font-family: "Roboto Mono", monospace;
+}
+.ddir-results table {
+  width: 100%;
+}
+.ddir-results th {
+  text-align: left;
+  background: color-mix(in srgb, currentColor 5%, transparent);
+}
+.ddir-results [data-kind="asc"]::after {
+  content: " ↑";
+}
+.ddir-results [data-kind="desc"]::after {
+  content: " ↓";
+}
+.ddir-results td,
+.ddir-results th {
+  border-block: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  white-space: pre;
+  height: 30px;
+  padding: 3px 12px;
+}
+.ddir-results th {
+  padding-left: 4px;
+}
+.ddir-results .insertions,
+.ddir-results .retractions {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 4px;
+  padding: 3px 6px;
+  font-weight: 500;
+}
+.ddir-results .insertions,
+.ddir-results tr[data-kind="added"] {
+  background: color-mix(in srgb, #25b891 16%, transparent);
+}
+.ddir-results .retractions,
+.ddir-results tr[data-kind="removed"] {
+  background: color-mix(in srgb, #ef5850 14%, transparent);
+}
+.ddir-results .insertions::before,
+.ddir-results tr[data-kind="added"] td:first-child::before {
+  content: "+ ";
+}
+.ddir-results .retractions::before,
+.ddir-results tr[data-kind="removed"] td:first-child::before {
+  content: "− ";
+}

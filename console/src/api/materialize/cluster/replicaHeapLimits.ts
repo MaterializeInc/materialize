@@ -46,6 +46,7 @@ export async function fetchReplicaHeapLimits({
   requestOptions?: RequestInit;
 }) {
   const res = await executeSqlV2({
+    live: true,
     queries: buildReplicaHeapLimitsQuery(params).compile(),
     queryKey,
     requestOptions,

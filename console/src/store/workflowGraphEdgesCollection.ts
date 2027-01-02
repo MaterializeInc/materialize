@@ -7,23 +7,24 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { inArray, useLiveQuery } from "@tanstack/react-db";
 import { useAtomValue } from "jotai";
 import React from "react";
 
 import { buildSubscribeQuery } from "~/api/materialize/buildSubscribeQuery";
 import { DatabaseObject } from "~/api/materialize/objects";
-import { createSubscribeCollection } from "~/api/materialize/subscribeCollection";
+import {
+  createSubscribeCollection,
+  useRows,
+} from "~/api/materialize/subscribeCollection";
 import { SubscribeRow } from "~/api/materialize/SubscribeManager";
 import { useGlobalSubscribeCollection } from "~/api/materialize/useSubscribe";
 import {
   buildWorkflowGraphEdgesQuery,
   OBJECT_GRAPH_EDGES_MIN_VERSION,
-  parseWorkflowGraphEdgeKey,
   workflowGraphEdgeKey,
   WorkflowGraphEdgeRow,
 } from "~/api/materialize/workflowGraphEdges";
-import { traverseWorkflowGraph } from "~/api/materialize/workflowGraphTraversal";
+import { workflowView } from "~/api/materialize/workflowGraphTraversal";
 import { allObjectsCollection } from "~/store/allObjectsCollection";
 import { useEnvironmentGate } from "~/store/environments";
 import { syncEngineCacheScopeLoadableAtom } from "~/store/syncEngineCache";
@@ -87,47 +88,15 @@ const NO_OBJECTS: DatabaseObject[] = [];
  * ids are sorted.
  */
 export function useWorkflowGraphLive(objectId: string) {
-  const { data: allEdges } = useLiveQuery((q) =>
-    q.from({ edges: workflowGraphEdgesCollection.collection }),
-  );
+  const input = useRows(workflowGraphEdgesCollection);
+  const catalog = useRows(allObjectsCollection);
   const edgesStatus = useAtomValue(workflowGraphEdgesCollection.statusAtom);
   const objectsStatus = useAtomValue(allObjectsCollection.statusAtom);
-
-  // Any DDL in the environment changes `allEdges`. Memoizing on the walked
-  // edges' keys keeps the same arrays while this graph is unchanged, since a
-  // new array re-lays out the graph and pans the canvas back to its focus.
-  const walkedKeys = React.useMemo(
-    () =>
-      traverseWorkflowGraph(allEdges ?? [], objectId)
-        .map(workflowGraphEdgeKey)
-        .sort()
-        .join(","),
-    [allEdges, objectId],
+  const project = React.useMemo(workflowView, []);
+  const { edges, nodeIds, objects } = React.useMemo(
+    () => project(input ?? [], objectId, catalog ?? NO_OBJECTS),
+    [input, catalog, objectId, project],
   );
-  const edges: WorkflowGraphEdgeRow[] = React.useMemo(
-    () =>
-      walkedKeys === ""
-        ? []
-        : walkedKeys.split(",").map(parseWorkflowGraphEdgeKey),
-    [walkedKeys],
-  );
-  const nodeIds = React.useMemo(() => {
-    const ids = new Set<string>([objectId]);
-    for (const edge of edges) {
-      ids.add(edge.parentId);
-      ids.add(edge.childId);
-    }
-    return [...ids].sort();
-  }, [edges, objectId]);
-
-  const { data: objects } = useLiveQuery(
-    (q) =>
-      q
-        .from({ object: allObjectsCollection.collection })
-        .where(({ object }) => inArray(object.id, nodeIds)),
-    [nodeIds],
-  );
-
   return {
     edges,
     nodeIds,

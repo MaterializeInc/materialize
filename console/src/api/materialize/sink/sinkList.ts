@@ -20,18 +20,17 @@ export type ListFilters = {
   schemaId?: string;
 };
 
-export function buildSinkListQuery({
-  databaseId,
-  schemaId,
-  nameFilter,
-  clusterId,
-}: ListFilters) {
+export function buildSinkListQuery(
+  { databaseId, schemaId, nameFilter, clusterId }: ListFilters,
+  stream = false,
+) {
   let qb = queryBuilder
     .selectFrom("mz_sinks as s")
     .innerJoin("mz_schemas as sc", "sc.id", "s.schema_id")
     .innerJoin("mz_databases as d", "d.id", "sc.database_id")
     .innerJoin("mz_clusters as c", "c.id", "s.cluster_id")
-    .innerJoin(getOwners().as("owners"), "owners.id", "s.owner_id")
+    .innerJoin(getOwners(stream).as("owners"), "owners.id", "s.owner_id")
+    .$if(stream, (q) => q.select("owners.id as __ddir_owner"))
     .innerJoin("mz_object_lifetimes as ol", (join) =>
       join
         .onRef("ol.id", "=", "s.id")
@@ -85,7 +84,12 @@ export async function fetchSinkList({
   requestOptions: RequestInit;
 }) {
   const queries = buildSinkListQuery(filters).compile();
-  return executeSqlV2({ queries, queryKey, requestOptions });
+  return executeSqlV2({
+    live: () => buildSinkListQuery(filters, true).compile(),
+    queries,
+    queryKey,
+    requestOptions,
+  });
 }
 
 export type Sink = InferResult<ReturnType<typeof buildSinkListQuery>>[number];

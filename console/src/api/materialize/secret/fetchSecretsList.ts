@@ -20,16 +20,16 @@ export type ListFilters = {
   nameFilter?: string;
 };
 
-export function buildSecretsListQuery({
-  databaseId,
-  schemaId,
-  nameFilter,
-}: ListFilters) {
+export function buildSecretsListQuery(
+  { databaseId, schemaId, nameFilter }: ListFilters,
+  stream = false,
+) {
   let qb = queryBuilder
     .selectFrom("mz_secrets as s")
     .innerJoin("mz_schemas as sc", "sc.id", "s.schema_id")
     .innerJoin("mz_databases as d", "d.id", "sc.database_id")
-    .innerJoin(getOwners().as("owners"), "owners.id", "s.owner_id")
+    .innerJoin(getOwners(stream).as("owners"), "owners.id", "s.owner_id")
+    .$if(stream, (q) => q.select("owners.id as __ddir_owner"))
     .innerJoin("mz_object_lifetimes as ol", (join) =>
       join
         .onRef("ol.id", "=", "s.id")
@@ -72,6 +72,7 @@ export async function fetchSecretsList({
 }) {
   const compiledQuery = buildSecretsListQuery(filters).compile();
   return executeSqlV2({
+    live: () => buildSecretsListQuery(filters, true).compile(),
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

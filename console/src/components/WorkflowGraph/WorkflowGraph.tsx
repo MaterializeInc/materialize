@@ -24,8 +24,7 @@ import {
   WorkflowGraphNode,
 } from "~/api/materialize/workflowGraphNodes";
 import ErrorBox from "~/components/ErrorBox";
-import { Canvas, GraphEdge, GraphEdgeContainer } from "~/components/Graph";
-import { createWorkflowNodeBottomFn } from "~/components/Graph/dagreGraphHelpers";
+import { Canvas } from "~/components/Graph";
 import { useDagreGraph } from "~/hooks/useDagreGraph";
 import { MainContentContainer } from "~/layouts/BaseLayout";
 import { WORKFLOW_GRAPH_CANVAS_Z_INDEX } from "~/layouts/zIndex";
@@ -40,10 +39,9 @@ import { AppErrorBoundary } from "../AppErrorBoundary";
 import { LoadingContainer } from "../LoadingContainer";
 import { getDownstreamNodes, getUpstreamNodes } from "./graph";
 import {
-  BASE_NODE_HEIGHT,
-  GraphNode,
   NODE_HEIGHT_WITH_STATUS,
   NODE_WIDTH,
+  WorkflowNodes,
 } from "./GraphNode";
 import {
   useWorkflowGraph,
@@ -329,31 +327,12 @@ const WorkflowGraphView = ({
     [objectsWithLag],
   );
 
-  const getNodeBottom = React.useMemo(
-    () =>
-      createWorkflowNodeBottomFn(
-        lagMap,
-        nodeMap,
-        BASE_NODE_HEIGHT,
-        NODE_HEIGHT_WITH_STATUS,
-      ),
-    [lagMap, nodeMap],
-  );
-
-  const {
-    graph,
-    nodePositionMap,
-    height,
-    width,
-    selectedNode,
-    orderedGraphEdges,
-    clampPoints,
-  } = useDagreGraph({
+  const panel = React.useRef<HTMLDivElement>(null);
+  const { graph, height, width, selectedNode } = useDagreGraph({
     nodes,
     edges: graphEdges,
     selectedNodeId,
-    ranksep: NODE_HEIGHT_WITH_STATUS * 2,
-    getNodeBottom,
+    ranksep: NODE_HEIGHT_WITH_STATUS,
   });
 
   const upstreamNodes = React.useMemo(() => {
@@ -383,71 +362,36 @@ const WorkflowGraphView = ({
   }
 
   return (
-    <Flex position="relative" height="100%" flex="1">
-      <Canvas
-        width={width}
-        height={height}
-        selectedNode={selectedNode}
-        rightOffset={SIDEBAR_WIDTH}
-        controlsZIndex={WORKFLOW_GRAPH_CANVAS_Z_INDEX}
-      >
-        {graph.nodes().map((id: string) => {
-          const node = graph.node(id);
-          const nodePosition = nodePositionMap.get(id);
-          if (!node || !nodePosition) return null;
-
-          return (
-            <GraphNode
-              key={id}
-              graph={graph}
-              nodeLagInfo={lagMap?.get(id)}
-              node={nodeMap.get(id)}
-              isSelected={id === selectedNodeId}
-              left={nodePosition.left}
-              top={nodePosition.top}
-              width={node.width}
-              onClick={() => {
-                selectNode(id);
-              }}
-            />
-          );
-        })}
-        <GraphEdgeContainer width={width} height={height}>
-          {orderedGraphEdges.map((e) => {
-            const edge = graph.edge(e);
-            const parentNodePosition = nodePositionMap.get(e.v);
-            if (!edge || !parentNodePosition) return null;
-
-            const [firstPoint, ...points] = clampPoints(edge.points);
-
-            return (
-              <GraphEdge
-                key={e.v + e.w}
-                from={graph.node(e.v)}
-                to={graph.node(e.w)}
-                points={[
-                  // Because our node heights vary, we have to look up the value of the
-                  // parent node
-                  { x: firstPoint.x, y: parentNodePosition.bottom },
-                  ...points,
-                ]}
-                isAdjacentToSelectedNode={
-                  e.v === selectedNodeId || e.w === selectedNodeId
-                }
-              />
-            );
-          })}
-        </GraphEdgeContainer>
-      </Canvas>
-      <WorkflowGraphSidebar
-        selectedNode={nodeMap.get(selectedNodeId)}
-        upstreamNodes={upstreamNodes}
-        downstreamNodes={downstreamNodes}
-        onNodeClick={selectNode}
-        nodeMap={nodeMap}
-        isDetailsError={isDetailsError}
-        lagInfo={lagMap?.get(selectedNodeId)}
-      />
+    <Flex direction="column" height="100%" flex="1" minH="0">
+      <div ref={panel} className="ddir-impact" />
+      <Flex position="relative" minH="0" flex="1">
+        <Canvas
+          width={width}
+          height={height}
+          selectedNode={selectedNode}
+          rightOffset={SIDEBAR_WIDTH}
+          controlsZIndex={WORKFLOW_GRAPH_CANVAS_Z_INDEX}
+        >
+          <WorkflowNodes
+            key={focusedObjectId}
+            panel={panel}
+            graph={graph}
+            nodeMap={nodeMap}
+            lagMap={lagMap}
+            selected={selectedNodeId}
+            select={selectNode}
+          />
+        </Canvas>
+        <WorkflowGraphSidebar
+          selectedNode={nodeMap.get(selectedNodeId)}
+          upstreamNodes={upstreamNodes}
+          downstreamNodes={downstreamNodes}
+          onNodeClick={selectNode}
+          nodeMap={nodeMap}
+          isDetailsError={isDetailsError}
+          lagInfo={lagMap?.get(selectedNodeId)}
+        />
+      </Flex>
     </Flex>
   );
 };

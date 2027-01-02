@@ -32,6 +32,7 @@ import {
   buildSubscribeQuery,
   useSubscribeManager,
 } from "~/api/materialize/useSubscribe";
+import { pollUnlessLive } from "~/ddir/live";
 
 export type SinkErrorsQueryKeyParams = {
   sinkId: string;
@@ -67,7 +68,7 @@ export const sinkQueryKeys = {
  */
 export function useSinkList(filters: ListFilters = {}) {
   return useSuspenseQuery({
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryKey: sinkQueryKeys.list(filters),
     queryFn: ({ queryKey, signal }) => {
       return fetchSinkList({
@@ -84,7 +85,7 @@ export function useSinkList(filters: ListFilters = {}) {
  */
 export function useSinkErrors(params: SinkErrorsQueryKeyParams) {
   return useSuspenseQuery({
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryKey: sinkQueryKeys.errors(params),
     queryFn: ({ queryKey, signal }) => {
       const [, paramsQueryKeyPart] = queryKey;
@@ -119,7 +120,7 @@ export function useBucketedSinkErrors(
   params: BucketedSinkErrorsQueryKeyParams,
 ) {
   return useSuspenseQuery({
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryKey: sinkQueryKeys.bucketedErrors(params),
     queryFn: async ({ queryKey, signal }) => {
       const [, paramsQueryKeyPart] = queryKey;
@@ -153,7 +154,7 @@ export function useBucketedSinkErrors(
 
 export const useCurrentSinkStatistics = (params: { sinkId: string }) => {
   return useSuspenseQuery({
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryKey: sinkQueryKeys.statistics(params),
     queryFn: async ({ queryKey, signal }) => {
       const [, queryKeyParams] = queryKey;

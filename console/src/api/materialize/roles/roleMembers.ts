@@ -71,6 +71,7 @@ export function fetchRoleMembership({
 }) {
   const compiledQuery = buildRoleMembershipQuery(filters).compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey,
     requestOptions,

@@ -7,8 +7,8 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { Collection, createCollection } from "@tanstack/db";
 import { atom, PrimitiveAtom } from "jotai";
+import { useSyncExternalStore } from "react";
 
 import { getStore } from "~/jotai";
 import storageAvailable from "~/utils/storageAvailable";
@@ -77,11 +77,9 @@ const IDLE_STATUS: SubscribeCollectionStatus = {
 export const idleCollectionStatusAtom = atom(() => IDLE_STATUS);
 
 export interface SubscribeCollection<T extends object> {
-  collection: Collection<T, string>;
+  collection: Pick<ReadonlyMap<string, T>, "get" | "has" | "size">;
+  subscribe: (notify: () => void) => () => void;
   statusAtom: PrimitiveAtom<SubscribeCollectionStatus>;
-  /** Feed the latest upsert-reduced state from a SubscribeManager snapshot. The
-   * full current row set is diffed against what's already synced and only the
-   * delta is written into the collection. Safe to call before sync starts. */
   applySnapshot: (state: SubscribeState<T>) => void;
   /** The latest applied rows, including while the collection is paused
    * between subscribers. */
@@ -102,13 +100,18 @@ export interface SubscribeCollection<T extends object> {
   suspendPersistence: () => void;
 }
 
-/**
- * Bridges a Materialize SUBSCRIBE (via SubscribeManager) into a TanStack DB
- * collection. SubscribeManager already reduces the diff stream to the current
- * set of rows at the latest closed timestamp; we diff that set against the
- * collection's synced contents to produce incremental insert/update/delete
- * writes. Live queries on top stay incremental.
- */
+const idleSubscribe = () => () => {};
+const idleRows = () => undefined;
+export function useRows<T extends object>(
+  source: Pick<SubscribeCollection<T>, "subscribe" | "getRows"> | undefined,
+) {
+  return useSyncExternalStore(
+    source?.subscribe ?? idleSubscribe,
+    source?.getRows ?? idleRows,
+  );
+}
+
+/** Retains a scoped, warm snapshot of a DDIR output across route changes. */
 export function createSubscribeCollection<T extends object>(options: {
   id: string;
   getKey: (row: T) => string;
@@ -117,7 +120,7 @@ export function createSubscribeCollection<T extends object>(options: {
    * `persistName` the collection is not persisted. */
   persistName?: string;
 }): SubscribeCollection<T> {
-  const { id, getKey, persistName } = options;
+  const { getKey, persistName } = options;
 
   // Latest desired full set, keyed. Seeded lazily from the scoped cache in
   // `hydrate`, then kept current by `applySnapshot`.
@@ -125,15 +128,8 @@ export function createSubscribeCollection<T extends object>(options: {
 
   const statusAtom = atom<SubscribeCollectionStatus>(IDLE_STATUS);
 
-  // Captured when the collection starts syncing; cleared when it pauses.
-  type WriteApi = Parameters<
-    Parameters<typeof createCollection<T, string>>[0]["sync"]["sync"]
-  >[0];
-  let writeApi: WriteApi | undefined;
-  // Signature of each row currently written, for cheap change detection.
-  const synced = new Map<string, string>();
   let lastSnapshotComplete = false;
-  let ready = false;
+
   // Full scoped cache key, set on first hydrate; persistence routes here.
   let persistKey: string | undefined;
   // Scope already hydrated, so repeat hydrations for the same scope no-op.
@@ -141,80 +137,19 @@ export function createSubscribeCollection<T extends object>(options: {
   // A live SUBSCRIBE snapshot has arrived, so the cache must not overwrite it.
   let liveSnapshotApplied = false;
 
-  const sig = (row: T) => JSON.stringify(row);
-
+  const listeners = new Set<() => void>();
+  let snapshot: T[] = [];
   const materialize = () => {
-    if (!writeApi) return;
-
-    const inserts: T[] = [];
-    const updates: T[] = [];
-    const deletes: string[] = [];
-    for (const key of synced.keys()) {
-      if (!desired.has(key)) deletes.push(key);
-    }
-    for (const [key, row] of desired) {
-      const prev = synced.get(key);
-      if (prev === undefined) inserts.push(row);
-      else if (prev !== sig(row)) updates.push(row);
-    }
-
-    if (inserts.length || updates.length || deletes.length) {
-      writeApi.begin();
-      for (const key of deletes) {
-        writeApi.write({ type: "delete", key });
-        synced.delete(key);
-      }
-      for (const row of inserts) {
-        writeApi.write({ type: "insert", value: row });
-        synced.set(getKey(row), sig(row));
-      }
-      for (const row of updates) {
-        writeApi.write({ type: "update", value: row });
-        synced.set(getKey(row), sig(row));
-      }
-      writeApi.commit();
-    }
-
-    if (lastSnapshotComplete && !ready) {
-      writeApi.markReady();
-      ready = true;
-    }
+    snapshot = Array.from(desired.values());
+    for (const notify of listeners) notify();
   };
-
-  const collection = createCollection<T, string>({
-    id,
-    getKey,
-    // Start syncing on creation so the collection can accept writes before any
-    // component queries it; the tree's live query keeps it active thereafter.
-    startSync: true,
-    sync: {
-      // Each snapshot carries the entire row, so updates are full rows.
-      rowUpdateMode: "full",
-      sync: (params) => {
-        writeApi = params;
-        ready = false;
-        // Full reset on (re)start: truncate any rows retained through a pause,
-        // then write the desired set (cache-seeded or latest) fresh.
-        synced.clear();
-        params.begin();
-        params.truncate();
-        for (const [key, row] of desired) {
-          params.write({ type: "insert", value: row });
-          synced.set(key, sig(row));
-        }
-        params.commit();
-        if (lastSnapshotComplete) {
-          params.markReady();
-          ready = true;
-        }
-        return () => {
-          writeApi = undefined;
-          synced.clear();
-          ready = false;
-        };
-      },
+  const collection = {
+    get size() {
+      return desired.size;
     },
-  });
+    get: (key: string) => desired.get(key),
+    has: (key: string) => desired.has(key),
+  };
 
   let persistTimer: ReturnType<typeof setTimeout> | undefined;
   const schedulePersist = () => {
@@ -363,7 +298,13 @@ export function createSubscribeCollection<T extends object>(options: {
     collection,
     statusAtom,
     applySnapshot,
-    getRows: () => Array.from(desired.values()),
+    getRows: () => snapshot,
+    subscribe(notify) {
+      listeners.add(notify);
+      return () => {
+        listeners.delete(notify);
+      };
+    },
     hydrate,
     reset,
     suspendPersistence,

@@ -65,6 +65,7 @@ export async function fetchClusterReplicas(
   const compiledQuery = buildClusterReplicasQuery(params).compile();
   return Sentry.startSpan(spanContext, async () =>
     executeSqlV2({
+      live: true,
       queries: compiledQuery,
       queryKey: queryKey,
       requestOptions,

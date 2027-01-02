@@ -81,6 +81,7 @@ export async function fetchLargestClusterReplica({
     params.clusterId,
   ).compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

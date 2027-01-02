@@ -1,0 +1,9 @@
+input catalog : (int,int);
+input dataflows : (int,int);
+input sizes : (int,(int,int,List(int)));
+let buckets = sizes | map((i,(missing,n,name)) -> ((i,64) rem,(missing,n neg,name,i)))
+  | reduce(limit 10, (_,vals) -> vals);
+let top = buckets | map((_,v) -> ((),v)) | reduce(limit 10, (_,vals) -> vals)
+  | map((_,(_,_,_,i)) -> (i,i));
+let visible = dataflows + top;
+output names = (visible(i,o) * catalog(o,r) |- (i,r)) + (visible(i,o) * !catalog(o,_) |- (i,0));

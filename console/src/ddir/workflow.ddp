@@ -1,0 +1,134 @@
+input placement : (int,(int,int,int,int));
+input details : (int,(Text,Text,Text,Text,Text,Text));
+input lag : (int,(int,int,Text));
+input selected : (int,int);
+input preview : (int,int);
+input click : (int,int);
+input curve : (int,(int,int,Text,Text));
+let link = curve(_, (i,j,_,_)) |- (i,j);
+
+let cards = placement(i,_) * details(i,data) |- (i,data);
+let cluster = cards(i,(_,_,_,_,c,_)) |- (i,c) | filter((_,s)->(s len,0) gt);
+let metrics = cards(i,_) * lag(i,(ready,late,text))
+    |- (i,((ready,(late,"late","fresh") select,"pending") select,text));
+let status = metrics + (cards(i,(_,_,_,_,_,s)) * !lag(i,_) |- (i,("source",s)) | filter((_,(_,s))->(s len,0) gt));
+let related = (link(i,j) * selected(i,_) |- (j,1)) + (link(i,j) * selected(j,_) |- (i,1)) | distinct;
+let nodes = (cards(i,_) |- (i,(0,i,"button")))
+    + (cards(i,_) |- ((i,1) add,(i,1,"small")))
+    + (cards(i,_) |- ((i,2) add,(i,2,"strong")))
+    + (cluster(i,_) |- ((i,3) add,(i,0,"span")))
+    + (status(i,_) |- ((i,4) add,(i,3,"div")));
+let labels = (cards(i,(namespace,_,_,kind,_,_)) |- ((i,1) add,((kind," / ") append,namespace) append))
+    + (cards(i,(_,name,_,_,_,_)) |- ((i,2) add,name))
+    + (cluster(i,name) |- ((i,3) add,name))
+    + (status(i,(_,text)) |- ((i,4) add,text));
+let attrs = (cards(i,(_,_,path,_,_,_)) |- ((i,"title"),path))
+    + (cards(i,_) * selected(i,_) |- ((i,"aria-pressed"),"true"))
+    + (cards(i,_) * related(i,_) |- ((i,"class"),"related"))
+    + (status(i,(kind,_)) |- (((i,4) add,"class"),kind));
+let positions = cards(i,_) * placement(i,(x,y,w,h))
+    |- (i,((x,(w,2) div) sub,(y,(h,2) div) sub));
+-- Preserve each distinct cause through fan-in. Multiple paths from the
+-- same cause count once, including when the dependency graph has cycles.
+var offline : (int,int);
+var pinned : (int,int);
+var baseline : (int,Text);
+let names = cards(i,(_,name,_,_,_,_)) |- (i,name);
+let current = selected(i,_) * names(i,name) |- (0,(i,name));
+let clear = click(-13,_) |- (0,1);
+let buttons = offline(i,_) |- ((i,5) add,i);
+let flip = click(-11,_) |- (0,1);
+let toggle = (current(k,(i,_)) * flip(k,_) |- (i,1))
+    + (buttons(n,i) * click(n,_) |- (i,1));
+let keep = offline(i,_) * names(i,_) * !toggle(i,_) |- (0,i);
+let roots = (keep(k,i) * !clear(k,_) |- (i,1)) + (toggle(i,_) * !offline(i,_) |- (i,1));
+set offline = roots;
+let reach = loop {
+    var seen : (int,int);
+    let start = roots(i,_) |- (i,i);
+    let next = seen(i,r) * link(i,j) |- (j,r);
+    set seen = start + next | distinct;
+};
+let causes = reach::seen;
+let multiplicity = causes | map((i,_) -> i) | count;
+let affected = multiplicity(i,_) * names(i,name) |- (i,name);
+let impacts = affected | map(_ -> 0) | count;
+let exclusive = causes(i,r) * multiplicity(i,1) |- (r,i);
+let freed = exclusive | map((r,_) -> r) | count;
+let candidate = preview(n,_) * buttons(n,r) * roots(r,_) |- (r,1);
+let recovering = candidate(r,_) * exclusive(r,i) |- (i,1);
+let gains = freed + (roots(i,_) * !freed(i,_) |- (i,0));
+let single = multiplicity(i,1) * !roots(i,_) |- (i,1);
+let shared = multiplicity(i,n) * @gt(n,1) * !roots(i,_) |- (i,1);
+let states = (roots(i,_) |- (i,("offline","Offline")))
+    + (single(i,_) |- (i,("affected","Downstream")))
+    + (shared(i,_) |- (i,("shared","Multiple causes")));
+
+let risk = (states(i,s) * !recovering(i,_) |- (i,s))
+    + (recovering(i,_) |- (i,("recovering","Would recover")));
+let pin = click(-12,_) |- (0,1);
+let held = (pinned(k,_) * !clear(k,_) |- (k,1)) + pin | distinct;
+set pinned = held;
+let frozen = baseline(i,name) |- (0,(i,name));
+let live = affected(i,name) |- (0,(i,name));
+let saved = (pin(k,_) * live(k,(i,name)) |- (i,name))
+    + (held(k,_) * !pin(k,_) * frozen(k,(i,name)) |- (i,name));
+set baseline = saved;
+let added = held(k,_) * live(k,(i,name)) * !saved(i,_) |- (i,("+ ",name) append);
+let gone = saved(i,name) * !affected(i,_) |- (i,("− ",name) append);
+let delta = added + gone;
+let changed = delta | map(_ -> (0,1)) | distinct;
+let restore = roots(i,_) * names(i,name) |- (i,("Restore ",name) append);
+let chosen = current(k,(i,_)) * roots(i,_) |- (k,1);
+let counts = impacts + (current(k,_) * !impacts(k,_) |- (k,0));
+let scene = placement | map(_ -> (0,1)) | distinct;
+let tools = scene | flatmap(_ -> [
+    (-10,(-1,0,"section")),(-11,(-10,1,"button")),(-12,(-10,4,"button")),
+    (-13,(-10,5,"button")),(-14,(-10,2,"strong")),(-15,(-10,3,"span")),
+    (-16,(-10,0,"b")),(-17,(-1,1,"div"))]);
+let toolLabels = (current(k,(i,name)) * !chosen(k,_) |- (-11,("Take offline · ",name) append))
+    + (current(k,(i,name)) * chosen(k,_) |- (-11,("Restore · ",name) append))
+    + (scene(k,_) * !held(k,_) |- (-12,"Pin baseline"))
+    + (held(k,_) |- (-12,"Update baseline"))
+    + (scene | flatmap(_ -> [(-13,"Reset"),(-15,"affected in this graph"),(-16,"Simulation")]));
+let toolAttrs = scene | flatmap(_ -> [
+    ((-10,"aria-label"),"Local dependency simulation"),
+    ((-14,"aria-live"),"polite"),((-17,"aria-live"),"polite"),
+    ((-11,"title"),"Preview dependency impact without changing the database")]);
+
+let lines = (curve(e,(i,_,a,_)) * !status(i,_) |- (e,a))
+    + (curve(e,(i,_,_,b)) * status(i,_) |- (e,b));
+let hot = (curve(e,(i,_,_,_)) * selected(i,_) |- (e,1))
+    + (curve(e,(_,j,_,_)) * selected(j,_) |- (e,1)) | distinct;
+let blocked = curve(e,(i,_,_,_)) * affected(i,_) |- (e,i);
+let recovery = blocked(e,i) * recovering(i,_) |- (e,1);
+let top = (blocked(e,_) |- (e,1)) + hot | distinct;
+let layer = (top(e,_) |- (e,1)) + (lines(e,_) * !top(e,_) |- (e,0));
+let simulationNodes = tools + (scene(_,_) |- (-2,(0,0,"svg")))
+    + (layer(e,k) |- (e,(-2,k,"path")))
+    + (restore(i,_) |- ((i,5) add,(-17,i,"button")))
+    + (restore(i,_) |- ((i,6) add,((i,5) add,1,"strong")))
+    + (risk(i,_) |- ((i,7) add,(i,5,"b")))
+    + (held(_,_) |- (-18,(-1,2,"div")))
+    + (held(k,_) * !changed(k,_) |- (-19,(-18,0,"span")))
+    + (delta(i,_) |- ((i,100) add neg,(-18,i,"span")));
+let simulationLabels = toolLabels + (restore(i,text) |- ((i,5) add,text))
+    + (risk(i,(_,s)) |- ((i,7) add,s))
+    + (held(k,_) * !changed(k,_) |- (-19,"No change since baseline"))
+    + (delta(i,name) |- ((i,100) add neg,name));
+let simulationAttrs = toolAttrs + (risk(i,(kind,_)) |- ((i,"data-kind"),kind))
+    + (scene(_,_) |- ((-2,"aria-hidden"),"true"))
+    + (lines(e,path) |- ((e,"d"),path))
+    + (blocked(e,_) * !recovery(e,_) |- ((e,"class"),"blocked"))
+    + (recovery(e,_) |- ((e,"class"),"recovery"))
+    + (hot(e,_) * !blocked(e,_) |- ((e,"class"),"selected"))
+    + (restore(i,_) |- (((i,5) add,"title"),"Count of objects freed by this recovery alone, including itself"))
+    + (added(i,_) |- (((i,100) add neg,"class"),"added"))
+    + (gone(i,_) |- (((i,100) add neg,"class"),"removed"));
+let numbers = (counts(_,n) |- (-14,n)) + (gains(i,n) |- ((i,6) add,n));
+output html = (nodes + simulationNodes | map((i,n)->(i,n inject Node)))
+    + (attrs + simulationAttrs | map(((i,k),v)->(i,(k,v) inject Attribute)))
+    + (labels + simulationLabels | map((i,v)->(i,v inject Label)))
+    + (numbers | map((i,n)->(i,n to_float inject Decimal)))
+    + (positions | map((i,p)->(i,p inject Position)));
+output pick = cards(i,_) * click(i,seq) |- (i,seq);

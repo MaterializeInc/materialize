@@ -137,6 +137,7 @@ import { DatabaseObject } from "~/api/materialize/objects";
 import { fetchOwners } from "~/api/materialize/owners";
 import { useSubscribe } from "~/api/materialize/useSubscribe";
 import { DataPoint, GraphLineSeries } from "~/components/FreshnessGraph/types";
+import { isLiveRead, pollUnlessLive } from "~/ddir/live";
 import { roleQueryKeys } from "~/platform/roles/queries";
 import { useAllObjects } from "~/store/allObjects";
 import { useEnvironmentGate } from "~/store/environments";
@@ -402,7 +403,7 @@ export function useReplicaUtilization() {
   const includeSwap =
     useEnvironmentGate(REPLICA_MEMORY_BREAKDOWN_MIN_VERSION) === true;
   return useQuery({
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessLive(30_000),
     queryKey: clusterQueryKeys.replicaUtilization({ includeSwap }),
     queryFn: ({ queryKey, signal }) => {
       const [, params] = queryKey;
@@ -454,7 +455,7 @@ const toHydrationMap = ({
  */
 export function useReplicaHydration() {
   return useQuery({
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessLive(30_000),
     queryKey: clusterQueryKeys.replicaHydration(),
     queryFn: ({ queryKey, signal }) =>
       fetchReplicaHydration({ queryKey, requestOptions: { signal } }),
@@ -464,7 +465,7 @@ export function useReplicaHydration() {
 
 export function useClusters(filters?: ClusterListFilters) {
   const { data, refetch } = useSuspenseQuery({
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryKey: clusterQueryKeys.list(filters),
     queryFn: ({ queryKey, signal }) => {
       const [, filtersKeyPart] = queryKey;
@@ -569,7 +570,7 @@ export function useAlterCluster() {
 
 export function useIndexesList(filters: ListFilters) {
   return useSuspenseQuery({
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryKey: clusterQueryKeys.indexesList(filters),
     queryFn: ({ queryKey, signal }) => {
       const [, filtersKeyPart] = queryKey;
@@ -588,7 +589,7 @@ export function useLargestClusterReplica(
 ) {
   return useQuery({
     enabled,
-    refetchInterval: 60_000,
+    refetchInterval: pollUnlessLive(60_000),
     queryKey: clusterQueryKeys.largestClusterReplica(params),
     queryFn: async ({ queryKey, signal }) => {
       const [, paramsFromKey] = queryKey;
@@ -626,7 +627,7 @@ export function useLargestMaintainedQueries(
   // queryClient is a stable singleton, not query input.
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
   return useSuspenseQuery({
-    refetchInterval: 60_000,
+    refetchInterval: pollUnlessLive(60_000),
     queryKey: clusterQueryKeys.largestMaintainedQueries({
       ...params,
       unifiedSizes,
@@ -854,7 +855,7 @@ export function useClusterReplicasWithUtilization(
 
   return useSuspenseQuery({
     queryKey: clusterQueryKeys.replicasWithUtilization(params),
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryFn: ({ queryKey, signal }) => {
       const [, queryKeyParams] = queryKey;
       return fetchClusterReplicasWithUtilization(queryKeyParams, queryKey, {
@@ -872,7 +873,7 @@ export function useClusterReplicasWithUtilization(
  */
 export function useArrangmentsMemory(params: ArrangmentMemoryUsageParams) {
   return useQuery({
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryKey: clusterQueryKeys.arrangementMemory(params),
     queryFn: async ({ queryKey, signal }) => {
       const [, queryKeyParams] = queryKey;
@@ -925,6 +926,7 @@ export function useMaterializationLag(
     },
     placeholderData: options?.placeholderData,
     refetchInterval: (query) => {
+      if (isLiveRead(query)) return false;
       const firstMs = options?.pollUntilFreshnessMs;
       if (
         firstMs === undefined ||
@@ -993,7 +995,7 @@ export function useClusterLineageIds(
     queryKey: clusterQueryKeys.deploymentLineage({ clusterIdsKey }),
     enabled: enabled && clusterIdsKey.length > 0,
     staleTime: DEPLOYMENT_LINEAGE_REFRESH_MS,
-    refetchInterval: DEPLOYMENT_LINEAGE_REFRESH_MS,
+    refetchInterval: pollUnlessLive(DEPLOYMENT_LINEAGE_REFRESH_MS),
     queryFn: async ({ queryKey, signal }) => {
       const [, queryKeyParams] = queryKey;
       const ids = queryKeyParams.clusterIdsKey.split(",");
@@ -1028,7 +1030,7 @@ export function useReplicaOfflineEvents(
       replicaIdsKey,
       timePeriodMinutes,
     }),
-    refetchInterval: 20_000,
+    refetchInterval: pollUnlessLive(20_000),
     enabled: enabled && replicaIdsKey.length > 0,
     // A changed replica set is a new key with no cached events. Hold the
     // previous ones until it loads so the markers don't blink out.
@@ -1043,6 +1045,7 @@ export function useReplicaOfflineEvents(
         params: {
           replicaIds: queryKeyParams.replicaIdsKey.split(","),
           startDate,
+          lookbackMinutes: queryKeyParams.timePeriodMinutes,
         },
         queryKey,
         requestOptions: { signal },
@@ -1374,12 +1377,13 @@ export function useReplicaHydrationEpisodes(params: {
     queryKey: clusterQueryKeys.replicaHydrationEpisodes(params),
     enabled: hasHydrationHistory && params.replicaIds.length > 0,
     staleTime: 60_000,
-    refetchInterval: 60_000,
+    refetchInterval: pollUnlessLive(60_000),
     queryFn: ({ queryKey, signal }) => {
       const [, queryKeyParams] = queryKey;
       return fetchReplicaHydrationEpisodes({
         params: {
           replicaIds: queryKeyParams.replicaIds,
+          lookbackMinutes: queryKeyParams.timePeriodMinutes,
           startDate: subMinutes(
             new Date(),
             queryKeyParams.timePeriodMinutes,
@@ -1406,12 +1410,13 @@ export function useClusterHydrationEpisodes(params: {
     queryKey: clusterQueryKeys.clusterHydrationEpisodes(params),
     enabled: hasHydrationHistory,
     staleTime: 60_000,
-    refetchInterval: 60_000,
+    refetchInterval: pollUnlessLive(60_000),
     queryFn: ({ queryKey, signal }) => {
       const [, queryKeyParams] = queryKey;
       return fetchClusterHydrationEpisodes({
         params: {
           clusterId: queryKeyParams.clusterId,
+          lookbackMinutes: queryKeyParams.timePeriodMinutes,
           startDate: subMinutes(
             new Date(),
             queryKeyParams.timePeriodMinutes,
@@ -1505,7 +1510,8 @@ export function useEpisodeObjectHydrations(
     },
     // After `queryFn`, so the data type is inferred from it.
     staleTime: (query) => (isComplete(query.state.data) ? Infinity : 0),
-    refetchInterval: (query) => (isComplete(query.state.data) ? false : 60_000),
+    refetchInterval: (query) =>
+      isLiveRead(query) || isComplete(query.state.data) ? false : 60_000,
   });
 }
 
@@ -1556,7 +1562,9 @@ export function useReplicaObjectHydrations(
           staleTime: (query: Query<LiveObjectHydration[]>) =>
             isBehind(query) ? 0 : Infinity,
           refetchInterval: (query: Query<LiveObjectHydration[]>) =>
-            isBehind(query) ? millisecondsInMinute : false,
+            !isLiveRead(query) && isBehind(query)
+              ? millisecondsInMinute
+              : false,
           // A replica that failed to answer is often busy hydrating, and the
           // recorded hydrations show meanwhile, so it isn't asked again.
           retry: false,
@@ -1639,7 +1647,7 @@ export function useUnhydratedObjectCounts(replicaIds: string[]) {
     queryKey: clusterQueryKeys.unhydratedComputeObjects({ replicaIds }),
     enabled: replicaIds.length > 0,
     staleTime: 30_000,
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessLive(30_000),
     queryFn: ({ queryKey, signal }) => {
       const [, queryKeyParams] = queryKey;
       return fetchUnhydratedComputeObjects({
@@ -1832,6 +1840,7 @@ export function useReplicaHeapLimits(replicaIds: string[]) {
     // metrics fetch leaves both null, which keeps polling.
     staleTime: Infinity,
     refetchInterval: (query) => {
+      if (isLiveRead(query)) return false;
       const settled = new Set(
         query.state.data
           ?.filter((row) => row.heapLimit !== null || row.memoryBytes !== null)
@@ -1866,7 +1875,7 @@ const toHeapBytesByReplicaId = (
 export function useReplicaHeapBytes(replicaIds: string[]) {
   return useQuery({
     ...replicaHeapMetricsQuery(replicaIds),
-    refetchInterval: 60_000,
+    refetchInterval: pollUnlessLive(60_000),
     select: toHeapBytesByReplicaId,
   });
 }
@@ -2179,7 +2188,7 @@ export function useClusterFreshness({
       return rows;
     },
     staleTime: LATEST_READING_INTERVAL_MS,
-    refetchInterval: binSizeMs,
+    refetchInterval: pollUnlessLive(binSizeMs),
   });
 
   const data = useMemo(

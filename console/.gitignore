@@ -34,3 +34,5 @@ yarn-error.log
 
 # Storybook static build
 /storybook-static
+
+/src/ddir/ddir.wasm*

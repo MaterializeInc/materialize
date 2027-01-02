@@ -312,6 +312,7 @@ export async function fetchObjectLagHistory({
   requestOptions?: RequestInit;
 }) {
   return executeSqlV2({
+    live: true,
     queries: buildObjectLagHistoryQuery({ objectIds, lookbackMs }).compile(),
     queryKey,
     requestOptions,
@@ -333,6 +334,7 @@ export async function fetchObjectLagPercentiles({
   requestOptions?: RequestInit;
 }) {
   return executeSqlV2({
+    live: true,
     queries: buildObjectLagPercentilesQuery({
       objectIds,
       lookbackMs,
@@ -357,6 +359,7 @@ export async function fetchScopeLagPercentiles({
   requestOptions?: RequestInit;
 }) {
   return executeSqlV2({
+    live: true,
     queries: buildScopeLagPercentilesQuery({ objectIds, lookbackMs }).compile(),
     queryKey,
     requestOptions,
@@ -376,6 +379,7 @@ export async function fetchLatestLag({
   requestOptions?: RequestInit;
 }) {
   return executeSqlV2({
+    live: true,
     queries: buildLatestLagQuery(objectIds).compile(),
     queryKey,
     requestOptions,
@@ -552,6 +556,7 @@ export async function fetchLagHistory({
 }) {
   const compiledQuery = buildLagHistoryQuery(params).compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

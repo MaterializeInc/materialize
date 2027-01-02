@@ -34,10 +34,13 @@ export type SourceListQueryParams = {
 /**
  * Builds a query to fetch all sources in the current environment
  */
-export function buildSourceListQuery({
-  filters: { databaseId, schemaId, nameFilter, clusterId, type },
-  environmentVersion,
-}: SourceListQueryParams) {
+export function buildSourceListQuery(
+  {
+    filters: { databaseId, schemaId, nameFilter, clusterId, type },
+    environmentVersion,
+  }: SourceListQueryParams,
+  stream = false,
+) {
   let qb = queryBuilder
     .selectFrom("mz_sources as s")
     .innerJoin("mz_schemas as sc", "sc.id", "s.schema_id")
@@ -49,7 +52,8 @@ export function buildSourceListQuery({
         .on("ol.event_type", "=", "create")
         .on("ol.object_type", "=", "source"),
     )
-    .innerJoin(getOwners().as("owners"), "owners.id", "s.owner_id")
+    .innerJoin(getOwners(stream).as("owners"), "owners.id", "s.owner_id")
+    .$if(stream, (q) => q.select("owners.id as __ddir_owner"))
     .innerJoin("mz_source_statuses as st", "st.id", "s.id")
     .leftJoin(
       buildFirstReplicaSourceStatisticsTable(environmentVersion).as("stat"),
@@ -120,6 +124,14 @@ export async function fetchSourceList({
     environmentVersion,
   }).compile();
   return executeSqlV2({
+    live: () =>
+      buildSourceListQuery(
+        {
+          ...parameters,
+          environmentVersion,
+        },
+        true,
+      ).compile(),
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

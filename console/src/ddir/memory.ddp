@@ -1,0 +1,31 @@
+input heap : (int,int);
+input segment : (int,(Text,Text,Text,Text));
+input path : (int,Text);
+input width : (int,Text);
+input tick : (int,Text);
+let chart = heap(0,1) |- (0,1);
+let bars = width(i,w) * segment(i,(name,usage,color,_)) |- (i,(w,color,((name," / ") append,usage) append));
+let nodes = (heap(_,_) |- (-1,(0,2,"ul")))
+    + (chart | flatmap(_ -> [(-2,(0,0,"div")),(-3,(0,1,"section"))]))
+    + (tick(i,_) |- (i,(-3,i,"small")))
+    + (bars(i,_) |- ((i,1) add,(-2,i,"div")))
+    + (segment(i,_) |- (i,(-1,i,"li")))
+    + (segment(i,_) |- ((i,2) add,(i,0,"i")))
+    + (segment(i,_) * path(i,_) |- ((i,3) add,(i,1,"a")))
+    + (segment(i,_) * !path(i,_) |- ((i,4) add,(i,1,"span")))
+    + (segment(i,_) |- ((i,5) add,(i,2,"small")));
+let tips = segment(i,(_,_,_,s)) |- (i,s) | filter((_,s)->(s len,0) gt);
+let attrs = (tips(i,s) |- (((i,2) add,"aria-label"),s)) + (heap(_,_) |- ((-1,"aria-label"),"Objects"))
+    + (chart | flatmap(_ -> [((-2,"aria-label"),"Memory by object"),((-2,"role"),"img")]))
+    + (bars(i,(w,_,_)) |- (((i,1) add,"data-width"),w))
+    + (bars(i,(_,c,_)) |- (((i,1) add,"data-color"),c))
+    + (bars(i,(_,_,tip)) |- (((i,1) add,"title"),tip))
+    + (segment(i,(_,_,c,_)) |- (((i,2) add,"data-color"),c))
+    + (segment(i,(_,_,_,tip)) |- ((i,"title"),tip))
+    + (path(i,url) |- (((i,3) add,"href"),url));
+let labels = tick + (segment(i,(name,_,_,_)) * path(i,_) |- ((i,3) add,name))
+    + (segment(i,(name,_,_,_)) * !path(i,_) |- ((i,4) add,name))
+    + (segment(i,(_,usage,_,_)) |- ((i,5) add,usage));
+output html = (nodes | map((i,n)->(i,n inject Node)))
+    + (attrs | map(((i,k),v)->(i,(k,v) inject Attribute)))
+    + (labels | map((i,v)->(i,v inject Label)));

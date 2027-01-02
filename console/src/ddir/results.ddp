@@ -1,0 +1,156 @@
+input settings : (int,(int,int,int));
+input column : (int,Text);
+input cell : (int,(int,int,Text,Text));
+input term : (int,Text);
+input streaming : (int,int);
+input click : (int,int);
+var sort : (int,(int,int));
+var page : (int,int);
+var paused : (int,int);
+
+-- Row and cell handles are positive. Header cells and their buttons use
+-- consecutive negative pairs below the toolbar.
+let headers = column(c,_) |- ((-100,(c,2) mul) sub,c);
+let pick = headers(n,c) * click(n,_) |- (0,c);
+let again = pick(k,c) * sort(k,(c,_)) |- (k,c);
+let ascending = pick(k,c) * !again(k,_) |- (k,(c,0));
+let descending = again(k,c) * sort(k,(_,0)) |- (k,(c,1));
+let ordering = ascending + descending + (sort(k,v) * !pick(k,_) |- (k,v));
+set sort = ordering;
+
+-- An occurrence index distinguishes copies of the same raw SQL row. Position
+-- changes alone must never be interpreted as retractions.
+input identity : (int,Text);
+var pinned : (int,int);
+var comparing : (int,int);
+var snapshot : (int,(int,int,Text,Text));
+var keys : (int,(Text,int));
+let flip = click(-23,_) |- (0,1);
+let capture = flip(k,_) * !pinned(k,_) |- (k,1);
+let retain = pinned(k,_) * !flip(k,_) |- (k,1);
+let held = capture + retain;
+set pinned = held;
+let mode = click(-24,_) |- (0,1);
+let compare = capture + (retain(k,_) * comparing(k,_) * !mode(k,_) |- (k,1))
+    + (retain(k,_) * mode(k,_) * !comparing(k,_) |- (k,1));
+set comparing = compare;
+let identities = identity | map((i,s)->(s,i)) | collect
+    | flatmap((s,ids)->(s,((0,ids len) range,ids) zip) cap_list)
+    | map((s,(n,i))->(i,(s,n)));
+let fresh = identities | map(v->(0,v));
+let priorKeys = keys | map(v->(0,v));
+let frozenKeys = (fresh(k,(i,v)) * capture(k,_) |- (i,v))
+    + (priorKeys(k,(i,v)) * retain(k,_) |- (i,v));
+set keys = frozenKeys;
+let byKey = identities(i,v) |- (v,i);
+let before = frozenKeys(i,v) |- (v,i);
+let plus = byKey(v,i) * !before(v,_) |- (0,i);
+let minus = before(v,i) * !byKey(v,_) |- (0,i);
+let inserts = plus(k,i) * held(k,_) |- (i,1);
+let deletes = minus(k,i) * held(k,_) |- (i,1);
+let added = inserts | map(_ -> 0) | count;
+let removed = deletes | map(_ -> 0) | count;
+let incoming = cell | map(v->(0,v));
+let old = snapshot | map(v->(0,v));
+let frozen = (capture(k,_) * incoming(k,(i,v)) |- (i,v))
+    + (retain(k,_) * old(k,(i,v)) |- (i,v));
+set snapshot = frozen;
+let active = (incoming(k,(i,v)) * !compare(k,_) |- (i,v))
+    + (incoming(k,(i,v)) * compare(k,_) * inserts(i,_) |- (i,v));
+let withdrawn = frozen(i,v) * deletes(i,_) |- (0,(i,v));
+let display = (active(i,(c,n,v,s)) |- ((i,2) mul,(c,(n,2) mul,v,s)))
+    + (withdrawn(k,(i,(c,n,v,s))) * compare(k,_) |- (((i,2) mul,1) add,(c,((n,2) mul,1) add,v,s)));
+let changes = (inserts(i,_) |- ((i,2) mul,"added"))
+    + (deletes(i,_) |- (((i,2) mul,1) add,"removed"));
+let pinNodes = (streaming(_,0) |- (-23,(-1,4,"button")))
+    + (held | flatmap(_ -> [(-24,(-1,5,"button")),(-25,(-1,6,"strong")),(-26,(-1,7,"strong"))]));
+let pinLabels = (streaming(k,0) * !held(k,_) |- (-23,"Pin rows"))
+    + (held(_,_) |- (-23,"Clear pin"))
+    + (compare(_,_) |- (-24,"Show all rows"))
+    + (held(k,_) * !compare(k,_) |- (-24,"Show changes"));
+let pinNumbers = (added(_,n) |- (-25,n)) + (removed(_,n) |- (-26,n))
+    + (held(k,_) * !added(k,_) |- (-25,0)) + (held(k,_) * !removed(k,_) |- (-26,0));
+let pinAttrs = (held | flatmap(_ -> [((-25,"class"),"insertions"),((-26,"class"),"retractions"),
+    ((-22,"disabled"),""),((-22,"title"),"Clear the pinned rows to switch to raw diffs")]))
+    + (streaming(_,0) |- ((-23,"title"),"Compare live results with this snapshot, including duplicate rows"));
+
+let rows = display | map((i,_) -> (0,i)) | distinct;
+let search = term | filter((_,s)->(s len,0) gt);
+let hits = display | map((i,(_,_,_,text))->(0,(i,text))) | join(search)
+    | filter((_,((_,text),s)) ->
+        let offsets = (0,(0,((text len,s len) sub,1) add) max) range in
+        let ranges = (s len,offsets) cap_list map ((n,i)->(i,(i,n) add)) in
+        let windows = (ranges,text) slices in
+        (0,(s,windows) cap_list map ((a,b)->(a,b) eq)) fold ((a,b)->(a,b) max))
+    | map((_,((i,_),_))->(0,i)) | distinct;
+let matches = hits + (rows(k,i) * !search(k,_) |- (k,i));
+let included = matches(_,i) |- (i,1);
+let counts = matches | map((k,_) -> k) | count;
+let totals = counts + (settings(k,_) * !counts(k,_) |- (k,0));
+let last = totals(k,n) * settings(k,(size,_,_)) |- (k,(((n,1) sub,0) max,size) div);
+let requested = (click(-6,_) |- (0,-1)) + (click(-7,_) |- (0,1));
+let pause = click(-8,_) |- (0,1);
+let stopped = (paused(k,_) * !pause(k,_) |- (k,1)) + (pause(k,_) * !paused(k,_) |- (k,1)) + (requested(k,_) |- (k,1)) | distinct;
+set paused = stopped;
+let following = settings(k,(_,1,_)) * !stopped(k,_) |- (k,1);
+let paging = requested + (settings(k,_) * !requested(k,_) |- (k,0));
+let prior = page + (settings(k,_) * !page(k,_) |- (k,0));
+let manual = prior(k,n) * paging(k,d) * last(k,end) * !following(k,_) |- (k,(((n,d) add,0) max,end) min);
+let current = manual + (following(k,_) * last(k,n) |- (k,n));
+set page = current;
+let limits = current(k,n) * settings(k,(size,_,_)) * totals(k,total)
+    |- (k,((n,size) mul,(((n,1) add,size) mul,total) min,total));
+
+-- Preserve server order until a column header is activated.
+let keyed = display(i,(c,_,v,_)) * included(i,_) |- (c,(v,i));
+let byColumn = ordering(_, (c,_)) * keyed(c,v) |- (0,v);
+let unsorted = matches(k,i) * !ordering(k,_) |- (k,("",i));
+let ranks = byColumn + unsorted | collect
+    | flatmap((k,list) -> (k,((0,list len) range,list) zip) cap_list);
+let reversed = ordering(k,(_,1)) |- (k,1);
+let forward = ranks(k,(j,(_,i))) * !reversed(k,_) |- (k,(j,i));
+let backward = ranks(k,(j,(_,i))) * reversed(k,_) * totals(k,n) |- (k,(((n,j) sub,1) sub,i));
+let ranked = forward + backward;
+let visible = ranked(k,(j,i)) * limits(k,(lo,hi,_)) * @ge(j,lo) * @lt(j,hi) |- (i,j);
+let values = visible(i,_) * display(i,(c,id,v,_)) |- (id,(i,c,v));
+let frame = settings | flatmap(_ -> [
+    (-1,(0,0,"div")),(-2,(-1,0,"input")),(-3,(0,1,"div")),(-4,(-3,0,"table")),
+    (-5,(0,2,"footer")),(-6,(-5,6,"button")),(-7,(-5,7,"button")),
+    (-9,(-4,0,"thead")),(-10,(-9,0,"tr")),(-11,(-4,1,"tbody")),
+    (-12,(-5,0,"span")),(-13,(-5,1,"span")),(-14,(-5,2,"span")),
+    (-15,(-5,3,"span")),(-16,(-5,4,"span"))]);
+let exportable = settings(k,(_,_,1)) * !compare(k,_) |- (k,1);
+let controls = (streaming(_,_) |- (-22,(-1,3,"button"))) + (settings(0,(_,1,_)) |- (-8,(-5,5,"button")))
+    + (exportable(_,_) |- (-20,(-1,1,"button")))
+    + (exportable(_,_) |- (-21,(-1,2,"button")));
+let nodes = frame + controls + pinNodes
+    + (headers(n,c) |- ((n,1) sub,(-10,c,"th")))
+    + (headers(n,_) |- (n,((n,1) sub,0,"button")))
+    + (visible(i,j) |- (i,(-11,j,"tr")))
+    + (values(id,(i,c,_)) |- (id,(i,c,"td")));
+let fixed = settings | flatmap(_ -> [
+    ((-2,"type"),"search"),((-2,"placeholder"),"Filter results"),((-2,"aria-label"),"Filter results"),
+    ((-6,"aria-label"),"Previous page"),((-7,"aria-label"),"Next page")]);
+let sorted = ordering(_, (c,d)) |- (c,d);
+let marked = visible(i,_) * changes(i,kind) |- (0,(i,kind));
+let attrs = fixed + pinAttrs + (marked(k,(i,kind)) * compare(k,_) |- ((i,"data-kind"),kind))
+    + (headers(n,c) * column(c,name) |- ((n,"aria-label"),name)) + (streaming(_,v) |- ((-22,"aria-pressed"),(v,"true","false") select))
+    + (current(_,0) |- ((-6,"disabled"),""))
+    + (current(k,n) * last(k,n) |- ((-7,"disabled"),""))
+    + (headers(n,c) * sorted(c,d) |- ((n,"data-kind"),(d,"desc","asc") select));
+let labels = pinLabels + (streaming(_,_) |- (-22,"Show diffs")) + (headers(n,c) * column(c,name) |- (n,name))
+    + (values(id,(_,_,v)) |- (id,v))
+    + (settings | flatmap(_ -> [(-6,"Previous"),(-7,"Next"),(-13,"-"),(-15," of ")]))
+    + (following(_,_) |- (-8,"Unfollow"))
+    + (settings(k,(_,1,_)) * !following(k,_) |- (-8,"Follow"))
+    + (exportable(_,_) |- (-20,"Copy as Markdown"))
+    + (exportable(_,_) |- (-21,"Download as CSV"))
+    + (totals(k,0) * !compare(k,_) |- (-3,"No results"))
+    + (totals(k,0) * compare(k,_) |- (-3,"No matching changes"));
+let numbers = pinNumbers + (limits(_,(lo,_,total)) |- (-12,((lo,1) add,total) min))
+    + (limits(_,(_,hi,_)) |- (-14,hi))
+    + (totals(_,n) |- (-16,n));
+output html = (nodes | map((i,n)->(i,n inject Node)))
+    + (attrs | map(((i,k),v)->(i,(k,v) inject Attribute)))
+    + (labels | map((i,v)->(i,v inject Label)))
+    + (numbers | map((i,n)->(i,n to_float inject Decimal)));

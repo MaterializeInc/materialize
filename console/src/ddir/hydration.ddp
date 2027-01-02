@@ -1,0 +1,6 @@
+input replicas : (int,int);
+input state : (int,(int,int));
+let relevant = replicas(r,_) * state(r,(o,h)) |- (r,(o,h));
+output totals = relevant | map((r,_) -> r) | count;
+output finished = relevant(r,(_,1)) |- (r,()) | map((r,_) -> r) | count;
+output pending = relevant(r,(o,0)) |- (r,o);

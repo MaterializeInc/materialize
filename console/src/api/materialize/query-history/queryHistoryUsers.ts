@@ -47,6 +47,7 @@ export async function fetchQueryHistoryUsers({
 }) {
   const compiledQuery = buildQueryHistoryUsersQuery().compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

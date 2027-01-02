@@ -24,6 +24,7 @@ import {
 } from "~/api/materialize/freshness/lagHistory";
 import { fetchSourceFedTableIds } from "~/api/materialize/freshness/sourceFedTables";
 import { DatabaseObject } from "~/api/materialize/objects";
+import { pollUnlessLive } from "~/ddir/live";
 import { isOnCluster } from "~/platform/clusters/queries";
 import { sumPostgresIntervalMs } from "~/util";
 
@@ -139,7 +140,7 @@ export function useLatestLag(objectIds: string[]) {
     // A reading lands once a minute, so anything shorter re-asks a question
     // whose answer cannot have changed.
     staleTime: LATEST_READING_INTERVAL_MS,
-    refetchInterval: LATEST_READING_INTERVAL_MS,
+    refetchInterval: pollUnlessLive(LATEST_READING_INTERVAL_MS),
   });
 }
 
@@ -197,7 +198,9 @@ export function useObjectLagPercentiles({
     },
     // The series' schedule, for the reasons `useClusterFreshness` gives.
     staleTime: LATEST_READING_INTERVAL_MS,
-    refetchInterval: calculateBucketSizeFromLookback(lookbackMs),
+    refetchInterval: pollUnlessLive(
+      calculateBucketSizeFromLookback(lookbackMs),
+    ),
   });
 }
 
@@ -232,7 +235,9 @@ export function useScopeLagPercentiles({
       return rows[0] ? toLagPercentiles(rows[0]) : null;
     },
     staleTime: LATEST_READING_INTERVAL_MS,
-    refetchInterval: calculateBucketSizeFromLookback(lookbackMs),
+    refetchInterval: pollUnlessLive(
+      calculateBucketSizeFromLookback(lookbackMs),
+    ),
   });
 }
 
@@ -270,6 +275,6 @@ export function useFreshnessHydration(objectIds: string[]) {
     // Matched to the lag query's cadence: refreshing the pills on a different
     // clock to the numbers beside them would show the two disagreeing.
     staleTime: 60_000,
-    refetchInterval: 60_000,
+    refetchInterval: pollUnlessLive(60_000),
   });
 }

@@ -1,0 +1,19 @@
+input objects : (int,(int,int,int,int,int,List(int)));
+input hydration : (int,(int,int));
+input lags : (int,int);
+input kinds : (int,int);
+
+let eligible = objects(i,(row,0,1,t,source,name)) * @ne(source,1) |- (i,(row,t,source,name));
+let parents = hydration(i,(_,p)) * objects(p,(row,_,_,_,_,_)) |- (i,row);
+let supported = eligible(i,(_,t,_,_)) * kinds(t,_) |- (i,1);
+let subsources = eligible(i,(_,_,2,_)) |- (i,1);
+let tables = eligible(i,(_,0,_,_)) * parents(i,_) |- (i,1);
+let shown = supported + subsources + tables | distinct;
+let included = shown(i,_) * eligible(i,(r,_,_,name)) |- (i,(r,name));
+let ordered = included | map((_,(r,name))->(0,(name,r))) | collect
+    | flatmap((_,list)->((0,list len) range,list) zip);
+output rank = ordered(j,(_,r)) |- (j,r);
+output source = included(i,(r,_)) * parents(i,p) |- (r,p);
+output readings = included(i,(r,_)) * lags(i,l) |- (r,l);
+output state = included(i,(r,_)) * hydration(i,(h,_)) |- (r,h);
+output subsource = included(i,(r,_)) * subsources(i,_) |- (r,1);

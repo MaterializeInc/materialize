@@ -32,6 +32,7 @@ export async function fetchQueryHistoryClusters({
 }) {
   const compiledQuery = buildQueryHistoryClustersQuery().compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

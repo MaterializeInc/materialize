@@ -63,6 +63,7 @@ export async function fetchClusterDeploymentLineage({
   const currentDeploymentByPastDeployment = new Map<string, DeploymentRow>();
 
   const res = await executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

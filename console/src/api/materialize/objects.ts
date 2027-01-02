@@ -62,10 +62,11 @@ export type IsOwnerParameters = {
   objectId: string;
 };
 
-export function buildIsOwnerQuery(params: IsOwnerParameters) {
+export function buildIsOwnerQuery(params: IsOwnerParameters, stream = false) {
   return queryBuilder
     .selectFrom("mz_objects as o")
-    .innerJoin(getOwners().as("owners"), "owners.id", "o.owner_id")
+    .innerJoin(getOwners(stream).as("owners"), "owners.id", "o.owner_id")
+    .$if(stream, (q) => q.select("owners.id as __ddir_owner"))
     .where("o.id", "=", params.objectId)
     .select("owners.isOwner");
 }
@@ -81,6 +82,7 @@ export function fetchIsOwner({
 }) {
   const compiledQuery = buildIsOwnerQuery(parameters).compile();
   return executeSqlV2({
+    live: () => buildIsOwnerQuery(parameters, true).compile(),
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

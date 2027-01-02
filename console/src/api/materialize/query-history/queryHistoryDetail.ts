@@ -177,6 +177,7 @@ export async function fetchQueryHistoryStatementLifecycle({
   }).compile();
 
   return executeSqlV2({
+    live: true,
     queries: lifecycleQuery,
     queryKey: queryKey,
     requestOptions,

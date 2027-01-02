@@ -109,6 +109,7 @@ export async function fetchWorkflowGraph({
   const compiledQuery = buildWorkflowGraphQuery(params).compile(queryBuilder);
 
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

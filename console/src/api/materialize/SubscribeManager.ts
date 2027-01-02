@@ -9,6 +9,7 @@
 
 import { captureException } from "@sentry/react";
 
+import { Keyed } from "~/ddir/relations";
 import { snakeToCamelCase } from "~/util";
 
 import {
@@ -104,6 +105,7 @@ export class SubscribeManager<T extends object, R> implements Connectable {
    * connection's view until the new snapshot completes (see `onOpen`).
    */
   snapshotState: SubscribeState<R>;
+  private table?: Keyed<SubscribeRow<T>>;
   private sqlRequest: SqlRequest | undefined;
   private listeners = new Set<() => void>();
   private columns: ColumnMetadata[] = [];
@@ -235,6 +237,7 @@ export class SubscribeManager<T extends object, R> implements Connectable {
   /** Clears connection state and internal buffers without touching the exposed snapshot. */
   private resetForNewConnection = () => {
     clearTimeout(this.resendHandle);
+    this.table = undefined;
     this.columns = [];
     this.querySent = false;
     this.readyAwaitingRequest = false;
@@ -384,11 +387,14 @@ export class SubscribeManager<T extends object, R> implements Connectable {
     if (!this.querySent) return;
 
     const meta = extractSubscribeMetadata(payload, this.columns);
-    if (this.currentTimestamp && meta.mzTimestamp > this.currentTimestamp) {
+    if (
+      this.currentTimestamp !== undefined &&
+      meta.mzTimestamp > this.currentTimestamp
+    ) {
       // this timestamp is complete, flush it
       const updates = this.currentTimestampBuffer.get(this.currentTimestamp);
       if (updates) {
-        this.closedTimestampBuffer.push(...updates);
+        for (const update of updates) this.closedTimestampBuffer.push(update);
         this.currentTimestampBuffer.delete(this.currentTimestamp);
       }
     }
@@ -397,7 +403,7 @@ export class SubscribeManager<T extends object, R> implements Connectable {
     // the initial snapshot.
     const completesSnapshot =
       meta.mzProgressed &&
-      this.currentTimestamp &&
+      this.currentTimestamp !== undefined &&
       !this.currentState.snapshotComplete;
     // Track the new currently open timestamp. It moves before the snapshot is
     // announced, since that notifies listeners that may call `getUpper`.
@@ -437,27 +443,15 @@ export class SubscribeManager<T extends object, R> implements Connectable {
     if (this.upsert) {
       const { key: upsertKeySelector } = this.upsert;
 
-      // Convert whatever the current state is into an upsert map based on the upsert key function
-      const upsertMap = new Map<string, SubscribeRow<T>>(
-        this.currentState.data.map((row) => [upsertKeySelector(row), row]),
-      );
-
-      // We want to filter out progress messages which have mzState === null
-      const filteredChanges = closed.filter(
-        (change) => change.mzState !== null,
-      );
-
-      // If there are no real changes, return early to avoid unnecessary
-      // notifications to listeners.
-      if (filteredChanges.length === 0) return;
-
-      for (const change of filteredChanges) {
+      const writes: [string, SubscribeRow<T> | undefined][] = [];
+      for (const change of closed) {
+        if (change.mzState === null) continue;
         switch (change.mzState) {
           case "upsert":
-            upsertMap.set(upsertKeySelector(change), change);
+            writes.push([upsertKeySelector(change), change]);
             break;
           case "delete":
-            upsertMap.delete(upsertKeySelector(change));
+            writes.push([upsertKeySelector(change), undefined]);
             break;
           case "key_violation":
             captureException(
@@ -478,8 +472,10 @@ export class SubscribeManager<T extends object, R> implements Connectable {
             };
         }
       }
-      // Convert the upsert map back into an array once upsert operation is complete.
-      newState.data = Array.from(upsertMap.values());
+      if (!writes.length && !newState.error) return;
+      this.table ??= new Keyed();
+      this.table.apply(writes);
+      newState.data = Array.from(this.table.rows.values());
     } else {
       newState.data = [...newState.data, ...closed];
     }

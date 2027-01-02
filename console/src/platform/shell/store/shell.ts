@@ -19,6 +19,8 @@ import {
   ExtendedRequestItem,
   Notice,
 } from "~/api/materialize/types";
+import { Bag, Delta } from "~/ddir/bag";
+import { wasm } from "~/ddir/module";
 import storageAvailable from "~/utils/storageAvailable";
 
 import { clearListItemHeights } from "../heightByListItem";
@@ -85,9 +87,6 @@ export type CommandResult = {
  */
 export type CommandResultsDisplayState = {
   isSubscribeManager: boolean;
-  currentTablePage: number;
-  currentSubscribeManagerTablePage: number;
-  isFollowingSubscribeManager: boolean;
   // Insights related to why a command might be slow
   planInsights?: PlanInsights;
 };
@@ -234,38 +233,21 @@ export function mergeMzDiffs(commandResult: CommandResult): CommandResult {
     return commandResult;
   }
 
-  const rowDiffMap = commandResult.rows.reduce((accum, row) => {
-    const rowWithoutReservedColumns = row.filter(
-      (_, rowIndex) => !reservedSubscribeColumnsIndices.has(rowIndex),
-    );
-
-    const rowHash = JSON.stringify(rowWithoutReservedColumns);
-
-    const diff = parseInt(row[mzDiffIndex] as string);
-
-    let { count } = accum.get(rowHash) ?? {}; // A row's mz_diff value
-
-    count = count ? count + diff : diff;
-
-    if (count <= 0) {
-      accum.delete(rowHash);
-    } else {
-      accum.set(rowHash, { count, row: rowWithoutReservedColumns });
+  const bag = new Bag(wasm);
+  let batch: Delta[] = [];
+  for (const row of commandResult.rows) {
+    const weight = Number(row[mzDiffIndex]);
+    if (!weight) continue;
+    const cells = row.filter((_, i) => !reservedSubscribeColumnsIndices.has(i));
+    batch.push([cells, weight]);
+    // Preserve insertion order when a removed value is later reinserted.
+    if (weight < 0) {
+      bag.apply(batch);
+      batch = [];
     }
-
-    return accum;
-  }, new Map<string, { count: number; row: unknown[] }>());
-
-  const newRows = [...rowDiffMap.entries()].reduce(
-    (accum, [_, { row, count }]) => {
-      for (let i = 0; i < count; i++) {
-        accum.push(row);
-      }
-
-      return accum;
-    },
-    [] as unknown[][],
-  );
+  }
+  if (batch.length) bag.apply(batch);
+  const newRows = bag.snapshot();
 
   return {
     ...commandResult,

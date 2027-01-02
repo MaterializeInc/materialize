@@ -62,9 +62,6 @@ function commandOutput(overrides: Partial<CommandOutput> = {}): CommandOutput {
     commandResultsDisplayStates: [
       {
         isSubscribeManager: false,
-        isFollowingSubscribeManager: true,
-        currentTablePage: 0,
-        currentSubscribeManagerTablePage: 0,
       },
     ],
     ...overrides,
@@ -157,9 +154,6 @@ describe("HistoryOutput", () => {
     });
     const displayState = {
       isSubscribeManager: false,
-      isFollowingSubscribeManager: true,
-      currentTablePage: 0,
-      currentSubscribeManagerTablePage: 0,
     };
 
     async function openTooltip(button: HTMLElement) {

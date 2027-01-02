@@ -7,18 +7,16 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { CloseButton, Flex, Text } from "@chakra-ui/react";
 import * as React from "react";
-import { Link as RouterLink } from "react-router-dom";
 
 import { useLicenseKey } from "~/access/license/queries";
 import { AppConfigSwitch } from "~/config/AppConfigSwitch";
+import license from "~/ddir/license.ddp?raw";
+import { Mount } from "~/ddir/Mount";
+import { bytes, pair } from "~/ddir/relations";
+import { SUPPORT_URL } from "~/externalUrls";
 import { useIsSuperUser } from "~/hooks/useIsSuperUser";
 import useLocalStorage from "~/hooks/useLocalStorage";
-
-import { AlertBanner } from "./Alert";
-import SupportLink from "./SupportLink";
-import TextLink from "./TextLink";
 
 /** Stores the epoch milliseconds of the most recent dismissal, 0 if never. */
 export const LICENSE_EXPIRED_DISMISSED_AT_KEY =
@@ -35,62 +33,40 @@ const LicenseExpiredBannerContent = () => {
     LICENSE_EXPIRED_DISMISSED_AT_KEY,
     0,
   );
-  const dismissed = Date.now() - dismissedAt < DISMISSAL_DURATION_MS;
-
-  const licenseKey = data?.rows?.at(0);
-  const { expiration, organization } = licenseKey ?? {};
-  // Community keys carry the requester's email in the organization field,
-  // enterprise keys a UUID. Matches SelfManagedLicenseInformation.tsx.
-  const isCommunity = organization?.includes("@");
-  // Canonical expiry check, matching licenseComponents.tsx (isActive).
-  const expired = expiration && new Date() > new Date(expiration);
-
-  if (
-    // Only show this banner to super users
-    !isSuperUser ||
-    // Don't show it until we know the license has actually expired. This also
-    // covers the loading state and the no-license-key case, so it doesn't flash.
-    !expired ||
-    dismissed
-  ) {
-    return null;
-  }
-
+  const [now, setNow] = React.useState(Date.now);
+  React.useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+  const key = data?.rows.at(0);
+  const expiration = key?.expiration
+    ? new Date(key.expiration).getTime()
+    : undefined;
   return (
-    <AlertBanner
-      variant="error"
-      data-testid="license-expired-alert"
-      flexShrink="0"
-    >
-      <Flex justifyContent="center" width="100%">
-        {isCommunity ? (
-          <Text>
-            Your Materialize Community license has expired. Generate a new key
-            on the{" "}
-            <TextLink as={RouterLink} to="/license">
-              license page
-            </TextLink>
-            .
-          </Text>
-        ) : (
-          <Text>
-            Your Materialize Enterprise license has expired.{" "}
-            <SupportLink>Contact support</SupportLink> to renew.
-          </Text>
-        )}
-      </Flex>
-      <CloseButton
-        position="relative"
-        right="0"
-        size="sm"
-        onClick={() => {
-          setDismissedAt(Date.now());
-        }}
-      />
-    </AlertBanner>
+    <Mount
+      className="ddir-license"
+      program={license}
+      inputs={{
+        license:
+          expiration && Number.isFinite(expiration)
+            ? [
+                pair(
+                  1,
+                  `tuple(${expiration},${Number(!!key?.organization?.includes("@"))})`,
+                ),
+              ]
+            : [],
+        clock: [pair(1, now)],
+        preference: [pair(1, `tuple(${dismissedAt},${DISMISSAL_DURATION_MS})`)],
+        admin: [pair(1, Number(!!isSuperUser))],
+        support: [pair(1, bytes(SUPPORT_URL))],
+      }}
+      action={(name) => {
+        if (name === "dismiss") setDismissedAt(Date.now());
+      }}
+    />
   );
 };
-
 /**
  * A full-width banner shown to self-managed super users when the environment's
  * license has expired. Community licenses point at the license page for

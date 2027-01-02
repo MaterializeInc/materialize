@@ -33,6 +33,7 @@ import {
 } from "~/api/materialize/query-history/queryHistoryList";
 import { fetchQueryHistoryUsers } from "~/api/materialize/query-history/queryHistoryUsers";
 import fetchStatementLoggingMaxSampleRate from "~/api/materialize/query-history/statementLoggingMaxSampleRate";
+import { isLiveRead } from "~/ddir/live";
 import {
   getRecentQueryData,
   initialPlaceholderDataBuilders,
@@ -279,7 +280,7 @@ export function useFetchQueryHistoryStatementLifecycle(
     refetchInterval: (query) => {
       const lifecycle = query.state.data;
 
-      if (lifecycle?.["execution-finished"]) {
+      if (isLiveRead(query) || lifecycle?.["execution-finished"]) {
         return false;
       }
 

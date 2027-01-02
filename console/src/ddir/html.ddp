@@ -1,0 +1,3 @@
+type Text = List(int);
+enum Html = Node (int, int, Text) | Attribute (Text, Text) | Label Text
+          | Decimal float | Position (int, int);

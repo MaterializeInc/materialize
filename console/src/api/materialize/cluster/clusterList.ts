@@ -19,10 +19,10 @@ export type ClusterListFilters = {
   includeSystemObjects: boolean;
 };
 
-export const buildClustersQuery = ({
-  queryOwnership = true,
-  includeSystemObjects = true,
-}: ClusterListFilters) => {
+export const buildClustersQuery = (
+  { queryOwnership = true, includeSystemObjects = true }: ClusterListFilters,
+  stream = false,
+) => {
   const latestClusterStatusUpdate = queryBuilder
     .selectFrom("mz_clusters as c")
     .leftJoin("mz_cluster_replica_history as crh", "crh.cluster_id", "c.id")
@@ -50,7 +50,8 @@ export const buildClustersQuery = ({
     )
     .$if(queryOwnership, (query) =>
       query
-        .innerJoin(getOwners().as("owners"), "owners.id", "c.owner_id")
+        .innerJoin(getOwners(stream).as("owners"), "owners.id", "c.owner_id")
+        .$if(stream, (q) => q.select("owners.id as __ddir_owner"))
         .select("owners.isOwner"),
     )
     .select((eb) => [
@@ -134,6 +135,14 @@ export async function fetchClusters({
     },
     () => {
       return executeSqlV2({
+        live: () =>
+          buildClustersQuery(
+            {
+              ...filters,
+              queryOwnership: true,
+            },
+            true,
+          ).compile(),
         queries: compiledQuery,
         queryKey: queryKey,
         requestOptions,

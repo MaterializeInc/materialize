@@ -109,6 +109,7 @@ export async function fetchReplicaSizeAllocations({
   requestOptions?: RequestInit;
 }) {
   const res = await executeSqlV2({
+    live: true,
     queries: buildReplicaSizeAllocationsQuery(params).compile(),
     queryKey,
     requestOptions,

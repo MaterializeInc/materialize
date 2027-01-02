@@ -1,0 +1,191 @@
+.ddir-workflow button {
+  width: 282px;
+  top: 0;
+  left: 0;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 8px;
+  background: var(--chakra-colors-background-secondary, Canvas);
+  text-align: left;
+  z-index: 4;
+  box-shadow: 0 1px 4px #0001;
+}
+.ddir-workflow .related {
+  border-color: #9477ce;
+}
+.ddir-workflow button[aria-pressed="true"],
+.ddir-workflow button:hover {
+  box-shadow: 0 0 0 2px #805ad5;
+}
+.ddir-workflow button > * {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-inline: 14px;
+}
+.ddir-workflow small {
+  font-size: 12px;
+  opacity: 0.8;
+  height: 26px;
+  padding-top: 8px;
+}
+.ddir-workflow strong {
+  font-size: 14px;
+  font-weight: 500;
+  height: 32px;
+}
+.ddir-workflow span {
+  position: absolute;
+  top: -25px;
+  left: -1px;
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  max-width: 100%;
+  background: var(--chakra-colors-background-secondary, Canvas);
+}
+.ddir-workflow button[aria-pressed="true"] span {
+  background: #6841b7;
+  color: white;
+}
+.ddir-workflow button div {
+  height: 40px;
+  line-height: 40px;
+  border-radius: 0 0 7px 7px;
+  font-size: 12px;
+  background: #536079;
+  color: white;
+}
+.ddir-workflow button .fresh {
+  background: #187552;
+}
+.ddir-workflow button .pending,
+.ddir-workflow button .late {
+  background: #99480a;
+}
+.ddir-workflow button div:not(.source)::before {
+  content: "Freshness";
+  float: left;
+  margin-right: 16px;
+}
+
+.ddir-workflow svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  fill: none;
+  stroke: color-mix(in srgb, currentColor 38%, transparent);
+  stroke-width: 2;
+}
+.ddir-workflow path.selected {
+  stroke: #9252e6;
+  stroke-dasharray: 8 6;
+}
+.ddir-workflow path.blocked {
+  stroke: #d97713;
+  stroke-dasharray: 5 3;
+  stroke-width: 3;
+}
+.ddir-workflow button[data-kind] {
+  border-color: #d97713;
+}
+.ddir-workflow button b {
+  position: absolute;
+  right: 6px;
+  top: -22px;
+  color: white;
+  background: #945304;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 20px;
+  padding: 0 6px;
+}
+.ddir-workflow [data-kind="offline"] b {
+  background: #ae3640;
+}
+.ddir-workflow [data-kind="shared"] b {
+  background: #8b411e;
+}
+.ddir-workflow [data-kind] > span {
+  max-width: 50%;
+}
+.ddir-impact {
+  padding: 12px 20px;
+  font-size: 13px;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+}
+.ddir-impact section,
+.ddir-impact > div:not(:empty) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ddir-impact > div:not(:empty) {
+  margin-top: 10px;
+  max-height: 90px;
+  overflow: auto;
+}
+.ddir-impact section b {
+  font-size: 14px;
+  margin-right: 6px;
+}
+.ddir-impact button {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+  font-weight: 500;
+  max-width: min(100%, 340px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ddir-impact section button:first-of-type {
+  background: #6540bd;
+  color: white;
+}
+.ddir-impact section > span {
+  margin-right: auto;
+}
+.ddir-impact section strong {
+  margin-left: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.ddir-impact button:hover {
+  box-shadow: 0 0 0 1px #9262e5;
+}
+.ddir-impact button strong {
+  margin-left: 8px;
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, #3eb394 18%, transparent);
+}
+.ddir-impact button strong::after {
+  content: " freed";
+  font-weight: 400;
+}
+.ddir-impact .removed,
+.ddir-impact .added {
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+.ddir-impact .removed {
+  background: color-mix(in srgb, #3eb394 20%, transparent);
+}
+.ddir-impact .added {
+  background: color-mix(in srgb, #f28824 20%, transparent);
+}
+
+.ddir-workflow path.recovery {
+  stroke: #178466;
+  stroke-width: 3;
+}
+.ddir-workflow [data-kind="recovering"] b {
+  background: #137257;
+}
+.ddir-workflow button[data-kind="recovering"] {
+  border-color: #178466;
+}

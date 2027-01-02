@@ -25,12 +25,10 @@ export type SinkErrorsQueryParams = {
   endTime: Date;
 };
 
-export function buildSinkErrorsQuery({
-  sinkId,
-  startTime,
-  endTime,
-  limit = 20,
-}: SinkErrorsQueryParams) {
+export function buildSinkErrorsQuery(
+  { sinkId, startTime, endTime, limit = 20 }: SinkErrorsQueryParams,
+  rolling = false,
+) {
   const qb = queryBuilder
     .selectFrom("mz_sink_status_history as h")
     .select((eb) => eb.fn.max("h.occurred_at").as("lastOccurred"))
@@ -40,9 +38,11 @@ export function buildSinkErrorsQuery({
     .where("h.error", "is not", null)
     .$narrowType<{ error: string }>()
     .where(
-      sql<boolean>`h.occurred_at between ${lit(
-        startTime.toISOString(),
-      )} AND ${lit(endTime.toISOString())}`,
+      rolling
+        ? sql<boolean>`h.occurred_at + INTERVAL ${lit(endTime.getTime() - startTime.getTime() + " milliseconds")} >= mz_now()`
+        : sql<boolean>`h.occurred_at between ${lit(
+            startTime.toISOString(),
+          )} AND ${lit(endTime.toISOString())}`,
     )
     .groupBy("h.error")
     .orderBy("lastOccurred", "desc");
@@ -61,6 +61,7 @@ export function fetchSinkErrors(
 ) {
   const compiledQuery = buildSinkErrorsQuery(params)?.compile();
   return executeSqlV2({
+    live: () => buildSinkErrorsQuery(params, true).compile(),
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,
@@ -77,24 +78,31 @@ export type BucketedSinkErrorsQueryParams = {
 /**
  * Errors for a specific sink, bucketed into intervals for graphing.
  */
-export function buildBucketedSinkErrorsQuery({
-  sinkId,
-  startTime,
-  endTime,
-  bucketSizeSeconds,
-}: BucketedSinkErrorsQueryParams) {
+export function buildBucketedSinkErrorsQuery(
+  {
+    sinkId,
+    startTime,
+    endTime,
+    bucketSizeSeconds,
+  }: BucketedSinkErrorsQueryParams,
+  rolling = false,
+) {
   return queryBuilder
     .selectFrom("mz_sink_status_history as ssh")
     .select((eb) => [
       eb.fn.count<bigint>("ssh.error").as("count"),
       sql<number>`extract(epoch from date_bin(interval ${lit(
         bucketSizeSeconds.toString() + " seconds",
-      )}, occurred_at, ${lit(startTime.toISOString())})) * 1000`.as(
+      )}, occurred_at, ${lit(rolling ? new Date(0).toISOString() : startTime.toISOString())})) * 1000`.as(
         "timestamp",
       ),
     ])
     .where("ssh.sink_id", "=", sinkId)
-    .where((eb) => eb.between("ssh.occurred_at", startTime, endTime))
+    .where(
+      rolling
+        ? sql<boolean>`ssh.occurred_at + INTERVAL ${lit(endTime.getTime() - startTime.getTime() + " milliseconds")} >= mz_now()`
+        : (eb) => eb.between("ssh.occurred_at", startTime, endTime),
+    )
     .groupBy("timestamp")
     .orderBy("timestamp");
 }
@@ -109,6 +117,7 @@ export function fetchBucketedSinkErrors(
 ) {
   const compiledQuery = buildBucketedSinkErrorsQuery(params).compile();
   return executeSqlV2({
+    live: () => buildBucketedSinkErrorsQuery(params, true).compile(),
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

@@ -273,6 +273,7 @@ export async function fetchWorkflowGraphNodes({
   }).compile();
 
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

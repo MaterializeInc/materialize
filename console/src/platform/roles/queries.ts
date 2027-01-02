@@ -48,6 +48,7 @@ import {
   UpdateUserRolesInput,
 } from "~/api/materialize/roles/updateUserRoles";
 import { fetchUsersList } from "~/api/materialize/roles/usersList";
+import { pollUnlessLive } from "~/ddir/live";
 import { PrivilegeGrant } from "~/platform/roles/create/constants";
 
 import { CreateRoleFormState } from "./create/types";
@@ -154,7 +155,7 @@ export function useUsersList() {
         requestOptions: { signal },
       });
     },
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
   });
 }
 

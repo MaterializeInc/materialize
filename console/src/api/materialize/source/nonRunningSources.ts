@@ -74,6 +74,7 @@ export async function fetchNonRunningSources(
 ) {
   const compiledQuery = buildNonRunningSourcesQuery(filters).compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

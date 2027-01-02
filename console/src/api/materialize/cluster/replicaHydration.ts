@@ -65,5 +65,10 @@ export async function fetchReplicaHydration({
   requestOptions?: RequestInit;
 }) {
   const compiledQuery = buildReplicaHydrationQuery().compile();
-  return executeSqlV2({ queries: compiledQuery, queryKey, requestOptions });
+  return executeSqlV2({
+    live: true,
+    queries: compiledQuery,
+    queryKey,
+    requestOptions,
+  });
 }

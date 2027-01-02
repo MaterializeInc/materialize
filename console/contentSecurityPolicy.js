@@ -151,7 +151,7 @@ export const csp = {
     "https://*.frontegg.com",
     "https://vercel.live",
   ],
-  "worker-src": ["'none'"],
+  "worker-src": ["'self'"],
 };
 
 /**

@@ -73,6 +73,7 @@ export async function fetchClusterDetails({
 }) {
   const compiledQuery = buildClusterDetailsQuery().compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

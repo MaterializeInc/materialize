@@ -1,0 +1,84 @@
+.ddir-explorer {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.ddir-explorer > div,
+.ddir-explorer > section {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 0 8px 12px;
+}
+.ddir-explorer > div > *,
+.ddir-explorer > section button {
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  padding: 5px 10px;
+}
+.ddir-explorer input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+}
+.ddir-explorer nav {
+  overflow: auto;
+  flex: 1;
+  padding: 2px 8px;
+}
+.ddir-explorer nav div {
+  padding-left: 16px;
+  white-space: nowrap;
+}
+.ddir-explorer nav > div {
+  padding-left: 0;
+  font-weight: 500;
+}
+.ddir-explorer .group,
+.ddir-explorer .object {
+  font-weight: 400;
+}
+.ddir-explorer nav button,
+.ddir-explorer nav a {
+  display: inline-block;
+  text-align: left;
+  vertical-align: middle;
+  padding: 5px 6px;
+  border-radius: 5px;
+}
+.ddir-explorer nav .caret {
+  width: 24px;
+  height: 30px;
+}
+.ddir-explorer .caret::before {
+  content: "";
+  display: block;
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid;
+  border-bottom: 1.5px solid;
+  transform: rotate(-45deg);
+  opacity: 0.65;
+}
+.ddir-explorer .caret[aria-expanded="true"]::before {
+  transform: translateY(-2px) rotate(45deg);
+}
+.ddir-explorer nav a,
+.ddir-explorer nav button:not(.caret) {
+  min-width: calc(100% - 24px);
+}
+.ddir-explorer nav .object {
+  padding-left: 38px;
+}
+.ddir-explorer a:hover,
+.ddir-explorer button:hover {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+.ddir-explorer [aria-current],
+.ddir-explorer [aria-pressed="true"] {
+  background: rgba(132, 90, 235, 0.16);
+  font-weight: 600;
+}

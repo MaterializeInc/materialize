@@ -73,6 +73,7 @@ export function fetchConnectionDependencies({
 }) {
   const compiledQuery = buildConnectionDependenciesQuery(parameters).compile();
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

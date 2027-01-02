@@ -1,0 +1,116 @@
+.ddir-crumbs {
+  display: flex;
+  align-items: center;
+  font-size: 14px;
+  font-weight: 500;
+}
+.ddir-crumbs > * {
+  padding: 4px 8px;
+  border-radius: 4px;
+}
+.ddir-crumbs > :not([aria-current]) {
+  opacity: 0.78;
+}
+.ddir-crumbs > :not(:first-child)::before {
+  content: "/";
+  opacity: 0.4;
+  margin-right: 16px;
+}
+.ddir-crumbs > a:hover {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+.ddir-license:empty {
+  display: none;
+}
+.ddir-license section {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  gap: 5px;
+  background: #932e41;
+  color: white;
+  font-size: 14px;
+}
+.ddir-license a {
+  text-decoration: underline;
+}
+.ddir-license button {
+  margin-left: 16px;
+  padding: 2px 8px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+}
+.ddir-memory > div {
+  display: flex;
+  height: 24px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+.ddir-memory > div > div {
+  border-right: 1px solid #fff7;
+}
+.ddir-memory section {
+  display: flex;
+  justify-content: space-between;
+  margin: 4px 0 16px;
+}
+.ddir-memory ul {
+  list-style: none;
+  display: flex;
+  gap: 8px 24px;
+  flex-wrap: wrap;
+}
+.ddir-memory li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.ddir-memory small {
+  opacity: 0.78;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.ddir-memory i {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+.ddir-memory a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.ddir-tabs {
+  width: 100%;
+  min-width: 0;
+}
+.ddir-tabs nav {
+  display: flex;
+  gap: 8px;
+  padding-inline: 16px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  box-shadow: inset 0 -1px color-mix(in srgb, currentColor 16%, transparent);
+}
+.ddir-tabs a {
+  padding: 13px 12px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 21px;
+  white-space: nowrap;
+  opacity: 0.72;
+  border-bottom: 1px solid transparent;
+}
+.ddir-tabs a:hover,
+.ddir-tabs a:focus-visible {
+  background: color-mix(in srgb, currentColor 6%, transparent);
+  opacity: 1;
+  outline-offset: -3px;
+}
+.ddir-tabs [aria-current] {
+  border-color: #8661e5;
+  opacity: 1;
+}

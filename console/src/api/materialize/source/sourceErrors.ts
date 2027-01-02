@@ -26,12 +26,10 @@ export type SourceErrorsQueryParams = {
 /**
  * Errors for a specific source and its tables
  */
-export function buildSourceErrorsQuery({
-  limit = 20,
-  sourceId,
-  startTime,
-  endTime,
-}: SourceErrorsQueryParams) {
+export function buildSourceErrorsQuery(
+  { limit = 20, sourceId, startTime, endTime }: SourceErrorsQueryParams,
+  rolling = false,
+) {
   return queryBuilder
     .selectFrom("mz_source_status_history as h")
     .leftJoin("mz_object_dependencies as od", "h.source_id", "od.object_id")
@@ -45,7 +43,11 @@ export function buildSourceErrorsQuery({
       ]),
     )
     .where("error", "is not", null)
-    .where((eb) => eb.between("h.occurred_at", startTime, endTime))
+    .where(
+      rolling
+        ? sql<boolean>`h.occurred_at + INTERVAL ${lit(endTime.getTime() - startTime.getTime() + " milliseconds")} >= mz_now()`
+        : (eb) => eb.between("h.occurred_at", startTime, endTime),
+    )
     .groupBy("h.error")
     .orderBy("lastOccurred", "desc")
     .limit((eb) => eb.lit(limit));
@@ -62,6 +64,7 @@ export function fetchSourceErrors(
 ) {
   const compiledQuery = buildSourceErrorsQuery(params)?.compile();
   return executeSqlV2({
+    live: () => buildSourceErrorsQuery(params, true).compile(),
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,
@@ -78,12 +81,15 @@ export type BucketedSourceErrorsQueryParams = {
 /**
  * Errors for a specific source and its tables, bucketed into intervals for graphing.
  */
-export function buildBucketedSourceErrorsQuery({
-  sourceId,
-  startTime,
-  endTime,
-  bucketSizeSeconds,
-}: BucketedSourceErrorsQueryParams) {
+export function buildBucketedSourceErrorsQuery(
+  {
+    sourceId,
+    startTime,
+    endTime,
+    bucketSizeSeconds,
+  }: BucketedSourceErrorsQueryParams,
+  rolling = false,
+) {
   return queryBuilder
     .selectFrom("mz_source_status_history as ssh")
     .leftJoin("mz_object_dependencies as od", "od.object_id", "ssh.source_id")
@@ -91,7 +97,7 @@ export function buildBucketedSourceErrorsQuery({
       eb.fn.count<bigint>("ssh.error").as("count"),
       sql<number>`extract(epoch from date_bin(interval ${lit(
         bucketSizeSeconds.toString() + " seconds",
-      )}, occurred_at, ${lit(startTime.toISOString())})) * 1000`.as(
+      )}, occurred_at, ${lit(rolling ? new Date(0).toISOString() : startTime.toISOString())})) * 1000`.as(
         "timestamp",
       ),
     ])
@@ -101,7 +107,11 @@ export function buildBucketedSourceErrorsQuery({
         eb("ssh.source_id", "=", sourceId),
       ]),
     )
-    .where((eb) => eb.between("ssh.occurred_at", startTime, endTime))
+    .where(
+      rolling
+        ? sql<boolean>`ssh.occurred_at + INTERVAL ${lit(endTime.getTime() - startTime.getTime() + " milliseconds")} >= mz_now()`
+        : (eb) => eb.between("ssh.occurred_at", startTime, endTime),
+    )
     .groupBy("timestamp")
     .orderBy("timestamp");
 }
@@ -113,6 +123,7 @@ export function fetchBucketedSourceErrors(
 ) {
   const compiledQuery = buildBucketedSourceErrorsQuery(params)?.compile();
   return executeSqlV2({
+    live: () => buildBucketedSourceErrorsQuery(params, true).compile(),
     queries: compiledQuery,
     queryKey: queryKey,
     requestOptions,

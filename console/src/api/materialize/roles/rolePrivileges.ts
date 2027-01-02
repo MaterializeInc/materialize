@@ -40,6 +40,7 @@ export function fetchRolePrivileges({
 }) {
   const compiledQuery = buildRolePrivilegesQuery(parameters);
   return executeSqlV2({
+    live: true,
     queries: compiledQuery,
     queryKey,
     requestOptions,

@@ -39,6 +39,11 @@ debugHandlers.log = console.log.bind(console);
 // rather than a generic test-timeout.
 configure({ asyncUtilTimeout: 10_000 });
 
+vi.mock("~/ddir/module", async () => {
+  const { readFileSync } = await import("node:fs");
+  return { wasm: new WebAssembly.Module(readFileSync("src/ddir/ddir.wasm")) };
+});
+
 // Mocks
 
 // Mock the facades for the frontegg and oidc libraries

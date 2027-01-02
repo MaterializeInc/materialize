@@ -1,0 +1,13 @@
+input crumb : (int,Text);
+input path : (int,Text);
+let last = crumb | map((i,_) -> (0,i neg)) | min | map((_,i)->(i neg,1));
+let nodes = (crumb(i,_) * path(i,_) |- ((i,2) mul,(0,i,"a")))
+    + (crumb(i,_) * !path(i,_) |- (((i,2) mul,1) add,(0,i,"span")));
+let identity = (crumb(i,_) * path(i,_) |- (i,(i,2) mul))
+    + (crumb(i,_) * !path(i,_) |- (i,((i,2) mul,1) add));
+let labels = identity(i,n) * crumb(i,title) |- (n,title);
+let attrs = (path(i,p) |- (((i,2) mul,"href"),p))
+    + (identity(i,n) * last(i,_) |- ((n,"aria-current"),"page"));
+output html = (nodes | map((i,n)->(i,n inject Node)))
+    + (attrs | map(((i,k),v)->(i,(k,v) inject Attribute)))
+    + (labels | map((i,v)->(i,v inject Label)));

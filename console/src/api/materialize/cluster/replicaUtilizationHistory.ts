@@ -639,9 +639,11 @@ export function buildConsoleClusterUtilizationOverview24hSubscribe<T>(
 export function buildReplicaOfflineEventsQuery({
   replicaIds,
   startDate,
+  lookbackMinutes,
 }: {
   replicaIds: string[];
   startDate: string;
+  lookbackMinutes?: number;
 }) {
   return (
     queryBuilder
@@ -657,7 +659,11 @@ export function buildReplicaOfflineEventsQuery({
       // Processes should share the same state, so take the first process's.
       .where("process_id", "=", "0")
       .where("status", "=", "offline")
-      .where("occurred_at", ">=", sql<Date>`${sql.lit(startDate)}::timestamptz`)
+      .where(
+        lookbackMinutes === undefined
+          ? sql<boolean>`occurred_at >= ${sql.lit(startDate)}::timestamptz`
+          : sql<boolean>`occurred_at + INTERVAL ${sql.lit(lookbackMinutes + " minutes")} >= mz_now()`,
+      )
       .where("replica_id", "in", replicaIds)
   );
 }
@@ -676,6 +682,7 @@ export async function fetchReplicaOfflineEvents({
     return [];
   }
   const res = await executeSqlV2({
+    live: true,
     queries: buildReplicaOfflineEventsQuery(params).compile(),
     queryKey,
     requestOptions,

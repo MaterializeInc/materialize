@@ -9,6 +9,11 @@
 
 # Pinned by rolling tag + multi-arch index digest so Renovate refreshes the
 # digest for security fixes.
+FROM rust:1.98-bookworm AS ddir
+WORKDIR /app
+COPY bin/build-ddir bin/ddir.lock bin/
+RUN rustup target add wasm32-unknown-unknown && sh bin/build-ddir
+
 FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS builder
 
 WORKDIR /app
@@ -33,6 +38,7 @@ ARG MZ_CONSOLE_IMAGE_TAG
 ENV MZ_CONSOLE_IMAGE_TAG=${MZ_CONSOLE_IMAGE_TAG}
 ENV SOURCE_MAPS='true'
 ENV NODE_OPTIONS='--max_old_space_size=4096'
+COPY --from=ddir /app/src/ddir/ src/ddir/
 RUN yarn build
 
 # Pinned by rolling tag + multi-arch index digest so Renovate refreshes the

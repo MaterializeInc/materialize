@@ -49,6 +49,7 @@ import {
   buildSubscribeQuery,
   useSubscribeManager,
 } from "~/api/materialize/useSubscribe";
+import { pollUnlessLive } from "~/ddir/live";
 
 export type SourceListQueryKeyParams = {
   filters?: ListFilters;
@@ -109,7 +110,7 @@ export const sourceQueryKeys = {
 
 export function useSourcesList(filters: ListFilters = {}) {
   return useSuspenseQuery({
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryKey: sourceQueryKeys.list({ filters }),
     queryFn: ({ queryKey, signal }) => {
       const [, queryKeyParams] = queryKey;
@@ -134,7 +135,7 @@ export type SourceErrorsQueryKeyParams = {
  */
 export function useSourceErrors(params: SourceErrorsQueryKeyParams) {
   return useSuspenseQuery({
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryKey: sourceQueryKeys.errors(params),
     queryFn: ({ queryKey, signal }) => {
       const [, paramsQueryKeyPart] = queryKey;
@@ -169,7 +170,7 @@ export function useBucketedSourceErrors(
   params: BucketedSourceErrorsQueryKeyParams,
 ) {
   return useSuspenseQuery({
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryKey: sourceQueryKeys.bucketedErrors(params),
     queryFn: async ({ queryKey, signal }) => {
       const [, paramsQueryKeyPart] = queryKey;
@@ -203,7 +204,7 @@ export function useBucketedSourceErrors(
 
 export const useCurrentSourceStatistics = (params: { sourceId: string }) => {
   return useSuspenseQuery({
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryKey: sourceQueryKeys.statistics(params),
     queryFn: async ({ queryKey, signal }) => {
       const [, queryKeyParams] = queryKey;
@@ -334,7 +335,7 @@ export function useCreateWebhookSourceView() {
 
 export function useSourceTables(params: SourceTableParams) {
   return useSuspenseQuery({
-    refetchInterval: 5000,
+    refetchInterval: pollUnlessLive(5000),
     queryKey: sourceQueryKeys.sourceTables(params),
     queryFn: ({ queryKey, signal }) => {
       const [, paramsFromKey] = queryKey;
