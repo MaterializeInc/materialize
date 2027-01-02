@@ -77,6 +77,27 @@ pub const WALLCLOCK_LAG_HISTORY_RETENTION_INTERVAL: Config<Duration> = Config::n
     ParameterScope::Environment,
 );
 
+pub const FRESHNESS_HISTOGRAM_FLUSH_INTERVAL: Config<Duration> = Config::new(
+    "freshness_histogram_flush_interval",
+    Duration::from_secs(60),
+    "How often the freshness histogram writer commits the samples it has collected.",
+    ParameterScope::Environment,
+);
+
+pub const FRESHNESS_HISTOGRAM_MINUTE_RETENTION_INTERVAL: Config<Duration> = Config::new(
+    "freshness_histogram_minute_retention_interval",
+    Duration::from_secs(10 * 24 * 60 * 60),
+    "How long to keep a per-minute freshness histogram after its minute ends.",
+    ParameterScope::Environment,
+);
+
+pub const FRESHNESS_HISTOGRAM_HOUR_RETENTION_INTERVAL: Config<Duration> = Config::new(
+    "freshness_histogram_hour_retention_interval",
+    Duration::from_secs(30 * 24 * 60 * 60),
+    "How long to keep a per-hour freshness histogram after its hour ends.",
+    ParameterScope::Environment,
+);
+
 /// The interval of time to keep when truncating the wallclock lag histogram.
 pub const WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RETENTION_INTERVAL: Config<Duration> = Config::new(
     "wallclock_global_lag_histogram_retention_interval",
@@ -640,6 +661,9 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&SUSPENDABLE_SOURCES)
         .add(&ENABLE_UPSERT_PAGED_SPILL)
         .add(&WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RETENTION_INTERVAL)
+        .add(&FRESHNESS_HISTOGRAM_FLUSH_INTERVAL)
+        .add(&FRESHNESS_HISTOGRAM_MINUTE_RETENTION_INTERVAL)
+        .add(&FRESHNESS_HISTOGRAM_HOUR_RETENTION_INTERVAL)
         .add(&WALLCLOCK_LAG_HISTORY_RETENTION_INTERVAL)
         .add(&crate::sources::sql_server::CDC_CLEANUP_CHANGE_TABLE)
         .add(&crate::sources::sql_server::CDC_CLEANUP_CHANGE_TABLE_MAX_DELETES)

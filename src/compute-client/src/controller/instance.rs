@@ -39,6 +39,7 @@ use mz_repr::adt::timestamp::CheckedTimestamp;
 use mz_repr::refresh_schedule::RefreshSchedule;
 use mz_repr::{Datum, Diff, GlobalId, RelationDesc, Row, Timestamp};
 use mz_storage_client::controller::{IntrospectionType, WallclockLag, WallclockLagHistogramPeriod};
+use mz_storage_client::freshness_histogram::{Observation, SECOND_MS, frontier_lag_ms};
 use mz_storage_types::controller::CollectionMetadata;
 use mz_storage_types::read_holds::{self, ReadHold};
 use mz_storage_types::read_policy::ReadPolicy;
@@ -433,7 +434,9 @@ impl Instance {
     fn deliver_introspection_updates(&self, type_: IntrospectionType, updates: Vec<(Row, Diff)>) {
         // Failure to send means the `ComputeController` has been dropped and doesn't care about
         // introspection updates anymore.
-        let _ = self.introspection_tx.send((type_, updates));
+        let _ = self
+            .introspection_tx
+            .send(IntrospectionUpdates::Rows(type_, updates));
     }
 
     /// Returns whether the identified replica exists.
@@ -522,6 +525,45 @@ impl Instance {
         self.metrics
             .connected_replica_count
             .set(u64::cast_from(connected_replica_count));
+    }
+
+    pub fn sample_freshness(&self, second: u64) {
+        let now_ms = (self.now)();
+        // The instance task may have queued this call past its second.
+        if now_ms / SECOND_MS != second {
+            return;
+        }
+
+        let mut observations = Vec::new();
+        for (id, collection) in &self.collections {
+            if collection.wallclock_lag_histogram_stash.is_none() {
+                continue;
+            }
+            let write_frontier = collection.write_frontier();
+            let readable = if self.storage_collections.check_exists(*id).is_ok() {
+                self.storage_collections
+                    .collection_frontiers(*id)
+                    .is_ok_and(|f| PartialOrder::less_than(&f.read_capabilities, &f.write_frontier))
+            } else {
+                PartialOrder::less_than(&collection.read_frontier(), &write_frontier)
+            };
+            observations.push(Observation {
+                object_id: *id,
+                observed_at_ms: now_ms,
+                lag_ms: readable.then(|| frontier_lag_ms(now_ms, &write_frontier)),
+                labels: self
+                    .workload_class
+                    .iter()
+                    .map(|wc| ("workload_class", wc.clone()))
+                    .collect(),
+            });
+        }
+        if !observations.is_empty() {
+            // Failure to send means the `ComputeController` has been dropped.
+            let _ = self
+                .introspection_tx
+                .send(IntrospectionUpdates::Freshness(observations));
+        }
     }
 
     /// Refresh the wallclock lag introspection and metrics with the current lag values.
@@ -2594,6 +2636,8 @@ struct CollectionState {
     /// Keys are `(period, lag, labels)` triples, values are counts.
     ///
     /// If this is `None`, wallclock lag is not tracked for this collection.
+    // TODO(CPU-373): Remove the legacy histogram and its sampling code
+    // once consumers have migrated to mz_freshness_histogram.
     wallclock_lag_histogram_stash: Option<
         BTreeMap<
             (
@@ -2926,7 +2970,9 @@ impl CollectionIntrospection {
     fn send(&self, introspection_type: IntrospectionType, updates: Vec<(Row, Diff)>) {
         // Failure to send means the `ComputeController` has been dropped and doesn't care about
         // introspection updates anymore.
-        let _ = self.introspection_tx.send((introspection_type, updates));
+        let _ = self
+            .introspection_tx
+            .send(IntrospectionUpdates::Rows(introspection_type, updates));
     }
 }
 
@@ -3471,7 +3517,9 @@ impl ReplicaCollectionIntrospection {
     fn send(&self, introspection_type: IntrospectionType, updates: Vec<(Row, Diff)>) {
         // Failure to send means the `ComputeController` has been dropped and doesn't care about
         // introspection updates anymore.
-        let _ = self.introspection_tx.send((introspection_type, updates));
+        let _ = self
+            .introspection_tx
+            .send(IntrospectionUpdates::Rows(introspection_type, updates));
     }
 }
 

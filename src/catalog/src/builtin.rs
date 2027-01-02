@@ -1457,6 +1457,8 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::View(&MZ_WALLCLOCK_GLOBAL_LAG),
         Builtin::Source(&MZ_WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RAW),
         Builtin::View(&MZ_WALLCLOCK_GLOBAL_LAG_HISTOGRAM),
+        Builtin::Source(&MZ_FRESHNESS_HISTOGRAM_RAW),
+        Builtin::View(&MZ_FRESHNESS_HISTOGRAM),
         Builtin::Source(&MZ_MATERIALIZED_VIEW_REFRESHES),
         Builtin::Source(&MZ_COMPUTE_DEPENDENCIES),
         Builtin::View(&MZ_MATERIALIZATION_DEPENDENCIES),

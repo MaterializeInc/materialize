@@ -4407,6 +4407,20 @@ metrics:
   - replica_id
   source: src/storage-client/src/metrics.rs
   visibility: internal
+- name: mz_storage_freshness_histogram_dropped_samples_total
+  help: Freshness histogram samples that were dropped, by reason.
+  labels:
+  - reason
+  source: src/storage-client/src/metrics.rs
+  visibility: internal
+- name: mz_storage_freshness_histogram_stats_mismatch_total
+  help: Freshness histogram parts with unusable column statistics.
+  source: src/storage-client/src/metrics.rs
+  visibility: internal
+- name: mz_storage_freshness_histogram_writer_restarts_total
+  help: Times the freshness histogram writer restarted after an error.
+  source: src/storage-client/src/metrics.rs
+  visibility: internal
 - name: mz_storage_regressed_offset_known
   help: number of regressed offset_known stats for this id
   labels:
