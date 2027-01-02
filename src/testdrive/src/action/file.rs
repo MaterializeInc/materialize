@@ -7,11 +7,13 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::io::Write;
 use std::path::{self, PathBuf};
 use std::str::FromStr;
 
 use anyhow::bail;
-use async_compression::tokio::write::{BzEncoder, GzipEncoder, XzEncoder, ZstdEncoder};
+use async_compression::tokio::write::{BzEncoder, GzipEncoder, ZstdEncoder};
+use lzma_rust2::{XzOptions, XzWriter};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 
@@ -47,6 +49,12 @@ pub(crate) fn build_compression(cmd: &mut BuiltinCommand) -> Result<Compression,
         Some(s) => s.parse(),
         None => Ok(Compression::None),
     }
+}
+
+pub(crate) fn compress_xz(data: &[u8]) -> Result<Vec<u8>, anyhow::Error> {
+    let mut writer = XzWriter::new(vec![], XzOptions::default())?;
+    writer.write_all(data)?;
+    Ok(writer.finish()?)
 }
 
 /// The parsed contents of a file to be written: an optional header line
@@ -141,16 +149,24 @@ pub async fn run_append(
     cmd.args.done()?;
 
     println!("Appending to file {}", path.display());
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .await?;
 
+    if let Compression::Xz = compression {
+        let mut body = vec![];
+        contents.write_to(&mut body).await?;
+        file.write_all(&compress_xz(&body)?).await?;
+        file.shutdown().await?;
+        return Ok(ControlFlow::Continue);
+    }
+
     let mut file: Box<dyn AsyncWrite + Unpin + Send> = match compression {
         Compression::Gzip => Box::new(GzipEncoder::new(file)),
         Compression::Bzip2 => Box::new(BzEncoder::new(file)),
-        Compression::Xz => Box::new(XzEncoder::new(file)),
+        Compression::Xz => unreachable!("handled above"),
         Compression::Zstd => Box::new(ZstdEncoder::new(file)),
         // The compression encoders buffer their writes, but a bare
         // `tokio::fs::File` turns every per-line `write_all` into a separate

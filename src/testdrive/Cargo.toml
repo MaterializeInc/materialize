@@ -29,6 +29,7 @@ hex.workspace = true
 humantime.workspace = true
 itertools.workspace = true
 junit-report.workspace = true
+lzma-rust2 = { workspace = true, features = ["encoder"] }
 maplit.workspace = true
 md-5.workspace = true
 mysql_async.workspace = true
