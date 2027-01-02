@@ -253,6 +253,21 @@ new users:
 
 1. Login as one of the created users.
 
+## Login sessions
+
+Logging in to the Materialize Console with a password starts a login session. You
+must log in again when any of the following happens:
+
+- The session is unused for 8 hours.
+- 24 hours have passed since login.
+- The role's password is changed or removed.
+- The role is altered to `NOLOGIN` or dropped, even if a role with the same name
+  is created afterwards.
+- The `environmentd` process restarts, for example during an upgrade.
+
+Connections that are already open, including the Console's SQL Shell, are not
+closed by these events.
+
 ## RBAC
 
 For details on role-based access control (RBAC), including enabling RBAC, see

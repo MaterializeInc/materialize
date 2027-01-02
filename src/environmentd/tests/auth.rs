@@ -37,7 +37,10 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use itertools::Itertools;
 use jsonwebtoken::{self, DecodingKey, EncodingKey};
+use mz_adapter::session::SessionConfig;
+use mz_adapter::{AdapterError, AuthenticationError};
 use mz_auth::password::Password;
+use mz_auth::{Authenticated, AuthenticatorKind};
 use mz_environmentd::test_util::{self, Ca, make_header, make_pg_tls};
 use mz_environmentd::{WebSocketAuth, WebSocketResponse};
 use mz_frontegg_auth::{
@@ -5323,6 +5326,298 @@ async fn test_session_auth_does_not_override_credentials() {
         ],
     )
     .await;
+}
+
+/// Logs in via `/api/login` and returns the session cookie.
+async fn login_for_session_cookie(
+    server: &test_util::TestServer,
+    user: &str,
+    password: &str,
+) -> String {
+    let response = hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+        .build_http()
+        .request(
+            Request::post(format!("http://{}/api/login", server.http_local_addr()))
+                .header("Content-Type", "application/json")
+                .body(json!({ "username": user, "password": password }).to_string())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split("; ")
+        .find(|v| v.starts_with("mz_session="))
+        .unwrap()
+        .to_owned()
+}
+
+/// Runs a query over HTTP, authenticated only by the session cookie.
+async fn http_status_for_session_cookie(
+    server: &test_util::TestServer,
+    cookie: &str,
+) -> StatusCode {
+    hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+        .build_http()
+        .request(
+            Request::post(format!("http://{}/api/sql", server.http_local_addr()))
+                .header("Content-Type", "application/json")
+                .header(COOKIE, cookie)
+                .body(json!({ "query": "SELECT 1" }).to_string())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
+/// Opens a WebSocket with the session cookie, without sending the first message
+/// that starts the SQL session. Returns the HTTP status if the server refuses the
+/// upgrade.
+fn ws_open_with_session_cookie(
+    server: &test_util::TestServer,
+    cookie: &str,
+) -> Result<tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>, StatusCode> {
+    let uri: Uri = format!("ws://{}/api/experimental/sql", server.http_local_addr())
+        .parse()
+        .unwrap();
+    let request = ClientRequestBuilder::new(uri).with_header("Cookie", cookie);
+    match tungstenite::connect(request) {
+        Ok((ws, _resp)) => Ok(ws),
+        Err(tungstenite::Error::Http(response)) => Err(response.status()),
+        Err(e) => panic!("unexpected error: {e}"),
+    }
+}
+
+/// Starts the SQL session on a WebSocket without sending credentials. Returns
+/// the close frame if the server refuses.
+fn ws_start_session(ws: &mut tungstenite::WebSocket<impl Read + Write>) -> Result<(), CloseFrame> {
+    ws.send(Message::Text(r#"{"options": {}}"#.into())).unwrap();
+    loop {
+        match ws.read().unwrap() {
+            Message::Text(msg) => {
+                let msg: WebSocketResponse = serde_json::from_str(&msg).unwrap();
+                if matches!(msg, WebSocketResponse::ReadyForQuery(_)) {
+                    return Ok(());
+                }
+            }
+            Message::Close(Some(frame)) => return Err(frame),
+            Message::Ping(_) => continue,
+            resp => panic!("unexpected response: {resp:?}"),
+        }
+    }
+}
+
+/// Opens a WebSocket with the session cookie and starts the SQL session. Returns
+/// the HTTP status if the server refuses the upgrade.
+fn ws_connect_with_session_cookie(
+    server: &test_util::TestServer,
+    cookie: &str,
+) -> Result<(), StatusCode> {
+    let mut ws = ws_open_with_session_cookie(server, cookie)?;
+    ws_start_session(&mut ws).unwrap();
+    Ok(())
+}
+
+/// Tests that a login session ends when its role can no longer log in, is
+/// replaced, or has its password changed, and survives other changes.
+#[allow(clippy::disallowed_methods)]
+async fn check_login_session_follows_role(server: &test_util::TestServer) {
+    let admin_client = server
+        .connect()
+        .no_tls()
+        .user("mz_system")
+        .password("mz_system_password")
+        .await
+        .unwrap();
+
+    // The password of `mz_system` comes from the environment, not the durable
+    // catalog.
+    let cookie = login_for_session_cookie(server, "mz_system", "mz_system_password").await;
+    assert_eq!(
+        http_status_for_session_cookie(server, &cookie).await,
+        StatusCode::OK
+    );
+    assert_eq!(ws_connect_with_session_cookie(server, &cookie), Ok(()));
+
+    for (change, role_exists) in [
+        ("ALTER ROLE session_role PASSWORD 'new_password'", true),
+        // Setting the same password again counts as a change.
+        ("ALTER ROLE session_role PASSWORD 'old_password'", true),
+        ("ALTER ROLE session_role PASSWORD NULL", true),
+        ("ALTER ROLE session_role NOLOGIN", true),
+        ("DROP ROLE session_role", false),
+        (
+            "DROP ROLE session_role; \
+             CREATE ROLE session_role LOGIN PASSWORD 'old_password'",
+            true,
+        ),
+    ] {
+        println!("==> {change}");
+        admin_client
+            .batch_execute("CREATE ROLE session_role LOGIN PASSWORD 'old_password'")
+            .await
+            .unwrap();
+
+        // A refused request deletes the session, so HTTP and WebSocket each need
+        // their own.
+        let http_cookie = login_for_session_cookie(server, "session_role", "old_password").await;
+        let ws_cookie = login_for_session_cookie(server, "session_role", "old_password").await;
+
+        // A change that affects neither login nor password keeps the session.
+        admin_client
+            .batch_execute("ALTER ROLE session_role SET cluster TO quickstart")
+            .await
+            .unwrap();
+        assert_eq!(
+            http_status_for_session_cookie(server, &http_cookie).await,
+            StatusCode::OK
+        );
+        assert_eq!(ws_connect_with_session_cookie(server, &ws_cookie), Ok(()));
+
+        // This WebSocket passes the check at the upgrade, but only starts its SQL
+        // session after the change.
+        let mut waiting_ws = ws_open_with_session_cookie(server, &ws_cookie).unwrap();
+
+        // Statements run one at a time because role DDL can't share a transaction.
+        for stmt in change.split("; ") {
+            admin_client.batch_execute(stmt).await.unwrap();
+        }
+
+        assert_eq!(
+            http_status_for_session_cookie(server, &http_cookie).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            ws_connect_with_session_cookie(server, &ws_cookie),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        // The session is gone for good.
+        assert_eq!(
+            http_status_for_session_cookie(server, &http_cookie).await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        assert_eq!(
+            ws_start_session(&mut waiting_ws),
+            Err(CloseFrame {
+                code: CloseCode::Protocol,
+                reason: Utf8Bytes::from_static("unauthorized"),
+            })
+        );
+
+        // The refused requests did not create the role again.
+        let count: i64 = admin_client
+            .query_one(
+                "SELECT count(*) FROM mz_roles WHERE name = 'session_role'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(count, i64::from(role_exists));
+
+        admin_client
+            .batch_execute("DROP ROLE IF EXISTS session_role")
+            .await
+            .unwrap();
+    }
+
+    // After a password change, logging in with the new password works.
+    admin_client
+        .batch_execute("CREATE ROLE session_role LOGIN PASSWORD 'old_password'")
+        .await
+        .unwrap();
+    admin_client
+        .batch_execute("ALTER ROLE session_role PASSWORD 'new_password'")
+        .await
+        .unwrap();
+    let cookie = login_for_session_cookie(server, "session_role", "new_password").await;
+    assert_eq!(
+        http_status_for_session_cookie(server, &cookie).await,
+        StatusCode::OK
+    );
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
+#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `OPENSSL_init_ssl` on OS `linux`
+async fn test_login_session_follows_role_password_auth() {
+    let server = test_util::TestHarness::default()
+        .with_system_parameter_default("enable_password_auth".to_string(), "true".to_string())
+        .with_password_auth(Password("mz_system_password".to_owned()))
+        .start()
+        .await;
+    check_login_session_follows_role(&server).await;
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
+#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `OPENSSL_init_ssl` on OS `linux`
+async fn test_login_session_follows_role_oidc_auth() {
+    // Only password logins are used, so no OIDC issuer is needed.
+    let server = test_util::TestHarness::default()
+        .with_system_parameter_default("enable_password_auth".to_string(), "true".to_string())
+        .with_oidc_auth(
+            None,
+            None,
+            None,
+            Some(Password("mz_system_password".to_owned())),
+        )
+        .start()
+        .await;
+    check_login_session_follows_role(&server).await;
+}
+
+/// Tests that session startup creates a missing role only for authenticators
+/// that don't need the role to exist.
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
+#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `OPENSSL_init_ssl` on OS `linux`
+#[allow(clippy::disallowed_methods)]
+async fn test_startup_missing_role() {
+    let server = test_util::TestHarness::default().start().await;
+    let adapter_client = server.inner.adapter_client();
+    let internal_client = server.connect().internal().await.unwrap();
+
+    for (authenticator_kind, creates_role) in [
+        (AuthenticatorKind::Password, false),
+        (AuthenticatorKind::Sasl, false),
+        (AuthenticatorKind::None, true),
+    ] {
+        let session = adapter_client.new_session(
+            SessionConfig {
+                conn_id: adapter_client.new_conn_id().unwrap(),
+                uuid: Uuid::new_v4(),
+                user: "missing_role".to_string(),
+                client_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                external_metadata_rx: None,
+                helm_chart_version: None,
+                authenticator_kind,
+                groups: None,
+            },
+            Authenticated,
+        );
+        match adapter_client.startup(session).await {
+            Ok(_) => assert!(creates_role, "{authenticator_kind:?}"),
+            Err(AdapterError::AuthenticationError(AuthenticationError::RoleNotFound)) => {
+                assert!(!creates_role, "{authenticator_kind:?}")
+            }
+            Err(e) => panic!("unexpected error for {authenticator_kind:?}: {e}"),
+        }
+
+        let count: i64 = internal_client
+            .query_one(
+                "SELECT count(*) FROM mz_roles WHERE name = 'missing_role'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(count, i64::from(creates_role), "{authenticator_kind:?}");
+    }
 }
 
 /// Tests that auto-provisioning a role via Frontegg authentication records

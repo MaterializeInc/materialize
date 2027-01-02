@@ -550,7 +550,7 @@ impl GenericOidcAuthenticatorInner {
     /// as a user.
     async fn check_role_login(&self, role_name: &str) -> Result<(), OidcError> {
         match self.adapter_client.role_can_login(role_name).await {
-            Ok(()) => Ok(()),
+            Ok(_) => Ok(()),
             Err(AdapterError::AuthenticationError(AuthenticationError::RoleNotFound)) => {
                 // Role will be auto-provisioned during startup; allow login.
                 Ok(())

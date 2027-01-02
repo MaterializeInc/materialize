@@ -78,7 +78,9 @@ use hyper_openssl::SslStream;
 use hyper_openssl::client::legacy::MaybeHttpsStream;
 use hyper_util::rt::TokioIo;
 use mz_adapter::session::{Session as AdapterSession, SessionConfig as AdapterSessionConfig};
-use mz_adapter::{AdapterError, AdapterNotice, Client, SessionClient, WebhookAppenderCache};
+use mz_adapter::{
+    AdapterError, AdapterNotice, Client, LoginRole, SessionClient, WebhookAppenderCache,
+};
 use mz_adapter_types::dyncfgs::OIDC_GROUP_CLAIM;
 use mz_auth::Authenticated;
 use mz_auth::password::Password;
@@ -146,7 +148,12 @@ pub use sql::{SqlResponse, WebSocketAuth, WebSocketResponse};
 /// Maximum allowed size for a request.
 pub const MAX_REQUEST_SIZE: usize = u64_to_usize(5 * bytesize::MIB);
 
-const SESSION_DURATION: Duration = Duration::from_secs(8 * 3600); // 8 hours
+/// How long a login session may go unused before it ends.
+const SESSION_INACTIVITY_LIMIT: Duration = Duration::from_secs(8 * 3600); // 8 hours
+
+/// How long after login a session ends, however active it is. 24 hours is the
+/// overall reauthentication timeout that NIST SP 800-63B-4 recommends for AAL2.
+const SESSION_MAX_LIFETIME: Duration = Duration::from_secs(24 * 3600); // 24 hours
 
 const PROFILING_API_ENDPOINTS: &[&str] = &["/memory", "/hierarchical-memory", "/prof/"];
 
@@ -1021,6 +1028,9 @@ where
                 AdapterError::UserSessionsDisallowed | AdapterError::NetworkPolicyDenied(_) => {
                     StatusCode::FORBIDDEN
                 }
+                AdapterError::AuthenticationError(_) => {
+                    return AuthError::InvalidCredentials.into_response();
+                }
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (status, Json(SqlError::from(e))).into_response()
@@ -1068,6 +1078,8 @@ pub(crate) enum AuthError {
     MismatchedUser(String),
     #[error("session expired")]
     SessionExpired,
+    #[error("session's role or password changed since login")]
+    SessionRevoked,
     #[error("failed to update session")]
     FailedToUpdateSession,
     #[error("invalid credentials")]
@@ -1144,6 +1156,16 @@ pub async fn handle_login(
     let Ok(adapter_client) = adapter_client_rx.clone().await else {
         return StatusCode::INTERNAL_SERVER_ERROR;
     };
+    // This must happen before the password is checked. If the role or password
+    // changes in between, the session records the old state and gets rejected.
+    // In the other order it would record a password that was never presented.
+    let login_role = match adapter_client.role_can_login(&username).await {
+        Ok(login_role) => login_role,
+        Err(err) => {
+            warn!(?err, "HTTP login failed authentication");
+            return StatusCode::UNAUTHORIZED;
+        }
+    };
     let authenticated = match adapter_client.authenticate(&username, &password).await {
         Ok(authenticated) => authenticated,
         Err(err) => {
@@ -1154,6 +1176,7 @@ pub async fn handle_login(
     // Create session data
     let session_data = TowerSessionData {
         username,
+        login_role,
         created_at: SystemTime::now(),
         last_activity: SystemTime::now(),
         authenticated,
@@ -1213,7 +1236,7 @@ async fn http_auth(
         && let Some((session, session_data)) =
             maybe_get_authenticated_session(req.extensions().get::<TowerSession>()).await
     {
-        let user = ensure_session_unexpired(session, session_data).await?;
+        let user = ensure_session_valid(session, session_data, &adapter_client_rx).await?;
         // Authorization runs next in the `http_authz` middleware, which reads
         // this `AuthedUser` and the route's `RouteAllowedRoles`.
         req.extensions_mut().insert(user);
@@ -1389,7 +1412,13 @@ async fn init_ws(
             warn!("Unexpected bearer or basic auth provided when using user header");
             anyhow::bail!("unexpected")
         }
-        (Some(ExistingUser::Session(user)), None) => user,
+        (Some(ExistingUser::Session(user, login_role)), None) => {
+            // The session was checked before the upgrade, but the client can
+            // wait arbitrarily long before it sends its first message.
+            let adapter_client = adapter_client_rx.clone().await?;
+            ensure_login_role_unchanged(&adapter_client, &user.name, &login_role).await?;
+            user
+        }
         (Some(ExistingUser::XMaterializeUserHeader(user)), None) => user,
         (_, Some(creds)) => {
             let authenticator = get_authenticator(
@@ -1495,20 +1524,42 @@ pub(crate) async fn maybe_get_authenticated_session(
     None
 }
 
-/// Ensures the session is still valid by checking for expiration,
-/// and returns the associated user if the session remains active.
-pub(crate) async fn ensure_session_unexpired(
+/// Ensures that the role can still log in, and that neither the role nor its
+/// password was replaced since `login_role` was recorded.
+async fn ensure_login_role_unchanged(
+    adapter_client: &Client,
+    username: &str,
+    login_role: &LoginRole,
+) -> Result<(), AuthError> {
+    match adapter_client.role_can_login(username).await {
+        Ok(current_role) if current_role == *login_role => Ok(()),
+        _ => Err(AuthError::SessionRevoked),
+    }
+}
+
+/// Ensures the session is still valid and returns the associated user.
+///
+/// Deletes the session and returns an error if it expired, or if its role can no
+/// longer log in, is not the role that logged in, or had its password changed.
+pub(crate) async fn ensure_session_valid(
     session: &TowerSession,
     session_data: TowerSessionData,
+    adapter_client_rx: &Delayed<Client>,
 ) -> Result<AuthedUser, AuthError> {
-    if session_data
-        .last_activity
-        .elapsed()
-        .unwrap_or(Duration::MAX)
-        > SESSION_DURATION
-    {
+    if session_data.is_expired() {
         let _ = session.delete().await;
         return Err(AuthError::SessionExpired);
+    }
+    let adapter_client = adapter_client_rx.clone().await.expect("sender not dropped");
+    if let Err(err) = ensure_login_role_unchanged(
+        &adapter_client,
+        &session_data.username,
+        &session_data.login_role,
+    )
+    .await
+    {
+        let _ = session.delete().await;
+        return Err(err);
     }
     let mut updated_data = session_data.clone();
     updated_data.last_activity = SystemTime::now();
@@ -1687,15 +1738,59 @@ pub struct LoginCredentials {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TowerSessionData {
     username: String,
+    /// The role and password as of login.
+    login_role: LoginRole,
     created_at: SystemTime,
     last_activity: SystemTime,
     authenticated: Authenticated,
     authenticator_kind: mz_auth::AuthenticatorKind,
 }
 
+impl TowerSessionData {
+    fn is_expired(&self) -> bool {
+        // `elapsed` fails if the clock went backwards. Treat that as expired.
+        let elapsed = |time: SystemTime| time.elapsed().unwrap_or(Duration::MAX);
+        elapsed(self.last_activity) > SESSION_INACTIVITY_LIMIT
+            || elapsed(self.created_at) > SESSION_MAX_LIFETIME
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AllowedRoles, check_role_allowed};
+    use std::time::{Duration, SystemTime};
+
+    use mz_adapter::LoginRole;
+    use mz_auth::Authenticated;
+    use mz_repr::role_id::RoleId;
+
+    use super::{AllowedRoles, TowerSessionData, check_role_allowed};
+
+    #[mz_ore::test]
+    fn test_session_expiry() {
+        let is_expired = |hours_since_login: u64, hours_since_activity: u64| {
+            let hours_ago = |hours: u64| SystemTime::now() - Duration::from_secs(hours * 3600);
+            TowerSessionData {
+                username: "alex".into(),
+                login_role: LoginRole {
+                    role_id: RoleId::User(1),
+                    password_updated_at: Some(0),
+                },
+                created_at: hours_ago(hours_since_login),
+                last_activity: hours_ago(hours_since_activity),
+                authenticated: Authenticated,
+                authenticator_kind: mz_auth::AuthenticatorKind::Password,
+            }
+            .is_expired()
+        };
+
+        assert!(!is_expired(0, 0));
+        assert!(!is_expired(7, 7));
+        assert!(!is_expired(23, 0));
+        // Inactive for too long.
+        assert!(is_expired(9, 9));
+        // Active, but logged in too long ago.
+        assert!(is_expired(25, 0));
+    }
 
     #[mz_ore::test]
     fn test_check_role_allowed() {
