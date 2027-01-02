@@ -49,7 +49,8 @@ const config = defineConfig({
     },
     {
       name: "signup",
-      use: { ...devices["Desktop Chrome"] },
+      // CI uploads traces, and they would contain the new user's password.
+      use: { ...devices["Desktop Chrome"], trace: "off" },
       testMatch: "**/e2e-tests/signup/**/*.spec.ts",
     },
     {

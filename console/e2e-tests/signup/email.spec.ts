@@ -25,11 +25,13 @@ import {
   FRONTEGG_SECRET_KEY,
   REGIONS,
   regionUrl,
+  STACK,
 } from "../util";
 
 // Staging only accepts sign-ups from our own domains.
 const EMAIL = `infra+signup-test-${Date.now()}@materialize.io`;
 const EMAIL_PATTERN = /^infra\+signup-test-(\d+)@materialize\.io$/;
+const ORGANIZATION = "Sign-up test";
 const REGION = REGIONS[0];
 const ORB_API_KEY = process.env.E2E_ORB_API_KEY;
 /** The key of the Organization Admin role, from the cloud repo's `infra/frontegg.py`. */
@@ -79,7 +81,7 @@ async function authorization(request: APIRequestContext, email = EMAIL) {
         timeout: REQUEST_TIMEOUT,
       },
     );
-    await expect(response, "the new user can sign in").toBeOK();
+    expect(response.status(), "the new user can sign in").toBe(200);
     return response.json();
   }, RETRIES);
   return { authorization: `Bearer ${accessToken}` };
@@ -125,8 +127,17 @@ async function deleteOrbCustomer(tenantId: string) {
 }
 
 async function deleteAccount(request: APIRequestContext, account: Account) {
+  // Empty if an earlier cleanup got as far as deleting the organization.
+  const { data: organizations } = await retry(
+    () => frontegg.get(`tenants/resources/tenants/v1/${account.tenantId}`),
+    RETRIES,
+  );
+  for (const { name } of organizations) {
+    // Somebody could have invited a matching email to another organization.
+    assert.equal(name, ORGANIZATION, `${account.email} is not ours to delete`);
+  }
   // A user who never activated the account can't have enabled a region.
-  if (account.verified) {
+  if (organizations.length > 0 && account.verified) {
     // NOTE: The region has to be gone before the organization is. Nobody can
     // delete an environment whose organization no longer exists.
     const headers = await authorization(request, account.email);
@@ -154,6 +165,7 @@ async function deleteAccount(request: APIRequestContext, account: Account) {
 }
 
 test.beforeAll(async () => {
+  assert.equal(STACK, "staging", "Please set $CONSOLE_ADDR to staging");
   assert(
     FRONTEGG_CLIENT_ID && FRONTEGG_SECRET_KEY && ORB_API_KEY,
     "Please set $E2E_FRONTEGG_CLIENT_ID, $E2E_FRONTEGG_SECRET_KEY and $E2E_ORB_API_KEY. Without them, the test can neither activate the new user nor clean up.",
@@ -188,9 +200,11 @@ test.afterEach(async ({ request }) => {
     const startedAt = Number(EMAIL_PATTERN.exec(email)![1]);
     return Date.now() - startedAt > STALE_AFTER;
   });
+  const failures: unknown[] = [];
   for (const account of [...own, ...stale]) {
-    await deleteAccount(request, account);
+    await deleteAccount(request, account).catch((e) => failures.push(e));
   }
+  expect(failures, "every account is deleted").toEqual([]);
 });
 
 test("an email sign-up can enable a region", async ({ page, request }) => {
@@ -202,7 +216,7 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
       .locator("[name=email]")
       .fill(EMAIL, { timeout: FRONTEGG_LOADING_TIMEOUT });
     await page.locator("[name=name]").fill("Sign-up test");
-    await page.locator("[name=companyName]").fill("Sign-up test");
+    await page.locator("[name=companyName]").fill(ORGANIZATION);
     const [response] = await Promise.all([
       page.waitForResponse(
         (r) =>
@@ -247,7 +261,7 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
         buildFronteggUrl("/identity/resources/users/v2/me"),
         { headers, timeout: REQUEST_TIMEOUT },
       );
-      await expect(response).toBeOK();
+      expect(response.status()).toBe(200);
       return response.json();
     }, RETRIES);
     expect(roles.map(({ key }: { key: string }) => key)).toContain(ADMIN_ROLE);
@@ -261,10 +275,10 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
         headers,
         timeout: REQUEST_TIMEOUT,
       });
-      await expect(response).toBeOK();
+      expect(response.status()).toBe(200);
       expect(await response.json()).toMatchObject({
         blocked: false,
-        subscription: expect.anything(),
+        subscription: { type: expect.any(String) },
       });
     }).toPass({ timeout: PLAN_TIMEOUT });
   });
