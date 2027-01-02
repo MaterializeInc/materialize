@@ -8861,6 +8861,7 @@ dependencies = [
  "mz-ore",
  "openssh",
  "openssh-mux-client",
+ "p384",
  "rand 0.10.5",
  "scopeguard",
  "serde",

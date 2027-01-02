@@ -56,12 +56,86 @@ statement error cannot ALTER SSH TUNNEL option PUBLIC KEY 2
 ALTER CONNECTION sc SET (PUBLIC KEY 2 = 'replacement')
 
 query TT
-SELECT public_key_1 LIKE 'ssh-ed25519%', public_key_2 LIKE 'ssh-ed25519%'
+SELECT public_key_1 LIKE 'ecdsa-sha2-nistp384%', public_key_2 LIKE 'ecdsa-sha2-nistp384%'
 FROM mz_ssh_tunnel_connections stc
 JOIN mz_connections c USING (id)
 WHERE c.name = 'sc'
 ----
 true  true
+
+# --- KEY ALGORITHM selects the generated key type, and rotation keeps it -------
+
+statement ok
+CREATE CONNECTION sc_ed TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz', KEY ALGORITHM 'ssh-ed25519')
+
+statement ok
+ALTER CONNECTION sc_ed ROTATE KEYS
+
+query TT
+SELECT public_key_1 LIKE 'ssh-ed25519 %', public_key_2 LIKE 'ssh-ed25519 %'
+FROM mz_ssh_tunnel_connections stc
+JOIN mz_connections c USING (id)
+WHERE c.name = 'sc_ed'
+----
+true  true
+
+statement error invalid CONNECTION: unknown SSH key algorithm "ecdsa-sha2-nistp256"
+CREATE CONNECTION sc_bad TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz', KEY ALGORITHM 'ecdsa-sha2-nistp256')
+
+statement error cannot ALTER SSH TUNNEL option KEY ALGORITHM
+ALTER CONNECTION sc_ed SET (KEY ALGORITHM = 'ecdsa-sha2-nistp384')
+
+statement ok
+CREATE CONNECTION sc_p384 TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz', KEY ALGORITHM 'ecdsa-sha2-nistp384')
+
+# With the flag off, new connections fall back to Ed25519, and only new P-384 keys are refused.
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_ssh_key_ecdsa_p384 = false
+----
+COMPLETE 0
+
+statement ok
+CREATE CONNECTION sc_off TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz')
+
+statement ok
+CREATE CONNECTION sc_off_ed TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz', KEY ALGORITHM 'ssh-ed25519')
+
+query TT
+SELECT c.name, public_key_1 LIKE 'ssh-ed25519 %'
+FROM mz_ssh_tunnel_connections stc
+JOIN mz_connections c USING (id)
+WHERE c.name IN ('sc_off', 'sc_off_ed')
+ORDER BY c.name
+----
+sc_off  true
+sc_off_ed  true
+
+statement error ECDSA P-384 key generation for new SSH tunnel connections is not available
+CREATE CONNECTION sc_off_p384 TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz', KEY ALGORITHM 'ecdsa-sha2-nistp384')
+
+# Altering replans the stored definition, which generates no keys.
+statement ok
+ALTER CONNECTION sc_ed SET (HOST 'ssh2.example.com') WITH (VALIDATE = false)
+
+statement ok
+ALTER CONNECTION sc_p384 SET (HOST 'ssh2.example.com') WITH (VALIDATE = false)
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM RESET enable_ssh_key_ecdsa_p384
+----
+COMPLETE 0
+
+statement ok
+DROP CONNECTION sc_ed
+
+statement ok
+DROP CONNECTION sc_p384
+
+statement ok
+DROP CONNECTION sc_off
+
+statement ok
+DROP CONNECTION sc_off_ed
 
 # --- Non-ssh connections are excluded -----------------------------------------
 
