@@ -160,6 +160,11 @@ pub enum AdapterNotice {
     OidcGroupSyncError {
         message: String,
     },
+    /// A role was given the `NOLOGIN` attribute, but logins to this
+    /// environment don't check it.
+    NoLoginNotEnforced {
+        role_name: String,
+    },
 }
 
 impl AdapterNotice {
@@ -234,6 +239,7 @@ impl AdapterNotice {
             AdapterNotice::SingleReplicaSourcesOnMultiReplicaCluster { .. } => Severity::Warning,
             AdapterNotice::OidcGroupSyncReservedRole { .. } => Severity::Warning,
             AdapterNotice::OidcGroupSyncError { .. } => Severity::Warning,
+            AdapterNotice::NoLoginNotEnforced { .. } => Severity::Warning,
         }
     }
 
@@ -313,6 +319,12 @@ impl AdapterNotice {
                  these sources to a separate cluster with a single replica."
                     .into(),
             ),
+            AdapterNotice::NoLoginNotEnforced { .. } => Some(
+                "In Materialize Cloud, manage users and app passwords in the Materialize Console \
+                 instead. Without authentication, any client that can reach this environment can \
+                 log in."
+                    .into(),
+            ),
             _ => None
         }
     }
@@ -380,6 +392,7 @@ impl AdapterNotice {
             AdapterNotice::SingleReplicaSourcesOnMultiReplicaCluster { .. } => SqlState::WARNING,
             AdapterNotice::OidcGroupSyncReservedRole { .. } => SqlState::WARNING,
             AdapterNotice::OidcGroupSyncError { .. } => SqlState::WARNING,
+            AdapterNotice::NoLoginNotEnforced { .. } => SqlState::WARNING,
         }
     }
 }
@@ -627,6 +640,13 @@ impl fmt::Display for AdapterNotice {
             }
             AdapterNotice::OidcGroupSyncError { message } => {
                 write!(f, "OIDC group-to-role sync failed: {}", message)
+            }
+            AdapterNotice::NoLoginNotEnforced { role_name } => {
+                write!(
+                    f,
+                    "NOLOGIN is recorded for role {} but does not prevent it from logging in to this environment",
+                    role_name.quoted()
+                )
             }
         }
     }

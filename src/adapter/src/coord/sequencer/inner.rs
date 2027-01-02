@@ -19,6 +19,7 @@ use maplit::btreemap;
 use mz_adapter_types::compaction::CompactionWindow;
 use mz_adapter_types::connection::ConnectionId;
 use mz_adapter_types::dyncfgs::{ENABLE_EXPRESSION_CACHE, ENABLE_PASSWORD_AUTH};
+use mz_auth::AuthenticatorKind;
 use mz_catalog::memory::error::ErrorKind;
 use mz_catalog::memory::objects::{
     CatalogEntry, CatalogItem, DataSourceDesc, Index, Sink, Source, Table, TableDataSource, Type,
@@ -477,6 +478,36 @@ impl Coordinator {
             }
         }
         Ok(())
+    }
+
+    /// Returns a notice if a statement in `session` that sets a role's login attribute to `login`
+    /// asks for `NOLOGIN`, but logins to this environment don't check the attribute.
+    ///
+    /// This looks at how `session` itself was authenticated, because the coordinator doesn't know
+    /// the authenticators of the listeners. `enable_password_auth` is not a substitute, since it
+    /// can be off while OIDC logins check the attribute.
+    pub(super) fn nologin_notice(
+        session: &Session,
+        role_name: &str,
+        login: Option<bool>,
+    ) -> Option<AdapterNotice> {
+        if login != Some(false) {
+            return None;
+        }
+        let user = session.user();
+        let enforced = match user.authenticator_kind {
+            Some(AuthenticatorKind::Frontegg) => false,
+            Some(
+                AuthenticatorKind::Password | AuthenticatorKind::Sasl | AuthenticatorKind::Oidc,
+            ) => true,
+            // A listener that accepts regular users without authentication also accepts the
+            // altered role. Internal users can have a listener of their own, which says nothing
+            // about how other roles log in, so don't risk a wrong notice.
+            Some(AuthenticatorKind::None) | None => user.is_internal(),
+        };
+        (!enforced).then(|| AdapterNotice::NoLoginNotEnforced {
+            role_name: role_name.to_string(),
+        })
     }
 
     #[instrument]
@@ -2214,6 +2245,7 @@ impl Coordinator {
                 if let Some(login) = attrs.login {
                     attributes.login = Some(login);
                 }
+                notices.extend(Self::nologin_notice(session, &name, attrs.login));
 
                 if attrs.nopassword.unwrap_or(false) {
                     nopassword = true;
