@@ -10,7 +10,11 @@
 import { sql } from "kysely";
 
 import { queryBuilder } from "./db";
-import { escapedLiteral, quoteIdentifier } from "./index";
+import {
+  buildFullyQualifiedObjectName,
+  escapedLiteral,
+  quoteIdentifier,
+} from "./index";
 
 describe("quoteIdentifier", () => {
   it("should wrap identifier in double quotes", () => {
@@ -40,5 +44,14 @@ describe("escapedLiteral", () => {
 
   it("should escape multiple single quotes", () => {
     expect(compileToSql("a'b'c")).toContain("'a''b''c'");
+  });
+});
+
+describe("buildFullyQualifiedObjectName", () => {
+  it("should name the database of a schema", () => {
+    const schema = { id: "u9", name: "public", databaseName: "sales" };
+    expect(
+      buildFullyQualifiedObjectName(schema).compile(queryBuilder).sql,
+    ).toBe('"sales"."public"');
   });
 });
