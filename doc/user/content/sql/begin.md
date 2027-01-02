@@ -47,7 +47,7 @@ transactions](#ddl-only-transactions) as determined by either:
 
 In Materialize, read-only transactions can be either:
 
-- a [`SELECT`only transaction](#select-only-transactions) that only contains
+- a [`SELECT`-only transaction](#select-only-transactions) that only contains
   [`SELECT`] statements or
 
 - a [`SUBSCRIBE`-based transactions](#subscribe-based-transactions) that only
@@ -64,6 +64,12 @@ In Materialize, read-only transactions can be either:
   potentially increasing memory usage for very long running transactions.
 
 {{</ note >}}
+
+Use a [`SELECT`-only transaction](#select-only-transactions) only where you need
+one, for example to query several objects as of the same timestamp. Queries in
+such a transaction have costs that a query sent on its own doesn't have, such as
+lower query throughput. For details, see [Avoid unnecessary transaction
+blocks](/serve-results/transactions/).
 
 #### SELECT-only transactions
 
@@ -187,6 +193,7 @@ COMMIT;
 
 - [`COMMIT`](/sql/commit)
 - [`ROLLBACK`](/sql/rollback)
+- [Avoid unnecessary transaction blocks](/serve-results/transactions/)
 
 [`BEGIN`]: /sql/begin/
 [`ROLLBACK`]: /sql/rollback/

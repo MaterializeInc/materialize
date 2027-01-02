@@ -104,3 +104,63 @@ After configuring PgBouncer, you can start the service. You can then connect to 
 ```bash
 psql -h localhost -p 6432 -U your_role_name -d materialize
 ```
+
+### Choose a cluster through PgBouncer
+
+The simplest way to choose a cluster is to give each role that connects through
+PgBouncer a default cluster, with [`ALTER ROLE`](/sql/alter-role/):
+
+```mzsql
+ALTER ROLE <role> SET cluster = <cluster>;
+```
+
+Each connection that PgBouncer opens for the role then starts on that cluster,
+and clients don't need to choose a cluster. Connections to Materialize that
+PgBouncer already has open keep their cluster, so a changed default takes effect
+as PgBouncer opens new connections, or after you run `RECONNECT` in PgBouncer's
+admin console.
+
+If one role needs several clusters, for example one per shard, add `cluster` to
+[`track_extra_parameters`](https://www.pgbouncer.org/config.html#track_extra_parameters)
+(PgBouncer 1.20 or later):
+
+```ini
+[pgbouncer]
+track_extra_parameters = cluster
+```
+
+PgBouncer then keeps each client on the cluster that the client chose, even in
+transaction pooling mode (`pool_mode = transaction`). In that mode, PgBouncer
+can run each transaction of a client on a different connection to Materialize.
+
+Clients choose their cluster as on a direct connection (see [Choose a cluster
+without a transaction
+block](/serve-results/transactions/#choose-a-cluster-without-a-transaction-block)),
+with one difference. In the connection string, use the `-c` form, `options='-c
+cluster=<cluster>'` (in a URL, `options=-c%20cluster%3D<cluster>`), because
+PgBouncer 1.22 and earlier reject the `--cluster=<cluster>` form. PgBouncer 1.20
+and later accept the `-c` form, and 1.23 and later accept both forms.
+
+Without `cluster` in `track_extra_parameters`:
+
+- PgBouncer rejects a connection that sets the cluster when it connects. If
+  `options` is in `ignore_startup_parameters`, PgBouncer instead silently
+  ignores a cluster set in `options`, and the client stays on its role's default
+  cluster.
+- In transaction pooling mode, a client's `SET cluster` stays on the connection
+  to Materialize that ran it, so the setting applies to whichever clients use
+  that connection next.
+
+To check that a role default or `track_extra_parameters` takes effect, connect
+through PgBouncer and run `SHOW cluster`.
+
+{{< warning >}}
+
+Don't choose the cluster by running `SET cluster` together with each query,
+either in a transaction block (`BEGIN; SET cluster = ...; SELECT ...; COMMIT`)
+or in one query string (`SET cluster = ...; SELECT ...`). In Materialize, both
+forms run each query in a transaction, which lowers throughput and can block
+during source stalls. See [what queries in a transaction block
+cost](/serve-results/transactions/#what-queries-in-a-transaction-block-cost).
+
+{{< /warning >}}
