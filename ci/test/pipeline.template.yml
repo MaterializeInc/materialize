@@ -305,6 +305,29 @@ steps:
     agents:
       queue: builder-linux-x86_64
 
+  # Temporary opt-in benchmark for the DDIR renderer draft stack. Remove this
+  # branch-specific step before merging the experiment.
+  - id: ddir-renderer-bench
+    label: ":rust: DDIR vs legacy compute renderer"
+    if: 'build.branch == "antiguru/ddir-renderer-05-benchmark"'
+    command: bin/ci-builder run stable ci/test/run-ddir-bench.sh
+    timeout_in_minutes: 60
+    inputs:
+      - Cargo.toml
+      - Cargo.lock
+      - src/compute/**
+      - src/compute-types/**
+      - src/repr/**
+      - ci/test/run-ddir-bench.sh
+    depends_on: []
+    agents:
+      queue: builder-linux-x86_64
+    coverage: skip
+    sanitizer: skip
+    artifact_paths:
+      - ddir-results.jsonl
+      - ddir-build.jsonl
+
   - id: materialize-sdk
     label: ":rust: Materialize SDK"
     command: bin/ci-builder run stable ci/test/materialize-sdk.sh
