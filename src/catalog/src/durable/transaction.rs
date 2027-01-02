@@ -1091,7 +1091,6 @@ impl<'a> Transaction<'a> {
 
         let current_id = self
             .id_allocator
-            .items()
             .get(&IdAllocKey { name: key.clone() })
             .unwrap_or_else(|| panic!("{key} id allocator missing"))
             .next_id;
@@ -2803,7 +2802,7 @@ impl<'a> Transaction<'a> {
         }
 
         fn get_large_collection_op_updates<'a, T>(
-            collection: &'a Vec<(T::Key, Diff, Timestamp)>,
+            collection: &'a [(T::Key, Diff, Timestamp)],
             kind_fn: impl Fn(T) -> StateUpdateKind + 'a,
             op: Timestamp,
         ) -> impl Iterator<Item = (StateUpdateKind, StateDiff)> + 'a
@@ -2811,16 +2810,12 @@ impl<'a> Transaction<'a> {
             T::Key: Ord + Eq + Clone + Debug,
             T: DurableType<Value = ()>,
         {
-            collection.iter().filter_map(move |(k, diff, ts)| {
-                if *ts == op {
-                    let key = k.clone();
-                    let diff = diff.clone().try_into().expect("invalid diff");
-                    let update = DurableType::from_key_value(key, ());
-                    let kind = kind_fn(update);
-                    Some((kind, diff))
-                } else {
-                    None
-                }
+            // Events are appended in operation order, so the current op owns the suffix.
+            let start = collection.partition_point(|(_, _, ts)| *ts < op);
+            collection[start..].iter().map(move |(k, diff, _)| {
+                let diff = diff.clone().try_into().expect("invalid diff");
+                let update = DurableType::from_key_value(k.clone(), ());
+                (kind_fn(update), diff)
             })
         }
 
@@ -3741,20 +3736,12 @@ where
 
     /// Returns the current value of `k`.
     fn get(&self, k: &K) -> Option<&V> {
-        let pending = self.pending.get(k).map(Vec::as_slice).unwrap_or_default();
-        let mut updates = Vec::with_capacity(pending.len() + 1);
-        if let Some(initial) = self.initial.get(k) {
-            updates.push((initial, Diff::ONE));
+        // Replacements append the retraction before the addition, even within
+        // one op. Consolidating the history here makes repeated ID allocation quadratic.
+        match self.pending.get(k).and_then(|updates| updates.last()) {
+            Some(update) => (update.diff == Diff::ONE).then_some(&update.value),
+            None => self.initial.get(k),
         }
-        updates.extend(
-            pending
-                .into_iter()
-                .map(|TransactionUpdate { value, ts: _, diff }| (value, *diff)),
-        );
-
-        differential_dataflow::consolidation::consolidate(&mut updates);
-        assert!(updates.len() <= 1);
-        updates.into_iter().next().map(|(v, _)| v)
     }
 
     /// Returns the items viewable in the current transaction. The items are
@@ -4223,6 +4210,7 @@ mod tests {
                 .update_by_key(1i64.to_le_bytes().to_vec(), "b2".to_string(), 0)
                 .is_err()
         );
+        assert_eq!(table.get(&1i64.to_le_bytes().to_vec()).unwrap(), "a1");
     }
 
     #[mz_ore::test]
