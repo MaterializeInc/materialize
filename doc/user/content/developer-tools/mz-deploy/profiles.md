@@ -78,6 +78,56 @@ precedence over the value in `profiles.toml`.
 export MZ_PROFILE_STAGING_PASSWORD="my-secret"
 ```
 
+If authentication is turned off on a self-managed deployment, omit `password`
+from the profile.
+
+## TLS
+
+Two optional fields control TLS: `sslmode` and `sslrootcert`.
+
+`sslmode` accepts the following values, which behave as they do in
+[libpq](https://www.postgresql.org/docs/current/libpq-ssl.html#LIBPQ-SSL-PROTECTION):
+
+| Value         | Encrypt    | Verify certificate chain | Verify hostname |
+|---------------|------------|--------------------------|-----------------|
+| `disable`     | No         | No                       | No              |
+| `prefer`      | If offered | No                       | No              |
+| `require`     | Yes        | No                       | No              |
+| `verify-ca`   | Yes        | Yes                      | No              |
+| `verify-full` | Yes        | Yes                      | Yes             |
+
+If you don't set `sslmode`, mz-deploy uses `prefer` for loopback hosts
+(`localhost`, `127.0.0.0/8`, `::1`) and `require` for every other host.
+
+{{< note >}}
+If your self-managed deployment has TLS turned off and you connect to it through
+a non-loopback host, set `sslmode = "disable"`. Otherwise, the default
+`require` fails to connect.
+
+```toml
+[default]
+host = "10.0.28.138"
+port = 31798
+username = "materialize"
+sslmode = "disable"
+```
+{{< /note >}}
+
+`sslrootcert` is an optional path to a CA bundle in PEM format, used only by
+`verify-ca` and `verify-full`. When set, it is the only trusted CA. When unset,
+`verify-full` uses the platform's root certificates, and `verify-ca` fails.
+
+```toml
+[staging]
+host = "mz.internal.example.com"
+username = "deploy_bot"
+password = "${STAGING_PASSWORD}"
+sslmode = "verify-full"
+sslrootcert = "/etc/ssl/internal-ca.pem"
+```
+
+`mz-deploy sql` passes the same settings to `psql`.
+
 ## Profile suffixes
 
 Set `profile_suffix` in `project.toml` to rename databases and clusters when
