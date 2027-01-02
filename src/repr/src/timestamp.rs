@@ -515,6 +515,26 @@ impl differential_dataflow::lattice::Lattice for Timestamp {
     }
 }
 
+// The experimental DDIR renderer works with the same event timestamps (not
+// a new scope or host clock). A Materialize timestamp has exactly one lane.
+impl ddir::runtime::col_times::Lanes for Timestamp {
+    fn coordinates(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::once(self.internal)
+    }
+
+    fn from_coordinates(mut coords: impl Iterator<Item = u64>) -> Self {
+        let timestamp = Self::new(coords.next().unwrap_or(0));
+        assert!(coords.all(|coord| coord == 0), "non-root DDIR timestamp");
+        timestamp
+    }
+}
+
+impl ddir::runtime::col_times::LaneSummary for Timestamp {
+    fn lane_steps(&self) -> (Option<usize>, Vec<u64>) {
+        (None, vec![self.internal])
+    }
+}
+
 impl mz_persist_types::Codec64 for Timestamp {
     fn codec_name() -> String {
         u64::codec_name()

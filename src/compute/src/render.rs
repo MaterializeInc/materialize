@@ -179,6 +179,8 @@ use mz_timely_util::columnar::consolidate::ConsolidatingColumnBuilder;
 
 pub(crate) mod columnar;
 pub mod context;
+#[cfg(test)]
+mod ddir;
 pub(crate) mod errors;
 mod flat_map;
 mod join;
