@@ -239,9 +239,13 @@ Branches are `mgree-<name>`, worktrees `~/<name>`.
   batches in order. Neither set is durable: after a crash, the open removes
   dropped items' records as stale and reports pending pins lost, and the
   backfill writes them.
-- `use-catalog-store-instead-of-files` still sends one `update` per DDL
-  without waiting, so it does not bound the queue. Land this before pinning is
-  enabled in production.
+- `use-catalog-store-instead-of-files` sends one `update` per DDL without
+  waiting, so it does not bound the queue. This PR fixes that, so land it
+  before pinning is enabled in production.
+- Items whose newest record is at an older LIR version, and readable and
+  instantiable, are not queued: that version's migration is
+  `write-pins-at-promotion`'s. An unreadable or unusable record at any version
+  is overwritten with the running plan.
 - Tests: a boot with an empty store backfills every existing item. Restore
   the assertions this PR's predecessor dropped: `test_pinned_plans` checks
   the control's corrupt record is repinned with its fresh plan (reading
