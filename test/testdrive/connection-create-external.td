@@ -221,6 +221,58 @@ contains:Address resolved to a private IP
   ) WITH (VALIDATE = true);
 contains:Address resolved to a private IP
 
+# Iceberg catalog connections send requests to the catalog URL. IP literals are
+# caught before connecting, and hostnames when they are resolved.
+> CREATE SECRET iceberg_external_credential AS 'id:secret'
+
+! CREATE CONNECTION iceberg_private_v4 TO ICEBERG CATALOG (
+    CATALOG TYPE = 'rest',
+    URL = 'http://127.0.0.1:1/',
+    CREDENTIAL = SECRET iceberg_external_credential,
+    WAREHOUSE = 'unused'
+  ) WITH (VALIDATE = true);
+contains:Address resolved to a private IP
+
+! CREATE CONNECTION iceberg_private_v6 TO ICEBERG CATALOG (
+    CATALOG TYPE = 'rest',
+    URL = 'http://[::1]:1/',
+    CREDENTIAL = SECRET iceberg_external_credential,
+    WAREHOUSE = 'unused'
+  ) WITH (VALIDATE = true);
+contains:Address resolved to a private IP
+
+! CREATE CONNECTION iceberg_private_hostname TO ICEBERG CATALOG (
+    CATALOG TYPE = 'rest',
+    URL = 'http://localhost:1/',
+    CREDENTIAL = SECRET iceberg_external_credential,
+    WAREHOUSE = 'unused'
+  ) WITH (VALIDATE = true);
+contains:Address resolved to a private IP
+
+# The token endpoint is checked separately from the catalog URL.
+! CREATE CONNECTION iceberg_private_oauth TO ICEBERG CATALOG (
+    CATALOG TYPE = 'rest',
+    URL = 'https://8.8.8.8/',
+    CREDENTIAL = SECRET iceberg_external_credential,
+    OAUTH2 SERVER URL = 'http://127.0.0.1:1/token',
+    WAREHOUSE = 'unused'
+  ) WITH (VALIDATE = true);
+contains:OAUTH2 SERVER URL for Iceberg catalog is not resolvable to an external address
+
+> CREATE CONNECTION iceberg_external_aws TO AWS (
+    ACCESS KEY ID = 'unused',
+    SECRET ACCESS KEY = SECRET aws_ssrf_secret,
+    REGION = 'us-east-1'
+  ) WITH (VALIDATE = false);
+
+! CREATE CONNECTION iceberg_private_s3tables TO ICEBERG CATALOG (
+    CATALOG TYPE = 's3tablesrest',
+    URL = 'http://127.0.0.1:1/iceberg',
+    WAREHOUSE = 'arn:aws:s3tables:us-east-1:123456789012:bucket/unused',
+    AWS CONNECTION = iceberg_external_aws
+  ) WITH (VALIDATE = true);
+contains:Address resolved to a private IP
+
 # A GCP connection validates by POSTing to the `token_uri` from the
 # service-account-key JSON. gcp_auth issues that request verbatim, bypassing the
 # resolve_address / ENFORCE_EXTERNAL_ADDRESSES path the connections above use, so
@@ -263,6 +315,15 @@ ALTER SYSTEM SET storage_enforce_external_addresses = false
 contains:Connection refused
 
 > CREATE CONNECTION kafka_private TO KAFKA (BROKER '${testdrive.kafka-addr}', SECURITY PROTOCOL PLAINTEXT) WITH (VALIDATE = true)
+
+# Nothing listens on this port, so the request itself fails.
+! CREATE CONNECTION iceberg_private_v4 TO ICEBERG CATALOG (
+    CATALOG TYPE = 'rest',
+    URL = 'http://127.0.0.1:1/',
+    CREDENTIAL = SECRET iceberg_external_credential,
+    WAREHOUSE = 'unused'
+  ) WITH (VALIDATE = true);
+contains:failed to list namespaces
 
 # Unlike the resolve_address checks above, the GCP allowlist is unconditional --
 # it does not consult storage_enforce_external_addresses. With enforcement now
