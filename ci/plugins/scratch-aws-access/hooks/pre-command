@@ -18,15 +18,30 @@ ci_unimportant_heading "Assuming scratch AWS role"
 # Tag the session with the CI job ID so CloudTrail can attribute it.
 source_identity="${BUILDKITE_JOB_ID:-${GITHUB_RUN_ID:-unknown}}"
 
-creds=$(aws sts assume-role --role-arn "$AWS_SCRATCH_ROLE_ARN" --duration-seconds 43200 --role-session-name ci --source-identity "$source_identity")
+if [[ "${BUILDKITE_PLUGIN_SCRATCH_AWS_ACCESS_REFRESH:-false}" == "true" ]]; then
+    # The replay itself takes the maximum STS session duration. Let the SDK
+    # renew from the agent's instance profile through teardown. This file is
+    # mounted in ci-builder and contains no credentials.
+    mkdir -p "$HOME/.kube"
+    cat > "$HOME/.kube/scratch-config" <<EOF
+[default]
+credential_process = env -u AWS_CONFIG_FILE aws sts assume-role --role-arn $AWS_SCRATCH_ROLE_ARN --duration-seconds 43200 --role-session-name ci --source-identity $source_identity --output json --query 'merge(Credentials, \`{"Version":1}\`)'
+EOF
+    unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+    export AWS_CONFIG_FILE="$HOME/.kube/scratch-config"
+    export CI_SCRATCH_AWS_CONFIG_FILE=/kube/scratch-config
+    [[ "$(aws sts get-caller-identity --query Account --output text)" == "$(cut -d : -f5 <<< "$AWS_SCRATCH_ROLE_ARN")" ]]
+else
+    creds=$(aws sts assume-role --role-arn "$AWS_SCRATCH_ROLE_ARN" --duration-seconds 43200 --role-session-name ci --source-identity "$source_identity")
 
-AWS_ACCESS_KEY_ID=$(jq -r '.Credentials.AccessKeyId' <<< "$creds")
-AWS_SECRET_ACCESS_KEY=$(jq -r '.Credentials.SecretAccessKey' <<< "$creds")
-AWS_SESSION_TOKEN=$(jq -r '.Credentials.SessionToken' <<< "$creds")
+    AWS_ACCESS_KEY_ID=$(jq -r '.Credentials.AccessKeyId' <<< "$creds")
+    AWS_SECRET_ACCESS_KEY=$(jq -r '.Credentials.SecretAccessKey' <<< "$creds")
+    AWS_SESSION_TOKEN=$(jq -r '.Credentials.SessionToken' <<< "$creds")
 
-export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_DEFAULT_REGION
+    export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_DEFAULT_REGION
 
-echo "Role ARN: $AWS_SCRATCH_ROLE_ARN"
-echo "AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID"
-echo "AWS_SECRET_ACCESS_KEY=(${#AWS_SECRET_ACCESS_KEY} chars)"
-echo "AWS_SESSION_TOKEN=(${#AWS_SESSION_TOKEN} chars)"
+    echo "Role ARN: $AWS_SCRATCH_ROLE_ARN"
+    echo "AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID"
+    echo "AWS_SECRET_ACCESS_KEY=(${#AWS_SECRET_ACCESS_KEY} chars)"
+    echo "AWS_SESSION_TOKEN=(${#AWS_SESSION_TOKEN} chars)"
+fi

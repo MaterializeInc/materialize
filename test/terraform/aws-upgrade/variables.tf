@@ -76,3 +76,15 @@ variable "k8s_apiserver_authorized_networks" {
     error_message = "All k8s_apiserver_authorized_networks valid IPv4 CIDR notation (e.g., '10.0.0.0/16' or '0.0.0.0/0')."
   }
 }
+
+variable "replay" {
+  description = "Enable the large replay configuration with these system parameters"
+  type        = object({ system_parameters = map(string), broker_image = string, client_image = string })
+  default     = null
+}
+
+variable "manual_promotion" {
+  description = "Wait for the test to trigger promotion after catch-up"
+  type        = bool
+  default     = false
+}

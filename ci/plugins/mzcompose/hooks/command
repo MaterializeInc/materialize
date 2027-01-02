@@ -395,7 +395,7 @@ cleanup() {
   fi
 
   case "$BUILDKITE_STEP_KEY" in
-    terraform-aws|terraform-aws-upgrade|terraform-gcp|terraform-azure)
+    terraform-aws|terraform-aws-upgrade|large-workload-upgrade|terraform-gcp|terraform-azure)
       # Docker forwards cancellation into the container despite the shell's
       # trap. Ignore it there too so cleanup can finish terraform destroy.
       if ! bin/ci-builder run "$builder" env --ignore-signal=TERM,INT \

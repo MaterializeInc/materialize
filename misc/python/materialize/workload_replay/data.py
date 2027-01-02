@@ -104,8 +104,8 @@ def _copy_chunk(
 
 
 def _kafka_chunk(
-    kafka_port: int,
-    sr_port: int,
+    kafka_addr: str,
+    registry_addr: str,
     topic: str,
     debezium: bool,
     value_format: str,
@@ -121,15 +121,15 @@ def _kafka_chunk(
     ]
 
     if value_format == "json":
-        produce_json(make_kafka_producer(kafka_port), topic, columns, rng, num_rows)
+        produce_json(make_kafka_producer(kafka_addr), topic, columns, rng, num_rows)
         return num_rows
 
     producer, serializer, key_serializer, sctx, ksctx, col_names = get_kafka_objects(
         topic,
         tuple(columns),
         debezium,
-        sr_port,
-        kafka_port,
+        registry_addr,
+        kafka_addr,
     )
 
     now_ms = int(time.time() * 1000)
@@ -277,7 +277,7 @@ def create_initial_data_requiring_mz(
 ) -> bool:
     """Create initial data that requires Materialize to be running (tables, webhooks)."""
     mz_conn = {
-        "host": "127.0.0.1",
+        "host": c.host("materialized"),
         "port": c.port("materialized", 6877),
         "user": "mz_system",
         "password": "materialize",
@@ -380,7 +380,7 @@ def create_initial_data_external(
                                 ref_t,
                             ) = get_postgres_reference_db_schema_table(child)
                             conn = {
-                                "host": "127.0.0.1",
+                                "host": c.host("postgres"),
                                 "port": port("postgres"),
                                 "user": "postgres",
                                 "password": "postgres",
@@ -407,8 +407,8 @@ def create_initial_data_external(
                                 pool,
                                 _kafka_chunk,
                                 (
-                                    port("kafka"),
-                                    port("schema-registry"),
+                                    f"{c.host('kafka')}:{port('kafka')}",
+                                    f"{c.host('schema-registry')}:{port('schema-registry')}",
                                     topic,
                                     debezium,
                                     value_format,

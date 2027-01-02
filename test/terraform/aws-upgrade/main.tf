@@ -17,10 +17,11 @@ resource "random_password" "db_password" {
 module "networking" {
   source = "git::https://github.com/MaterializeInc/materialize-terraform-self-managed.git//aws/modules/networking?ref=v19.4.0"
 
-  name_prefix          = var.name_prefix
-  vpc_cidr             = "10.0.0.0/16"
-  availability_zones   = ["us-east-1a", "us-east-1b"]
-  private_subnet_cidrs = ["10.0.1.0/24", "10.0.2.0/24"]
+  name_prefix        = var.name_prefix
+  vpc_cidr           = "10.0.0.0/16"
+  availability_zones = ["us-east-1a", "us-east-1b"]
+  # Two generations exceed 520 replica pods, before the CNI reserves spare IPs.
+  private_subnet_cidrs = var.replay == null ? ["10.0.1.0/24", "10.0.2.0/24"] : ["10.0.16.0/20", "10.0.32.0/20"]
   public_subnet_cidrs  = ["10.0.101.0/24", "10.0.102.0/24"]
   enable_vpc_endpoints = true
   tags                 = var.tags
@@ -255,11 +256,14 @@ module "self_signed_cluster_issuer" {
 module "database" {
   source = "git::https://github.com/MaterializeInc/materialize-terraform-self-managed.git//aws/modules/database?ref=v19.4.0"
 
-  name_prefix               = var.name_prefix
-  postgres_version          = "15"
-  instance_class            = "db.t3.large"
-  allocated_storage         = 20
-  max_allocated_storage     = 100
+  name_prefix      = var.name_prefix
+  postgres_version = "15"
+  # The captured catalog alone saturated two burstable vCPUs before adding
+  # the generated clusters or starting the second generation.
+  instance_class            = var.replay == null ? "db.t3.large" : "db.r7g.4xlarge"
+  storage_type              = var.replay == null ? null : "gp3"
+  allocated_storage         = var.replay == null ? 20 : 100
+  max_allocated_storage     = var.replay == null ? 100 : 500
   database_name             = "materialize"
   database_username         = "materialize"
   database_password         = random_password.db_password.result
@@ -328,6 +332,10 @@ module "operator" {
       args = {
         enableLicenseKeyChecks = true
       }
+      clusters = var.replay == null ? {} : {
+        defaultReplicationFactor = { system = 1, probe = 1 }
+        defaultSizes             = { system = "100cc", catalogServer = "100cc" }
+      }
     }
   }
 
@@ -361,6 +369,18 @@ module "materialize_instance" {
   persist_backend_url  = local.persist_backend_url
 
   environmentd_version = var.environmentd_version
+
+  # Two generations of 272 user replicas at eight connections per pool
+  # leave headroom for system processes under the 5,000 connection cap.
+  system_parameters = var.replay == null ? {} : merge(var.replay.system_parameters, {
+    persist_consensus_connection_pool_max_size = "8"
+  })
+  cpu_request    = var.replay != null ? "4" : null
+  memory_request = var.replay != null ? "31Gi" : null
+  memory_limit   = var.replay != null ? "32Gi" : null
+  # The initial install needs automatic promotion. The replay starts the
+  # cutover timer after the operator has caught up with the old generation.
+  rollout_strategy = var.manual_promotion ? "ManuallyPromote" : "WaitUntilReady"
 
   # Rollout configuration
   force_rollout   = var.force_rollout
@@ -449,8 +469,8 @@ locals {
   ami_selector_terms = [{ "alias" : "bottlerocket@latest" }]
 
   instance_types_base        = ["t4g.medium"]
-  instance_types_generic     = ["t4g.xlarge"]
-  instance_types_materialize = ["r7gd.2xlarge"]
+  instance_types_generic     = var.replay == null ? ["t4g.xlarge"] : ["m7g.4xlarge"]
+  instance_types_materialize = var.replay == null ? ["r7gd.2xlarge"] : ["r7gd.2xlarge", "r7gd.4xlarge", "r7gd.8xlarge"]
 
   nodeclass_name_generic     = "generic"
   nodeclass_name_materialize = "materialize"
