@@ -32,13 +32,29 @@ export type Region =
   | { regionInfo?: null; regionState: "disabled" };
 export type RegionInfo = NonNullable<Region["regionInfo"]>;
 export type RegionRequest = components["schemas"]["RegionRequest"];
-/** A BYOC stack: the customer's cluster. Not one of the console's own stacks. */
-export type ByocStack = components["schemas"]["StackResponse"];
-export type ByocStacks = components["schemas"]["Paginated_StackResponse"];
+/** Global APIs without stack SSO support omit `oidcProviders`. */
+export type ByocStack = Omit<
+  components["schemas"]["StackResponse"],
+  "oidcProviders"
+> & {
+  oidcProviders?: ByocOidcProvider[];
+};
+export type ByocStacks = Omit<
+  components["schemas"]["Paginated_StackResponse"],
+  "data"
+> & {
+  data: ByocStack[];
+};
 export type CreateByocStackRequest =
   components["schemas"]["CreateStackRequest"];
 /** The outputs of the customer's GCP grant module. */
 export type ByocStackGrant = components["schemas"]["GcpGrantRequest"];
+export type UpdateByocStackRequest =
+  components["schemas"]["UpdateStackRequest"];
+/** An IdP users sign in to a BYOC stack with. Never carries the client secret. */
+export type ByocOidcProvider = components["schemas"]["OidcProviderResponse"];
+export type ByocOidcProviderRequest =
+  components["schemas"]["OidcProviderRequest"];
 export type CreditBlock = components["schemas"]["CreditBlock"];
 export type CostBreakdownAccount =
   components["schemas"]["CostBreakdownAccount"];
@@ -216,7 +232,7 @@ export async function listByocStacks(
     headers,
     ...options,
   });
-  return handleOpenApiResponseWithBody(data, response);
+  return handleOpenApiResponseWithBody<ByocStacks>(data, response);
 }
 
 export async function getByocStack(
@@ -230,7 +246,7 @@ export async function getByocStack(
     headers,
     ...options,
   });
-  return handleOpenApiResponseWithBody(data, response);
+  return handleOpenApiResponseWithBody<ByocStack>(data, response);
 }
 
 export async function createByocStack(
@@ -256,6 +272,23 @@ export async function grantByocStack(
   const { data, response } = await getClient().POST("/api/stack/{name}/grant", {
     params: { path: { name } },
     body: grant,
+    signal: requestOptions?.signal,
+    headers,
+    ...options,
+  });
+  return handleOpenApiResponseWithBody(data, response);
+}
+
+/** Updates a BYOC stack. A field left out of `body` keeps its value. */
+export async function updateByocStack(
+  name: string,
+  body: UpdateByocStackRequest,
+  requestOptions: OpenApiRequestOptions = {},
+) {
+  const { headers, ...options } = requestOptions;
+  const { data, response } = await getClient().PATCH("/api/stack/{name}", {
+    params: { path: { name } },
+    body,
     signal: requestOptions?.signal,
     headers,
     ...options,

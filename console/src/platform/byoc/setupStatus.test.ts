@@ -40,6 +40,7 @@ const stack = (overrides: Partial<ByocStack>): ByocStack => ({
   deploymentMode: "Byoc",
   createdAt: RECENTLY,
   externalId: "4f8e2c1a-9b3d-4e6f-8a2b-1c3d5e7f9a0b",
+  oidcProviders: [],
   ...overrides,
 });
 

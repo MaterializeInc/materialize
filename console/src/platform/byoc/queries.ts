@@ -20,6 +20,7 @@ import {
   buildQueryKeyPart,
 } from "~/api/buildQueryKeySchema";
 import {
+  ByocOidcProviderRequest,
   ByocStack,
   ByocStackGrant,
   createByocStack,
@@ -29,6 +30,7 @@ import {
   getRegion,
   grantByocStack,
   listByocStacks,
+  updateByocStack,
 } from "~/api/cloudGlobalApi";
 
 import { deriveByocEnvironmentStatus, isStackNotFound } from "./setupStatus";
@@ -133,6 +135,32 @@ export function useGrantByocStack() {
       return response.data;
     },
     onSuccess: (stack) => cacheStack(queryClient, stack),
+  });
+}
+
+/** Serialize local edits because each PATCH replaces the entire list. */
+export function useSetByocStackOidcProviders(name: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    scope: { id: `byoc-oidc-${name}` },
+    mutationFn: async (
+      change: (
+        providers: ByocStack["oidcProviders"],
+      ) => ByocOidcProviderRequest[],
+    ) => {
+      const current = await getByocStack(name);
+      const response = await updateByocStack(name, {
+        oidcProviders: change(current.data.oidcProviders),
+      });
+      return response.data;
+    },
+    onSuccess: async (stack) => {
+      // A poll that started before the write would put the old list back.
+      await queryClient.cancelQueries({
+        queryKey: byocQueryKeys.stack(stack.name),
+      });
+      return cacheStack(queryClient, stack);
+    },
   });
 }
 

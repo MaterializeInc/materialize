@@ -18,6 +18,7 @@ import {
   DailyCostBreakdown,
   Invoice,
   Organization,
+  UpdateByocStackRequest,
 } from "~/api/cloudGlobalApi";
 
 export const buildCloudRegionsReponse = (
@@ -109,6 +110,7 @@ export const buildByocStack = (
   deploymentMode: "Byoc",
   createdAt: new Date().toISOString(),
   externalId: "4f8e2c1a-9b3d-4e6f-8a2b-1c3d5e7f9a0b",
+  oidcProviders: [],
   ...overrides,
 });
 
@@ -153,5 +155,22 @@ export const buildGrantByocStackResponse = (
       { status: options.status ?? 200 },
     ),
   );
+
+export const buildUpdateByocStackResponse = (options: {
+  stack: ByocStack;
+  status?: number;
+  onRequest?: (body: UpdateByocStackRequest) => void;
+}) =>
+  http.patch("*/api/stack/:name", async ({ request }) => {
+    const body = (await request.json()) as UpdateByocStackRequest;
+    options.onRequest?.(body);
+    if (options.status)
+      return new HttpResponse(null, { status: options.status });
+    const oidcProviders =
+      body.oidcProviders?.map(
+        ({ clientSecret: _clientSecret, ...provider }) => provider,
+      ) ?? options.stack.oidcProviders;
+    return HttpResponse.json({ ...options.stack, oidcProviders });
+  });
 
 export default [buildCloudRegionsReponse(), buildCloudOrganizationsResponse()];
