@@ -2348,6 +2348,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
+name = "corgi"
+version = "0.1.0"
+source = "git+https://github.com/frankmcsherry/WIP?rev=2751e04e8501d47b33219be23049bf4afa7a4428#2751e04e8501d47b33219be23049bf4afa7a4428"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "cpp_demangle"
 version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3050,8 +3058,7 @@ checksum = "56254986775e3233ffa9c4d7d3faaf6d36a2c09d30b20687e9f88bc8bafc16c8"
 [[package]]
 name = "differential-dataflow"
 version = "0.26.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2bddee91b038f304e97407f67cf7eeb55d50056a39da5dc81a7aea19114388a"
+source = "git+https://github.com/antiguru/differential-dataflow.git?rev=589fe6b15659932e3bfed5e367d93cb169775535#589fe6b15659932e3bfed5e367d93cb169775535"
 dependencies = [
  "columnar",
  "columnation",
@@ -3065,8 +3072,7 @@ dependencies = [
 [[package]]
 name = "differential-dogs3"
 version = "0.26.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ff320ea107c9bcfcc4932d7361987677b46b10410dd2899a928c538a75545c4"
+source = "git+https://github.com/antiguru/differential-dataflow.git?rev=589fe6b15659932e3bfed5e367d93cb169775535#589fe6b15659932e3bfed5e367d93cb169775535"
 dependencies = [
  "differential-dataflow",
  "serde",
@@ -5041,6 +5047,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bb03732005da905c88227371639bf1ad885cc712789c011c31c5fb3ab3ccf02"
 
 [[package]]
+name = "interactive"
+version = "0.1.0"
+source = "git+https://github.com/antiguru/differential-dataflow.git?rev=589fe6b15659932e3bfed5e367d93cb169775535#589fe6b15659932e3bfed5e367d93cb169775535"
+dependencies = [
+ "columnar",
+ "corgi",
+ "differential-dataflow",
+ "differential-dogs3",
+ "serde",
+ "smallvec",
+ "timely",
+]
+
+[[package]]
 name = "inventory"
 version = "0.3.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6947,6 +6967,7 @@ dependencies = [
  "differential-dogs3",
  "fail",
  "futures",
+ "interactive",
  "itertools 0.16.0",
  "lgalloc",
  "mz-alloc-default",
@@ -8427,6 +8448,7 @@ dependencies = [
  "differential-dataflow",
  "enum-kinds",
  "insta",
+ "interactive",
  "itertools 0.16.0",
  "mz-alloc-default",
  "mz-bench-util",

@@ -15,6 +15,7 @@ async-stream.workspace = true
 chrono.workspace = true
 columnar.workspace = true
 columnation.workspace = true
+ddir.workspace = true
 differential-dataflow.workspace = true
 differential-dogs3.workspace = true
 fail.workspace = true

@@ -42,6 +42,7 @@ chrono.workspace = true
 compact_bytes.workspace = true
 const-hex.workspace = true
 dec = { workspace = true, features = ["serde"] }
+ddir.workspace = true
 differential-dataflow.workspace = true
 enum-kinds.workspace = true
 itertools.workspace = true

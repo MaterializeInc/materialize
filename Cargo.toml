@@ -360,6 +360,7 @@ deadpool = { version = "0.13.1", default-features = false, features = ["managed"
 deadpool-postgres = "0.15.0"
 dec = "0.4.9"
 derivative = "2.2.0"
+ddir = { package = "interactive", git = "https://github.com/antiguru/differential-dataflow.git", rev = "589fe6b15659932e3bfed5e367d93cb169775535", default-features = false }
 differential-dataflow = "0.26.0"
 differential-dogs3 = "0.26.0"
 digest = "0.11.3"
@@ -699,6 +700,10 @@ debug-assertions = true
 # merged), after which point it becomes impossible to build that historical
 # version of Materialize.
 [patch.crates-io]
+# Experimental draft DDIR stack; replace with merged upstream revision before merging.
+differential-dataflow = { git = "https://github.com/antiguru/differential-dataflow.git", rev = "589fe6b15659932e3bfed5e367d93cb169775535" }
+differential-dogs3 = { git = "https://github.com/antiguru/differential-dataflow.git", rev = "589fe6b15659932e3bfed5e367d93cb169775535" }
+
 # Waiting on https://github.com/sfackler/rust-postgres/pull/752.
 postgres = { git = "https://github.com/MaterializeInc/rust-postgres", rev = "0a2c9f9ec9f323dc7dd6553782bc3f18d9d6bb00" }
 tokio-postgres = { git = "https://github.com/MaterializeInc/rust-postgres", rev = "0a2c9f9ec9f323dc7dd6553782bc3f18d9d6bb00" }

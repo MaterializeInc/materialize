@@ -371,3 +371,9 @@ unknown-registry = "deny"
 # have permissions to create a fork in the MaterializeInc organization, ask in
 # #eng-infra on Slack.
 allow-org = { github = ["MaterializeInc"] }
+
+# Draft-only DDIR experiment. Remove these exceptions before merging.
+allow-git = [
+    "https://github.com/antiguru/differential-dataflow.git",
+    "https://github.com/frankmcsherry/WIP",
+]
