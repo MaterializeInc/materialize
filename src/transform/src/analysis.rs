@@ -1412,7 +1412,7 @@ mod cardinality {
     use ordered_float::OrderedFloat;
     use tracing::{error, warn};
 
-    use super::{Analysis, Arity, SubtreeSize, UniqueKeys};
+    use super::{Analysis, Arity, UniqueKeys};
 
     /// Compute the estimated cardinality of each subtree of a [MirRelationExpr] from the bottom up.
     #[allow(missing_debug_implementations)]
@@ -1869,7 +1869,6 @@ mod cardinality {
         ) -> Self::Value {
             use MirRelationExpr::*;
 
-            let sizes = depends.as_view().results::<SubtreeSize>();
             let arity = depends.as_view().results::<Arity>();
             let keys = depends.as_view().results::<UniqueKeys>();
 
@@ -1925,21 +1924,22 @@ mod cardinality {
                     let mut unique_columns = BTreeMap::new();
                     let mut key_offset = 0;
 
-                    let mut offset = 1;
-                    for idx in 0..inputs.len() {
-                        let input = results[index - offset];
-                        input_results.push(input);
+                    // Visit children in input order so the column offsets agree
+                    // with the global column numbering in the join equivalences.
+                    let children = depends
+                        .children_of_rev(index, inputs.len())
+                        .collect::<Vec<_>>();
+                    for (idx, child) in children.into_iter().rev().enumerate() {
+                        input_results.push(results[child]);
 
-                        let arity = arity[index - offset];
-                        let keys = &keys[index - offset];
+                        let arity = arity[child];
+                        let keys = &keys[child];
                         for key in keys {
                             if key.len() == 1 {
                                 unique_columns.insert(key_offset + key[0], idx);
                             }
                         }
                         key_offset += arity;
-
-                        offset += &sizes[index - offset];
                     }
 
                     self.join(equivalences, implementation, unique_columns, input_results)
@@ -1974,6 +1974,64 @@ mod cardinality {
             match self {
                 CardinalityEstimate::Estimate(OrderedFloat(estimate)) => write!(f, "{estimate}"),
                 CardinalityEstimate::Unknown => write!(f, "<UNKNOWN>"),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use mz_repr::optimize::OptimizerFeatures;
+        use mz_repr::{ReprRelationType, ReprScalarType};
+
+        use crate::analysis::DerivedBuilder;
+
+        use super::*;
+
+        #[mz_ore::test]
+        fn join_cardinality_uses_input_order() {
+            // A has two columns and no known keys. B has three columns and a
+            // unique key on its first column.
+            let a_id = GlobalId::User(1);
+            let b_id = GlobalId::User(2);
+            // Include a nontrivial subtree to exercise the child offsets too.
+            let a = MirRelationExpr::global_get(
+                a_id,
+                ReprRelationType::new(vec![ReprScalarType::Int64.nullable(false); 2]),
+            )
+            .project(vec![1, 0]);
+            let b = MirRelationExpr::global_get(
+                b_id,
+                ReprRelationType::new(vec![ReprScalarType::Int64.nullable(false); 3])
+                    .with_keys(vec![vec![0]]),
+            );
+            let features = OptimizerFeatures::default();
+
+            // Test both input orders, first joining on B's unique key and
+            // then on a non-key column. A reversal of the child offsets can
+            // both miss uniqueness and infer it for the wrong column.
+            for (a_col, b_col, expected) in [(1, 0, 100), (0, 1, 1_000)] {
+                for (inputs, equivalences) in [
+                    (
+                        vec![a.clone(), b.clone()],
+                        vec![vec![(0, a_col), (1, b_col)]],
+                    ),
+                    (
+                        vec![b.clone(), a.clone()],
+                        vec![vec![(0, b_col), (1, a_col)]],
+                    ),
+                ] {
+                    let join = MirRelationExpr::join(inputs, equivalences);
+                    let mut builder = DerivedBuilder::new(&features);
+                    builder.require(Cardinality::with_stats(BTreeMap::from([
+                        (a_id, 100),
+                        (b_id, 10),
+                    ])));
+                    let derived = builder.visit(&join);
+                    assert_eq!(
+                        derived.as_view().value::<Cardinality>().unwrap().rounded(),
+                        Some(expected)
+                    );
+                }
             }
         }
     }
