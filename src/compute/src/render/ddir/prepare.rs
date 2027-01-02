@@ -15,6 +15,7 @@ use ddir::embedding::{self, PreparedProgram, corgi::Shape};
 use ddir::ir::LinearOp;
 use ddir::scope_ir::{Export, Import, Item, Node, Program, Ref, Scope, Source};
 use mz_compute_types::dataflows::RenderDataflowDescription;
+use mz_compute_types::plan::join::{JoinClosure, JoinPlan};
 use mz_compute_types::plan::render_plan::{Expr, LetFreePlan, RenderPlan};
 use mz_compute_types::plan::scalar::LirScalarExpr;
 use mz_compute_types::plan::{ArrangementStrategy, AvailableCollections, GetPlan, LirId};
@@ -420,7 +421,10 @@ impl Builder {
                 }
                 self.arrange_forms(relation, forms, &label)
             }
-            Expr::Join { .. } => Err("Join".into()),
+            Expr::Join { inputs, plan } => {
+                let relations = inputs.into_iter().map(input).collect::<Result<Vec<_>>>()?;
+                self.join(relations, plan, &label)
+            }
             Expr::FlatMap { .. } => Err("FlatMap".into()),
             Expr::Reduce { .. } => Err("Reduce".into()),
             Expr::TopK { .. } => Err("TopK".into()),
@@ -560,6 +564,150 @@ impl Builder {
                 return Err("noncanonical arrangement permutation or thinning".into());
             }
             relation.arrangements.insert(key, arr);
+        }
+        Ok(relation)
+    }
+
+    fn join(&mut self, relations: Vec<Relation>, plan: JoinPlan, label: &str) -> Result<Relation> {
+        let JoinPlan::Linear(plan) = plan else {
+            return Err("delta join".into());
+        };
+        if relations.len() != 2 || plan.stage_plans.len() != 1 {
+            return Err("multiway linear join".into());
+        }
+        let stage = &plan.stage_plans[0];
+        if stage.lookup_relation == plan.source_relation {
+            return Err("invalid join input".into());
+        }
+        let mut stream = relations
+            .get(plan.source_relation)
+            .cloned()
+            .ok_or("invalid join source")?;
+        let lookup = relations
+            .get(stage.lookup_relation)
+            .ok_or("invalid join lookup")?;
+        if let Some(initial) = &plan.initial_closure {
+            if !initial.ready_equivalences.is_empty() {
+                return Err("join initial equivalences".into());
+            }
+            let (reference, schema, paths) = match &plan.source_key {
+                Some(key) => self.arrangement_input(&stream, key)?,
+                None => (
+                    stream.rows.clone(),
+                    stream.schema.clone(),
+                    raw_paths(stream.schema.len()),
+                ),
+            };
+            stream = self.scalar_mfp(
+                reference,
+                &schema,
+                &paths,
+                &initial.before,
+                stream.errors,
+                format!("{label}: initial"),
+            )?;
+        } else if let Some(key) = &plan.source_key {
+            // With no initial closure the source arrangement is fed straight to
+            // the join, so its key must be the stage's stream key.
+            if key != &stage.stream_key {
+                return Err("join source arrangement differs from stream key".into());
+            }
+        }
+        let left = self.arrangement(&stream, &stage.stream_key, label)?;
+        let right = lookup
+            .arrangements
+            .get(&stage.lookup_key)
+            .ok_or("join lookup arrangement absent")?;
+        if left.thinning != stage.stream_thinning {
+            return Err("join stream thinning".into());
+        }
+        let keys = select(&stream.schema, &left.key)?;
+        if keys != select(&lookup.schema, &right.key)? {
+            return Err("join key type mismatch".into());
+        }
+        let mut schema = keys;
+        schema.extend(select(&stream.schema, &left.thinning)?);
+        schema.extend(select(&lookup.schema, &right.thinning)?);
+        let paths = (0..left.key.len())
+            .map(|i| vec![0, i])
+            .chain((0..left.thinning.len()).map(|i| vec![1, i]))
+            .chain((0..right.thinning.len()).map(|i| vec![2, i]))
+            .collect::<Vec<_>>();
+        let JoinClosure {
+            ready_equivalences,
+            before,
+        } = &stage.closure;
+        // The physical join already coalesces the two copies of its key. The
+        // remaining equivalences may therefore be repeats of one column. Only
+        // such infallible, tautological comparisons may be discarded; others
+        // (including computed expressions) require additional semantics.
+        let trivially_equated = ready_equivalences.iter().all(|class| {
+            matches!(class.first(), Some(LirScalarExpr::Column(col, _)) if *col < schema.len())
+                && class.iter().all(|expr| Some(expr) == class.first())
+        });
+        if !trivially_equated {
+            return Err("nontrivial join stage equivalences".into());
+        }
+        let errors = self.error(Errors::Concat(vec![stream.errors, lookup.errors]));
+        let mut relation = match scalar::compile_projection(before, &schema, &paths, &[]) {
+            Ok((projection, schema)) => {
+                // The common predicate-free case compiles directly into the
+                // Corgi join, without emitting an intermediate wider column set.
+                let rows = self.node(
+                    Node::Join {
+                        left: left.reference,
+                        right: right.reference.clone(),
+                        projection,
+                    },
+                    label.to_owned(),
+                );
+                Relation {
+                    rows,
+                    schema,
+                    errors,
+                    arrangements: BTreeMap::new(),
+                }
+            }
+            Err(_) => {
+                // Validate a total scalar/filter closure before creating the join
+                // node. It works on native columns; no extra arrangement or Row
+                // conversion. Keep this separate from the fallible join stage.
+                let (ops, projected) =
+                    scalar::compile_mfp(before, &schema, &raw_paths(schema.len()), &[])?;
+                let (projection, _) =
+                    scalar::compile_projection(&identity(schema.len()), &schema, &paths, &[])?;
+                let joined = self.node(
+                    Node::Join {
+                        left: left.reference,
+                        right: right.reference.clone(),
+                        projection,
+                    },
+                    label.to_owned(),
+                );
+                let rows = self.node(
+                    Node::Linear { input: joined, ops },
+                    format!("{label}: stage MFP"),
+                );
+                Relation {
+                    rows,
+                    schema: projected,
+                    errors,
+                    arrangements: BTreeMap::new(),
+                }
+            }
+        };
+        if let Some(final_closure) = &plan.final_closure {
+            if !final_closure.ready_equivalences.is_empty() {
+                return Err("join final equivalences".into());
+            }
+            relation = self.scalar_mfp(
+                relation.rows.clone(),
+                &relation.schema,
+                &raw_paths(relation.schema.len()),
+                &final_closure.before,
+                relation.errors,
+                format!("{label}: final"),
+            )?;
         }
         Ok(relation)
     }
