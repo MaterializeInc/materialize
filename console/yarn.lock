@@ -151,7 +151,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@babel/runtime@npm:^7.0.0, @babel/runtime@npm:^7.12.0, @babel/runtime@npm:^7.12.13, @babel/runtime@npm:^7.12.5, @babel/runtime@npm:^7.18.3, @babel/runtime@npm:^7.18.6, @babel/runtime@npm:^7.20.13, @babel/runtime@npm:^7.28.6, @babel/runtime@npm:^7.5.5, @babel/runtime@npm:^7.8.7":
+"@babel/runtime@npm:^7.0.0, @babel/runtime@npm:^7.12.0, @babel/runtime@npm:^7.12.13, @babel/runtime@npm:^7.12.5, @babel/runtime@npm:^7.18.3, @babel/runtime@npm:^7.18.6, @babel/runtime@npm:^7.20.13, @babel/runtime@npm:^7.29.20, @babel/runtime@npm:^7.5.5, @babel/runtime@npm:^7.8.7":
   version: 7.29.20
   resolution: "@babel/runtime@npm:7.29.20"
   checksum: 10c0/33ee4d1d255812ee17f6d8db14a0bcef7a123bb6b28efb239f01b39f6bc2ec5bfc92050b5763e22ab7b46a4a5e4d7143b472f8008c5d558816c268b9ae770cc7
@@ -5159,7 +5159,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"compute-scroll-into-view@npm:^3.1.1, compute-scroll-into-view@npm:^3.2.2":
+"compute-scroll-into-view@npm:^3.2.2":
   version: 3.2.2
   resolution: "compute-scroll-into-view@npm:3.2.2"
   checksum: 10c0/aca1ea9b4e180bdd6b54545d3dc45617055be27b1f89e844979ead64a7c1e8e1fc9abf16adad8c8076c0cf7899c17f4176b92ff96617b1f98d9e6245f1a17586
@@ -6101,17 +6101,15 @@ __metadata:
   linkType: hard
 
 "downshift@npm:^9.0.8":
-  version: 9.6.0
-  resolution: "downshift@npm:9.6.0"
+  version: 9.7.7
+  resolution: "downshift@npm:9.7.7"
   dependencies:
-    "@babel/runtime": "npm:^7.28.6"
-    compute-scroll-into-view: "npm:^3.1.1"
+    "@babel/runtime": "npm:^7.29.20"
+    compute-scroll-into-view: "npm:^3.2.2"
     prop-types: "npm:^15.8.1"
-    react-is: "npm:^18.2.0"
-    tslib: "npm:^2.8.1"
   peerDependencies:
     react: ">=16.12.0"
-  checksum: 10c0/8765e7a3b5f42ab39827fcba7a8ae39af1d8eeceab4dd2a2b4f30786aae4b3159a6ee3307b12002d907de7c722ca7d7c689eb9e13f5f98f6ab0f343754543cc4
+  checksum: 10c0/2b584997aedae474c1b8c0859c646359f4e6a859a33feb4ec7204e1a621da05c8c6205a824bfb81e084b6bee0f241eb18799b685492a8cab63b8dd530cf95b1a
   languageName: node
   linkType: hard
 
@@ -10309,13 +10307,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"react-is@npm:^18.2.0":
-  version: 18.3.1
-  resolution: "react-is@npm:18.3.1"
-  checksum: 10c0/f2f1e60010c683479e74c63f96b09fb41603527cd131a9959e2aee1e5a8b0caf270b365e5ca77d4a6b18aae659b60a86150bb3979073528877029b35aecd2072
-  languageName: node
-  linkType: hard
-
 "react-json-tree@npm:^0.20.0":
   version: 0.20.1
   resolution: "react-json-tree@npm:0.20.1"
@@ -11656,7 +11647,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"tslib@npm:^2.0.0, tslib@npm:^2.0.3, tslib@npm:^2.1.0, tslib@npm:^2.4.0, tslib@npm:^2.4.1, tslib@npm:^2.8.1":
+"tslib@npm:^2.0.0, tslib@npm:^2.0.3, tslib@npm:^2.1.0, tslib@npm:^2.4.0, tslib@npm:^2.4.1":
   version: 2.9.1
   resolution: "tslib@npm:2.9.1"
   checksum: 10c0/8ff46e7a4d19fa62c23483c89cf5ccc3906e742ef6e6d60bd3826b686143b300b4f6f04161cc1cf31a6b11fe70e1058ae4d4e4a108b5c68326d469684736a83c
