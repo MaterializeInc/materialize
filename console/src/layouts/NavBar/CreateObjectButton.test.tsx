@@ -13,7 +13,6 @@ import React from "react";
 import { Route, Routes } from "react-router-dom";
 
 import { CAN_CREATE_CLUSTERS_QUERY_KEY } from "~/api/materialize/cluster/useCanCreateCluster";
-import { USE_CAN_CREATE_OBJECTS_QUERY_KEY } from "~/api/materialize/useCanCreateObjects";
 import { buildUseSqlQueryHandler } from "~/api/mocks/buildSqlQueryHandler";
 import server from "~/api/mocks/server";
 import { createProviderWrapper } from "~/test/utils";
@@ -26,7 +25,10 @@ const renderComponent = () => {
   return render(
     <Wrapper>
       <Routes>
-        <Route path="/" element={<CreateObjectButton isCollapsed={false} />} />
+        <Route
+          path="/"
+          element={<CreateObjectButton isCollapsed={false} canCreate />}
+        />
         <Route
           path="/regions/:region/sources/new"
           element={<div>New source form</div>}
@@ -44,12 +46,6 @@ describe("CreateObjectButton", () => {
   beforeEach(() => {
     history.pushState(undefined, "", "/");
     server.use(
-      buildUseSqlQueryHandler({
-        type: "SELECT" as const,
-        columns: ["canCreateObjects"],
-        queryKey: USE_CAN_CREATE_OBJECTS_QUERY_KEY,
-        rows: [[true]],
-      }),
       buildUseSqlQueryHandler({
         type: "SELECT" as const,
         columns: ["canCreateCluster"],

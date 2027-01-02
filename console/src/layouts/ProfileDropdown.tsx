@@ -293,8 +293,13 @@ const OrganizationName = () => {
 
 const ProfileDropdown = ({
   isCollapsed,
+  menuMaxHeight,
   ...props
-}: ButtonProps & { isCollapsed: boolean }) => {
+}: ButtonProps & {
+  isCollapsed: boolean;
+  /** Keeps the menu below the button at this height, and scrolls the rest. */
+  menuMaxHeight?: string;
+}) => {
   const { colors } = useTheme<MaterializeTheme>();
   const menuPlacement = useBreakpointValue({
     base: "bottom" as const,
@@ -302,7 +307,11 @@ const ProfileDropdown = ({
   });
 
   return (
-    <Menu gutter={1} placement={menuPlacement}>
+    <Menu
+      gutter={1}
+      placement={menuMaxHeight ? "bottom-end" : menuPlacement}
+      flip={!menuMaxHeight}
+    >
       <MenuButton
         aria-label="Profile"
         title="Profile"
@@ -366,7 +375,11 @@ const ProfileDropdown = ({
           )}
         </HStack>
       </MenuButton>
-      <MenuList pb={2}>
+      <MenuList
+        pb={2}
+        maxHeight={menuMaxHeight}
+        overflowY={menuMaxHeight ? "auto" : undefined}
+      >
         <UserInfoMenuItem />
         <ThemeSwitcher />
         <UiPreviewSwitcher />

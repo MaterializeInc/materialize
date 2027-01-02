@@ -33,7 +33,7 @@ import { AUTH_COLORS, AUTH_FONTS, AUTH_LINK_STYLE } from "~/theme/authPage";
 // materialize.com asks for weight 500 on these links but only ships Inter 400
 // and 600, so they render at 400 there. The console has Inter 500, so 400 is
 // what matches on screen.
-const AuthLink = (props: LinkProps) => (
+export const AuthLink = (props: LinkProps) => (
   <TextLink
     {...AUTH_LINK_STYLE.base}
     fontWeight="400"

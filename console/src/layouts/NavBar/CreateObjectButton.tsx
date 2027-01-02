@@ -24,7 +24,6 @@ import { Link, LinkProps } from "react-router-dom";
 
 import { useSegment } from "~/analytics/segment";
 import useCanCreateCluster from "~/api/materialize/cluster/useCanCreateCluster";
-import useCanCreateObjects from "~/api/materialize/useCanCreateObjects";
 import { regionPath } from "~/platform/routeHelpers";
 import { useRegionSlug } from "~/store/environments";
 import { PlusIcon } from "~/svg/PlusIcon";
@@ -34,6 +33,7 @@ import { NAV_HOVER_STYLES } from "../constants";
 
 export interface CreateObjectButtonProps {
   isCollapsed: boolean;
+  canCreate: boolean;
 }
 
 export const CreateObjectButton = (props: CreateObjectButtonProps) => {
@@ -41,7 +41,7 @@ export const CreateObjectButton = (props: CreateObjectButtonProps) => {
   const { track } = useSegment();
   const regionSlug = useRegionSlug();
   const { results: canCreateCluster } = useCanCreateCluster();
-  const { results: canCreate } = useCanCreateObjects();
+  const { canCreate } = props;
   const initialFocusRef = React.useRef<HTMLAnchorElement>(null);
 
   const newClusterPath = regionPath(regionSlug) + "/clusters/new";
