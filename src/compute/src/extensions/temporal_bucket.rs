@@ -347,7 +347,6 @@ where
     D: MzData,
     T: MzData + Ord + Default + Timestamp + Lattice,
     R: MzData + Semigroup + Default + for<'a> Semigroup<columnar::Ref<'a, R>>,
-    for<'a> columnar::Ref<'a, R>: Ord,
 {
     logger: Option<differential_dataflow::logging::Logger>,
     operator_id: usize,
@@ -360,7 +359,6 @@ where
     D: MzData + Ord + Clone,
     T: MzData + Ord + Clone + Default + Timestamp + Lattice,
     R: MzData + Semigroup + Default + for<'a> Semigroup<columnar::Ref<'a, R>>,
-    for<'a> columnar::Ref<'a, R>: Ord,
     for<'a> <D as Columnar>::Container: Push<columnar::Ref<'a, D>>,
     for<'a> <T as Columnar>::Container: Push<columnar::Ref<'a, T>>,
     for<'a> <R as Columnar>::Container: Push<&'a R>,
@@ -431,7 +429,6 @@ where
     D: MzData + Ord + Clone,
     T: MzData + Ord + Clone + Default + Lattice + BucketTimestamp,
     R: MzData + Semigroup + Default + for<'a> Semigroup<columnar::Ref<'a, R>>,
-    for<'a> columnar::Ref<'a, R>: Ord,
     for<'a> <D as Columnar>::Container: Push<columnar::Ref<'a, D>>,
     for<'a> <T as Columnar>::Container: Push<columnar::Ref<'a, T>>,
     for<'a> <R as Columnar>::Container: Push<&'a R>,
