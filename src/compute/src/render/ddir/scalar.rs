@@ -22,14 +22,18 @@ use mz_compute_types::plan::scalar::LirScalarExpr;
 use mz_expr::{BinaryFunc, SafeMfpPlan, UnaryFunc, VariadicFunc};
 use mz_repr::{Datum, ReprColumnType, ReprScalarType};
 
+mod checked;
+pub(super) use checked::{compile_checked_mfp, decode_error_column};
+
 /// Physical column representation. Boolean is logically distinct from an
 /// integer even though the representation of false/true is 0/1.
 pub(super) fn column_shape(ty: &ReprColumnType) -> Result<Shape, String> {
-    if ty.nullable {
-        return Err(format!("nullable scalar is unsupported: {ty}"));
-    }
     Range::for_type(&ty.scalar_type)?;
-    Ok(Shape::Int)
+    Ok(if ty.nullable {
+        Shape::Sum(vec![Shape::Unit, Shape::Int])
+    } else {
+        Shape::Int
+    })
 }
 
 /// Integer bounds proved from the type and already-validated expressions, not
@@ -197,7 +201,18 @@ impl ScalarGraph {
                 .ok_or_else(|| format!("column {i} is not available")),
             LirScalarExpr::Literal(Ok(row), ty) => {
                 let mut column = Column::new(ty)?;
-                let value = match (&ty.scalar_type, row.unpack_first()) {
+                let datum = row.unpack_first();
+                if datum == Datum::Null && ty.nullable {
+                    let node = self.b.add(
+                        Op::Lit(Value::sum(
+                            vec![0],
+                            vec![Value::Unit(1), Value::i64(vec![])],
+                        )),
+                        vec![self.root],
+                    );
+                    return Ok(Slot { node, column });
+                }
+                let value = match (&ty.scalar_type, datum) {
                     (Bool, Datum::True) => 1,
                     (Bool, Datum::False) => 0,
                     (Int16, Datum::Int16(v)) => v.into(),
@@ -206,14 +221,25 @@ impl ScalarGraph {
                     _ => return Err(format!("unsupported scalar literal {ty}")),
                 };
                 column.range = Range::literal(value);
-                Ok(Slot {
-                    node: self.literal(value),
-                    column,
-                })
+                let node = if ty.nullable {
+                    self.b.add(
+                        Op::Lit(Value::sum(
+                            vec![1],
+                            vec![Value::Unit(0), Value::i64(vec![value])],
+                        )),
+                        vec![self.root],
+                    )
+                } else {
+                    self.literal(value)
+                };
+                Ok(Slot { node, column })
             }
             LirScalarExpr::Literal(Err(_), _) => Err("error literal".into()),
             LirScalarExpr::CallUnary { func, expr } => {
                 let arg = self.expr(expr)?;
+                if arg.column.ty.nullable {
+                    return Err("nullable scalar function requires checked MFP".into());
+                }
                 let t = &arg.column.ty.scalar_type;
                 let range = arg.column.range;
                 match (func, t) {
@@ -253,6 +279,9 @@ impl ScalarGraph {
             LirScalarExpr::CallBinary { func, expr1, expr2 } => {
                 let lhs = self.expr(expr1)?;
                 let rhs = self.expr(expr2)?;
+                if lhs.column.ty.nullable || rhs.column.ty.nullable {
+                    return Err("nullable scalar function requires checked MFP".into());
+                }
                 let t = &lhs.column.ty.scalar_type;
                 if t != &rhs.column.ty.scalar_type {
                     return Err("mixed scalar operand types".into());
@@ -326,7 +355,7 @@ impl ScalarGraph {
                 let mut node = self.literal(identity);
                 for e in exprs {
                     let arg = self.expr(e)?;
-                    if arg.column.ty.scalar_type != Bool {
+                    if arg.column.ty.scalar_type != Bool || arg.column.ty.nullable {
                         return Err("boolean operation on non-boolean".into());
                     }
                     node = self.binary(ArithOp::Bits(op), node, arg.node);
@@ -339,7 +368,10 @@ impl ScalarGraph {
                 let cond = self.expr(cond)?;
                 let then = self.expr(then)?;
                 let els = self.expr(els)?;
-                if cond.column.ty.scalar_type != Bool || then.column.ty != els.column.ty {
+                if cond.column.ty.scalar_type != Bool
+                    || cond.column.ty.nullable
+                    || then.column.ty != els.column.ty
+                {
                     return Err("unsupported conditional operand types".into());
                 }
                 // As above, eager Select is safe ONLY for this total subset.
@@ -475,7 +507,7 @@ pub(super) fn compile_mfp(
 
         let mut graph = ScalarGraph::new(&cols, &paths)?;
         let mask = graph.expr(predicate)?;
-        if mask.column.ty.scalar_type != ReprScalarType::Bool {
+        if mask.column.ty.scalar_type != ReprScalarType::Bool || mask.column.ty.nullable {
             return Err("MFP predicate is not boolean".into());
         }
         ops.push(LinearOp::Filter(Lambda::from_graph(
@@ -649,5 +681,23 @@ mod tests {
                 Value::Prod(vec![col(200), col(300)])
             ])
         );
+    }
+    #[mz_ore::test]
+    fn nullable_projection_retains_native_sum() {
+        let ty = ReprColumnType {
+            scalar_type: ReprScalarType::Int64,
+            nullable: true,
+        };
+        let mfp = SafeMfpPlan::from_mfp(MapFilterProject::new(1));
+        let (lambda, output) = compile_projection(&mfp, &[ty.clone()], &[vec![1, 0]], &[]).unwrap();
+        assert_eq!(output, vec![ty]);
+        let input = Value::Prod(vec![
+            Value::Unit(2),
+            Value::Prod(vec![Value::sum(
+                vec![0, 1],
+                vec![Value::Unit(1), Value::i64(vec![42])],
+            )]),
+        ]);
+        assert_eq!(eval_graph(lambda.graph().unwrap(), input.clone()), input);
     }
 }

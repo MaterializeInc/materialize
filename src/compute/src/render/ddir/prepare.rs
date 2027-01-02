@@ -55,6 +55,8 @@ pub(super) enum Errors {
     Input(usize),
     Concat(Vec<usize>),
     Distinct(usize),
+    // Checked MFP error branch is exported separately from its rows.
+    Evaluated(usize),
 }
 
 pub(super) struct Output {
@@ -492,6 +494,78 @@ impl Builder {
         errors: usize,
         label: String,
     ) -> Result<Relation> {
+        match scalar::compile_mfp(mfp, input, paths, &[]) {
+            Ok((ops, schema)) => {
+                let rows = self.node(
+                    Node::Linear {
+                        input: reference,
+                        ops,
+                    },
+                    label,
+                );
+                Ok(Relation {
+                    rows,
+                    schema,
+                    errors,
+                    arrangements: BTreeMap::new(),
+                })
+            }
+            Err(total_refusal) => {
+                let checked =
+                    scalar::compile_checked_mfp(mfp, input, paths, &[]).map_err(|reason| {
+                        format!("scalar refused (total: {total_refusal}; checked: {reason})")
+                    })?;
+                let evaluated = self.node(
+                    Node::Linear {
+                        input: reference,
+                        ops: vec![LinearOp::Project(checked.evaluate)],
+                    },
+                    format!("{label}: evaluate"),
+                );
+                let rows = self.node(
+                    Node::Linear {
+                        input: evaluated.clone(),
+                        ops: checked.ok,
+                    },
+                    format!("{label}: rows"),
+                );
+                let error_branch = self.node(
+                    Node::Linear {
+                        input: evaluated,
+                        ops: checked.err,
+                    },
+                    format!("{label}: errors"),
+                );
+                let index = self.root.exports.len();
+                self.root.exports.push(Export {
+                    name: format!("scalar_error_{index}"),
+                    value: error_branch,
+                    shape: Some((Shape::Unit, Shape::List(Box::new(Shape::Int)))),
+                });
+                let generated = self.error(Errors::Evaluated(index));
+                let errors = self.error(Errors::Concat(vec![errors, generated]));
+                Ok(Relation {
+                    rows,
+                    schema: checked.output,
+                    errors,
+                    arrangements: BTreeMap::new(),
+                })
+            }
+        }
+    }
+
+    // A join closure's error multiplicity follows the join's physical staging.
+    // Step six only introduces the checked path for standalone MFP (including
+    // Get). Until we validate fallible join closures, refuse them at preflight.
+    fn scalar_mfp_total(
+        &mut self,
+        reference: Ref,
+        input: &[ReprColumnType],
+        paths: &[Vec<usize>],
+        mfp: &SafeMfpPlan<LirScalarExpr>,
+        errors: usize,
+        label: String,
+    ) -> Result<Relation> {
         let (ops, schema) = scalar::compile_mfp(mfp, input, paths, &[])?;
         let rows = self.node(
             Node::Linear {
@@ -598,7 +672,7 @@ impl Builder {
                     raw_paths(stream.schema.len()),
                 ),
             };
-            stream = self.scalar_mfp(
+            stream = self.scalar_mfp_total(
                 reference,
                 &schema,
                 &paths,
@@ -700,7 +774,7 @@ impl Builder {
             if !final_closure.ready_equivalences.is_empty() {
                 return Err("join final equivalences".into());
             }
-            relation = self.scalar_mfp(
+            relation = self.scalar_mfp_total(
                 relation.rows.clone(),
                 &relation.schema,
                 &raw_paths(relation.schema.len()),
@@ -734,8 +808,19 @@ pub(in crate::render) fn prepare_dataflow<S: 'static>(
             if mfp.has_temporal_bounds() {
                 return Err("temporal source MFP".into());
             }
-            (_, schema) =
-                scalar::compile_mfp(mfp.safe_mfp(), &schema, &raw_paths(schema.len()), &[])?;
+            schema =
+                match scalar::compile_mfp(mfp.safe_mfp(), &schema, &raw_paths(schema.len()), &[]) {
+                    Ok((_, schema)) => schema,
+                    Err(_) => {
+                        scalar::compile_checked_mfp(
+                            mfp.safe_mfp(),
+                            &schema,
+                            &raw_paths(schema.len()),
+                            &[],
+                        )?
+                        .output
+                    }
+                };
         }
         let id = Id::Global(*id);
         let relation = builder.import(Input::Import(id, schema))?;
