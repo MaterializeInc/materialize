@@ -16,10 +16,7 @@ import { LaunchDarklyProvider } from "~/components/LaunchDarkly";
 import LoadingScreen from "~/components/LoadingScreen";
 import { type SelfManagedAppConfig } from "~/config/AppConfig";
 import { useAppConfig } from "~/config/useAppConfig";
-import {
-  useAuthRoutes,
-  useIsAuthenticated,
-} from "~/external-library-wrappers/frontegg";
+import { useIsAuthenticated } from "~/external-library-wrappers/frontegg";
 import {
   hasAuthParams,
   useOidcManagerQuery,
@@ -107,12 +104,9 @@ const CloudAuthenticatedRoutes = () => {
 
 const CloudFronteggAuthenticatedRoutes = () => {
   const isAuthenticated = useIsAuthenticated();
-  const fronteggRoutes = useAuthRoutes();
 
   if (!isAuthenticated) {
-    return (
-      <Navigate to={getLoginUrlForSignedOutVisitor(location, fronteggRoutes)} />
-    );
+    return <Navigate to={getLoginUrlForSignedOutVisitor(location)} />;
   }
 
   return <CloudAuthenticatedRoutes />;
