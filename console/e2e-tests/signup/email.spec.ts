@@ -28,10 +28,10 @@ import {
   STACK,
 } from "../util";
 
+const STAGING_CONSOLE = "https://staging.console.materialize.com";
 // Staging only accepts sign-ups from our own domains.
 const EMAIL = `infra+signup-test-${Date.now()}@materialize.io`;
 const EMAIL_PATTERN = /^infra\+signup-test-(\d+)@materialize\.io$/;
-const ORGANIZATION = "Sign-up test";
 const REGION = REGIONS[0];
 const ORB_API_KEY = process.env.E2E_ORB_API_KEY;
 /** The key of the Organization Admin role, from the cloud repo's `infra/frontegg.py`. */
@@ -50,6 +50,9 @@ const STALE_AFTER = 60 * 60_000;
 
 let frontegg: HttpClient;
 let accountCreated = false;
+
+const startedAt = (email: string) => Number(EMAIL_PATTERN.exec(email)![1]);
+const organizationFor = (email: string) => `Sign-up test ${startedAt(email)}`;
 
 interface Account {
   id: string;
@@ -134,7 +137,11 @@ async function deleteAccount(request: APIRequestContext, account: Account) {
   );
   for (const { name } of organizations) {
     // Somebody could have invited a matching email to another organization.
-    assert.equal(name, ORGANIZATION, `${account.email} is not ours to delete`);
+    assert.equal(
+      name,
+      organizationFor(account.email),
+      `${account.email} is not ours to delete`,
+    );
   }
   // A user who never activated the account can't have enabled a region.
   if (organizations.length > 0 && account.verified) {
@@ -165,7 +172,10 @@ async function deleteAccount(request: APIRequestContext, account: Account) {
 }
 
 test.beforeAll(async () => {
-  assert.equal(STACK, "staging", "Please set $CONSOLE_ADDR to staging");
+  assert(
+    STACK === "staging" && CONSOLE_ADDR === STAGING_CONSOLE,
+    `Please set $CONSOLE_ADDR to ${STAGING_CONSOLE}`,
+  );
   assert(
     FRONTEGG_CLIENT_ID && FRONTEGG_SECRET_KEY && ORB_API_KEY,
     "Please set $E2E_FRONTEGG_CLIENT_ID, $E2E_FRONTEGG_SECRET_KEY and $E2E_ORB_API_KEY. Without them, the test can neither activate the new user nor clean up.",
@@ -196,10 +206,9 @@ test.afterEach(async ({ request }) => {
   }, RETRIES);
   const own = accounts.filter(({ email }) => email === EMAIL);
   // Runs that were killed couldn't delete their accounts.
-  const stale = accounts.filter(({ email }) => {
-    const startedAt = Number(EMAIL_PATTERN.exec(email)![1]);
-    return Date.now() - startedAt > STALE_AFTER;
-  });
+  const stale = accounts.filter(
+    ({ email }) => Date.now() - startedAt(email) > STALE_AFTER,
+  );
   const failures: unknown[] = [];
   for (const account of [...own, ...stale]) {
     await deleteAccount(request, account).catch((e) => failures.push(e));
@@ -216,7 +225,7 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
       .locator("[name=email]")
       .fill(EMAIL, { timeout: FRONTEGG_LOADING_TIMEOUT });
     await page.locator("[name=name]").fill("Sign-up test");
-    await page.locator("[name=companyName]").fill(ORGANIZATION);
+    await page.locator("[name=companyName]").fill(organizationFor(EMAIL));
     const [response] = await Promise.all([
       page.waitForResponse(
         (r) =>

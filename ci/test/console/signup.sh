@@ -26,6 +26,8 @@ export E2E_FRONTEGG_CLIENT_ID="$E2E_TEST_STAGING_FRONTEGG_CLIENT_ID"
 export E2E_FRONTEGG_SECRET_KEY="$E2E_TEST_STAGING_FRONTEGG_SECRET_KEY"
 export E2E_ORB_API_KEY="$E2E_TEST_STAGING_ORB_API_KEY"
 export CONSOLE_ADDR=https://staging.console.materialize.com
+# Page snapshots of failed tests are uploaded, and can contain the password.
+export PLAYWRIGHT_NO_COPY_PROMPT=1
 
 cd console
 
