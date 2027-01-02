@@ -155,7 +155,7 @@ Explained Query:
   Return // { arity: 5 }
     With Mutually Recursive
       cte l3 =
-        Distinct project=[#0, #1] monotonic // { arity: 2 }
+        Distinct project=[#0, #1] // { arity: 2 }
           Union // { arity: 2 }
             Project (#0, #2) // { arity: 2 }
               Filter (#1{counter} > 0) // { arity: 3 }

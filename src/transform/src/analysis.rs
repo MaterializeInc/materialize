@@ -78,7 +78,7 @@ pub trait Lattice<T> {
 pub mod common {
 
     use std::any::{Any, TypeId};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use itertools::Itertools;
     use mz_expr::LocalId;
@@ -99,6 +99,7 @@ pub mod common {
         order: Vec<TypeId>,
         /// Map from local identifier to result offset for analysis values.
         bindings: BTreeMap<LocalId, usize>,
+        recursive_bindings: BTreeSet<LocalId>,
     }
 
     impl Derived {
@@ -119,6 +120,10 @@ pub mod common {
         /// Bindings from local identifiers to result offsets for analysis values.
         pub fn bindings(&self) -> &BTreeMap<LocalId, usize> {
             &self.bindings
+        }
+        /// Whether an identifier is bound by a `LetRec`.
+        pub fn is_recursive_binding(&self, id: &LocalId) -> bool {
+            self.recursive_bindings.contains(id)
         }
         /// Result offsets for the state of a various number of children of the current expression.
         ///
@@ -329,6 +334,7 @@ pub mod common {
                                 ids, values, body, ..
                             } => {
                                 for (id, value) in ids.iter().zip_eq(values) {
+                                    self.result.recursive_bindings.insert(*id);
                                     todo.push(Ok(value));
                                     todo.push(Err(*id));
                                 }

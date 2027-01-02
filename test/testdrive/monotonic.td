@@ -301,3 +301,52 @@ $ kafka-ingest format=avro topic=non-dbz-data schema=${non-dbz-schema}
   LEFT JOIN mz_introspection.mz_arrangement_sizes s ON s.operator_id = o.id
   WHERE o.dataflow_name LIKE '%offset_topk' AND o.name = 'Arranged TopK input'
 true
+
+# Recursive bindings over an append-only source are not necessarily physically
+# monotonic: adding a shortcut can move a row to an earlier iteration, causing
+# a retraction at its previous iteration. Neither TopK may assume monotonicity.
+$ kafka-ingest format=avro topic=non-dbz-data schema=${non-dbz-schema}
+{"a": 101, "b": 102}
+{"a": 102, "b": 103}
+{"a": 103, "b": 104}
+{"a": 104, "b": 105}
+{"a": 105, "b": 106}
+{"a": 106, "b": 107}
+{"a": 107, "b": 108}
+{"a": 108, "b": 109}
+{"a": 109, "b": 110}
+
+> CREATE MATERIALIZED VIEW recursive_offset_topk AS
+  WITH MUTUALLY RECURSIVE reach(n bigint) AS (
+    SELECT 101::bigint
+    UNION
+    SELECT e.b FROM non_dbz_data_tbl e, reach r WHERE e.a = r.n
+  )
+  SELECT n FROM reach ORDER BY n LIMIT 10 OFFSET 5;
+
+> CREATE MATERIALIZED VIEW recursive_topk AS
+  WITH MUTUALLY RECURSIVE reach(n bigint) AS (
+    SELECT 101::bigint
+    UNION
+    SELECT e.b FROM non_dbz_data_tbl e, reach r WHERE e.a = r.n
+  )
+  SELECT n FROM reach ORDER BY n DESC LIMIT 10;
+
+> SELECT min(n), max(n), count(*) FROM recursive_offset_topk
+106 110 5
+
+> SELECT min(n), max(n), count(*) FROM recursive_topk
+101 110 10
+
+# The shortcut changes derivation times of existing rows. Adding a new
+# reachable row afterwards lets the assertions distinguish the new result
+# from a stale, pre-update read.
+$ kafka-ingest format=avro topic=non-dbz-data schema=${non-dbz-schema}
+{"a": 101, "b": 108}
+{"a": 110, "b": 111}
+
+> SELECT min(n), max(n), count(*) FROM recursive_offset_topk
+106 111 6
+
+> SELECT min(n), max(n), count(*) FROM recursive_topk
+102 111 10

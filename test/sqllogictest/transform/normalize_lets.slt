@@ -21,7 +21,7 @@ Explained Query:
     cte l0 =
       Project (#1)
         Map (1)
-          Distinct project=[#0] monotonic
+          Distinct project=[#0]
             Union
               Project (#1)
                 Map (7)
@@ -252,7 +252,7 @@ SELECT * FROM cnt;
 Explained Query:
   With Mutually Recursive [recursion_limit=10]
     cte l0 =
-      Distinct project=[#0] monotonic
+      Distinct project=[#0]
         Union
           Project (#1)
             Map ((#0{i} + 1))
@@ -279,7 +279,7 @@ SELECT * FROM cnt;
 Explained Query:
   With Mutually Recursive [recursion_limit=10, return_at_limit]
     cte l0 =
-      Distinct project=[#0] monotonic
+      Distinct project=[#0]
         Union
           Project (#1)
             Map ((#0{i} + 1))
@@ -306,7 +306,7 @@ SELECT * FROM cnt;
 Explained Query:
   With Mutually Recursive [recursion_limit=10]
     cte l0 =
-      Distinct project=[#0] monotonic
+      Distinct project=[#0]
         Union
           Project (#1)
             Map ((#0{i} + 1))

@@ -706,7 +706,7 @@ Explained Query:
   With Mutually Recursive
     cte l0 =
       Map (1) // { arity: 1, types: "(r_int32)" }
-        Distinct project=[] monotonic // { arity: 0, types: "()" }
+        Distinct project=[] // { arity: 0, types: "()" }
           Union // { arity: 0, types: "()" }
             Project () // { arity: 0, types: "()" }
               Get l0 // { arity: 1, types: "(r_int32)" }
@@ -759,7 +759,7 @@ Explained Query:
   With Mutually Recursive
     cte l0 =
       Map (1) // { arity: 1, types: "(r_int32)" }
-        Distinct project=[] monotonic // { arity: 0, types: "()" }
+        Distinct project=[] // { arity: 0, types: "()" }
           Union // { arity: 0, types: "()" }
             Project () // { arity: 0, types: "()" }
               Get l0 // { arity: 1, types: "(r_int32)" }

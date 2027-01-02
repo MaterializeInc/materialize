@@ -73,10 +73,9 @@ Target cluster: quickstart
 
 EOF
 
-# Propagating monotonicity analysis thorugh recursive queries
-
-# Positive example: both c1 and c2 and consequently the body of the
-# WMR are monotonic.
+# Recursive bindings can emit retractions at individual iteration timestamps,
+# even if their results are logically monotonic at the outer timestamp.
+# Neither the recursive terms nor the body consuming them can assume monotonicity.
 query T multiline
 EXPLAIN OPTIMIZED PLAN WITH (humanized expressions) AS VERBOSE TEXT FOR
 WITH MUTUALLY RECURSIVE
@@ -99,7 +98,7 @@ Explained Query:
   With Mutually Recursive
     cte l0 =
       Union
-        Distinct project=[#0, (#0{y} - 1)] monotonic
+        Distinct project=[#0, (#0{y} - 1)]
           Project (#1)
             Filter (#0{x} < 1)
               Get l1
@@ -109,7 +108,7 @@ Explained Query:
           - (5, 6)
     cte l1 =
       Union
-        Distinct project=[#0, (#0{x} + 1)] monotonic
+        Distinct project=[#0, (#0{x} + 1)]
           Project (#0)
             Filter (#0{x} >= 1)
               Get l0
@@ -118,8 +117,8 @@ Explained Query:
           - (3, 4)
           - (5, 6)
   Return
-    Reduce group_by=[#0] aggregates=[max(#1{y})] monotonic
-      Distinct project=[#0, #1] monotonic
+    Reduce group_by=[#0] aggregates=[max(#1{y})]
+      Distinct project=[#0, #1]
         Union
           Get l0
           Get l1
@@ -128,8 +127,7 @@ Target cluster: quickstart
 
 EOF
 
-# Negative example: c2 (and consequently c2 and the WMR block body) are not
-# monotonic because c2 has a LIMIT clause.
+# A recursive query with a LIMIT in a binding is also non-monotonic.
 query T multiline
 EXPLAIN OPTIMIZED PLAN WITH (humanized expressions) AS VERBOSE TEXT FOR
 WITH MUTUALLY RECURSIVE
