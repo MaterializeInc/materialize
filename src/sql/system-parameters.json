@@ -1202,6 +1202,15 @@
       "dyncfg": false
     },
     {
+      "name": "enable_flat_map_equality_rewrite",
+      "typeName": "boolean",
+      "default": "on",
+      "description": "Whether rewriting an equality between an expression and the output of a table function with constant arguments, as in `<expr> = ANY(<constant array>)`, into a filter on the expression or a join with the constant elements is allowed (Materialize).",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": false
+    },
+    {
       "name": "enable_frontend_transaction_completion",
       "typeName": "boolean",
       "default": "on",
@@ -1683,6 +1692,15 @@
       "typeName": "boolean",
       "default": "on",
       "description": "Whether fusion of MFPs in reductions is allowed (Materialize).",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": false
+    },
+    {
+      "name": "enable_redundant_join_through_filters",
+      "typeName": "boolean",
+      "default": "on",
+      "description": "Whether replacing a join with a distinct, filtered projection of another join input by that filter in the RedundantJoin transform when the filter reads only the join key is allowed (Materialize).",
       "scope": "environment",
       "userVisible": false,
       "dyncfg": false

@@ -4665,13 +4665,16 @@ mz_internal.pg_type_all_databases:
         →Arranged l0
         →Arranged l0
     cte l2 =
-      →Arrange (#0{id})
-        →Fused with Parent Map/Filter/Project
-          Project: #1, #2, #0, #3..=#8
+      →Fused with Child Map/Filter/Project
+        Project: #1, #2, #0, #3..=#5
           →Arranged mz_catalog.mz_types
+            Key: (#2{schema_id})
     cte l3 =
-      →Delta Join [%0:l2[#0{id}] » %2:mz_builtin_object_mappings[#2{id}] » %1[#0{schema_name}, #1{name}]] [%1[#0{schema_name}, #1{name}] » %2:mz_builtin_object_mappings[#0{schema_name}, #1{name}] » %0:l2[#0{id}]] [%2:mz_builtin_object_mappings[#0{schema_name}, #1{name}] » %1[#0{schema_name}, #1{name}] » %0:l2[#0{id}]]
-        →Arranged l2
+      →Arrange (#0{id})
+        →Stream l2
+    cte l4 =
+      →Delta Join [%0:l3[#0{id}] » %2:mz_builtin_object_mappings[#2{id}] » %1[#0{schema_name}, #1{name}]] [%1[#0{schema_name}, #1{name}] » %2:mz_builtin_object_mappings[#0{schema_name}, #1{name}] » %0:l3[#0{id}]] [%2:mz_builtin_object_mappings[#0{schema_name}, #1{name}] » %1[#0{schema_name}, #1{name}] » %0:l3[#0{id}]]
+        →Arranged l3
         →Arrange (#0{schema_name}, #1{name})
           →Constant (77 rows)
         →Arrange (#0{schema_name}, #1{name}) (#2{id})
@@ -4680,32 +4683,28 @@ mz_internal.pg_type_all_databases:
             Filter: (#2{object_type} = "7")
               →Arranged mz_internal.mz_builtin_object_mappings
                 Key: (#0{schema_name}, #1{name})
-    cte l4 =
+    cte l5 =
       →Delta Join [%0[#0{id}] » %1:mz_schemas[#0{id}] » %2[#0{id}]] [%1:mz_schemas[#0{id}] » %0[#2{schema_id}] » %2[#0{id}]] [%2[#0{id}] » %0[#0{id}] » %1:mz_schemas[#0{id}]]
         →Arrange (#0{id}) (#2{schema_id})
           →Union
             →Map/Filter/Project
-              Project: #0..=#13
-              Map: null, null, null, null, null
+              Project: #0..=#9
+              Map: null, null, null, null
                 →Consolidating Union
                   →Negate Diffs
-                    →Differential Join %1[#0] » %0:l2[#0{id}]
-                      →Arranged l2
+                    →Differential Join %1[#0] » %0:l3[#0{id}]
+                      →Arranged l3
                       →Distinct GroupAggregate
                         →Fused with Child Map/Filter/Project
                           Project: #0
-                            →Read l3
-                  →Unarranged Raw Stream
-                    →Fused with Parent Map/Filter/Project
-                      Project: #1, #2, #0, #3..=#8
-                      →Arranged mz_catalog.mz_types
-            →Fused with Child Map/Filter/Project
-              Project: #0..=#8, #0, #9..=#12
-                →Read l3
+                            →Read l4
+                  →Stream l2
+            →Stream l4
         →Arrange (#0{id})
-          →Fused with Parent Map/Filter/Project
-            Project: #1, #2, #0, #3..=#5
-            →Arranged mz_catalog.mz_schemas
+          →Fused with Child Map/Filter/Project
+            Project: #1, #2, #0
+              →Arranged mz_catalog.mz_schemas
+                Key: (#2{database_id})
         →Arrange (#0{id})
           →Union
             →Fused with Child Map/Filter/Project
@@ -4750,44 +4749,39 @@ mz_internal.pg_type_all_databases:
               →Arrange (#0{schema_name}, #1{name})
                 →Constant (15 rows)
               →Arranged l0
-    cte l5 =
-      →Differential Join %1:mz_databases[#0] » %0:l4[#15{database_id}]
-        →Arrange (#15{database_id})
-          →Fused with Child Map/Filter/Project
-            Filter: (#15{database_id}) IS NOT NULL
-              →Read l4
-        →Arrange (#0)
-          →Fused with Parent Map/Filter/Project
-            Project: #1, #2, #0, #3, #4
-            →Arranged mz_catalog.mz_databases
     cte l6 =
-      →Differential Join %1:mz_roles[#0{id}] » %0[#5{owner_id}]
-        →Arrange (#5{owner_id})
+      →Differential Join %1:mz_databases[#0] » %0:l5[#10{database_id}]
+        →Arrange (#10{database_id})
+          →Fused with Child Map/Filter/Project
+            Filter: (#10{database_id}) IS NOT NULL
+              →Read l5
+        →Arrange (#0)
+          →Fused with Child Map/Filter/Project
+            Project: #1, #0
+              →Arranged mz_catalog.mz_databases
+                Key: (#2{name})
+    cte l7 =
+      →Differential Join %1:mz_roles[#0{id}] » %0[#4{owner_id}]
+        →Arrange (#4{owner_id})
           →Union
             →Map/Filter/Project
-              Project: #0..=#26
-              Map: null, null, null, null, null
+              Project: #0..=#11
+              Map: null
                 →Consolidating Union
                   →Negate Diffs
                     →Fused with Child Map/Filter/Project
-                      Project: #0..=#13, #2, #14..=#18, #0, #19
-                        →Read l5
+                      Project: #0..=#10
+                        →Read l6
                   →Fused with Child Map/Filter/Project
-                    Project: #0..=#13, #2, #14..=#18, #0, #19
-                      →Read l4
-            →Fused with Child Map/Filter/Project
-              Project: #0..=#13, #2, #14..=#18, #0, #19, #15, #20..=#23
-                →Read l5
+                    Project: #0..=#9, #11
+                      →Read l5
+            →Stream l6
         →Arranged mz_catalog.mz_roles
-    cte l7 =
-      →Distinct GroupAggregate
-        →Stream l6
     cte l8 =
       →Distinct GroupAggregate
         →Fused with Child Map/Filter/Project
           Project: #0
-            →Arranged l7
-              Key: (#0..=#31)
+            →Read l7
     cte l9 =
       →Arranged l8
     cte l10 =
@@ -4838,18 +4832,13 @@ mz_internal.pg_type_all_databases:
                   Project: #0
                     →Read l14
     cte l16 =
-      →Distinct GroupAggregate
-        →Fused with Child Map/Filter/Project
-          Project: #0
-            →Read l6
-    cte l17 =
-      →Delta Join [%0:l16[#0] » %1:l10[#1{element_id}] » %2:l11[#0{id}]] [%1:l10[#0{id}] » %0:l16[#0] » %2:l11[#0{id}]] [%2:l11[#0{id}] » %1:l10[#0{id}] » %0:l16[#0]]
-        →Arranged l16
+      →Delta Join [%0:l9[#0] » %1:l10[#1{element_id}] » %2:l11[#0{id}]] [%1:l10[#0{id}] » %0:l9[#0] » %2:l11[#0{id}]] [%2:l11[#0{id}] » %1:l10[#0{id}] » %0:l9[#0]]
+        →Arranged l9
         →Arranged l10
         →Arranged l11
-    cte l18 =
+    cte l17 =
       →Union
-        →Stream l17
+        →Stream l16
         →Fused with Child Map/Filter/Project
           Project: #0, #2
             →Table Function guard_subquery_size(#1)
@@ -4857,14 +4846,14 @@ mz_internal.pg_type_all_databases:
                 Simple aggregates: count(*)
                 →Fused with Child Map/Filter/Project
                   Project: #0
-                    →Read l17
+                    →Read l16
   →Return
-    →Delta Join [%0:l6[#0..=#31] » %1:l7[#0..=#31] » %2[#0] » %3[#0] » %4[#0]] [%1:l7[#0] » %0:l6[#0..=#31] » %2[#0] » %3[#0] » %4[#0]] [%2[#0] » %1:l7[#0] » %0:l6[#0..=#31] » %3[#0] » %4[#0]] [%3[#0] » %1:l7[#0] » %0:l6[#0..=#31] » %2[#0] » %4[#0]] [%4[#0] » %1:l7[#0] » %0:l6[#0..=#31] » %2[#0] » %3[#0]]
+    →Delta Join [%0:l7[#0] » %1[#0] » %2[#0] » %3[#0]] [%1[#0] » %0:l7[#0] » %2[#0] » %3[#0]] [%2[#0] » %0:l7[#0] » %1[#0] » %3[#0]] [%3[#0] » %0:l7[#0] » %1[#0] » %2[#0]]
       path %0:
-        after %3:
+        after %2:
           Project: #0..=#6, #8..=#12, #14
           Map: coalesce(#7, #13, 0)
-        after %4:
+        after %3:
           Project: #1..=#12, #14
           Map: coalesce(#13, 0)
         Final closure:
@@ -4872,12 +4861,12 @@ mz_internal.pg_type_all_databases:
           Map: 44, 0, false, -1, null
       path %1:
         after %0:
-          Project: #1, #3, #13, #15, #24, #27, #0, #32..=#36
-          Map: text_to_"char"(case when (#21{mztype} = "a") then "b" else #21{mztype} end), text_to_"char"(case when (#4{category} = "array") then "A" else case when (#4{category} = "bit-string") then "V" else case when (#4{category} = "boolean") then "B" else case when (#4{category} = "composite") then "C" else case when (#4{category} = "date-time") then "D" else case when (#4{category} = "enum") then "E" else case when (#4{category} = "geometric") then "G" else case when (#4{category} = "list") then "U" else case when (#4{category} = "network-address") then "I" else case when (#4{category} = "numeric") then "N" else case when (#4{category} = "pseudo") then "P" else case when (#4{category} = "string") then "S" else case when (#4{category} = "timespan") then "T" else case when (#4{category} = "user-defined") then "U" else case when (#4{category} = "unknown") then "X" else null end end end end end end end end end end end end end end end), oidtoregproc(#10{typinput}), coalesce(#11{typreceive}, 0), oidtoregproc(coalesce(#12{typsend}, 0))
-        after %3:
+          Project: #2, #3, #8, #9, #11, #12, #0, #1, #13..=#17
+          Map: text_to_"char"(case when (#10{mztype} = "a") then "b" else #10{mztype} end), text_to_"char"(case when (#4{category} = "array") then "A" else case when (#4{category} = "bit-string") then "V" else case when (#4{category} = "boolean") then "B" else case when (#4{category} = "composite") then "C" else case when (#4{category} = "date-time") then "D" else case when (#4{category} = "enum") then "E" else case when (#4{category} = "geometric") then "G" else case when (#4{category} = "list") then "U" else case when (#4{category} = "network-address") then "I" else case when (#4{category} = "numeric") then "N" else case when (#4{category} = "pseudo") then "P" else case when (#4{category} = "string") then "S" else case when (#4{category} = "timespan") then "T" else case when (#4{category} = "user-defined") then "U" else case when (#4{category} = "unknown") then "X" else null end end end end end end end end end end end end end end end), oidtoregproc(#5{typinput}), coalesce(#6{typreceive}, 0), oidtoregproc(coalesce(#7{typsend}, 0))
+        after %2:
           Project: #1..=#6, #0, #8..=#12, #14
           Map: coalesce(#7, #13, 0)
-        after %4:
+        after %3:
           Project: #1..=#12, #14
           Map: coalesce(#13, 0)
         Final closure:
@@ -4885,12 +4874,12 @@ mz_internal.pg_type_all_databases:
           Map: 44, 0, false, -1, null
       path %2:
         after %0:
-          Project: #1, #3, #13, #15, #24, #27, #0, #32..=#37
-          Map: text_to_"char"(case when (#21{mztype} = "a") then "b" else #21{mztype} end), text_to_"char"(case when (#4{category} = "array") then "A" else case when (#4{category} = "bit-string") then "V" else case when (#4{category} = "boolean") then "B" else case when (#4{category} = "composite") then "C" else case when (#4{category} = "date-time") then "D" else case when (#4{category} = "enum") then "E" else case when (#4{category} = "geometric") then "G" else case when (#4{category} = "list") then "U" else case when (#4{category} = "network-address") then "I" else case when (#4{category} = "numeric") then "N" else case when (#4{category} = "pseudo") then "P" else case when (#4{category} = "string") then "S" else case when (#4{category} = "timespan") then "T" else case when (#4{category} = "user-defined") then "U" else case when (#4{category} = "unknown") then "X" else null end end end end end end end end end end end end end end end), oidtoregproc(#10{typinput}), coalesce(#11{typreceive}, 0), oidtoregproc(coalesce(#12{typsend}, 0))
-        after %3:
+          Project: #2, #3, #8, #9, #11, #12, #0, #1, #13..=#17
+          Map: text_to_"char"(case when (#10{mztype} = "a") then "b" else #10{mztype} end), text_to_"char"(case when (#4{category} = "array") then "A" else case when (#4{category} = "bit-string") then "V" else case when (#4{category} = "boolean") then "B" else case when (#4{category} = "composite") then "C" else case when (#4{category} = "date-time") then "D" else case when (#4{category} = "enum") then "E" else case when (#4{category} = "geometric") then "G" else case when (#4{category} = "list") then "U" else case when (#4{category} = "network-address") then "I" else case when (#4{category} = "numeric") then "N" else case when (#4{category} = "pseudo") then "P" else case when (#4{category} = "string") then "S" else case when (#4{category} = "timespan") then "T" else case when (#4{category} = "user-defined") then "U" else case when (#4{category} = "unknown") then "X" else null end end end end end end end end end end end end end end end), oidtoregproc(#5{typinput}), coalesce(#6{typreceive}, 0), oidtoregproc(coalesce(#7{typsend}, 0))
+        after %1:
           Project: #1..=#6, #0, #8..=#12, #14
-          Map: coalesce(#7, #13, 0)
-        after %4:
+          Map: coalesce(#13, #7, 0)
+        after %3:
           Project: #1..=#12, #14
           Map: coalesce(#13, 0)
         Final closure:
@@ -4898,34 +4887,16 @@ mz_internal.pg_type_all_databases:
           Map: 44, 0, false, -1, null
       path %3:
         after %0:
-          Project: #1, #3, #13, #15, #24, #27, #0, #32..=#37
-          Map: text_to_"char"(case when (#21{mztype} = "a") then "b" else #21{mztype} end), text_to_"char"(case when (#4{category} = "array") then "A" else case when (#4{category} = "bit-string") then "V" else case when (#4{category} = "boolean") then "B" else case when (#4{category} = "composite") then "C" else case when (#4{category} = "date-time") then "D" else case when (#4{category} = "enum") then "E" else case when (#4{category} = "geometric") then "G" else case when (#4{category} = "list") then "U" else case when (#4{category} = "network-address") then "I" else case when (#4{category} = "numeric") then "N" else case when (#4{category} = "pseudo") then "P" else case when (#4{category} = "string") then "S" else case when (#4{category} = "timespan") then "T" else case when (#4{category} = "user-defined") then "U" else case when (#4{category} = "unknown") then "X" else null end end end end end end end end end end end end end end end), oidtoregproc(#10{typinput}), coalesce(#11{typreceive}, 0), oidtoregproc(coalesce(#12{typsend}, 0))
+          Project: #2, #3, #8, #9, #11, #12, #0, #1, #13..=#17
+          Map: text_to_"char"(case when (#10{mztype} = "a") then "b" else #10{mztype} end), text_to_"char"(case when (#4{category} = "array") then "A" else case when (#4{category} = "bit-string") then "V" else case when (#4{category} = "boolean") then "B" else case when (#4{category} = "composite") then "C" else case when (#4{category} = "date-time") then "D" else case when (#4{category} = "enum") then "E" else case when (#4{category} = "geometric") then "G" else case when (#4{category} = "list") then "U" else case when (#4{category} = "network-address") then "I" else case when (#4{category} = "numeric") then "N" else case when (#4{category} = "pseudo") then "P" else case when (#4{category} = "string") then "S" else case when (#4{category} = "timespan") then "T" else case when (#4{category} = "user-defined") then "U" else case when (#4{category} = "unknown") then "X" else null end end end end end end end end end end end end end end end), oidtoregproc(#5{typinput}), coalesce(#6{typreceive}, 0), oidtoregproc(coalesce(#7{typsend}, 0))
         after %2:
-          Project: #1..=#6, #0, #8..=#12, #14
-          Map: coalesce(#13, #7, 0)
-        after %4:
-          Project: #1..=#12, #14
-          Map: coalesce(#13, 0)
-        Final closure:
-          Project: #0, #1, #3, #5, #2, #6, #7, #13, #14, #11, #12, #8, #9, #15, #14, #16, #14, #17, #4, #10
-          Map: 44, 0, false, -1, null
-      path %4:
-        after %0:
-          Project: #1, #3, #13, #15, #24, #27, #0, #32..=#37
-          Map: text_to_"char"(case when (#21{mztype} = "a") then "b" else #21{mztype} end), text_to_"char"(case when (#4{category} = "array") then "A" else case when (#4{category} = "bit-string") then "V" else case when (#4{category} = "boolean") then "B" else case when (#4{category} = "composite") then "C" else case when (#4{category} = "date-time") then "D" else case when (#4{category} = "enum") then "E" else case when (#4{category} = "geometric") then "G" else case when (#4{category} = "list") then "U" else case when (#4{category} = "network-address") then "I" else case when (#4{category} = "numeric") then "N" else case when (#4{category} = "pseudo") then "P" else case when (#4{category} = "string") then "S" else case when (#4{category} = "timespan") then "T" else case when (#4{category} = "user-defined") then "U" else case when (#4{category} = "unknown") then "X" else null end end end end end end end end end end end end end end end), oidtoregproc(#10{typinput}), coalesce(#11{typreceive}, 0), oidtoregproc(coalesce(#12{typsend}, 0))
-        after %3:
           Project: #1..=#6, #8..=#13, #15
           Map: coalesce(#7, #14, 0)
         Final closure:
           Project: #0, #1, #3, #5, #2, #7, #8, #13, #14, #12, #6, #9, #10, #15, #14, #16, #14, #17, #4, #11
           Map: 44, 0, false, -1, null
-      →Arrange (#0..=#31)
-        →Stream l6
-      →Arrange (#0) (#0..=#31)
-        →Fused with Child Map/Filter/Project
-          Filter: (#5 = #5)
-            →Arranged l7
-              Key: (#0..=#31)
+      →Arrange (#0)
+        →Stream l7
       →Arrange (#0)
         →Union
           →Stream l13
@@ -4958,7 +4929,7 @@ mz_internal.pg_type_all_databases:
                   →Arranged l8
       →Arrange (#0)
         →Union
-          →Stream l18
+          →Stream l17
           →Map/Filter/Project
             Project: #0, #1
             Map: null
@@ -4968,9 +4939,9 @@ mz_internal.pg_type_all_databases:
                     →Distinct GroupAggregate
                       →Fused with Child Map/Filter/Project
                         Project: #0
-                          →Read l18
+                          →Read l17
                 →Unarranged Raw Stream
-                  →Arranged l16
+                  →Arranged l8
 
 Used Indexes:
   - mz_internal.mz_catalog_item_metadata_ind (*** full scan ***)
@@ -6401,45 +6372,20 @@ query T multiline
 EXPLAIN MATERIALIZED VIEW "mz_internal"."mz_kafka_source_tables";
 ----
 mz_internal.mz_kafka_source_tables:
-  →Delta Join [%0:mz_catalog_raw[#0] » %1[#0] » %2:mz_sources[#0{id}]] [%1[#0] » %2:mz_sources[#0{id}] » %0:mz_catalog_raw[#0]] [%2:mz_sources[#0{id}] » %1[(#1{details} ->> "source_id")] » %0:mz_catalog_raw[#0]]
-    path %0:
-      after %1:
-        Project: #2, #1, #3..=#6
-        Map: ((#2{details} -> "external_reference") ->> 0), coalesce((#2{details} ->> "envelope_type"), "none"), (#2{details} ->> "key_format"), (#2{details} ->> "value_format")
-      after %2:
-        Project: #2..=#6
-        Filter: (#10{type} = "kafka")
-    path %1:
-      after %2:
-        Project: #1, #3..=#6
-        Filter: (#10{type} = "kafka")
-      after %0:
-        Project: #5, #1..=#4
-        Map: parse_catalog_id(((#0{data} -> "key") -> "gid"))
-    path %2:
-      after %1:
-        Project: #1, #3..=#6
-        Map: ((#2{details} -> "external_reference") ->> 0), coalesce((#2{details} ->> "envelope_type"), "none"), (#2{details} ->> "key_format"), (#2{details} ->> "value_format")
-      after %0:
-        Project: #5, #1..=#4
-        Map: parse_catalog_id(((#0{data} -> "key") -> "gid"))
-    →Arrange (#0)
+  →Differential Join %1:mz_sources[#0{id}] » %0:mz_catalog_raw[(parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id")]
+    after %0:
+      Project: #17..=#21
+      Filter: (#4{type} = "kafka")
+      Map: parse_source_export_details(((((#15 -> "value") -> "definition") -> "V1") ->> "create_sql")), parse_catalog_id(((#15{data} -> "key") -> "gid")), ((#16{details} -> "external_reference") ->> 0), coalesce((#16{details} ->> "envelope_type"), "none"), (#16{details} ->> "key_format"), (#16{details} ->> "value_format")
+    →Arrange ((parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id"))
       →Read mz_internal.mz_catalog_raw
-    →Arrange (#0) ((#1{details} ->> "source_id"))
-      →Map/Filter/Project
-        Project: #0, #1
-        Map: parse_source_export_details(((((#0{data} -> "value") -> "definition") -> "V1") ->> "create_sql"))
-          →Distinct GroupAggregate
-            →Fused with Child Map/Filter/Project
-              Filter: ((parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id")) IS NOT NULL
-                →Read mz_internal.mz_catalog_raw
     →Arranged mz_catalog.mz_sources
 
 Source mz_internal.mz_catalog_raw
-  filter=(("Item" = (#0{data} ->> "kind")))
+  filter=(((parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id")) IS NOT NULL AND ("Item" = (#0{data} ->> "kind")))
 
 Used Indexes:
-  - mz_catalog.mz_sources_ind (delta join lookup)
+  - mz_catalog.mz_sources_ind (differential join)
 
 Target cluster: mz_catalog_server
 
@@ -6501,45 +6447,20 @@ query T multiline
 EXPLAIN MATERIALIZED VIEW "mz_internal"."mz_mysql_source_tables";
 ----
 mz_internal.mz_mysql_source_tables:
-  →Delta Join [%0:mz_catalog_raw[#0] » %1[#0] » %2:mz_sources[#0{id}]] [%1[#0] » %2:mz_sources[#0{id}] » %0:mz_catalog_raw[#0]] [%2:mz_sources[#0{id}] » %1[(#1{details} ->> "source_id")] » %0:mz_catalog_raw[#0]]
-    path %0:
-      after %1:
-        Project: #2, #1, #4, #5
-        Map: (#2{details} -> "external_reference"), (#3 ->> 0), (#3 ->> 1)
-      after %2:
-        Project: #2..=#4
-        Filter: (#8{type} = "mysql")
-    path %1:
-      after %2:
-        Project: #1, #3, #4
-        Filter: (#8{type} = "mysql")
-      after %0:
-        Project: #3, #1, #2
-        Map: parse_catalog_id(((#0{data} -> "key") -> "gid"))
-    path %2:
-      after %1:
-        Project: #1, #4, #5
-        Map: (#2{details} -> "external_reference"), (#3 ->> 0), (#3 ->> 1)
-      after %0:
-        Project: #3, #1, #2
-        Map: parse_catalog_id(((#0{data} -> "key") -> "gid"))
-    →Arrange (#0)
+  →Differential Join %1:mz_sources[#0{id}] » %0:mz_catalog_raw[(parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id")]
+    after %0:
+      Project: #16, #18, #19
+      Filter: (#4{type} = "mysql")
+      Map: parse_catalog_id(((#15{data} -> "key") -> "gid")), (parse_source_export_details(((((#15 -> "value") -> "definition") -> "V1") ->> "create_sql")) -> "external_reference"), (#17 ->> 0), (#17 ->> 1)
+    →Arrange ((parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id"))
       →Read mz_internal.mz_catalog_raw
-    →Arrange (#0) ((#1{details} ->> "source_id"))
-      →Map/Filter/Project
-        Project: #0, #1
-        Map: parse_source_export_details(((((#0{data} -> "value") -> "definition") -> "V1") ->> "create_sql"))
-          →Distinct GroupAggregate
-            →Fused with Child Map/Filter/Project
-              Filter: ((parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id")) IS NOT NULL
-                →Read mz_internal.mz_catalog_raw
     →Arranged mz_catalog.mz_sources
 
 Source mz_internal.mz_catalog_raw
-  filter=(("Item" = (#0{data} ->> "kind")))
+  filter=(((parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id")) IS NOT NULL AND ("Item" = (#0{data} ->> "kind")))
 
 Used Indexes:
-  - mz_catalog.mz_sources_ind (delta join lookup)
+  - mz_catalog.mz_sources_ind (differential join)
 
 Target cluster: mz_catalog_server
 
@@ -6759,45 +6680,20 @@ query T multiline
 EXPLAIN MATERIALIZED VIEW "mz_internal"."mz_postgres_source_tables";
 ----
 mz_internal.mz_postgres_source_tables:
-  →Delta Join [%0:mz_catalog_raw[#0] » %1[#0] » %2:mz_sources[#0{id}]] [%1[#0] » %2:mz_sources[#0{id}] » %0:mz_catalog_raw[#0]] [%2:mz_sources[#0{id}] » %1[(#1{details} ->> "source_id")] » %0:mz_catalog_raw[#0]]
-    path %0:
-      after %1:
-        Project: #2, #1, #4, #5
-        Map: (#2{details} -> "external_reference"), (#3 ->> 1), (#3 ->> 2)
-      after %2:
-        Project: #2..=#4
-        Filter: (#8{type} = "postgres")
-    path %1:
-      after %2:
-        Project: #1, #3, #4
-        Filter: (#8{type} = "postgres")
-      after %0:
-        Project: #3, #1, #2
-        Map: parse_catalog_id(((#0{data} -> "key") -> "gid"))
-    path %2:
-      after %1:
-        Project: #1, #4, #5
-        Map: (#2{details} -> "external_reference"), (#3 ->> 1), (#3 ->> 2)
-      after %0:
-        Project: #3, #1, #2
-        Map: parse_catalog_id(((#0{data} -> "key") -> "gid"))
-    →Arrange (#0)
+  →Differential Join %1:mz_sources[#0{id}] » %0:mz_catalog_raw[(parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id")]
+    after %0:
+      Project: #16, #18, #19
+      Filter: (#4{type} = "postgres")
+      Map: parse_catalog_id(((#15{data} -> "key") -> "gid")), (parse_source_export_details(((((#15 -> "value") -> "definition") -> "V1") ->> "create_sql")) -> "external_reference"), (#17 ->> 1), (#17 ->> 2)
+    →Arrange ((parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id"))
       →Read mz_internal.mz_catalog_raw
-    →Arrange (#0) ((#1{details} ->> "source_id"))
-      →Map/Filter/Project
-        Project: #0, #1
-        Map: parse_source_export_details(((((#0{data} -> "value") -> "definition") -> "V1") ->> "create_sql"))
-          →Distinct GroupAggregate
-            →Fused with Child Map/Filter/Project
-              Filter: ((parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id")) IS NOT NULL
-                →Read mz_internal.mz_catalog_raw
     →Arranged mz_catalog.mz_sources
 
 Source mz_internal.mz_catalog_raw
-  filter=(("Item" = (#0{data} ->> "kind")))
+  filter=(((parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id")) IS NOT NULL AND ("Item" = (#0{data} ->> "kind")))
 
 Used Indexes:
-  - mz_catalog.mz_sources_ind (delta join lookup)
+  - mz_catalog.mz_sources_ind (differential join)
 
 Target cluster: mz_catalog_server
 
@@ -6965,45 +6861,20 @@ query T multiline
 EXPLAIN MATERIALIZED VIEW "mz_internal"."mz_sql_server_source_tables";
 ----
 mz_internal.mz_sql_server_source_tables:
-  →Delta Join [%0:mz_catalog_raw[#0] » %1[#0] » %2:mz_sources[#0{id}]] [%1[#0] » %2:mz_sources[#0{id}] » %0:mz_catalog_raw[#0]] [%2:mz_sources[#0{id}] » %1[(#1{details} ->> "source_id")] » %0:mz_catalog_raw[#0]]
-    path %0:
-      after %1:
-        Project: #2, #1, #4, #5
-        Map: (#2{details} -> "external_reference"), (#3 ->> 1), (#3 ->> 2)
-      after %2:
-        Project: #2..=#4
-        Filter: (#8{type} = "sql-server")
-    path %1:
-      after %2:
-        Project: #1, #3, #4
-        Filter: (#8{type} = "sql-server")
-      after %0:
-        Project: #3, #1, #2
-        Map: parse_catalog_id(((#0{data} -> "key") -> "gid"))
-    path %2:
-      after %1:
-        Project: #1, #4, #5
-        Map: (#2{details} -> "external_reference"), (#3 ->> 1), (#3 ->> 2)
-      after %0:
-        Project: #3, #1, #2
-        Map: parse_catalog_id(((#0{data} -> "key") -> "gid"))
-    →Arrange (#0)
+  →Differential Join %1:mz_sources[#0{id}] » %0:mz_catalog_raw[(parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id")]
+    after %0:
+      Project: #16, #18, #19
+      Filter: (#4{type} = "sql-server")
+      Map: parse_catalog_id(((#15{data} -> "key") -> "gid")), (parse_source_export_details(((((#15 -> "value") -> "definition") -> "V1") ->> "create_sql")) -> "external_reference"), (#17 ->> 1), (#17 ->> 2)
+    →Arrange ((parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id"))
       →Read mz_internal.mz_catalog_raw
-    →Arrange (#0) ((#1{details} ->> "source_id"))
-      →Map/Filter/Project
-        Project: #0, #1
-        Map: parse_source_export_details(((((#0{data} -> "value") -> "definition") -> "V1") ->> "create_sql"))
-          →Distinct GroupAggregate
-            →Fused with Child Map/Filter/Project
-              Filter: ((parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id")) IS NOT NULL
-                →Read mz_internal.mz_catalog_raw
     →Arranged mz_catalog.mz_sources
 
 Source mz_internal.mz_catalog_raw
-  filter=(("Item" = (#0{data} ->> "kind")))
+  filter=(((parse_source_export_details(((((#0 -> "value") -> "definition") -> "V1") ->> "create_sql")) ->> "source_id")) IS NOT NULL AND ("Item" = (#0{data} ->> "kind")))
 
 Used Indexes:
-  - mz_catalog.mz_sources_ind (delta join lookup)
+  - mz_catalog.mz_sources_ind (differential join)
 
 Target cluster: mz_catalog_server
 

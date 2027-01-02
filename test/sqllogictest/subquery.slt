@@ -826,16 +826,11 @@ EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
 SELECT f1 FROM fl WHERE 1 IN (SELECT 1 WHERE f1 > 1)
 ----
 Explained Query:
-  Project (#0{f1})
-    Join on=(#0{f1} = #1{f1}) type=differential
-      ArrangeBy keys=[[#0{f1}]]
-        ReadStorage materialize.public.fl
-      ArrangeBy keys=[[#0{f1}]]
-        Distinct project=[#0{f1}]
-          Filter (#0{f1} > 1)
-            ReadStorage materialize.public.fl
+  Filter (#0{f1} > 1)
+    ReadStorage materialize.public.fl
 
 Source materialize.public.fl
+  filter=((#0{f1} > 1))
 
 Target cluster: quickstart
 
