@@ -205,6 +205,25 @@ def workflow_slot_creation_timeout(
         c.run_testdrive_files("--no-reset", "override/slot-creation-timeout-part-2.td")
 
 
+def workflow_sealed_table_remap_hold(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    """
+    Test that a sealed table does not hold back the compaction of its source's
+    remap shard, both when it is sealed and after a restart.
+    """
+    pg_version = get_targeted_pg_version(parser)
+    with c.override(create_postgres(pg_version=pg_version)):
+        c.up("materialized", "postgres")
+        c.run_testdrive_files("override/sealed-table-remap-hold-setup.td")
+        c.run_testdrive_files("--no-reset", "override/sealed-table-remap-hold.td")
+
+        c.kill("materialized")
+        c.up("materialized")
+
+        c.run_testdrive_files("--no-reset", "override/sealed-table-remap-hold.td")
+
+
 def workflow_replication_slot_failover(
     c: Composition, parser: WorkflowArgumentParser
 ) -> None:

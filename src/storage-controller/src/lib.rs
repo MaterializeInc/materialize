@@ -1015,7 +1015,8 @@ impl StorageController for Controller {
             let write_frontier = write.upper();
 
             // Determine if this collection has another dependency.
-            let storage_dependencies = self.determine_collection_dependencies(id, &description)?;
+            let storage_dependencies =
+                self.determine_collection_dependencies(id, &description, &write_frontier)?;
 
             let dependency_read_holds = self
                 .storage_collections
@@ -3074,6 +3075,14 @@ where
             if !update.is_empty() {
                 read_capability_changes.insert(id, update);
             }
+
+            if let CollectionStateExtra::Ingestion(ingestion) = &mut collection.extra_state
+                && ingestion.write_frontier.is_empty()
+            {
+                ingestion
+                    .dependency_read_holds
+                    .retain(|hold| hold.id() == id);
+            }
         } else if self.dropped_objects.contains_key(&id) {
             // We dropped an object but might still get updates from cluster
             // side, before it notices the drop. This is expected and fine.
@@ -3423,10 +3432,14 @@ where
     }
 
     /// Determines and returns this collection's dependencies, if any.
+    ///
+    /// A sealed ingestion or ingestion export has no dependency on its remap
+    /// collection, see [`IngestionState::dependency_read_holds`].
     fn determine_collection_dependencies(
         &self,
         self_id: GlobalId,
         collection_desc: &CollectionDescription,
+        write_frontier: &Antichain<Timestamp>,
     ) -> Result<Vec<GlobalId>, StorageError> {
         let mut dependencies = Vec::new();
 
@@ -3456,7 +3469,10 @@ where
                 // and, 2) that the remap shard's since stays one step behind
                 // their upper. Hence they track themselves and the remap shard
                 // as dependencies.
-                dependencies.extend([self_id, ingestion_remap_collection_id]);
+                dependencies.push(self_id);
+                if !write_frontier.is_empty() {
+                    dependencies.push(ingestion_remap_collection_id);
+                }
             }
             // Ingestions depend on their remap collection.
             DataSource::Ingestion(ingestion) => {
@@ -3465,7 +3481,7 @@ where
                 // shard's since stays one step behind their upper. Hence they
                 // track themselves and the remap shard as dependencies.
                 dependencies.push(self_id);
-                if self_id != ingestion.remap_collection_id {
+                if self_id != ingestion.remap_collection_id && !write_frontier.is_empty() {
                     dependencies.push(ingestion.remap_collection_id);
                 }
             }
@@ -4081,6 +4097,10 @@ struct IngestionState {
     pub derived_since: Antichain<Timestamp>,
 
     /// Holds that this ingestion (or ingestion export) has on its dependencies.
+    ///
+    /// Once the collection is sealed, this is only the hold on itself. It never
+    /// resumes ingesting, so it needs no more remap bindings, and a hold that
+    /// no longer advances would stop the remap collection from compacting.
     pub dependency_read_holds: Vec<ReadHold>,
 
     /// Reported write frontier.

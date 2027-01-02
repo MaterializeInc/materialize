@@ -862,10 +862,14 @@ impl StorageCollectionsImpl {
     }
 
     /// Returns the given collection's dependencies.
+    ///
+    /// A sealed ingestion or ingestion export has no dependency on its remap
+    /// collection, see [`CollectionState::release_remap_dependency`].
     fn determine_collection_dependencies(
         self_collections: &BTreeMap<GlobalId, CollectionState>,
         source_id: GlobalId,
         collection_desc: &CollectionDescription,
+        write_frontier: &Antichain<Timestamp>,
     ) -> Result<Vec<GlobalId>, StorageError> {
         let mut dependencies = Vec::new();
 
@@ -895,12 +899,13 @@ impl StorageCollectionsImpl {
 
                 match data_config.envelope {
                     SourceEnvelope::CdcV2 => (),
+                    _ if write_frontier.is_empty() => (),
                     _ => dependencies.push(*remap_collection_id),
                 }
             }
             // Ingestions depend on their remap collection.
             DataSource::Ingestion(ingestion) => {
-                if ingestion.remap_collection_id != source_id {
+                if ingestion.remap_collection_id != source_id && !write_frontier.is_empty() {
                     dependencies.push(ingestion.remap_collection_id);
                 }
             }
@@ -1955,8 +1960,12 @@ impl StorageCollections for StorageCollectionsImpl {
                 let data_shard_since = since_handle.since().clone();
 
                 // Determine if this collection has any dependencies.
-                let storage_dependencies =
-                    Self::determine_collection_dependencies(&*self_collections, id, &description)?;
+                let storage_dependencies = Self::determine_collection_dependencies(
+                    &*self_collections,
+                    id,
+                    &description,
+                    write_frontier,
+                )?;
 
                 // Determine the initial since of the collection.
                 let initial_since = match storage_dependencies
@@ -2068,6 +2077,10 @@ impl StorageCollections for StorageCollectionsImpl {
 
                 let ingestion_remap_collection_id = match &description.data_source {
                     DataSource::Ingestion(desc) => Some(desc.remap_collection_id),
+                    DataSource::IngestionExport { ingestion_id, .. } => {
+                        let c = self_collections.get(ingestion_id).expect("known to exist");
+                        c.ingestion_remap_collection_id
+                    }
                     _ => None,
                 };
 
@@ -2681,7 +2694,8 @@ struct CollectionState {
 
     /// Description of how this collection's frontier follows time.
     time_dependence: Option<TimeDependence>,
-    /// The ID of the source remap/progress collection, if this is an ingestion.
+    /// The ID of the source remap/progress collection, if this is an ingestion
+    /// or an ingestion export.
     ingestion_remap_collection_id: Option<GlobalId>,
 
     /// Accumulation of read capabilities for the collection.
@@ -2735,6 +2749,33 @@ impl CollectionState {
             write_frontier,
             collection_metadata: metadata,
         }
+    }
+
+    /// Removes the dependency on the remap collection, if there is one. Returns
+    /// the remap collection's ID and the changes that release the read
+    /// capabilities this collection holds on it.
+    ///
+    /// Must only be called once the collection is sealed. A dependency that is
+    /// only needed to write a collection ends when the collection's upper is
+    /// empty, and the remap collection is one. A dependency that is needed to
+    /// read a collection, like its `primary`, ends when its since is empty.
+    ///
+    /// The since of a sealed collection no longer advances, so keeping the
+    /// dependency would stop the remap collection from compacting until this
+    /// collection is dropped.
+    fn release_remap_dependency(&mut self) -> Option<(GlobalId, ChangeBatch<Timestamp>)> {
+        let remap_id = self.ingestion_remap_collection_id?;
+        let position = self
+            .storage_dependencies
+            .iter()
+            .position(|id| *id == remap_id)?;
+        self.storage_dependencies.swap_remove(position);
+
+        // Dependencies are held at the frontier of our read capabilities, see
+        // `StorageCollectionsImpl::update_read_capabilities_inner`.
+        let mut changes = ChangeBatch::new();
+        changes.extend(self.read_capabilities.frontier().iter().map(|t| (*t, -1)));
+        Some((remap_id, changes))
     }
 
     /// Returns whether the collection was dropped.
@@ -2990,7 +3031,7 @@ impl BackgroundTask {
 
     #[instrument(level = "debug")]
     async fn update_write_frontiers(&self, updates: &[(GlobalId, &Antichain<Timestamp>)]) {
-        let mut read_capability_changes = BTreeMap::default();
+        let mut read_capability_changes = BTreeMap::<_, ChangeBatch<_>>::default();
 
         let mut self_collections = self.collections.lock().expect("lock poisoned");
 
@@ -3008,6 +3049,15 @@ impl BackgroundTask {
                 collection.write_frontier.clone_from(new_upper);
             }
 
+            if collection.write_frontier.is_empty()
+                && let Some((remap_id, mut changes)) = collection.release_remap_dependency()
+            {
+                read_capability_changes
+                    .entry(remap_id)
+                    .or_insert_with(ChangeBatch::new)
+                    .extend(changes.drain());
+            }
+
             let mut new_read_capability = collection
                 .read_policy
                 .frontier(collection.write_frontier.borrow());
@@ -3023,13 +3073,18 @@ impl BackgroundTask {
             }
 
             if PartialOrder::less_equal(&collection.implied_capability, &new_read_capability) {
-                let mut update = ChangeBatch::new();
+                let mut update: ChangeBatch<Timestamp> = ChangeBatch::new();
                 update.extend(new_read_capability.iter().map(|time| (*time, 1)));
                 std::mem::swap(&mut collection.implied_capability, &mut new_read_capability);
                 update.extend(new_read_capability.iter().map(|time| (*time, -1)));
 
                 if !update.is_empty() {
-                    read_capability_changes.insert(*id, update);
+                    // The remap collection can already have an entry, from an
+                    // export that released its dependency.
+                    read_capability_changes
+                        .entry(*id)
+                        .or_insert_with(ChangeBatch::new)
+                        .extend(update.drain());
                 }
             }
         }
@@ -3622,6 +3677,62 @@ mod tests {
         })
         .await
         .expect("reader expires with the stream");
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: integer-to-pointer casts and `ptr::from_exposed_addr`
+    async fn test_sealed_export_releases_remap() {
+        let (_cmds_tx, task) = BackgroundTask::new_for_test(
+            PersistLocation::new_in_mem(),
+            Arc::new(PersistClientCache::new_no_metrics()),
+        );
+        let remap_id = GlobalId::User(1);
+        let export_id = GlobalId::User(2);
+        let ts = |t: u64| Antichain::from_elem(Timestamp::from(t));
+
+        let state = |dependencies| {
+            let mut state = CollectionState::new(
+                None,
+                None,
+                Some(remap_id),
+                ts(5),
+                ts(6),
+                dependencies,
+                CollectionMetadata {
+                    persist_location: PersistLocation::new_in_mem(),
+                    data_shard: ShardId::new(),
+                    relation_desc: RelationDesc::empty(),
+                    txns_shard: None,
+                },
+            );
+            state.read_policy = ReadPolicy::step_back();
+            state
+        };
+        {
+            let mut collections = task.collections.lock().expect("lock poisoned");
+            let mut remap = state(vec![]);
+            // The hold that the export has on the remap collection.
+            remap.read_capabilities.update_iter([(5.into(), 1)]);
+            collections.insert(remap_id, remap);
+            collections.insert(export_id, state(vec![remap_id]));
+        }
+        let since = |id| {
+            let collections = task.collections.lock().expect("lock poisoned");
+            collections[&id].read_capabilities.frontier().to_owned()
+        };
+
+        task.update_write_frontiers(&[(remap_id, &ts(10))]).await;
+        assert_eq!(since(remap_id), ts(5), "a live export holds back the remap");
+
+        // Both orders of the two collections within one batch.
+        task.update_write_frontiers(&[
+            (remap_id, &ts(15)),
+            (export_id, &Antichain::new()),
+            (remap_id, &ts(20)),
+        ])
+        .await;
+        assert_eq!(since(remap_id), ts(19));
+        assert_eq!(since(export_id), ts(5), "the export stays readable");
     }
 
     async fn snapshot_stats(
