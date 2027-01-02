@@ -8,7 +8,7 @@
 // by the Apache License, Version 2.0.
 
 //! Same physical plan and input edges through the two actual compute renderers.
-//! Run one backend/case per process for meaningful peak RSS. See ddir-bench.md.
+//! Run one backend/case per process for meaningful peak RSS. See ../../benches/ddir-bench.md.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
