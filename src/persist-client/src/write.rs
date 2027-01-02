@@ -37,7 +37,7 @@ use uuid::Uuid;
 
 use crate::batch::{
     Added, BATCH_DELETE_ENABLED, Batch, BatchBuilder, BatchBuilderConfig, BatchBuilderInternal,
-    BatchParts, ProtoBatch, validate_truncate_batch,
+    BatchParts, ProtoBatch, SORT_UNORDERED_PARTS, validate_truncate_batch,
 };
 use crate::error::{InvalidUsage, UpperMismatch};
 use crate::fetch::{
@@ -891,9 +891,24 @@ where
     /// Like [Self::builder], but for batches that go through [Batch::rewrite_ts], e.g. txn-wal
     /// commits. These never contain hollow runs, whose parts the rewrite can't reach.
     pub fn rewritable_builder(&self, lower: Antichain<T>) -> BatchBuilder<K, V, T, D> {
+        self.rewritable_builder_inner(lower, false)
+    }
+
+    /// Like [Self::rewritable_builder], but for bulk loads such as `COPY FROM`, whose parts are
+    /// large and soon compacted. Sorts each part if `persist_batch_sort_unordered_parts` is set.
+    pub fn bulk_load_builder(&self, lower: Antichain<T>) -> BatchBuilder<K, V, T, D> {
+        self.rewritable_builder_inner(lower, SORT_UNORDERED_PARTS.get(&self.cfg))
+    }
+
+    fn rewritable_builder_inner(
+        &self,
+        lower: Antichain<T>,
+        sort_unordered_parts: bool,
+    ) -> BatchBuilder<K, V, T, D> {
         let mut compact_cfg = CompactConfig::new(&self.cfg, self.shard_id());
         // Never spill a run into a hollow run.
         compact_cfg.batch.run_length_limit = usize::MAX;
+        compact_cfg.batch.sort_unordered_parts = sort_unordered_parts;
         Self::builder_inner(
             &self.cfg,
             compact_cfg,

@@ -2866,6 +2866,15 @@
       "dyncfg": true
     },
     {
+      "name": "persist_batch_sort_unordered_parts",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Whether bulk loads such as COPY FROM sort each part of a batch by key, value, and time, and record it as a structured-order run.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "persist_batch_structured_key_lower_len",
       "typeName": "unsigned integer",
       "default": "256",
