@@ -1094,6 +1094,17 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
         });
 
         let mut env = vec![];
+        // The allocator settings of the C libraries are chosen per
+        // environment, through environmentd's own environment.
+        for name in ["MZ_C_HARDENED_ALLOC", "SCUDO_OPTIONS"] {
+            if let Ok(value) = std::env::var(name) {
+                env.push(EnvVar {
+                    name: name.to_string(),
+                    value: Some(value),
+                    ..Default::default()
+                });
+            }
+        }
         if self.config.coverage {
             env.push(EnvVar {
                 name: "LLVM_PROFILE_FILE".to_string(),
