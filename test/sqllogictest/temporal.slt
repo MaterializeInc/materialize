@@ -440,3 +440,90 @@ FROM (SELECT CAST('62143-12-31' AS date) + '200000 YEARS' AS c2
       FROM (SELECT
             FROM (SELECT FROM t) AS subq_0) AS subq_1
       WHERE pg_catalog."current_timestamp"() = pg_catalog.pg_postmaster_start_time()) AS subq_2;
+
+# Regression tests for equivalence propagation substituting `mz_now()` for an equal expression
+# outside of a temporal filter. Each row of `eq_pts` is valid exactly at `greatest(ts1, ts2)`.
+statement ok
+CREATE VIEW eq_pts (ts1, ts2) AS VALUES (1::mz_timestamp, 3::mz_timestamp), (5::mz_timestamp, 4::mz_timestamp), (2::mz_timestamp, 2::mz_timestamp);
+
+statement ok
+CREATE VIEW eq_filt AS SELECT ts1, ts2 FROM eq_pts WHERE greatest(ts1, ts2) = mz_now();
+
+statement ok
+CREATE MATERIALIZED VIEW eq_mv AS SELECT greatest(ts1, ts2) AS g FROM eq_filt;
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN AS VERBOSE TEXT FOR MATERIALIZED VIEW eq_mv
+----
+materialize.public.eq_mv:
+  Project (#2)
+    Filter (#2 = mz_now())
+      Constant
+        - (1, 3, 3)
+        - (2, 2, 2)
+        - (5, 4, 5)
+
+Target cluster: quickstart
+
+EOF
+
+query T
+SELECT g FROM eq_mv AS OF 3
+----
+3
+
+query T
+SELECT g FROM eq_mv AS OF 5
+----
+5
+
+query T
+SELECT g FROM eq_mv AS OF 4
+----
+
+
+# The same query without the view indirection.
+statement ok
+CREATE MATERIALIZED VIEW eq_mv_inline AS SELECT greatest(ts1, ts2) AS g FROM eq_pts WHERE greatest(ts1, ts2) = mz_now();
+
+query T
+SELECT g FROM eq_mv_inline AS OF 2
+----
+2
+
+statement ok
+CREATE MATERIALIZED VIEW eq_mv_max AS SELECT max(greatest(ts1, ts2)) AS m FROM eq_filt;
+
+query T
+SELECT m FROM eq_mv_max AS OF 5
+----
+5
+
+statement ok
+CREATE MATERIALIZED VIEW eq_mv_topk AS SELECT ts1 FROM eq_filt ORDER BY greatest(ts1, ts2) LIMIT 1;
+
+query T
+SELECT ts1 FROM eq_mv_topk AS OF 5
+----
+5
+
+statement ok
+CREATE VIEW eq_proj AS SELECT greatest(ts1, ts2) AS g FROM eq_filt;
+
+statement ok
+CREATE INDEX eq_proj_idx ON eq_proj (g);
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN AS VERBOSE TEXT FOR SUBSCRIBE (SELECT greatest(ts1, ts2) AS g FROM eq_filt)
+----
+Explained Query:
+  Project (#2)
+    Filter (#2 = mz_now())
+      Constant
+        - (1, 3, 3)
+        - (2, 2, 2)
+        - (5, 4, 5)
+
+Target cluster: quickstart
+
+EOF
