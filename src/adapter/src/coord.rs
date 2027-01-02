@@ -2328,6 +2328,9 @@ impl Coordinator {
             .update_orchestrator_scheduling_config(scheduling_config);
         self.controller.update_configuration(dyncfg_updates);
 
+        self.update_secrets_caching_config();
+        self.update_http_config();
+
         // Install the replica-local scoped overrides before creating any
         // replica below. Parts of a replica's configuration (its `TimelyConfig`,
         // its expiration offset) are resolved once, when the controller
