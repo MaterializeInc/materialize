@@ -2378,6 +2378,10 @@ metrics:
   help: count of compaction requests that could have used the fast-path optimization
   source: src/persist-client/src/internal/metrics.rs
   visibility: internal
+- name: mz_persist_compaction_finished
+  help: count of background compaction requests that finished, whatever their outcome
+  source: src/persist-client/src/internal/metrics.rs
+  visibility: internal
 - name: mz_persist_compaction_memory_violations
   help: count of compaction memory requirement violations
   source: src/persist-client/src/internal/metrics.rs
