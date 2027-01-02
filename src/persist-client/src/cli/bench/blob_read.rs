@@ -384,7 +384,7 @@ async fn read(args: ReadArgs) -> Result<(), anyhow::Error> {
 }
 
 /// Count, p50, p99 and max of `samples`.
-fn summary(mut samples: Vec<Duration>) -> String {
+pub(super) fn summary(mut samples: Vec<Duration>) -> String {
     samples.sort();
     let percentile = |p: usize| {
         samples

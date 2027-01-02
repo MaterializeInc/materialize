@@ -18,9 +18,11 @@ use mz_persist::indexed::encoding::BlobTraceBatchPart;
 
 use crate::cli::args::StateArgs;
 use crate::cli::bench::blob_read::BlobReadArgs;
+use crate::cli::bench::blob_write::BlobWriteArgs;
 use crate::internal::state::BatchPart;
 
 mod blob_read;
+mod blob_write;
 
 /// Commands for read-only inspection of persist state
 #[derive(Debug, clap::Args)]
@@ -38,6 +40,9 @@ pub(crate) enum Command {
     /// Read and write test objects in an S3-compatible store with many
     /// concurrent readers, comparing HTTP clients.
     BlobRead(BlobReadArgs),
+    /// Write objects of several sizes with many concurrent writers, reporting
+    /// latency and throughput.
+    BlobWrite(BlobWriteArgs),
 }
 
 /// Fetch the blobs in a shard as quickly as possible, repeated some number of
@@ -59,6 +64,7 @@ pub async fn run(command: BenchArgs) -> Result<(), anyhow::Error> {
     match command.command {
         Command::S3Fetch(args) => bench_s3(&args).await?,
         Command::BlobRead(args) => blob_read::run(args).await?,
+        Command::BlobWrite(args) => blob_write::run(args).await?,
     }
 
     Ok(())

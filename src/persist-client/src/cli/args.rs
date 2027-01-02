@@ -151,7 +151,16 @@ pub(super) async fn make_blob(
 ) -> anyhow::Result<Arc<dyn Blob>> {
     let blob =
         BlobConfig::try_from(blob_uri, Box::new(cfg.clone()), metrics.s3_blob.clone()).await?;
-    let blob = blob.clone().open().await?;
+    open_blob(blob, commit, metrics).await
+}
+
+/// [make_blob], from a [BlobConfig] the caller builds.
+pub(super) async fn open_blob(
+    blob: BlobConfig,
+    commit: bool,
+    metrics: Arc<Metrics>,
+) -> anyhow::Result<Arc<dyn Blob>> {
+    let blob = blob.open().await?;
     let blob = if commit {
         blob
     } else {
