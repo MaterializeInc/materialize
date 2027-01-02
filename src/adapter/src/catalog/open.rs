@@ -10,6 +10,10 @@
 //! Logic related to opening a [`Catalog`].
 
 mod builtin_schema_migration;
+#[cfg(test)]
+mod sim;
+#[cfg(test)]
+mod sim_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;

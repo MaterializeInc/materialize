@@ -119,9 +119,15 @@ impl PersistClientCache {
     /// Turmoil wants to run all software under test in a single thread, so we disable the
     /// (multi-threaded) isolated runtime.
     pub fn new_for_turmoil() -> Self {
+        Self::new_for_turmoil_with_config(PersistConfig::new_for_tests())
+    }
+
+    #[cfg(feature = "turmoil")]
+    /// Like [PersistClientCache::new_for_turmoil], but with the given config, for tests that
+    /// simulate processes at different build versions.
+    pub fn new_for_turmoil_with_config(cfg: PersistConfig) -> Self {
         use crate::rpc::NoopPubSubSender;
 
-        let cfg = PersistConfig::new_for_tests();
         let metrics = Arc::new(Metrics::new(&cfg, &MetricsRegistry::new()));
 
         let pubsub_sender: Arc<dyn PubSubSender> = Arc::new(NoopPubSubSender);

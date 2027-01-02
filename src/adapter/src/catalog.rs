@@ -486,7 +486,7 @@ impl Catalog {
             .await?;
         let storage = openable_storage.open(now().into(), bootstrap_args).await?;
         let system_parameter_defaults = BTreeMap::default();
-        Self::open_debug_catalog_inner(
+        let OpenCatalogResult { catalog, .. } = Self::open_debug_catalog_inner(
             persist_client,
             storage,
             now,
@@ -496,8 +496,10 @@ impl Catalog {
             bootstrap_args,
             None,
             None,
+            true,
         )
-        .await
+        .await?;
+        Ok(catalog)
     }
 
     /// Like [`Catalog::open_debug_catalog`], but folds `aws_context` into the
@@ -523,7 +525,7 @@ impl Catalog {
             .await?;
         let storage = openable_storage.open(now().into(), bootstrap_args).await?;
         let system_parameter_defaults = BTreeMap::default();
-        Self::open_debug_catalog_inner(
+        let OpenCatalogResult { catalog, .. } = Self::open_debug_catalog_inner(
             persist_client,
             storage,
             now,
@@ -533,8 +535,10 @@ impl Catalog {
             bootstrap_args,
             None,
             aws_context,
+            true,
         )
-        .await
+        .await?;
+        Ok(catalog)
     }
 
     /// Opens a read only debug persist backed catalog defined by `persist_client` and
@@ -556,7 +560,7 @@ impl Catalog {
             .open_read_only(&test_bootstrap_args())
             .await?;
         let system_parameter_defaults = BTreeMap::default();
-        Self::open_debug_catalog_inner(
+        let OpenCatalogResult { catalog, .. } = Self::open_debug_catalog_inner(
             persist_client,
             storage,
             now,
@@ -566,8 +570,10 @@ impl Catalog {
             bootstrap_args,
             None,
             None,
+            true,
         )
-        .await
+        .await?;
+        Ok(catalog)
     }
 
     /// Opens a read only debug persist backed catalog defined by `persist_client` and
@@ -595,7 +601,7 @@ impl Catalog {
             .build()
             .await?;
         let storage = openable_storage.open_read_only(bootstrap_args).await?;
-        Self::open_debug_catalog_inner(
+        let OpenCatalogResult { catalog, .. } = Self::open_debug_catalog_inner(
             persist_client,
             storage,
             now,
@@ -605,8 +611,10 @@ impl Catalog {
             bootstrap_args,
             enable_expression_cache_override,
             aws_context,
+            true,
         )
-        .await
+        .await?;
+        Ok(catalog)
     }
 
     async fn open_debug_catalog_inner(
@@ -619,14 +627,15 @@ impl Catalog {
         bootstrap_args: &BootstrapArgs,
         enable_expression_cache_override: Option<bool>,
         aws_context: Option<DebugAwsContext>,
-    ) -> Result<Catalog, anyhow::Error> {
+        skip_migrations: bool,
+    ) -> Result<OpenCatalogResult, anyhow::Error> {
         let metrics_registry = &MetricsRegistry::new();
         let secrets_reader = Arc::new(InMemorySecretsController::new());
         // Used as a lower boundary of the boot_ts, but it's ok to use now() for
         // debugging/testing.
         let previous_ts = now().into();
         let replica_size = &bootstrap_args.default_cluster_replica_size;
-        let read_only = false;
+        let read_only = storage.is_savepoint();
 
         // Fold the requested AWS context into the connection context and
         // principal context. The builtin AWS connection views reproduce these
@@ -659,15 +668,7 @@ impl Catalog {
             }
         };
 
-        let OpenCatalogResult {
-            catalog,
-            last_seen_version: _,
-            migrated_storage_collections_0dt: _,
-            new_builtin_collections: _,
-            builtin_table_updates: _,
-            cached_global_exprs: _,
-            uncached_local_exprs: _,
-        } = Catalog::open(Config {
+        let result = Catalog::open(Config {
             storage,
             metrics_registry,
             state: StateConfig {
@@ -678,7 +679,7 @@ impl Catalog {
                 read_only,
                 now,
                 boot_ts: previous_ts,
-                skip_migrations: true,
+                skip_migrations,
                 cluster_replica_sizes: bootstrap_args.cluster_replica_size_map.clone(),
                 builtin_system_cluster_config: BootstrapBuiltinClusterConfig {
                     size: replica_size.clone(),
@@ -721,7 +722,7 @@ impl Catalog {
             },
         })
         .await?;
-        Ok(catalog)
+        Ok(result)
     }
 
     pub fn for_session<'a>(&'a self, session: &'a Session) -> ConnCatalog<'a> {

@@ -26,6 +26,7 @@ use semver::Version;
 use tracing::info;
 
 use super::*;
+use crate::catalog::open::sim::{configure_tracing_for_turmoil, init_persist, seed};
 
 #[mz_ore::test]
 fn hydration_history_forced_migration_policy() {
@@ -364,13 +365,7 @@ fn test_builtin_schema_migration() {
 
     configure_tracing_for_turmoil();
 
-    let seed = std::env::var("SEED")
-        .ok()
-        .and_then(|x| x.parse().ok())
-        .unwrap_or_else(rand::random);
-
-    info!("initializing rng with seed {seed}");
-    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut rng = SmallRng::seed_from_u64(seed());
 
     let mut sim = turmoil::Builder::new()
         .enable_random_order()
@@ -693,72 +688,6 @@ fn evolve_builtin_desc(builtin: &Builtin<NameReference>) -> &'static Builtin<Nam
             leak(Builtin::Source(leak(new)))
         }
         _ => unimplemented!(),
-    }
-}
-
-/// Configure tracing for turmoil tests.
-///
-/// Log events are written to stdout and include the logical time of the simulation.
-fn configure_tracing_for_turmoil() {
-    use std::sync::Once;
-    use tracing::level_filters::LevelFilter;
-    use tracing_subscriber::fmt::time::FormatTime;
-
-    #[derive(Clone)]
-    struct SimElapsedTime;
-
-    impl FormatTime for SimElapsedTime {
-        fn format_time(
-            &self,
-            w: &mut tracing_subscriber::fmt::format::Writer<'_>,
-        ) -> std::fmt::Result {
-            tracing_subscriber::fmt::time().format_time(w)?;
-            if let Some(sim_elapsed) = turmoil::sim_elapsed() {
-                write!(w, " [{:?}]", sim_elapsed)?;
-            }
-            Ok(())
-        }
-    }
-
-    static INIT_TRACING: Once = Once::new();
-    INIT_TRACING.call_once(|| {
-        let env_filter = tracing_subscriber::EnvFilter::builder()
-            .with_default_directive(LevelFilter::INFO.into())
-            .from_env_lossy();
-        let subscriber = tracing_subscriber::fmt()
-            .with_test_writer()
-            .with_env_filter(env_filter)
-            .with_timer(SimElapsedTime)
-            .finish();
-
-        // Another test in this binary may have installed a global subscriber
-        // already: `#[mz_ore::test]` does so through `mz_ore::test::init_logging`.
-        // `cargo test` runs the module's tests in one process, so unwrapping
-        // here would panic and poison `INIT_TRACING` for every turmoil test
-        // after it. The installed subscriber also writes to the test writer,
-        // so nothing is lost by keeping it.
-        if tracing::subscriber::set_global_default(subscriber).is_err() {
-            info!("a global tracing subscriber is already installed; keeping it");
-        }
-    });
-}
-
-/// Start simulated persist consensus and blob processes.
-fn init_persist(sim: &mut turmoil::Sim) -> PersistLocation {
-    use mz_persist::turmoil::*;
-
-    sim.host("consensus", {
-        let state = ConsensusState::new();
-        move || serve_consensus(7000, state.clone())
-    });
-    sim.host("blob", {
-        let state = BlobState::new();
-        move || serve_blob(7000, state.clone())
-    });
-
-    PersistLocation {
-        blob_uri: "turmoil://blob:7000".parse().unwrap(),
-        consensus_uri: "turmoil://consensus:7000".parse().unwrap(),
     }
 }
 
