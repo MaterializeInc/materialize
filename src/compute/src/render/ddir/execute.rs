@@ -20,7 +20,7 @@ use differential_dataflow::{AsCollection, Collection, VecCollection};
 use mz_expr::Id;
 use mz_repr::{Datum, Diff, ReprColumnType, ReprScalarType, Row, Timestamp};
 use mz_timely_util::columnar::consolidate::ConsolidatingColumnBuilder;
-use timely::container::NoopBuilder;
+use timely::container::{CapacityContainerBuilder, NoopBuilder};
 use timely::dataflow::Scope;
 use timely::dataflow::channels::pact::Pipeline;
 use timely::dataflow::operators::core::to_stream::ToStreamBuilder;
@@ -29,6 +29,7 @@ use timely::dataflow::operators::vec::ToStream;
 use timely::progress::Antichain;
 
 use super::prepare::{Errors, Input, PreparedPlan};
+use super::scalar;
 use crate::render::columnar::ColCollection;
 use crate::render::context::{CollectionBundle, Context, distinct_errs_collection};
 use crate::render::errors::DataflowErrorSer;
@@ -223,6 +224,32 @@ fn to_rows<'s>(native: Native<'s>, schema: Vec<ReprColumnType>) -> ColCollection
         .as_collection()
 }
 
+/// The checked scalar kernel emits one independent error update for each
+/// failing evaluation, with the original time and diff (including retractions).
+fn to_errors<'s>(native: Native<'s>) -> ErrorCollection<'s> {
+    native
+        .inner
+        .unary::<CapacityContainerBuilder<Vec<(DataflowErrorSer, Timestamp, Diff)>>, _, _, _>(
+            Pipeline,
+            "DDIRScalarErrors",
+            |_, _| {
+                move |input, output| {
+                    input.for_each(|cap, batch| {
+                        let mut session = output.session_with_builder(&cap);
+                        for i in 0..batch.diffs.len() {
+                            session.give((
+                                scalar::decode_error_column(&batch.vals, i),
+                                batch.times.get(i),
+                                batch.diffs[i],
+                            ));
+                        }
+                    });
+                }
+            },
+        )
+        .as_collection()
+}
+
 impl PreparedPlan {
     fn install<'s>(
         &self,
@@ -282,6 +309,7 @@ impl PreparedPlan {
                     indexes.iter().map(|i| errors[*i].clone()),
                 ),
                 Errors::Distinct(index) => distinct_errs_collection(errors[*index].clone()),
+                Errors::Evaluated(index) => to_errors(rendered[*index].clone()),
             };
             errors.push(collection);
         }
