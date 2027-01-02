@@ -298,6 +298,22 @@ describe("EnableRegion", () => {
     expect(requestCount()).toBe(1);
   });
 
+  it("leaves out isFirstRegion while another region's status is unknown", async () => {
+    const user = userEvent.setup();
+    await renderEnableRegion(dummyValidUser, unknownEnvironment);
+
+    await user.click(await findButton());
+
+    // Still asks for confirmation, since the other region may be enabled.
+    expect(await screen.findByRole("dialog")).toBeVisible();
+    expect(trackedCalls("Enable Region Clicked")).toEqual([
+      [
+        "Enable Region Clicked",
+        { regionId: REGION_ID, isFirstRegion: undefined },
+      ],
+    ]);
+  });
+
   it("tracks the click and the successful request", async () => {
     const request = Promise.withResolvers<void>();
     const response = Promise.withResolvers<void>();
