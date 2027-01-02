@@ -406,11 +406,15 @@ def workflow_snapshot_consistency(
 
 @contextmanager
 def _snapshot_freshness(
-    c: Composition, failpoint: str, testdrive: Testdrive = Testdrive()
+    c: Composition,
+    failpoint: str,
+    testdrive: Testdrive = Testdrive(),
+    add_tables: bool = True,
 ) -> Generator[list[str]]:
-    """Runs the setup and add-tables phases of `snapshot-freshness/` against an
-    unorchestrated storage replica that has `failpoint` set. Yields the
-    testdrive arguments for the phases that follow."""
+    """Runs the setup phase of `snapshot-freshness/`, and the add-tables phase
+    unless `add_tables` is false, against an unorchestrated storage replica
+    that has `failpoint` set. Yields the testdrive arguments for the phases
+    that follow."""
     # Start with a fresh state
     for service in ("sql-server", "materialized", "clusterd1"):
         c.kill(service)
@@ -442,7 +446,8 @@ def _snapshot_freshness(
             # the objects it creates.
             c.run_testdrive_files(*args, "snapshot-freshness/01-setup.td")
             args.insert(0, "--no-reset")
-            c.run_testdrive_files(*args, "snapshot-freshness/02-add-tables.td")
+            if add_tables:
+                c.run_testdrive_files(*args, "snapshot-freshness/02-add-tables.td")
             yield args
     finally:
         for service in ("clusterd1", "sql-server"):
@@ -485,6 +490,23 @@ def workflow_snapshot_freshness_release(c: Composition) -> None:
         Testdrive(default_timeout="180s"),
     ) as args:
         c.run_testdrive_files(*args, "snapshot-freshness/05-release.td")
+
+
+def workflow_snapshot_ready_barrier(c: Composition) -> None:
+    """Test that the SQL Server snapshot locks no upstream table while a worker
+    is still getting ready to read.
+
+    The sql_server_snapshot_ready_pause failpoint holds every worker but the
+    leader before it signals that it is ready. The hold applies to every
+    snapshot. That includes the one in the setup phase."""
+
+    with _snapshot_freshness(
+        c,
+        "sql_server_snapshot_ready_pause=return(:30000)",
+        Testdrive(default_timeout="120s"),
+        add_tables=False,
+    ) as args:
+        c.run_testdrive_files(*args, "snapshot-freshness/06-ready-barrier.td")
 
 
 def workflow_large_scale(c: Composition, parser: WorkflowArgumentParser) -> None:
