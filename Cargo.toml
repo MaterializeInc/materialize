@@ -465,7 +465,7 @@ openssl-probe = "0.2.1"
 # TODO: Move to 4.1 once openssl-src packages 4.1.1. OpenSSL 4.1 no longer matches
 # host names against the certificate's CN, so decide whether to keep accepting
 # CN-only certificates, for example in Postgres sources with sslmode=verify-full.
-openssl-src = "~400.0.3"
+openssl-src = "~400.1.0"
 openssl-sys = { version = "0.9.119", features = ["vendored"] }
 opentelemetry = { version = "0.33.0", features = ["trace"] }
 opentelemetry-otlp = { version = "0.33.0", features = ["grpc-tonic"] }
