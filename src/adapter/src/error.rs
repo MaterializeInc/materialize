@@ -29,6 +29,7 @@ use mz_repr::adt::array::InvalidArrayError;
 use mz_repr::adt::range::InvalidRangeError;
 use mz_repr::adt::timestamp::TimestampError;
 use mz_repr::explain::ExplainError;
+use mz_repr::role_id::RoleId;
 use mz_repr::strconv::{ParseError, ParseErrorKind};
 use mz_repr::{ColumnDiff, ColumnName, KeyDiff, NotNullViolation, RelationDescDiff, Timestamp};
 use mz_sql::plan::PlanError;
@@ -272,6 +273,12 @@ pub enum AdapterError {
     /// does not reach a SQL client.
     ClusterStateChanged {
         cluster_id: ClusterId,
+    },
+    /// A conditional password-hash replacement failed its precondition: the role's stored
+    /// hash changed, or the role was dropped, after the replacement was computed. Produced
+    /// by `Op::RehashRolePassword`, never by SQL DDL, so it does not reach a SQL client.
+    RolePasswordHashChanged {
+        role_id: RoleId,
     },
     /// An error occurred in the storage layer
     Storage(mz_storage_types::controller::StorageError),
@@ -1111,6 +1118,7 @@ impl AdapterError {
             AdapterError::UntargetedLogRead { .. } => SqlState::FEATURE_NOT_SUPPORTED,
             AdapterError::DDLTransactionOutcomeChanged => SqlState::T_R_SERIALIZATION_FAILURE,
             AdapterError::ClusterStateChanged { .. } => SqlState::T_R_SERIALIZATION_FAILURE,
+            AdapterError::RolePasswordHashChanged { .. } => SqlState::T_R_SERIALIZATION_FAILURE,
             // It's not immediately clear which error code to use here because a
             // "write-only transaction", "single table write transaction", or "ddl only
             // transaction" are not things in Postgres. This error code is the generic "bad txn
@@ -1549,6 +1557,9 @@ impl fmt::Display for AdapterError {
             ),
             AdapterError::ClusterStateChanged { cluster_id } => {
                 write!(f, "cluster {cluster_id} was concurrently modified")
+            }
+            AdapterError::RolePasswordHashChanged { role_id } => {
+                write!(f, "password of role {role_id} was concurrently modified")
             }
             AdapterError::Storage(e) => e.fmt(f),
             AdapterError::Compute(e) => e.fmt(f),
