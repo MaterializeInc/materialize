@@ -9,9 +9,12 @@
 
 import random
 import threading
+import time
 import uuid
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Callable, Iterator
 from enum import Enum
+from typing import Any
 
 from pg8000.native import identifier, literal
 
@@ -22,11 +25,18 @@ from materialize.data_ingest.data_type import (
     DATA_TYPES_FOR_MYSQL,
     DATA_TYPES_FOR_SQL_SERVER,
     NUMBER_TYPES,
+    RANGE_TYPES,
+    UUID,
     Boolean,
     Bytea,
     DataType,
+    Int,
+    IntArray,
+    IntList,
     Jsonb,
     Long,
+    Oid,
+    SmallInt,
     Text,
     TextTextMap,
 )
@@ -38,6 +48,7 @@ from materialize.data_ingest.executor import (
     SqlServerExecutor,
 )
 from materialize.data_ingest.field import Field
+from materialize.data_ingest.query_error import QueryError
 from materialize.data_ingest.transaction import Transaction
 from materialize.data_ingest.workload import WORKLOADS
 from materialize.mzcompose.composition import Composition
@@ -47,15 +58,18 @@ from materialize.mzcompose.services.sql_server import SqlServer
 from materialize.parallel_workload.column import (
     Column,
     KafkaColumn,
+    KeyColumn,
     LoadGeneratorColumn,
     MySqlColumn,
     PostgresColumn,
     SqlServerColumn,
     WebhookColumn,
+    correctness,
     naughtify,
+    set_correctness,
     set_naughty_identifiers,
 )
-from materialize.parallel_workload.executor import Executor
+from materialize.parallel_workload.executor import Executor, WriterSession
 from materialize.parallel_workload.expression import ExprKind, expression
 from materialize.parallel_workload.settings import Complexity, Scenario
 
@@ -90,6 +104,23 @@ MAX_ICEBERG_SINKS = 50
 MAX_TYPES = 50
 MAX_NETWORK_POLICIES = 30
 
+# How many committed table states correctness mode keeps per table. A
+# concurrent read must match one of the states between the versions before
+# and after the read. If more commits than this land during a single read,
+# the window has been evicted and that comparison is skipped. Sized so that
+# a full verification transaction (base read, seven shadow reads, surface
+# oracles) rarely gets outrun: states are at most MAX_ROWS rows, so the
+# memory cost is negligible.
+MAX_TABLE_HISTORY = 150
+
+# Lossless cast of each integer type that lookup expressions evaluate to.
+WIDENING_CAST = {
+    "smallint": "int",
+    "int": "bigint",
+    "bigint": "numeric",
+    "numeric": "numeric",
+}
+
 MAX_INITIAL_DBS = 1
 MAX_INITIAL_SCHEMAS = 1
 MAX_INITIAL_TABLES = 2
@@ -111,6 +142,18 @@ MAX_INITIAL_LOADGEN_SOURCES = 1
 # survives. An equality on uuid or timestamp columns would bound the join just
 # as well but always produce an empty view, which tests nothing.
 JOIN_KEY_TYPES = NUMBER_TYPES + [Text]
+
+# MIN/MAX exist for every type except these.
+NO_MINMAX_TYPES = (
+    Bytea,
+    Jsonb,
+    TextTextMap,
+    IntList,
+    IntArray,
+    UUID,
+    Oid,
+    *RANGE_TYPES,
+)
 
 
 class BodyFormat(Enum):
@@ -218,6 +261,14 @@ class Table(DBObject):
     num_rows: int
     schema: Schema
     temp: bool
+    # Published states are immutable. One outstanding write may have two
+    # outcomes. Further writes wait until the original pgwire session has
+    # finished and a strict read has identified its result.
+    pending_writer: WriterSession | None
+    version: int
+    history: "deque[tuple[int, list[list[list[Any]]]]]"
+    next_key: int
+    lookup_indexes: list[tuple[str, int, str]]
 
     def __init__(
         self, rng: random.Random, table_id: int, schema: Schema, temp: bool = False
@@ -229,9 +280,68 @@ class Table(DBObject):
             Column(rng, i, rng.choice(DATA_TYPES_FOR_COLUMNS), self)
             for i in range(rng.randint(2, MAX_COLUMNS))
         ]
+        if correctness():
+            # Leading harness-managed key column, see KeyColumn. next_key is
+            # guarded by self.lock like the rest of the tracking state.
+            self.columns.insert(0, KeyColumn(Long, self))
+        self.lookup_indexes = []
+        if correctness() and not temp:
+            # Always index `key::int`: with the extra cast of lookup_predicate
+            # it forms a chain of two invertible casts, which index selection
+            # has to see through.
+            key_int, *others = self.lookup_exprs()
+            self.lookup_indexes = [key_int] + rng.sample(others, rng.randint(0, 2))
+        self.next_key = 0
         self.num_rows = 0
         self.rename = 0
         self.temp = temp
+        self.version = 0
+        self.pending_writer = None
+        self.history = deque([(0, [[]])], maxlen=MAX_TABLE_HISTORY)
+
+    def lookup_exprs(self) -> list[tuple[str, int, str]]:
+        """Correctness mode: integer expressions to index and look up, as (SQL,
+        column position, SQL type). Every cast is lossless, keys stay far below
+        2^31, so an expression's value is its column's."""
+        key = self.columns[0].name(True)
+        exprs = [(f"{key}::int", 0, "int")]
+        for i, column in enumerate(self.columns):
+            if column.data_type in (SmallInt, Int, Long):
+                typ = column.data_type.name()
+                wider = WIDENING_CAST[typ]
+                exprs.append((column.name(True), i, typ))
+                exprs.append((f"{column.name(True)}::{wider}", i, wider))
+        return exprs
+
+    def current_states(self) -> list[list[list[Any]]]:
+        """The tracked candidate states after the last committed write. Caller
+        must hold self.lock."""
+        return self.history[-1][1]
+
+    def commit_write(
+        self,
+        transform: Callable[[list[list[Any]]], list[list[Any]]],
+        pending_writer: WriterSession | None = None,
+    ) -> None:
+        """Publish the write's possible outcomes while holding the table lock."""
+        assert self.pending_writer is None
+        (old,) = self.current_states()
+        new = transform([list(row) for row in old])
+        states = [old, new] if pending_writer is not None else [new]
+        self.pending_writer = pending_writer
+        self.version += 1
+        self.history.append((self.version, states))
+        self.num_rows = max(map(len, states))
+
+    def collapse_to(self, state: list[list[Any]]) -> None:
+        """Record the fenced writer's observed outcome under the table lock."""
+        assert self.pending_writer is not None
+        self.pending_writer = None
+        self.version += 1
+        # Readers already in flight may still need either outcome at the
+        # preceding version, including a refresh from before the write.
+        self.history.append((self.version, [state]))
+        self.num_rows = len(state)
 
     def name(self) -> str:
         if self.rename:
@@ -241,14 +351,129 @@ class Table(DBObject):
     def __str__(self) -> str:
         return f"{self.schema}.{identifier(self.name())}"
 
-    def create(self, exe: Executor) -> None:
+    def shadow_mv(self) -> str:
+        """Correctness mode: materialized view mirroring this table's contents."""
+        return f"{self.schema}.{identifier(naughtify(f'mv-{self.table_id}'))}"
+
+    def shadow_cnt_mv(self) -> str:
+        """Correctness mode: materialized view counting this table's rows."""
+        return f"{self.schema}.{identifier(naughtify(f'mv-cnt-{self.table_id}'))}"
+
+    def shadow_nokey_mv(self) -> str:
+        """Correctness mode: materialized view projecting away the key column.
+        Rows that differ only in the key become true duplicates here, so
+        wrong-multiplicity bugs are observable."""
+        return f"{self.schema}.{identifier(naughtify(f'mv-nokey-{self.table_id}'))}"
+
+    def shadow_agg_mv(self) -> str:
+        """Correctness mode: materialized view aggregating the key column
+        (count/min/max/sum), exercising the reduce operator. The key is a
+        unique bigint, so the aggregates are exact integers verifiable against
+        the table read at the same timestamp."""
+        return f"{self.schema}.{identifier(naughtify(f'mv-agg-{self.table_id}'))}"
+
+    def shadow_view(self) -> str:
+        """Correctness mode: non-materialized view mirroring this table, with
+        a default index on it (arrangement-maintained read path, distinct from
+        both the table's own index and the materialized views)."""
+        return f"{self.schema}.{identifier(naughtify(f'vw-{self.table_id}'))}"
+
+    def shadow_refresh_mv(self) -> str:
+        """Correctness mode: REFRESH EVERY materialized view. Between
+        refreshes it serves the table as of the last refresh tick, which must
+        equal some committed (tracked) state."""
+        return f"{self.schema}.{identifier(naughtify(f'mv-refresh-{self.table_id}'))}"
+
+    def create_table_sql(self) -> str:
+        """Return the base table's CREATE statement."""
         query = "CREATE "
         if self.temp:
             query += "TEMP "
         query += f"TABLE {self}("
         query += ",\n    ".join(column.create() for column in self.columns)
         query += ")"
-        exe.execute(query)
+        return query
+
+    def create(self, exe: Executor) -> None:
+        if not self.try_create(exe):
+            raise QueryError(
+                "could not register table creator", self.create_table_sql()
+            )
+
+    def try_create(self, exe: Executor, *, transactional: bool = False) -> bool:
+        """Return False if this deployment cannot register the table creator."""
+        writer = None
+        if correctness() and not self.temp:
+            writer = exe.register_writer()
+            if writer is None:
+                return False
+        try:
+            if transactional:
+                exe.execute("BEGIN")
+                try:
+                    exe.execute(self.create_table_sql())
+                    exe.execute("COMMIT")
+                except QueryError:
+                    try:
+                        exe.execute("ROLLBACK")
+                    except QueryError:
+                        pass
+                    raise
+            else:
+                exe.execute(self.create_table_sql())
+            if writer is not None:
+                self.create_shadow_objects(exe)
+        except QueryError:
+            if writer is not None:
+                # A disconnected CREATE or COMMIT can also leave the base table.
+                with exe.db.lock:
+                    exe.db.incomplete_tables[self] = writer
+                try:
+                    exe.db.drop_incomplete_table(exe, self)
+                except QueryError as error:
+                    exe.reconnect_next = True
+                    exe.log(f"cleanup of {self} deferred: {error.msg}")
+            raise
+        return True
+
+    def create_shadow_objects(self, exe: Executor) -> None:
+        # Shadow objects that must always contain the same data as the
+        # table, verified by SelectAction: an index (arrangement read
+        # path) and materialized views (dataflow producing a persist
+        # shard, must be rehydrated correctly after restarts). Pinned to
+        # the quickstart cluster because the workload never drops it, so
+        # the shadow objects live exactly as long as the table.
+        exe.execute(f"CREATE DEFAULT INDEX IN CLUSTER quickstart ON {self}")
+        exe.execute(
+            f"CREATE MATERIALIZED VIEW {self.shadow_mv()} IN CLUSTER quickstart"
+            f" AS SELECT * FROM {self}"
+        )
+        exe.execute(
+            f"CREATE MATERIALIZED VIEW {self.shadow_cnt_mv()} IN CLUSTER quickstart"
+            f" AS SELECT count(*) AS cnt FROM {self}"
+        )
+        nokey = ", ".join(column.name(True) for column in self.columns[1:])
+        exe.execute(
+            f"CREATE MATERIALIZED VIEW {self.shadow_nokey_mv()} IN CLUSTER"
+            f" quickstart AS SELECT {nokey} FROM {self}"
+        )
+        key = self.columns[0].name(True)
+        exe.execute(
+            f"CREATE MATERIALIZED VIEW {self.shadow_agg_mv()} IN CLUSTER"
+            f" quickstart AS SELECT count(*) AS cnt, min({key}) AS mn,"
+            f" max({key}) AS mx, sum({key}) AS sm FROM {self}"
+        )
+        exe.execute(f"CREATE VIEW {self.shadow_view()} AS SELECT * FROM {self}")
+        exe.execute(
+            f"CREATE DEFAULT INDEX IN CLUSTER quickstart ON {self.shadow_view()}"
+        )
+        exe.execute(
+            f"CREATE MATERIALIZED VIEW {self.shadow_refresh_mv()} IN CLUSTER"
+            f" quickstart WITH (REFRESH EVERY '5 seconds')"
+            f" AS SELECT * FROM {self}"
+        )
+        for expr, _, _ in self.lookup_indexes:
+            exe.execute(f"CREATE INDEX IN CLUSTER quickstart ON {self} ({expr})")
 
 
 class View(DBObject):
@@ -300,9 +525,11 @@ class View(DBObject):
         all_columns = list(base_object.columns) + (
             list(base_object2.columns) if base_object2 else []
         )
+        # ViewCheckAction can only compare a view while none of its expressions
+        # errors, so correctness mode keeps them few.
         self.data_types = [
             rng.choice(list(DATA_TYPES_FOR_COLUMNS))
-            for i in range(rng.randint(1, MAX_COLUMNS))
+            for i in range(rng.randint(1, 8 if correctness() else MAX_COLUMNS))
         ]
         self.expressions = [
             expression(data_type, all_columns, rng, kind=ExprKind.MATERIALIZABLE)
@@ -313,7 +540,12 @@ class View(DBObject):
             for i, data_type in enumerate(self.data_types)
         ]
 
-        self.materialized = not self.temp and rng.choice([True, False])
+        # ViewCheckAction can only check materialized views with an immediate
+        # refresh. A plain view is inlined into the query that reads it, and a
+        # deferred refresh serves the body as of an earlier time.
+        self.materialized = not self.temp and (
+            correctness() or rng.choice([True, False])
+        )
 
         # (SQL, whether the view's shard seals during a run): a REFRESH AT view
         # seals once its last refresh has passed.
@@ -331,6 +563,9 @@ class View(DBObject):
             # the monotone, durable oracle into the future with it.
             ("AT mz_now()::string::int8 + 1000, REFRESH AT '3000-01-01'", False),
         ]
+        if correctness():
+            # ON COMMIT only, see `materialized` above.
+            refresh_options = refresh_options[:1]
         self.refresh, refresh_seals = (
             rng.choice(refresh_options) if self.materialized else (None, False)
         )
@@ -367,7 +602,27 @@ class View(DBObject):
             )
             self.on_expr = f"{join_key} AND ({predicate})"
 
-        self.union = rng.random() < 0.1
+        self.join_kind = "JOIN"
+        self.set_op = "UNION ALL"
+        self.wrappers: list[Callable[[str], str]] = []
+        self.union = rng.random() < (0.3 if correctness() else 0.1)
+        if correctness():
+            # ViewCheckAction verifies any shape, so use the harsher ones.
+            self.join_kind = rng.choice(
+                ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]
+            )
+            self.set_op = rng.choice(
+                [
+                    "UNION ALL",
+                    "UNION",
+                    # TODO: Reenable when SQL-1006 is fixed
+                    # "INTERSECT",
+                    # "INTERSECT ALL",
+                    # "EXCEPT",
+                    # "EXCEPT ALL",
+                ]
+            )
+            self.wrappers = [self.wrapper(rng) for _ in range(rng.randint(0, 3))]
         if self.union:
             self.expressions2 = [
                 expression(data_type, all_columns, rng, kind=ExprKind.MATERIALIZABLE)
@@ -410,6 +665,100 @@ class View(DBObject):
             return f"{left_column} = {right_column}"
         return f"{rng.choice(left.columns)}::text = {rng.choice(right.columns)}::text"
 
+    def wrapper(self, rng: random.Random) -> Callable[[str], str]:
+        """A random relational operator over a query with this view's columns,
+        as a function of that query. It keeps the column names and types, so
+        wrappers stack and everything else can treat the view as before."""
+        names = [column.name(True) for column in self.columns]
+        types = [column.data_type for column in self.columns]
+        # Map has neither an ordering nor `=`.
+        comparable = [n for n, t in zip(names, types) if t is not TextTextMap]
+        kind = rng.choice(
+            ["distinct", "group", "recursive", "temporal"]
+            + (["topk", "top1", "window", "semijoin"] if comparable else [])
+        )
+
+        def order_by() -> str:
+            keys = rng.sample(comparable, rng.randint(1, len(comparable)))
+            suffixes = ["", " DESC", " NULLS FIRST", " DESC NULLS LAST"]
+            return ", ".join(f"{key}{rng.choice(suffixes)}" for key in keys)
+
+        if kind == "distinct":
+            return lambda query: f"SELECT DISTINCT * FROM ({query}) AS w"
+        if kind == "group":
+            select, keys = [], []
+            for name, typ in zip(names, types):
+                if typ not in NO_MINMAX_TYPES and rng.choice([True, False]):
+                    fn = rng.choice(["min", "max"])
+                    select.append(f"({fn}({name}))::{typ.name()} AS {name}")
+                elif typ is Long and rng.random() < 0.3:
+                    select.append(f"count(*) AS {name}")
+                else:
+                    select.append(name)
+                    keys.append(name)
+            tail = ""
+            if keys:
+                tail += f" GROUP BY {', '.join(keys)}"
+            if rng.random() < 0.3:
+                tail += " HAVING count(*) > 1"
+            if keys and rng.random() < 0.3:
+                tail += f" OPTIONS (AGGREGATE INPUT GROUP SIZE = {rng.choice([1, 16, 1000])})"
+            return lambda query: f"SELECT {', '.join(select)} FROM ({query}) AS w{tail}"
+        if kind == "recursive":
+            decl = ", ".join(f"{n} {t.name()}" for n, t in zip(names, types))
+            return lambda query: (
+                f"WITH MUTUALLY RECURSIVE r ({decl}) AS (SELECT * FROM ({query}) AS w"
+                " UNION SELECT * FROM r) SELECT * FROM r"
+            )
+        if kind == "temporal":
+            name, typ = rng.choice(list(zip(names, types)))
+            text = name if typ is Bytea else f"({name})::text"
+            # Each row enters or leaves at its own time within the span after
+            # the view's creation, so the view changes without any write.
+            deadline = (
+                f"({int(time.time() * 1000)} + crc32({text})::int8"
+                f" % {rng.choice([10, 60, 600]) * 1000})::mz_timestamp"
+            )
+            op = rng.choice(["<=", ">="])
+            return lambda query: (
+                f"SELECT * FROM ({query}) AS w WHERE mz_now() {op} {deadline}"
+            )
+        if kind == "topk":
+            tail = f" ORDER BY {order_by()} LIMIT {rng.randint(0, 20)}"
+            if rng.random() < 0.3:
+                tail += f" OFFSET {rng.randint(0, 5)}"
+            return lambda query: f"SELECT * FROM ({query}) AS w{tail}"
+        if kind == "top1":
+            key = rng.choice(comparable)
+            tail = f" ORDER BY {key}, {order_by()}"
+            return lambda query: (
+                f"SELECT DISTINCT ON ({key}) * FROM ({query}) AS w{tail}"
+            )
+        if kind == "window":
+            i = rng.randrange(len(names))
+            fns = ["lag({})", "lead({})", "first_value({})", "last_value({})"]
+            if types[i] not in NO_MINMAX_TYPES:
+                fns += ["min({})", "max({})"]
+            if types[i] is Long:
+                fns += ["row_number()", "rank()", "dense_rank()"]
+            call = rng.choice(fns).format(names[i])
+            over = f"OVER (PARTITION BY {rng.choice(names)} ORDER BY {order_by()})"
+            select = list(names)
+            select[i] = f"({call} {over})::{types[i].name()} AS {names[i]}"
+            return lambda query: f"SELECT {', '.join(select)} FROM ({query}) AS w"
+        key, other = rng.choice(comparable), rng.choice(names)
+        predicate = rng.choice(
+            [
+                f"{key} IN (SELECT {key} FROM w AS w2 WHERE w2.{other} IS NOT NULL)",
+                # NOTE: NOT IN lowers to a cross join of the outer keys with the
+                # subquery, which the LIMIT bounds.
+                f"{key} NOT IN (SELECT {key} FROM w AS w2 WHERE w2.{other} IS NULL"
+                " ORDER BY 1 LIMIT 10)",
+                f"(SELECT count(*) FROM w AS w2 WHERE w2.{key} = w.{key}) > 1",
+            ]
+        )
+        return lambda query: f"WITH w AS ({query}) SELECT * FROM w WHERE {predicate}"
+
     def name(self) -> str:
         if self.rename:
             return naughtify(f"v-{self.view_id}-{self.rename}")
@@ -432,7 +781,7 @@ class View(DBObject):
         def select_str(exprs: str) -> str:
             select = f"SELECT {exprs} FROM {self.base_object}"
             if self.base_object2:
-                select += f" JOIN {self.base_object2} ON {self.on_expr}"
+                select += f" {self.join_kind} {self.base_object2} ON {self.on_expr}"
             if self.repeat_row_const:
                 # `repeat_row(-1)` retracts each input row exactly once,
                 # producing a collection with a net-negative accumulation.
@@ -461,8 +810,10 @@ class View(DBObject):
                 ]
             )
 
-            query += f" UNION ALL {select_str(expressions_str2)}"
+            query += f" {self.set_op} {select_str(expressions_str2)}"
 
+        for wrapper in self.wrappers:
+            query = wrapper(query)
         return query
 
     def create(self, exe: Executor, or_replace: bool = False) -> None:
@@ -1477,6 +1828,8 @@ class Database:
     schemas: list[Schema]
     schema_id: int
     tables: list[Table]
+    incomplete_tables: dict[Table, WriterSession]
+    deployment: tuple[int, str]
     table_id: int
     views: list[View]
     view_id: int
@@ -1526,7 +1879,9 @@ class Database:
         scenario: Scenario,
         naughty_identifiers: bool,
         num_threads: int,
+        correctness: bool,
     ):
+        self.deployment = (0, "materialized")
         self.host = host
         self.ports = ports
         self.complexity = complexity
@@ -1534,6 +1889,7 @@ class Database:
         self.seed = seed
         self.num_threads = num_threads
         set_naughty_identifiers(naughty_identifiers)
+        set_correctness(correctness)
 
         self.s3_path = 0
         self.dbs = [DB(seed, i) for i in range(rng.randint(1, MAX_INITIAL_DBS))]
@@ -1548,8 +1904,13 @@ class Database:
             for i in range(rng.randint(2, MAX_INITIAL_TABLES))
         ]
         self.table_id = len(self.tables)
+        self.incomplete_tables = {}
         self.views = []
-        for i in range(rng.randint(2, MAX_INITIAL_VIEWS)):
+        # Correctness mode checks every view, and the DML complexity never
+        # creates more than these.
+        # NOTE: `correctness` here is the constructor argument, the module
+        # function of the same name is shadowed in this scope.
+        for i in range(rng.randint(2, 10 if correctness else MAX_INITIAL_VIEWS)):
             # Only use tables for now since LIMIT 1 and statement_timeout are
             # not effective yet at preventing long-running queries and OoMs.
             base_object = rng.choice(self.tables)
@@ -1638,6 +1999,29 @@ class Database:
         self.lock = threading.Lock()
         self.sqlsmith_state = ""
         self.flags = {}
+
+    def drop_incomplete_table(self, exe: Executor, table: Table) -> None:
+        """Discard an unpublished table and its shadows. Workers hold the schema lock."""
+        if table.schema in self.schemas:
+            exe.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
+        with self.lock:
+            self.incomplete_tables.pop(table, None)
+
+    def cleanup_incomplete_tables(self, exe: Executor) -> bool:
+        """Return False while an interrupted table creator is still active."""
+        with self.lock:
+            tables = sorted(self.incomplete_tables, key=lambda t: t.table_id)
+        for table in tables:
+            with table.schema.lock:
+                writer = self.incomplete_tables.get(table)
+                if writer is None:
+                    continue
+                # An interrupted CREATE can still take effect after a DROP on a
+                # different session. Wait for the creator to finish first.
+                if not exe.writer_finished(writer):
+                    return False
+                self.drop_incomplete_table(exe, table)
+        return True
 
     def db_objects(
         self,
@@ -1777,6 +2161,15 @@ class Database:
         # that back for good.
 
     def create(self, exe: Executor, composition: Composition) -> None:
+        # Drop leftover databases from previous runs first. A previous run may
+        # have used a different seed, so its databases are not in self.dbs and a
+        # per-seed drop would miss them. Their tables can hold privilege grants
+        # on the roles dropped below, and DROP ROLE fails while such a grant
+        # exists, so these must go before the role cleanup.
+        exe.execute("SELECT name FROM mz_databases WHERE name LIKE 'db-pw-%'")
+        for row in exe.cur.fetchall():
+            exe.execute(f"DROP DATABASE {identifier(row[0])} CASCADE")
+
         for db in self.dbs:
             db.drop(exe)
             db.create(exe)
@@ -1789,6 +2182,11 @@ class Database:
         exe.execute("DROP SECRET IF EXISTS mypass CASCADE")
         exe.execute("DROP SECRET IF EXISTS sql_server_pass CASCADE")
         exe.execute("DROP SECRET IF EXISTS minio CASCADE")
+        # Recreated below with fresh per-run credentials, so a leftover from a
+        # previous run must be replaced rather than kept. CASCADE on the secret
+        # also drops the dependent aws_conn.
+        exe.execute("DROP SECRET IF EXISTS iceberg_secret CASCADE")
+        exe.execute("DROP CONNECTION IF EXISTS polaris_conn CASCADE")
 
         exe.execute("SELECT name FROM mz_roles WHERE name LIKE 'r%'")
         for row in exe.cur.fetchall():
@@ -1882,6 +2280,7 @@ class Database:
         # The counter table lives outside the workload's databases, so dropping
         # them does not reclaim it.
         self.read_then_write_counter.drop(exe)
+        self.cleanup_incomplete_tables(exe)
 
         for db in self.dbs:
             print(f"Dropping database {db}")
