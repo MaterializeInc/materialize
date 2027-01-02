@@ -388,6 +388,7 @@ case "$cmd" in
                 --env CONSOLE_E2E_TEST_STAGING_PASSWORD
                 --env CONSOLE_E2E_TEST_PRODUCTION_PASSWORD
                 --env E2E_TEST_STAGING_FRONTEGG_CLIENT_ID
+                --env E2E_TEST_STAGING_FRONTEGG_SECRET_KEY
                 --env E2E_TEST_STAGING_ORB_API_KEY
                 --env E2E_TEST_LICENSE_KEY
                 --env CLOUD_DEPLOY_KEY

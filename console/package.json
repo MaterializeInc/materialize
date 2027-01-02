@@ -18,6 +18,7 @@
     "test:sql": "vitest --config vitest.sql.config.js",
     "test:e2e:all": "PLAYWRIGHT_FORCE_ASYNC_LOADER=1 playwright test --project=chromium --project=webkit --project=teardown",
     "test:e2e:scalability": "PLAYWRIGHT_FORCE_ASYNC_LOADER=1 playwright test --project=scalability",
+    "test:e2e:signup": "PLAYWRIGHT_FORCE_ASYNC_LOADER=1 playwright test --project=signup",
     "lint": "eslint --max-warnings 0 .",
     "lint:fix": "eslint --fix .",
     "playwright": "playwright",

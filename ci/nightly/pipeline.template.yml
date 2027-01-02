@@ -1756,6 +1756,20 @@ steps:
         - ./ci/plugins/mzcompose:
             composition: mz-e2e
 
+    - id: console-signup
+      label: "Console sign-up in Staging Cloud"
+      command: bin/ci-builder run console ci/test/console/signup.sh
+      depends_on: []
+      timeout_in_minutes: 30
+      concurrency: 1
+      concurrency_group: 'console-signup'
+      artifact_paths: console/run.log
+      agents:
+        queue: linux-x86_64-small
+      coverage: skip
+      sanitizer: skip
+      branches: "main *sign-up*"
+
     - id: terraform-aws
       topics: [self-managed]
       label: "Terraform + Helm Chart E2E on AWS"
