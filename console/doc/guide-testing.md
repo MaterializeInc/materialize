@@ -152,6 +152,21 @@ failures).
 yarn playwright show-trace test-results/platform-use-region-local-kind/trace-1.zip
 ```
 
+### Running the sign-up test
+
+`e2e-tests/signup/` signs up on staging as a new user, checks that the user is an
+admin and has a plan, enables a region, and then deletes everything again. It
+also deletes what killed runs left behind. It runs in Nightly. To activate the user and to clean up, it needs the API
+credentials of staging Frontegg and Orb:
+
+```shell
+export E2E_TEST_PASSWORD=unused # the test makes its own password
+export E2E_FRONTEGG_CLIENT_ID=<client-id>
+export E2E_FRONTEGG_SECRET_KEY=<secret-key>
+export E2E_ORB_API_KEY=<orb-api-key>
+CONSOLE_ADDR=https://staging.console.materialize.com yarn test:e2e:signup
+```
+
 ### Running Scalability Tests
 
 Scalability tests live in `e2e-tests/scalability/` and measure how the console

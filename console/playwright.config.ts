@@ -28,7 +28,7 @@ const config = defineConfig({
     {
       name: "chromium",
       use: { ...devices["Desktop Chrome"] },
-      testIgnore: ["**/scalability/**"],
+      testIgnore: ["**/scalability/**", "**/e2e-tests/signup/**"],
     },
     // For some reason, Firefox runs into CORS issues consistently the 3rd time it loads
     // the app:
@@ -40,12 +40,22 @@ const config = defineConfig({
     {
       name: "webkit",
       use: { ...devices["Desktop Safari"] },
-      testIgnore: ["**/scalability/**"],
+      testIgnore: ["**/scalability/**", "**/e2e-tests/signup/**"],
     },
     {
       name: "scalability",
       use: { ...devices["Desktop Chrome"] },
       testMatch: "**/scalability/**/*.spec.ts",
+    },
+    {
+      name: "signup",
+      // CI uploads traces, and they would contain the new user's password.
+      use: {
+        ...devices["Desktop Chrome"],
+        trace: "off",
+        ignoreHTTPSErrors: false,
+      },
+      testMatch: "**/e2e-tests/signup/**/*.spec.ts",
     },
     {
       name: "teardown",
