@@ -2868,7 +2868,7 @@
     {
       "name": "persist_batch_sort_unordered_parts",
       "typeName": "boolean",
-      "default": "off",
+      "default": "on",
       "description": "Whether bulk loads such as COPY FROM sort each part of a batch by key, value, and time, and record it as a structured-order run.",
       "scope": "environment",
       "userVisible": false,
@@ -3149,6 +3149,15 @@
       "typeName": "duration",
       "default": "6 s",
       "description": "The minimum time between TTLing Consensus connections to Postgres/CRDB.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "persist_consolidator_decode_batched",
+      "typeName": "boolean",
+      "default": "on",
+      "description": "Whether the consolidator decodes parts of structured-order runs in batches of persist_part_decode_batch_rows rows instead of whole.",
       "scope": "environment",
       "userVisible": false,
       "dyncfg": true

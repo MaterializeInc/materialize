@@ -422,7 +422,7 @@ pub(crate) const MAX_RUN_LEN: Config<usize> = Config::new(
 /// writes never sort.
 pub(crate) const SORT_UNORDERED_PARTS: Config<bool> = Config::new(
     "persist_batch_sort_unordered_parts",
-    false,
+    true,
     "\
     Whether bulk loads such as COPY FROM sort each part of a batch by \
     key, value, and time, and record it as a structured-order run.",
