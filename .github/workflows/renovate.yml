@@ -19,7 +19,7 @@ permissions: {}
 
 env:
   # renovate: datasource=docker depName=ghcr.io/renovatebot/renovate
-  RENOVATE_IMAGE: ghcr.io/renovatebot/renovate:45.55.1@sha256:acbe0a0235506277b329523883f935d9aa8f25e90a7331fe0a85441cbb480ea5
+  RENOVATE_IMAGE: ghcr.io/renovatebot/renovate:45.61.2@sha256:84115b8d7dd960d39105d958f1f765e0cd55fb9fd235a37f683e1021ea89075f
 
 jobs:
   validate:

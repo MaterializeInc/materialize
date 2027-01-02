@@ -19,7 +19,7 @@ class PolarisBootstrap(Service):
         name: str = "polaris-bootstrap",
         image: str = "apache/polaris-admin-tool",
         # renovate: datasource=docker depName=apache/polaris-admin-tool versioning=docker
-        tag: str = "1.9.1@sha256:813fddcd6e335e31e754d50fd47c3a3fb3e7fbbd20f015556a45990152c57e56",
+        tag: str = "1.10.0@sha256:b56c48d12b462833e15753cadf0ce2bf63be1aa2f52cce0970224cea3b5134cc",
         environment: list[str] = [
             "POLARIS_BOOTSTRAP_CREDENTIALS=POLARIS,root,root",
             "POLARIS_PERSISTENCE_TYPE=relational-jdbc",
@@ -54,7 +54,7 @@ class Polaris(Service):
         # Fails with 1.1.0-incubating. Releases from 1.4.0 on drop the
         # `-incubating` suffix, so keep this tag in sync with the admin tool's.
         # renovate: datasource=docker depName=apache/polaris versioning=docker
-        tag: str = "1.9.1@sha256:f2a9a03f4e6ef40045c629bbd0d83d404f638e5900759438f5f4b6711a93d61c",
+        tag: str = "1.10.0@sha256:995bc8a05662032b966fb8de4e4fc0c20e08e10eb7cc0f48ee98eb9b1994c101",
         # 8181: api port, 8182: management port
         ports: list[str | int] = [8181, 8182],
         environment: list[str] = [

@@ -21,7 +21,7 @@ SERVICES = [
         name="ruby",
         config={
             # renovate: datasource=docker depName=ruby versioning=docker
-            "image": "ruby:4.0.10-bookworm@sha256:24aa2a6ced93ea15c4aa8ac5b3da69b1858a89fddc8449c4e7e3c229e373aeae",
+            "image": "ruby:4.1.0-bookworm@sha256:effdf217300f6c0425982d51ec3ff2c531f26c24904a6a28f0dc0d7eed03b697",
             "volumes": [
                 "../../../:/workdir",
             ],

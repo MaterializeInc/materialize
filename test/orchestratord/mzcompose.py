@@ -354,7 +354,7 @@ def stop_and_remove_container(container_name: str) -> None:
 
 # renovate: datasource=docker depName=registry versioning=docker
 REGISTRY_PROXY_IMAGE = (
-    "registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c"
+    "registry:3@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586"
 )
 
 

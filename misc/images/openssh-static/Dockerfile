@@ -34,7 +34,7 @@ MZFROM debian-base AS builder
 # releases are tagged v5.x and are not FIPS-branch code, so Renovate is held to
 # v4.x. Move to the next FIPS line once NIST certifies it.
 # renovate: datasource=github-tags depName=aws/aws-lc extractVersion=^(?<version>v4\.\d+\.\d+)$
-ARG AWS_LC_VERSION=v4.2.0
+ARG AWS_LC_VERSION=v4.4.0
 # OpenSSH >= 10.0 is required: it natively stubs BN_set_flags() for AWS-LC,
 # avoiding any need to hand-define the removed BN_FLG_CONSTTIME flag.
 # renovate: datasource=github-tags depName=openssh/openssh-portable versioning=regex:^V_(?<major>\d+)_(?<minor>\d+)_P(?<patch>\d+)$

@@ -16,8 +16,8 @@
 
 aiohttp==3.14.5
 black==26.12.0
-boto3-stubs[ec2,iam,kinesis,s3,sqs,ssm,sts,s3tables]==1.45.8
-boto3==1.45.8
+boto3-stubs[ec2,iam,kinesis,s3,sqs,ssm,sts,s3tables]==1.45.10
+boto3==1.45.10
 click==8.5.1
 cryptography==51.0.1
 colored==2.3.2
@@ -42,7 +42,7 @@ networkx==3.7
 networkx-stubs==0.0.1
 # NOTE numpy 2.2.6 is required for Python 3.10 compatibility
 numpy==2.2.6; python_version < "3.11"  # renovate: ignore
-numpy==2.5.5; python_version >= "3.11"
+numpy==2.6.0; python_version >= "3.11"
 pandas==3.1.2
 pandas-stubs==3.1.2.261202
 parameterized==0.9.0
@@ -66,30 +66,30 @@ ruff==0.17.8
 # NOTE scipy 1.15 is required for Python 3.10 compatibility
 scipy==1.15.3; python_version < "3.11"  # renovate: ignore
 scipy==1.18.1; python_version >= "3.11"
-scipy-stubs==1.18.1.1
+scipy-stubs==1.18.1.3
 semver==3.2.2
 shtab==1.14.2
 sqlparse==0.6.1
 toml==0.10.2
 twine==7.0.0
 ty==1.5.0
-types-Markdown==3.11.4.20261223
+types-Markdown==3.11.5.20261229
 types-prettytable==3.4.2.6
 types-psutil==7.2.2.20261223
-types-PyMYSQL==1.2.4.20261216
-types-PyYAML==6.0.12.20261223
+types-PyMYSQL==1.2.4.20261229
+types-PyYAML==6.0.12.20261230
 types-requests==2.33.0.20261030
-types-setuptools==84.2.0.20261204
-types-toml==0.10.8.20260518
+types-setuptools==84.2.0.20261229
+types-toml==0.10.8.20261226
 typing-extensions==4.16.0
 xxhash==4.1.0
 yamllint==1.38.0
 # NOTE confluent-kafka only has wheels for a few python versions
 confluent-kafka==2.6.1; python_version < "3.13"  # renovate: ignore
 confluent-kafka[schema-registry]==2.16.2; python_version >= "3.13"
-fastavro==1.14.0
+fastavro==1.15.0
 websocket-client==1.9.2
-pyarrow-stubs==26.0.1.20261224
+pyarrow-stubs==26.0.1.20261230
 pyarrow==27.0.0
 minio==7.2.20
 zstandard==0.26.0
