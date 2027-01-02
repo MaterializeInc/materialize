@@ -8,6 +8,7 @@
 // by the Apache License, Version 2.0.
 
 import assert from "node:assert";
+import { createHmac } from "node:crypto";
 
 // eslint-disable-next-line no-restricted-imports
 import { FronteggAuthenticator, HttpClient } from "@frontegg/client";
@@ -22,13 +23,13 @@ import {
   FRONTEGG_CLIENT_ID,
   FRONTEGG_LOADING_TIMEOUT,
   FRONTEGG_SECRET_KEY,
-  PASSWORD,
   REGIONS,
   regionUrl,
 } from "../util";
 
 // Staging only accepts sign-ups from our own domains.
 const EMAIL = `infra+signup-test-${Date.now()}@materialize.io`;
+const EMAIL_PATTERN = /^infra\+signup-test-(\d+)@materialize\.io$/;
 const REGION = REGIONS[0];
 /** The key of the Organization Admin role, from the cloud repo's `infra/frontegg.py`. */
 const ADMIN_ROLE = "MaterializePlatformAdmin";
@@ -39,22 +40,55 @@ const REQUEST_TIMEOUT = 10_000;
 const PLAN_TIMEOUT = 60_000;
 const REGION_READY_TIMEOUT = 5 * 60_000;
 const REGION_DELETED_TIMEOUT = 8 * 60_000;
+/** Much longer than a run takes, so that no run deletes the account of another. */
+const STALE_AFTER = 60 * 60_000;
 
 let frontegg: HttpClient;
-let account: { userId: string; tenantId: string } | undefined;
-let regionRequested = false;
+let signedUp = false;
+
+interface Account {
+  id: string;
+  email: string;
+  tenantId: string;
+  verified: boolean;
+}
+
+/**
+ * Derived from the email, so that a later run can sign in as a user that a
+ * killed run left behind.
+ */
+function passwordFor(email: string) {
+  assert(FRONTEGG_SECRET_KEY);
+  const digest = createHmac("sha256", FRONTEGG_SECRET_KEY)
+    .update(email)
+    .digest("hex");
+  // Split into pairs, because Frontegg rejects 3 equal characters in a row.
+  return `Aa1-${digest.slice(0, 32).match(/../g)!.join("-")}`;
+}
 
 /** Signs in again on each call, because access tokens expire after 10 minutes. */
-async function authorization(request: APIRequestContext) {
+async function authorization(request: APIRequestContext, email = EMAIL) {
   const { accessToken } = await retry(async () => {
     const response = await request.post(
       buildFronteggUrl("/identity/resources/auth/v1/user"),
-      { data: { email: EMAIL, password: PASSWORD }, timeout: REQUEST_TIMEOUT },
+      {
+        data: { email, password: passwordFor(email) },
+        timeout: REQUEST_TIMEOUT,
+      },
     );
     await expect(response, "the new user can sign in").toBeOK();
     return response.json();
   }, RETRIES);
   return { authorization: `Bearer ${accessToken}` };
+}
+
+async function findTestAccounts(): Promise<Account[]> {
+  const query = new URLSearchParams({
+    _email: "infra+signup-test-",
+    _limit: "200",
+  });
+  const { data } = await frontegg.get(`identity/resources/users/v3?${query}`);
+  return data.items.filter(({ email }: Account) => EMAIL_PATTERN.test(email));
 }
 
 async function deleteFromFrontegg(path: string) {
@@ -67,6 +101,34 @@ async function deleteFromFrontegg(path: string) {
       if (response?.status !== 404) throw error;
     }
   }, RETRIES);
+}
+
+async function deleteAccount(request: APIRequestContext, account: Account) {
+  // A user who never activated the account can't have enabled a region.
+  if (account.verified) {
+    // NOTE: The region has to be gone before the organization is. Nobody can
+    // delete an environment whose organization no longer exists.
+    const headers = await authorization(request, account.email);
+    await retry(async () => {
+      const response = await request.delete(regionUrl(REGION), {
+        headers,
+        params: { hardDelete: "true" },
+        timeout: REQUEST_TIMEOUT,
+      });
+      // 404 means that there is no region.
+      expect([202, 404], "the deletion starts").toContain(response.status());
+    }, RETRIES);
+    await expect(async () => {
+      const region = await request.get(regionUrl(REGION), {
+        headers,
+        timeout: REQUEST_TIMEOUT,
+      });
+      expect(region.status(), "the region is deleted").toBe(204);
+    }).toPass({ timeout: REGION_DELETED_TIMEOUT, intervals: [2_000] });
+  }
+  // The user goes last, because later runs find what is left by its email.
+  await deleteFromFrontegg(`tenants/resources/tenants/v1/${account.tenantId}`);
+  await deleteFromFrontegg(`identity/resources/users/v1/${account.id}`);
 }
 
 test.beforeAll(async () => {
@@ -89,45 +151,37 @@ test.beforeEach(async ({ page }) => {
 });
 
 test.afterEach(async ({ request }) => {
-  if (!account) return;
+  test.setTimeout(REGION_DELETED_TIMEOUT + 2 * 60_000);
 
-  test.setTimeout(REGION_DELETED_TIMEOUT + 60_000);
-
-  const { userId, tenantId } = account;
-  if (regionRequested) {
-    // NOTE: The region has to be gone before the organization is. Nobody can
-    // delete an environment whose organization no longer exists.
-    const headers = await authorization(request);
-    await retry(async () => {
-      const response = await request.delete(regionUrl(REGION), {
-        headers,
-        params: { hardDelete: "true" },
-        timeout: REQUEST_TIMEOUT,
-      });
-      expect([202, 404], "the deletion starts").toContain(response.status());
-    }, RETRIES);
-    await expect(async () => {
-      const region = await request.get(regionUrl(REGION), {
-        headers,
-        timeout: REQUEST_TIMEOUT,
-      });
-      expect(region.status(), "the region is deleted").toBe(204);
-    }).toPass({ timeout: REGION_DELETED_TIMEOUT, intervals: [2_000] });
+  const accounts = await retry(async () => {
+    const found = await findTestAccounts();
+    if (signedUp) {
+      expect(found.map(({ email }) => email)).toContain(EMAIL);
+    }
+    return found;
+  }, RETRIES);
+  const own = accounts.filter(({ email }) => email === EMAIL);
+  // Runs that were killed couldn't delete their accounts.
+  const stale = accounts.filter(({ email }) => {
+    const startedAt = Number(EMAIL_PATTERN.exec(email)![1]);
+    return Date.now() - startedAt > STALE_AFTER;
+  });
+  for (const account of [...own, ...stale]) {
+    await deleteAccount(request, account);
   }
-  await deleteFromFrontegg(`identity/resources/users/v1/${userId}`);
-  await deleteFromFrontegg(`tenants/resources/tenants/v1/${tenantId}`);
 });
 
 test("an email sign-up can enable a region", async ({ page, request }) => {
   test.setTimeout(REGION_READY_TIMEOUT + 4 * 60_000);
 
-  await test.step("sign up", async () => {
+  const userId = await test.step("sign up", async () => {
     await page.goto(`${CONSOLE_ADDR}/account/sign-up`);
     await page
       .locator("[name=email]")
       .fill(EMAIL, { timeout: FRONTEGG_LOADING_TIMEOUT });
     await page.locator("[name=name]").fill("Sign-up test");
     await page.locator("[name=companyName]").fill("Sign-up test");
+    signedUp = true;
     const [response] = await Promise.all([
       page.waitForResponse(
         (r) =>
@@ -138,13 +192,8 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
       page.locator("[data-test-id=signupSubmit-btn]").click(),
     ]);
     expect(response.ok(), "the sign-up is accepted").toBe(true);
-    const { userId, tenantId } = await response.json();
-    assert(userId && tenantId, "Expected the new user's ID and organization");
-    account = { userId, tenantId };
+    return (await response.json()).userId as string;
   });
-
-  assert(account);
-  const { userId } = account;
 
   await test.step("activate the user", async () => {
     // The same link that the activation email has.
@@ -160,8 +209,8 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
     await page.goto(`${CONSOLE_ADDR}/account/activate?${query}`);
     await page
       .locator("[name=password]")
-      .fill(PASSWORD, { timeout: FRONTEGG_LOADING_TIMEOUT });
-    await page.locator("[name=confirmPassword]").fill(PASSWORD);
+      .fill(passwordFor(EMAIL), { timeout: FRONTEGG_LOADING_TIMEOUT });
+    await page.locator("[name=confirmPassword]").fill(passwordFor(EMAIL));
     await page.locator("[data-test-id=activate-btn]").click();
     await page
       .getByTestId("enable-region")
@@ -200,7 +249,6 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
 
   await test.step("enable a region", async () => {
     await page.getByTestId("region-options").getByLabel(REGION.id).click();
-    regionRequested = true;
     await page
       .getByRole("button", { name: "Get started with Materialize" })
       .click();

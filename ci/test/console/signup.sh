@@ -19,9 +19,8 @@ set -euo pipefail
 
 . misc/shlib/shlib.bash
 
-# A new password, because a failed run uploads traces that contain it.
-E2E_TEST_PASSWORD="Aa1-$(openssl rand -hex 16)"
-export E2E_TEST_PASSWORD
+# e2e-tests/util.ts needs this, but the sign-up test makes its own password.
+export E2E_TEST_PASSWORD=unused
 export E2E_FRONTEGG_CLIENT_ID="$E2E_TEST_STAGING_FRONTEGG_CLIENT_ID"
 export E2E_FRONTEGG_SECRET_KEY="$E2E_TEST_STAGING_FRONTEGG_SECRET_KEY"
 export CONSOLE_ADDR=https://staging.console.materialize.com
