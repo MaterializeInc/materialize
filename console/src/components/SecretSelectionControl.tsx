@@ -184,7 +184,10 @@ const NewSecretModal = ({
   );
 };
 
-const SingleValue = ({ children, ...props }: SingleValueProps<Secret>) => {
+const SingleValue = ({
+  children,
+  ...props
+}: SingleValueProps<SecretOption, false>) => {
   const { colors } = useTheme<MaterializeTheme>();
   return (
     <components.SingleValue {...props}>
