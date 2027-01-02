@@ -31,11 +31,14 @@ import {
 const EMAIL = `infra+signup-test-${Date.now()}@materialize.io`;
 const EMAIL_PATTERN = /^infra\+signup-test-(\d+)@materialize\.io$/;
 const REGION = REGIONS[0];
+const ORB_API_KEY = process.env.E2E_ORB_API_KEY;
 /** The key of the Organization Admin role, from the cloud repo's `infra/frontegg.py`. */
 const ADMIN_ROLE = "MaterializePlatformAdmin";
 
-// Requests to Frontegg sometimes fail or hang.
-const RETRIES = { retries: 4 };
+// Requests to Frontegg sometimes fail or hang. The waits add up to a minute,
+// because Frontegg allows only a few sign-ins and deletions per minute for all
+// of staging.
+const RETRIES = { retries: 6 };
 const REQUEST_TIMEOUT = 10_000;
 const PLAN_TIMEOUT = 60_000;
 const REGION_READY_TIMEOUT = 5 * 60_000;
@@ -44,7 +47,7 @@ const REGION_DELETED_TIMEOUT = 8 * 60_000;
 const STALE_AFTER = 60 * 60_000;
 
 let frontegg: HttpClient;
-let signedUp = false;
+let accountCreated = false;
 
 interface Account {
   id: string;
@@ -103,6 +106,24 @@ async function deleteFromFrontegg(path: string) {
   }, RETRIES);
 }
 
+async function deleteOrbCustomer(tenantId: string) {
+  // NOTE: Not Playwright's `request`, which would record the key in the trace.
+  const orb = (method: string, path: string) =>
+    fetch(`https://api.withorb.com/v1/customers/${path}`, {
+      method,
+      headers: { authorization: `Bearer ${ORB_API_KEY}` },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT),
+    });
+  await retry(async () => {
+    const found = await orb("GET", `external_customer_id/${tenantId}`);
+    if (found.status === 404) return;
+    assert(found.ok, `Orb returned ${found.status} for the customer`);
+    const { id } = await found.json();
+    const deleted = await orb("DELETE", id);
+    assert(deleted.ok, `Orb returned ${deleted.status} for the deletion`);
+  }, RETRIES);
+}
+
 async function deleteAccount(request: APIRequestContext, account: Account) {
   // A user who never activated the account can't have enabled a region.
   if (account.verified) {
@@ -126,6 +147,7 @@ async function deleteAccount(request: APIRequestContext, account: Account) {
       expect(region.status(), "the region is deleted").toBe(204);
     }).toPass({ timeout: REGION_DELETED_TIMEOUT, intervals: [2_000] });
   }
+  await deleteOrbCustomer(account.tenantId);
   // The user goes last, because later runs find what is left by its email.
   await deleteFromFrontegg(`tenants/resources/tenants/v1/${account.tenantId}`);
   await deleteFromFrontegg(`identity/resources/users/v1/${account.id}`);
@@ -133,8 +155,8 @@ async function deleteAccount(request: APIRequestContext, account: Account) {
 
 test.beforeAll(async () => {
   assert(
-    FRONTEGG_CLIENT_ID && FRONTEGG_SECRET_KEY,
-    "Please set $E2E_FRONTEGG_CLIENT_ID and $E2E_FRONTEGG_SECRET_KEY. Without them, the test can neither activate the new user nor delete it.",
+    FRONTEGG_CLIENT_ID && FRONTEGG_SECRET_KEY && ORB_API_KEY,
+    "Please set $E2E_FRONTEGG_CLIENT_ID, $E2E_FRONTEGG_SECRET_KEY and $E2E_ORB_API_KEY. Without them, the test can neither activate the new user nor clean up.",
   );
   const authenticator = new FronteggAuthenticator();
   await authenticator.init(FRONTEGG_CLIENT_ID, FRONTEGG_SECRET_KEY);
@@ -155,7 +177,7 @@ test.afterEach(async ({ request }) => {
 
   const accounts = await retry(async () => {
     const found = await findTestAccounts();
-    if (signedUp) {
+    if (accountCreated) {
       expect(found.map(({ email }) => email)).toContain(EMAIL);
     }
     return found;
@@ -181,7 +203,6 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
       .fill(EMAIL, { timeout: FRONTEGG_LOADING_TIMEOUT });
     await page.locator("[name=name]").fill("Sign-up test");
     await page.locator("[name=companyName]").fill("Sign-up test");
-    signedUp = true;
     const [response] = await Promise.all([
       page.waitForResponse(
         (r) =>
@@ -192,6 +213,7 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
       page.locator("[data-test-id=signupSubmit-btn]").click(),
     ]);
     expect(response.ok(), "the sign-up is accepted").toBe(true);
+    accountCreated = true;
     return (await response.json()).userId as string;
   });
 
@@ -217,8 +239,9 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
       .waitFor({ timeout: FRONTEGG_LOADING_TIMEOUT });
   });
 
+  const headers = await authorization(request);
+
   await test.step("the first user is an admin", async () => {
-    const headers = await authorization(request);
     const { roles } = await retry(async () => {
       const response = await request.get(
         buildFronteggUrl("/identity/resources/users/v2/me"),
@@ -233,7 +256,6 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
   await test.step("the organization has a plan", async () => {
     assert(appConfig.mode === "cloud");
     const url = `${appConfig.cloudGlobalApiUrl}/api/organization`;
-    const headers = await authorization(request);
     await expect(async () => {
       const response = await request.get(url, {
         headers,

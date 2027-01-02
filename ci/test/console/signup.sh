@@ -14,6 +14,7 @@
 # Required environment variables:
 #   E2E_TEST_STAGING_FRONTEGG_CLIENT_ID    — Frontegg API client ID (staging)
 #   E2E_TEST_STAGING_FRONTEGG_SECRET_KEY   — Frontegg API secret key (staging)
+#   E2E_TEST_STAGING_ORB_API_KEY           — Orb API key (staging)
 
 set -euo pipefail
 
@@ -23,6 +24,7 @@ set -euo pipefail
 export E2E_TEST_PASSWORD=unused
 export E2E_FRONTEGG_CLIENT_ID="$E2E_TEST_STAGING_FRONTEGG_CLIENT_ID"
 export E2E_FRONTEGG_SECRET_KEY="$E2E_TEST_STAGING_FRONTEGG_SECRET_KEY"
+export E2E_ORB_API_KEY="$E2E_TEST_STAGING_ORB_API_KEY"
 export CONSOLE_ADDR=https://staging.console.materialize.com
 
 cd console
