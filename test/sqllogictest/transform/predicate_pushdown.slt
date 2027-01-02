@@ -1092,3 +1092,25 @@ Source materialize.public.t
 Target cluster: quickstart
 
 EOF
+
+# The equalities give the classes [eq_t1.a, eq_t2.a] and [eq_t1.b, eq_t2.b].
+# The coalesce equality joins them into one class only after IS NOT NULL is
+# pushed down. Merging the classes must keep `eq_t1.a = eq_t2.a`, else the
+# second row of eq_t2 joins too.
+statement ok
+CREATE TABLE eq_t1 (a int, b int);
+
+statement ok
+CREATE TABLE eq_t2 (a int, b int);
+
+statement ok
+INSERT INTO eq_t1 VALUES (1, 1);
+
+statement ok
+INSERT INTO eq_t2 VALUES (1, 1), (2, 1);
+
+query IIII rowsort
+SELECT * FROM eq_t1, eq_t2
+WHERE eq_t1.a = eq_t2.a AND eq_t1.b = eq_t2.b AND coalesce(eq_t1.a, 0) = coalesce(eq_t2.b, 0)
+----
+1 1 1 1
