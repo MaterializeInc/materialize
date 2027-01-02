@@ -192,3 +192,22 @@ SELECT j::text, count(*) FROM lb_json GROUP BY j
 ----
 [42]
 2
+
+# The correlated predicate ties the two key columns of `d` together, which
+# makes `a` unique on the matched side of the LEFT JOIN LATERAL. That does not
+# make `a` unique in the join's result, so the GROUP BY must stay and yield one
+# group of 2. Eliding it would emit two groups of 1.
+statement ok
+CREATE TABLE lateral_keys (a int, b int);
+
+statement ok
+INSERT INTO lateral_keys VALUES (1, 1), (1, 2);
+
+query II
+SELECT d.a, count(*)
+FROM (SELECT DISTINCT a, b FROM lateral_keys) AS d
+LEFT JOIN LATERAL (SELECT DISTINCT a FROM lateral_keys WHERE a = d.a AND a = d.b) AS s ON true
+GROUP BY d.a
+----
+1
+2
