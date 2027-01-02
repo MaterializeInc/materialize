@@ -20,7 +20,7 @@ class Toxiproxy(Service):
         self,
         name: str = "toxiproxy",
         # renovate: datasource=docker depName=jauderho/toxiproxy versioning=docker
-        image: str = "jauderho/toxiproxy:v2.13.0@sha256:9777a973d983f660ebfe112a3644e5b77c957e7acb1ddcc825b4c93d7afe23b5",
+        image: str = "jauderho/toxiproxy:v2.13.0@sha256:0b981953f3147f50ee182061d0de1be66a788699c222b3bb38a3dd73207ac608",
         port: int = 8474,
         seed: int = random.randrange(2**63),
     ) -> None:

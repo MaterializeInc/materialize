@@ -293,7 +293,7 @@ RUN mkdir rust \
     && cargo install --root /usr/local --version "=3.8.0" --locked cargo-deb \
     && cargo install --root /usr/local --version "=0.22.3" --locked cargo-deny \
     && cargo install --root /usr/local --version "=0.1.0" --locked cargo-deplint \
-    && cargo install --root /usr/local --version "=0.9.154" --locked cargo-nextest \
+    && cargo install --root /usr/local --version "=0.9.155" --locked cargo-nextest \
     && cargo install --root /usr/local --version "=0.9.4" --locked cargo-llvm-cov \
     && cargo install --root /usr/local --version "=0.1.61" --locked --features=vendored-openssl cargo-udeps \
     && cargo install --root /usr/local --version "=0.4.0" --locked cargo-binutils \
@@ -356,7 +356,7 @@ RUN arch_gcloud=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm/" -e "s/amd64/x86_64/
 # renovate: datasource=github-release-attachments depName=wjdp/htmltest
 ARG HTMLTEST_AMD64=v0.17.0@775c597ee74899d6002cd2d93076f897f4ba68686bceabe2e5d72e84c57bc0fb
 # renovate: datasource=github-release-attachments depName=gohugoio/hugo
-ARG HUGO_AMD64=v0.173.0@99f2d14d64f05dcb5880e1df5f7c0ab2ab27be03a82a0a58af16e5ab269d41d5
+ARG HUGO_AMD64=v0.173.2@cbc8e3eaeea68f11a828d9eac88907acc30b8f90ea9f2d25f26d878d5278e0c4
 # renovate: datasource=github-release-attachments depName=sass/dart-sass
 ARG DART_SASS_AMD64=2.3.0@984ea3cd59de90485452afba0676abcce7e7bc218c37257c81271fa7e34cd268
 
@@ -477,9 +477,9 @@ RUN curl -fsSL https://amazon-inspector-sbomgen.s3.amazonaws.com/$INSPECTOR_SBOM
     && rm -rf inspector-sbomgen.zip inspector-sbomgen-$INSPECTOR_SBOMGEN_VERSION
 
 # renovate: datasource=github-release-attachments depName=zizmorcore/zizmor
-ARG ZIZMOR_AMD64=v1.33.1@3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
+ARG ZIZMOR_AMD64=v1.34.0@00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50
 # renovate: datasource=github-release-attachments depName=zizmorcore/zizmor
-ARG ZIZMOR_ARM64=v1.33.1@aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35
+ARG ZIZMOR_ARM64=v1.34.0@c150b694fae62a0e7f543dfac0ddb3d2662a2016d3948e5fb7c15ac28212f75f
 
 RUN arch_zizmor=$(echo "$ARCH_GCC" | sed -e "s/amd64/x86_64/") \
     && ZIZMOR_VERSION=${ZIZMOR_AMD64%@*} \

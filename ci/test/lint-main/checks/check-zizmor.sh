@@ -18,7 +18,7 @@ cd "$(dirname "$0")/../../../.."
 . misc/shlib/shlib.bash
 
 # renovate: datasource=github-releases depName=zizmorcore/zizmor
-zizmor_version=1.33.1
+zizmor_version=1.34.0
 if ! installed=$(zizmor --version 2>/dev/null) || [[ "$installed" != "zizmor $zizmor_version" ]]; then
   echo "lint: expected zizmor $zizmor_version, found ${installed:-nothing}"
   echo "hint: Install with \`cargo install --locked zizmor@$zizmor_version\`"
