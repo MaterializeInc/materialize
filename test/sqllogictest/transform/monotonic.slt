@@ -276,3 +276,22 @@ SELECT * FROM (SELECT DISTINCT ON (k) v, counter, k FROM top1_perm_plain ORDER B
 40
 4
 1
+
+# An OFFSET on a monotonic input can discard rows beyond offset + limit.
+# SUBSCRIBE is not a single-time dataflow.
+query T multiline
+EXPLAIN PHYSICAL PLAN AS VERBOSE TEXT FOR SUBSCRIBE (
+  SELECT counter FROM counter ORDER BY counter DESC LIMIT 10 OFFSET 5
+)
+----
+Explained Query:
+  TopK::Basic order_by=[#0 desc nulls_first] limit=10 offset=5
+    TopK::MonotonicTopK order_by=[#0 desc nulls_first] limit=15
+      Get::PassArrangements materialize.public.counter
+        raw=true
+
+Source materialize.public.counter
+
+Target cluster: quickstart
+
+EOF

@@ -1117,6 +1117,23 @@ This is not expected to cause incorrect results, but could indicate a performanc
                 } else {
                     input
                 };
+                let mut temporal_bucketing_strategy = strategy_from_future(input_future);
+                let mut input = input;
+                if *monotonic && let Some(mut prefix) = top_k_plan.split_monotonic_offset() {
+                    // The prefix emits retractions when candidates are displaced.
+                    // The finishing TopK must therefore remain non-monotonic.
+                    if self.single_time {
+                        prefix.as_monotonic(true);
+                    }
+                    input = LirRelationNode::TopK {
+                        input: Box::new(input),
+                        top_k_plan: prefix,
+                        temporal_bucketing_strategy,
+                    }
+                    .as_plan(self.allocate_lir_id());
+                    temporal_bucketing_strategy = ArrangementStrategy::Direct;
+                }
+
                 // Return the plan, and the keys it produces. `MonotonicTop1` arranges its
                 // output by the group key (see `render_top1_monotonic`), so a downstream
                 // consumer keyed the same way can reuse that arrangement instead of forcing
@@ -1136,7 +1153,6 @@ This is not expected to cause incorrect results, but could indicate a performanc
                         AvailableCollections::new_raw()
                     }
                 };
-                let temporal_bucketing_strategy = strategy_from_future(input_future);
                 let lir_id = self.allocate_lir_id();
                 LoweredExpr {
                     plan: LirRelationNode::TopK {
@@ -1642,5 +1658,89 @@ pub struct LirDebugInfo {
 impl std::fmt::Display for LirDebugInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Debug name: {}; id: {}", self.debug_name, self.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mz_expr::ColumnOrder;
+    use mz_repr::{Datum, ReprRelationType, ReprScalarType};
+
+    use super::*;
+
+    #[mz_ore::test]
+    fn lower_monotonic_topk_with_offset() {
+        let order_key = vec![ColumnOrder {
+            column: 1,
+            desc: true,
+            nulls_last: false,
+        }];
+        let source = MirRelationExpr::global_get(
+            GlobalId::User(1),
+            ReprRelationType::new(vec![ReprScalarType::Int64.nullable(false); 2]),
+        );
+        let mut context = Context::new("test".into(), &OptimizerFeatures::default(), None);
+
+        for (monotonic, limit, offset, split) in [
+            (true, Some(10), 5, true),
+            (false, Some(10), 5, false),
+            (true, None, 5, false),
+            (true, Some(i64::MAX), 5, false),
+        ] {
+            let mut mir = source.clone().top_k(
+                vec![0],
+                order_key.clone(),
+                limit.map(|n| MirScalarExpr::literal_ok(Datum::Int64(n), ReprScalarType::Int64)),
+                offset,
+                None,
+            );
+            if let MirRelationExpr::TopK {
+                monotonic: flag, ..
+            } = &mut mir
+            {
+                *flag = monotonic;
+            }
+
+            let lowered = context.lower_mir_expr(&mir).unwrap();
+            let LirRelationNode::TopK {
+                input,
+                top_k_plan: TopKPlan::Basic(finishing),
+                ..
+            } = lowered.plan.node
+            else {
+                panic!("expected finishing TopK");
+            };
+            assert_eq!(finishing.offset, offset);
+            assert_eq!(
+                finishing
+                    .limit
+                    .as_ref()
+                    .and_then(LirScalarExpr::as_literal_int64),
+                limit
+            );
+            assert_eq!(finishing.group_key, vec![0]);
+            assert_eq!(finishing.order_key, order_key);
+            assert!(lowered.keys.raw);
+
+            if split {
+                let LirRelationNode::TopK {
+                    input,
+                    top_k_plan: TopKPlan::MonotonicTopK(prefix),
+                    ..
+                } = input.node
+                else {
+                    panic!("expected monotonic prefix TopK");
+                };
+                assert_eq!(prefix.group_key, finishing.group_key);
+                assert_eq!(prefix.order_key, finishing.order_key);
+                assert_eq!(prefix.limit.unwrap().as_literal_int64(), Some(15));
+                assert!(!prefix.must_consolidate);
+                assert!(finishing.buckets.is_empty());
+                assert!(matches!(input.node, LirRelationNode::Get { .. }));
+            } else {
+                assert!(matches!(input.node, LirRelationNode::Get { .. }));
+                assert_eq!(finishing.buckets.len(), 7);
+            }
+        }
     }
 }

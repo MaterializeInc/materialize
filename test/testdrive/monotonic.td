@@ -251,3 +251,53 @@ Target cluster: quickstart
 "Dataflow: materialize.public.monotonic_max" "Distinct errors"
 "Dataflow: materialize.public.monotonic_min" "Arrange errors"
 "Dataflow: materialize.public.monotonic_min" "Distinct errors"
+
+# A finite TopK with an offset on an append-only source only needs to retain
+# offset + limit candidates, not the full input.
+> CREATE MATERIALIZED VIEW offset_topk AS
+  SELECT b FROM non_dbz_data_tbl WHERE a = 3 ORDER BY b DESC LIMIT 10 OFFSET 5;
+
+$ kafka-ingest format=avro topic=non-dbz-data schema=${non-dbz-schema} repeat=1000
+{"a": 3, "b": ${kafka-ingest.iteration}}
+
+> SELECT b FROM offset_topk
+985
+986
+987
+988
+989
+990
+991
+992
+993
+994
+
+# A duplicate winner shifts the boundary; an insertion below the retained
+# prefix does not change the result.
+$ kafka-ingest format=avro topic=non-dbz-data schema=${non-dbz-schema}
+{"a": 3, "b": 999}
+{"a": 3, "b": -1}
+
+> SELECT count(*) FROM non_dbz_data_tbl WHERE a = 3
+1002
+
+> SELECT b FROM offset_topk
+986
+987
+988
+989
+990
+991
+992
+993
+994
+995
+
+# There should be two TopK stages (the monotonic prefix and the offset
+# calculation), instead of eight stages retaining the full input at the
+# first stage. Allow for temporary trace history and feedback delays.
+> SELECT count(*) = 2 AND count(s.records) = 2 AND sum(s.records) < 500
+  FROM mz_introspection.mz_dataflow_operator_dataflows o
+  LEFT JOIN mz_introspection.mz_arrangement_sizes s ON s.operator_id = o.id
+  WHERE o.dataflow_name LIKE '%offset_topk' AND o.name = 'Arranged TopK input'
+true
