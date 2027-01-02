@@ -13,10 +13,8 @@ import {
   FormControl,
   Input,
   ModalBody,
-  Stack,
   Text,
   useSteps,
-  useTheme,
   VStack,
 } from "@chakra-ui/react";
 import { useSuspenseQuery } from "@tanstack/react-query";
@@ -34,9 +32,13 @@ import {
 import { escapedLiteral as lit } from "~/api/materialize";
 import { alreadyExistsError } from "~/api/materialize/parseErrors";
 import Alert from "~/components/Alert";
+import { DocsCallout } from "~/components/DocsCallout";
 import { FormSection, InlineLabeledInput } from "~/components/formComponents";
 import {
+  FormAsideItem,
+  FormAsideList,
   FormBottomBar,
+  FormContainer,
   FormTopBar,
   WizardStep,
 } from "~/components/formComponentsV2";
@@ -48,7 +50,6 @@ import { ObjectToastDescription } from "~/components/Toast";
 import { useToast } from "~/hooks/useToast";
 import docUrls from "~/mz-doc-urls.json";
 import { relativeClusterPath } from "~/platform/routeHelpers";
-import { MaterializeTheme } from "~/theme";
 import { assert, capitalizeSentence } from "~/util";
 
 import {
@@ -76,7 +77,6 @@ const NewClusterForm = () => {
   const navigate = useNavigate();
   const toast = useToast();
 
-  const { colors } = useTheme<MaterializeTheme>();
   const { track } = useSegment();
   const wizardSteps = useSteps({ index: 0, count: CLUSTER_STEPS.length });
 
@@ -174,6 +174,23 @@ const NewClusterForm = () => {
 
   const onClose = () => navigate("..");
 
+  const aside = (
+    <FormAsideList>
+      <FormAsideItem title="Not sure how to configure your cluster?">
+        <DocsCallout
+          description="View the documentation to learn how clusters work in Materialize."
+          docsLinks={[
+            {
+              label: "View documentation",
+              href: docUrls["/docs/sql/create-cluster/"],
+            },
+          ]}
+          textProps={{ textStyle: "text-small" }}
+        />
+      </FormAsideItem>
+    </FormAsideList>
+  );
+
   return (
     <FormModal isOpen onClose={onClose}>
       <chakra.form
@@ -189,14 +206,8 @@ const NewClusterForm = () => {
           {...wizardSteps}
         />
         <ModalBody>
-          <Stack
-            direction={{ base: "column", md: "row" }}
-            alignItems="flex-start"
-            justifyContent="center"
-            spacing="10"
-            py="6"
-          >
-            <Box width="100%" maxWidth="420px">
+          <FormContainer aside={aside}>
+            <Box width="100%">
               <Text as="h1" textStyle="heading-sm" mb="10">
                 Cluster configuration
               </Text>
@@ -272,52 +283,7 @@ const NewClusterForm = () => {
                 </VStack>
               </FormSection>
             </Box>
-            <Box
-              as="aside"
-              borderLeft={{
-                base: "none",
-                md: `1px solid ${colors.border.primary}`,
-              }}
-              px={{ base: "0", md: "6" }}
-              py={{ base: "0", md: "4" }}
-              maxWidth={{ md: "320px" }}
-            >
-              <Text
-                fontSize="14px"
-                lineHeight="16px"
-                fontWeight={500}
-                color={colors.foreground.primary}
-                mb={2}
-              >
-                Not sure how to configure your cluster?
-              </Text>
-              <Text
-                fontSize="14px"
-                lineHeight="20px"
-                color={colors.foreground.secondary}
-                maxW={{ md: "40ch" }}
-                mb={4}
-              >
-                View the documentation to learn how clusters work in
-                Materialize.
-              </Text>
-              <TextLink
-                fontSize="14px"
-                lineHeight="16px"
-                fontWeight={500}
-                color={colors.accent.brightPurple}
-                sx={{
-                  fontFeatureSettings: '"calt"',
-                  textDecoration: "none",
-                }}
-                href={docUrls["/docs/sql/create-cluster/"]}
-                target="_blank"
-                rel="noopener"
-              >
-                View documentation -&gt;
-              </TextLink>
-            </Box>
-          </Stack>
+          </FormContainer>
         </ModalBody>
         <FormBottomBar
           steps={CLUSTER_STEPS}
@@ -326,7 +292,6 @@ const NewClusterForm = () => {
           submitMessage="Create cluster"
           advanceType="submit"
           {...wizardSteps}
-          goToPrevious={onClose}
         />
       </chakra.form>
     </FormModal>
