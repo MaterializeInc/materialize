@@ -1416,10 +1416,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@isaacs/nonrecursive-glob-match@npm:^1.1.13":
-  version: 1.1.13
-  resolution: "@isaacs/nonrecursive-glob-match@npm:1.1.13"
-  checksum: 10c0/624c1af528535551a41afb877e677a2068e492fb65ed1209479d03bca11141ab7dc7a19fd567d9dc25332cdc142a8ef80dca9dec61c5c6bf8565667c2e758227
+"@isaacs/nonrecursive-glob-match@npm:^1.1.14":
+  version: 1.1.14
+  resolution: "@isaacs/nonrecursive-glob-match@npm:1.1.14"
+  checksum: 10c0/34808cc6563d1768c67ee57347c6dc49cbc62c27d7e436282c33b825ea25e13cccf31eb40b655cae99ed821da43d3d9d05bbb4b247ddeae4ecfb10df73d33aa9
   languageName: node
   linkType: hard
 
@@ -7024,12 +7024,12 @@ __metadata:
   languageName: node
   linkType: hard
 
-"framer-motion@npm:15.0.3":
-  version: 15.0.3
-  resolution: "framer-motion@npm:15.0.3"
+"framer-motion@npm:15.0.4":
+  version: 15.0.4
+  resolution: "framer-motion@npm:15.0.4"
   dependencies:
-    motion-dom: "npm:15.0.3"
-    motion-utils: "npm:15.0.0"
+    motion-dom: "npm:15.0.4"
+    motion-utils: "npm:15.0.4"
   peerDependencies:
     react: ^18.0.0 || ^19.0.0
     react-dom: ^18.0.0 || ^19.0.0
@@ -7041,7 +7041,7 @@ __metadata:
       optional: true
     remix:
       optional: true
-  checksum: 10c0/3ed5ab67bb31d3a3542f422a6286263b6adc99950a57a425506c195d41a5f45fdca6b7bd64fb12404ab35efeac6dc5d78ab951f7fa614a8d1f3bcfc4c181a503
+  checksum: 10c0/1278629412e85e0dd30589e76a9707c206bf4688787504603598e9b603f24ab07045cea436cfd8b6dc110eaa7ff9eb6e140dca570adca8d444516c1584443151
   languageName: node
   linkType: hard
 
@@ -7220,12 +7220,12 @@ __metadata:
   linkType: hard
 
 "glob@npm:^15.0.0":
-  version: 15.0.17
-  resolution: "glob@npm:15.0.17"
+  version: 15.0.20
+  resolution: "glob@npm:15.0.20"
   dependencies:
-    minimatch: "npm:^11.0.28"
-    path-scurry: "npm:^4.1.6"
-  checksum: 10c0/52b5b4fee72f08d2b2c5cad6974bf8d7886fe8ad847f104767f133eda590832ba6bf9ed0eb0176e1802619629253c1cf3ae161819d80f538c1477cdec8223208
+    minimatch: "npm:^11.0.31"
+    path-scurry: "npm:^4.1.8"
+  checksum: 10c0/4991d7f2508db48658e54fe4786d2e500c1106698fc421856660e2fa71157f8548d7b1166d1c50324e657b9c88773960bd4c19290e1b47d3f8ba64fba0c8c97c
   languageName: node
   linkType: hard
 
@@ -9130,13 +9130,13 @@ __metadata:
   languageName: node
   linkType: hard
 
-"minimatch@npm:^11.0.28":
-  version: 11.0.28
-  resolution: "minimatch@npm:11.0.28"
+"minimatch@npm:^11.0.31":
+  version: 11.0.31
+  resolution: "minimatch@npm:11.0.31"
   dependencies:
-    "@isaacs/nonrecursive-glob-match": "npm:^1.1.13"
+    "@isaacs/nonrecursive-glob-match": "npm:^1.1.14"
     brace-expansion: "npm:^5.1.6"
-  checksum: 10c0/5b1e8c8c5452ad1f437a9140a45a91d57ad7252947aff1799ee99b9e998ff0da32c4547a9f1649233c0bc37333472f440f397a5dcb15bf14c3e0f46b01732f6b
+  checksum: 10c0/9117250396cee1f71bb6e191f76193fe0ed802e955913ca6dfe0f4dc7b0858a340f729abb34ca235043edb805e59126a120830d60d3cbbd5a9dfa7ed34dc4a34
   languageName: node
   linkType: hard
 
@@ -9182,27 +9182,27 @@ __metadata:
   languageName: node
   linkType: hard
 
-"motion-dom@npm:15.0.3":
-  version: 15.0.3
-  resolution: "motion-dom@npm:15.0.3"
+"motion-dom@npm:15.0.4":
+  version: 15.0.4
+  resolution: "motion-dom@npm:15.0.4"
   dependencies:
-    motion-utils: "npm:15.0.0"
-  checksum: 10c0/3b7aa1a03e300f83f5369e17184d2947fb394db1b528e74ea215071fd23aaddc566bc42be70ed4fa72778305bd7d1327263353576916f5a2094e2f62477d25df
+    motion-utils: "npm:15.0.4"
+  checksum: 10c0/2980fd57ed280ff124883f1f997a22f2a7443b679ba0cb23daada011c83bede11914987a48c7fb94e04f1a7ec15ec41e0a2cef5a90b424843eaae194120c6b23
   languageName: node
   linkType: hard
 
-"motion-utils@npm:15.0.0":
-  version: 15.0.0
-  resolution: "motion-utils@npm:15.0.0"
-  checksum: 10c0/caa96496d2ccfbfbcc4dc177a1629c50068d566dfcffe4217c4e5eccdcd54430e39ebae1252c068d4d882d5c7e981291b082b81995f8f27cd798c79cfd0e1b17
+"motion-utils@npm:15.0.4":
+  version: 15.0.4
+  resolution: "motion-utils@npm:15.0.4"
+  checksum: 10c0/3ba9daf7bef839e496c70d6f8a8770c8358d77056c303eca6dcdc2e4a7450ae4412b3b4ba137d56f0678f71a3685a896def78a7f5cecb1a449d31a442137e607
   languageName: node
   linkType: hard
 
 "motion@npm:^15.0.0":
-  version: 15.0.3
-  resolution: "motion@npm:15.0.3"
+  version: 15.0.4
+  resolution: "motion@npm:15.0.4"
   dependencies:
-    framer-motion: "npm:15.0.3"
+    framer-motion: "npm:15.0.4"
   peerDependencies:
     react: ^18.0.0 || ^19.0.0
     react-dom: ^18.0.0 || ^19.0.0
@@ -9214,7 +9214,7 @@ __metadata:
       optional: true
     remix:
       optional: true
-  checksum: 10c0/6abfceb7e1fa554b3d82e5c8cbd6310ed29a903a59dfdb1e7150815d6bc1805ae1f6d868fc8e9db1e6c16c687b014208eefd2c6f2778a0285063bfbc5b25e914
+  checksum: 10c0/73a09858b90fdb96cf3381361f491fcd37ea284b8e972aba86fc000fa066825ea5e71cc72ed3c8b82ec6b3fcdb7abbe7f7ab7704b64fcba66ba7f660de2d020e
   languageName: node
   linkType: hard
 
@@ -9901,10 +9901,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"path-scurry@npm:^4.1.6":
-  version: 4.1.6
-  resolution: "path-scurry@npm:4.1.6"
-  checksum: 10c0/c782104b00c255bce5eb5438a50235429afbb8229efad683b30d769de9766004b5106144e126ea7cd7c81a7114433739c53ac56925795efe31c3da98ed8c65f0
+"path-scurry@npm:^4.1.8":
+  version: 4.1.8
+  resolution: "path-scurry@npm:4.1.8"
+  checksum: 10c0/58e32b961de73e458a6800828a868f3378c39908e2c697e92c5580b9d55c44b62946e838ba10e48b0aeab2f413ca43cadd5a4f70c7ac9489dc8bf2b7e72a9493
   languageName: node
   linkType: hard
 
