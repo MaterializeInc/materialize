@@ -449,3 +449,21 @@ tests:
   - contains:
       path: spec.template.spec.containers[0].args
       content: "--balancerd-termination-grace-period-seconds=900"
+
+- it: should pass the GCP host maintenance rollout trigger flags when enabled
+  set:
+    operator.cloudProvider.type: "gcp"
+    operator.cloudProvider.providers.gcp.hostMaintenanceRolloutTrigger:
+      enabled: true
+      watchedNodePools: ["materialize"]
+      startMaintenance: true
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].args
+      content: "--enable-gcp-host-maintenance-rollout-trigger"
+  - contains:
+      path: spec.template.spec.containers[0].args
+      content: "--gcp-host-maintenance-watched-node-pool=materialize"
+  - contains:
+      path: spec.template.spec.containers[0].args
+      content: "--gcp-host-maintenance-start-maintenance"

@@ -134,6 +134,17 @@ spec:
         {{- end }}
         {{- end }}
         {{- end }}
+        {{- with .hostMaintenanceRolloutTrigger }}
+        {{- if .enabled }}
+        - "--enable-gcp-host-maintenance-rollout-trigger"
+        {{- range .watchedNodePools }}
+        - "--gcp-host-maintenance-watched-node-pool={{ . }}"
+        {{- end }}
+        {{- if .startMaintenance }}
+        - "--gcp-host-maintenance-start-maintenance"
+        {{- end }}
+        {{- end }}
+        {{- end }}
         {{- end }}
         {{- end }}
 
