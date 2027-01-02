@@ -895,7 +895,8 @@ impl CaughtUpCheck {
     ///      and (b) its write frontier is within
     ///      `allowed_lag` of the "live" frontier, the collection's frontier reported by the leader
     ///      environment. For a collection without one, `leader_clock` stands in (see
-    ///      `LeaderSnapshot::clock`).
+    ///      `LeaderSnapshot::clock`). User collections without one skip (b) once `leader_clock`
+    ///      itself is more than `allowed_lag` behind `now`, as when the leader is down.
     ///  (3) A collection is ignored if its "live" frontier is behind `now` by more than `cutoff`.
     ///      Such a collection is unhealthy in the leader environment, so we don't care about its
     ///      health in the read-only environment either.
@@ -1038,6 +1039,21 @@ impl CaughtUpCheck {
             };
             let live_write_frontier = match live_frontiers.get(&id) {
                 Some(frontier) => frontier,
+                None if id.is_user() && leader_clock.saturating_add(allowed_lag) < now => {
+                    // The leader can stop between committing DDL and reporting the first
+                    // frontier. Only the leader can advance shared shards, so a hydrated
+                    // user collection can be stuck behind its clock, even at zero.
+                    //
+                    // NOTE: A restarting leader also has no user frontiers until it has
+                    // recreated its dataflows, but its clock is current.
+                    tracing::info!(
+                        ?write_frontier,
+                        ?collection_hydrated,
+                        "user collection {id} not in live frontiers"
+                    );
+                    all_caught_up &= collection_hydrated;
+                    continue;
+                }
                 None => {
                     // No live frontier to compare against, either because the collection didn't
                     // exist on the leader or because the leader hosts it as something
@@ -1467,22 +1483,35 @@ mod tests {
     }
 
     #[mz_ore::test(tokio::test)]
-    async fn collection_without_live_frontier_is_compared_against_the_leader() {
+    async fn only_user_collections_without_a_live_frontier_skip_the_lag_check() {
         use futures::FutureExt;
 
-        // The leader's clock stopped at 1_000, long before `now`, as when it is down.
         let leader_clock = Timestamp::from(1_000);
-        let now = Timestamp::from(1_000_000);
+        // With an allowed lag of 100, the leader still counts as running at 1_100.
+        let running = Timestamp::from(1_100);
+        let down = Timestamp::from(1_000_000);
 
-        for (write_frontier, caught_up) in [(950, true), (500, false)] {
+        let builtin = GlobalId::System(1);
+        let reported = GlobalId::User(1);
+        let unreported = GlobalId::User(2);
+        let live_frontiers = BTreeMap::from([(reported, Antichain::from_elem(leader_clock))]);
+        for (now, id, write_frontier, hydrated, caught_up) in [
+            (down, builtin, 950, true, true),
+            (down, builtin, 500, true, false),
+            (down, reported, 500, true, false),
+            (down, unreported, 500, true, true),
+            (down, unreported, 0, true, true),
+            (down, unreported, 0, false, false),
+            (running, unreported, 500, true, false),
+        ] {
             let (_tx, rx) = oneshot::channel();
             let mut cluster = ClusterSnapshot {
                 replicas: BTreeMap::from([(ReplicaId::System(1), ReplicaTarget::Ask)]),
                 ignored_compute_collections: BTreeSet::new(),
                 collections: vec![(
-                    GlobalId::System(1),
+                    id,
                     Antichain::from_elem(write_frontier.into()),
-                    CollectionType::Storage { hydrated: true },
+                    CollectionType::Storage { hydrated },
                 )],
                 compute_hydration: rx,
             };
@@ -1493,7 +1522,7 @@ mod tests {
                 now,
                 now,
                 leader_clock,
-                &BTreeMap::new(),
+                &live_frontiers,
                 &BTreeSet::new(),
                 &BTreeSet::new(),
             )
@@ -1503,7 +1532,7 @@ mod tests {
             assert_eq!(
                 matches!(status, ClusterCaughtUpStatus::CaughtUp { .. }),
                 caught_up,
-                "write frontier {write_frontier} against the leader's 1_000 with lag 100"
+                "{id} at {write_frontier}, hydrated={hydrated}, now={now}"
             );
         }
     }
