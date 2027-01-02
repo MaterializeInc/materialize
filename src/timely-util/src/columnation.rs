@@ -29,10 +29,174 @@ use differential_dataflow::lattice::Lattice;
 use differential_dataflow::trace::implementations::BatchContainer;
 use differential_dataflow::trace::implementations::merge_batcher::{Extractor, Merger};
 use differential_dataflow::trace::implementations::ord_neu::BuilderInput;
+use mz_ore::cast::CastFrom;
 use timely::container::{ContainerBuilder, DrainContainer, PushInto, SizableContainer};
 use timely::progress::Timestamp;
 use timely::progress::frontier::{Antichain, AntichainRef};
 use timely::{Accountable, PartialOrder};
+
+/// A value whose order is the lexicographic order of a sequence of 64-bit words.
+///
+/// An implementation that sets [`Self::SORTS_BY_WORDS`] must guarantee two things. Comparing
+/// two values gives the same result as comparing their word sequences. Two values whose first
+/// `k` words agree either both have exactly `k` words or both have more, which holds when an
+/// earlier word determines the number of words.
+pub trait SortWords: Ord {
+    /// Whether the value provides its words. [`ColumnationChunker`] sorts by comparison when
+    /// it does not.
+    const SORTS_BY_WORDS: bool = false;
+
+    /// The number of words.
+    fn sort_words(&self) -> usize {
+        0
+    }
+
+    /// The word at `index`, which is less than [`Self::sort_words`].
+    fn sort_word(&self, _index: usize) -> u64 {
+        0
+    }
+
+    /// The number of words from `from` onward on which `self` and `other` agree, given that
+    /// they agree on the `from` words before.
+    #[inline]
+    fn sort_words_shared(&self, other: &Self, from: usize) -> usize {
+        (from..self.sort_words())
+            .take_while(|index| self.sort_word(*index) == other.sort_word(*index))
+            .count()
+    }
+}
+
+impl SortWords for () {
+    const SORTS_BY_WORDS: bool = true;
+}
+
+impl SortWords for usize {}
+impl SortWords for String {}
+impl<T: Ord> SortWords for Vec<T> {}
+
+impl<A: SortWords, B: SortWords> SortWords for (A, B) {
+    const SORTS_BY_WORDS: bool = A::SORTS_BY_WORDS && B::SORTS_BY_WORDS;
+
+    #[inline]
+    fn sort_words(&self) -> usize {
+        self.0.sort_words() + self.1.sort_words()
+    }
+
+    #[inline]
+    fn sort_word(&self, index: usize) -> u64 {
+        let split = self.0.sort_words();
+        if index < split {
+            self.0.sort_word(index)
+        } else {
+            self.1.sort_word(index - split)
+        }
+    }
+
+    #[inline]
+    fn sort_words_shared(&self, other: &Self, from: usize) -> usize {
+        let split = self.0.sort_words();
+        if from >= split {
+            return self.1.sort_words_shared(&other.1, from - split);
+        }
+        let shared = self.0.sort_words_shared(&other.0, from);
+        if from + shared < split {
+            shared
+        } else {
+            shared + self.1.sort_words_shared(&other.1, 0)
+        }
+    }
+}
+
+/// Sorts the positions of `updates` by `(data, time)` into `order`, and returns the number of
+/// distinct `(data, time)`.
+///
+/// The first field of each entry of `order` is left as 1 where the update starts a new
+/// `(data, time)` and as 0 elsewhere. `runs` is scratch space.
+fn sort_by_words<D: SortWords, T: Ord, R>(
+    updates: &[(D, T, R)],
+    order: &mut Vec<(u64, u32)>,
+    runs: &mut Vec<(usize, usize, usize)>,
+) -> usize {
+    order.clear();
+    order.extend((0..updates.len()).map(|index| {
+        let index = u32::try_from(index).expect("pending holds two chunks at most");
+        (0, index)
+    }));
+    let data = |entry: &(u64, u32)| &updates[usize::cast_from(entry.1)].0;
+    let time = |entry: &(u64, u32)| &updates[usize::cast_from(entry.1)].1;
+
+    // A most-significant-digit radix sort whose digits are words. A run is a range of
+    // `order` whose data agree on their first `depth` words. Sorting a run by its next word
+    // splits it into runs that agree on one word more, and a run of one update is done.
+    //
+    // Runs are sorted by comparing `(word, index)` pairs. Distributing them by the bytes of
+    // the word was slower in `mz-repr`'s `chunker` benchmark on six of nine cases, by up to
+    // 30%, and faster on none by more than 8%, at the two chunks a run holds at most.
+    let mut groups = 0;
+    runs.clear();
+    runs.push((0, order.len(), 0));
+    while let Some((start, end, depth)) = runs.pop() {
+        let run = &mut order[start..end];
+        if run.len() < 2 {
+            for entry in run.iter_mut() {
+                entry.0 = 1;
+                groups += 1;
+            }
+            continue;
+        }
+        // A run that agrees on two words in a row may agree on many more. Counting them
+        // reads the data once, where finding out word by word reads them once per word.
+        let mut depth = depth;
+        let mut agreed = 0;
+        let differ = loop {
+            if depth == data(&run[0]).sort_words() {
+                break 0;
+            }
+            let first = data(&run[0]).sort_word(depth);
+            let mut differ = 0;
+            for entry in run.iter_mut() {
+                entry.0 = data(entry).sort_word(depth);
+                differ |= entry.0 ^ first;
+            }
+            if differ != 0 {
+                break differ;
+            }
+            depth += 1;
+            agreed += 1;
+            if agreed == 2 {
+                let first = data(&run[0]);
+                let shared = run[1..]
+                    .iter()
+                    .map(|e| first.sort_words_shared(data(e), depth));
+                depth += shared.min().expect("two updates at least");
+            }
+        };
+        if differ == 0 {
+            // The data of a run that is out of words are equal, which leaves the times.
+            run.sort_unstable_by(|a, b| time(a).cmp(time(b)));
+            run[0].0 = 1;
+            groups += 1;
+            for i in 1..run.len() {
+                let starts = time(&run[i - 1]) != time(&run[i]);
+                run[i].0 = u64::from(starts);
+                groups += usize::from(starts);
+            }
+            continue;
+        }
+        run.sort_unstable();
+        let mut lower = 0;
+        while lower < run.len() {
+            let word = run[lower].0;
+            let mut upper = lower + 1;
+            while upper < run.len() && run[upper].0 == word {
+                upper += 1;
+            }
+            runs.push((start + lower, start + upper, depth + 1));
+            lower = upper;
+        }
+    }
+    groups
+}
 
 // ---------------------------------------------------------------------------
 // ColumnationStack
@@ -440,10 +604,19 @@ where
 /// in-place sorting and consolidation, then copies the consolidated results
 /// into `ColumnationStack` chunks. This avoids the cost of sorting through
 /// columnation indirection.
+///
+/// Data that [sorts by words](SortWords) is sorted as `(word, index)` pairs and copied out
+/// in that order, which compares integers and leaves the updates where they are.
 pub struct ColumnationChunker<T: Columnation> {
     pending: Vec<T>,
     ready: VecDeque<ColumnationStack<T>>,
     empty: Option<ColumnationStack<T>>,
+    /// Scratch for the word sort: the positions of `pending` in sorted order.
+    order: Vec<(u64, u32)>,
+    /// Scratch for the word sort: the runs of `order` yet to be sorted.
+    runs: Vec<(usize, usize, usize)>,
+    /// Scratch for the word sort: which positions of `pending` outlive a call.
+    keep: Vec<bool>,
 }
 
 impl<T: Columnation> Default for ColumnationChunker<T> {
@@ -452,15 +625,18 @@ impl<T: Columnation> Default for ColumnationChunker<T> {
             pending: Vec::default(),
             ready: VecDeque::default(),
             empty: None,
+            order: Vec::default(),
+            runs: Vec::default(),
+            keep: Vec::default(),
         }
     }
 }
 
 impl<D, T, R> ColumnationChunker<(D, T, R)>
 where
-    D: Columnation + Ord,
+    D: Columnation + SortWords,
     T: Columnation + Ord,
-    R: Columnation + Semigroup,
+    R: Columnation + Semigroup + Clone,
 {
     const BUFFER_SIZE_BYTES: usize = 64 << 10;
 
@@ -476,6 +652,10 @@ where
     }
 
     fn form_chunk(&mut self) {
+        if D::SORTS_BY_WORDS {
+            self.form_chunks_by_words(false);
+            return;
+        }
         consolidate_updates(&mut self.pending);
         if self.pending.len() >= Self::chunk_capacity() {
             while self.pending.len() > Self::chunk_capacity() {
@@ -487,11 +667,83 @@ where
             }
         }
     }
+
+    /// Sorts and consolidates `pending` by its words and moves whole chunks to `ready`.
+    ///
+    /// Like [`Self::form_chunk`], it holds back up to one chunk of updates to consolidate
+    /// with what arrives next, unless `all` is set.
+    fn form_chunks_by_words(&mut self, all: bool) {
+        let pending = &mut self.pending;
+        let order = &mut self.order;
+        let groups = sort_by_words(pending, order, &mut self.runs);
+
+        let capacity = Self::chunk_capacity();
+        let emit = if all {
+            groups
+        } else if groups > capacity {
+            (groups - 1) / capacity * capacity
+        } else {
+            0
+        };
+        // The end of the group that starts at `position`.
+        let group_end = |order: &[(u64, u32)], position: usize| {
+            let rest = &order[position + 1..];
+            position + 1 + rest.iter().position(|e| e.0 == 1).unwrap_or(rest.len())
+        };
+
+        let mut position = 0;
+        let mut chunk = ColumnationStack::with_capacity(if emit > 0 { capacity } else { 0 });
+        let mut sum: Option<R> = None;
+        for _ in 0..emit {
+            let end = group_end(order, position);
+            let first = &pending[usize::cast_from(order[position].1)];
+            let sum = match &mut sum {
+                Some(sum) => {
+                    sum.clone_from(&first.2);
+                    sum
+                }
+                None => sum.insert(first.2.clone()),
+            };
+            for entry in &order[position + 1..end] {
+                sum.plus_equals(&pending[usize::cast_from(entry.1)].2);
+            }
+            if !sum.is_zero() {
+                if chunk.len() == capacity {
+                    let full =
+                        std::mem::replace(&mut chunk, ColumnationStack::with_capacity(capacity));
+                    self.ready.push_back(full);
+                }
+                chunk.copy_destructured(&first.0, &first.1, sum);
+            }
+            position = end;
+        }
+        if !chunk.is_empty() {
+            self.ready.push_back(chunk);
+        }
+
+        // What remains stays in `pending`, each group folded into its first update.
+        self.keep.clear();
+        self.keep.resize(pending.len(), false);
+        while position < order.len() {
+            let end = group_end(order, position);
+            let first = usize::cast_from(order[position].1);
+            for entry in &order[position + 1..end] {
+                let [first, other] = pending
+                    .get_disjoint_mut([first, usize::cast_from(entry.1)])
+                    .expect("positions are distinct and in bounds");
+                first.2.plus_equals(&other.2);
+            }
+            self.keep[first] = !pending[first].2.is_zero();
+            position = end;
+        }
+        let mut keep = self.keep.iter();
+        pending.retain(|_| *keep.next().expect("one flag per update"));
+    }
 }
 
 impl<'a, D, T, R> PushInto<&'a mut Vec<(D, T, R)>> for ColumnationChunker<(D, T, R)>
 where
-    D: Columnation + Ord + Clone,
+    D: Columnation + SortWords + Clone,
     T: Columnation + Ord + Clone,
     R: Columnation + Semigroup + Clone,
 {
@@ -514,7 +766,7 @@ where
 
 impl<D, T, R> ContainerBuilder for ColumnationChunker<(D, T, R)>
 where
-    D: Columnation + Ord + Clone + 'static,
+    D: Columnation + SortWords + Clone + 'static,
     T: Columnation + Ord + Clone + 'static,
     R: Columnation + Semigroup + Clone + 'static,
 {
@@ -530,7 +782,11 @@ where
     }
 
     fn finish(&mut self) -> Option<&mut Self::Container> {
-        consolidate_updates(&mut self.pending);
+        if D::SORTS_BY_WORDS {
+            self.form_chunks_by_words(true);
+        } else {
+            consolidate_updates(&mut self.pending);
+        }
         while !self.pending.is_empty() {
             let mut chunk = ColumnationStack::with_capacity(Self::chunk_capacity());
             for item in self
@@ -810,10 +1066,12 @@ where
 
 #[cfg(test)]
 mod tests {
+    use columnation::{Columnation, CopyRegion};
+    use differential_dataflow::consolidation::consolidate_updates;
     use differential_dataflow::trace::implementations::merge_batcher::Merger;
-    use timely::container::PushInto;
+    use timely::container::{ContainerBuilder, PushInto};
 
-    use super::{ColInternalMerger, ColumnationStack};
+    use super::{ColInternalMerger, ColumnationChunker, ColumnationStack, SortWords};
 
     type Update = (u64, u64, i64);
 
@@ -853,5 +1111,84 @@ mod tests {
             "stash holds {} chunks",
             stash.len()
         );
+    }
+
+    /// A key of two words, so that distinct keys share a first word.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Coarse(u64);
+
+    impl Columnation for Coarse {
+        type InnerRegion = CopyRegion<Self>;
+    }
+
+    impl SortWords for Coarse {
+        const SORTS_BY_WORDS: bool = true;
+
+        fn sort_words(&self) -> usize {
+            2
+        }
+
+        fn sort_word(&self, index: usize) -> u64 {
+            [self.0 >> 3, self.0 & 7][index]
+        }
+    }
+
+    /// Feeds pseudo-random updates over `keys` keys through a chunker, checks each chunk it
+    /// produces, and returns the number of chunks produced before `finish`.
+    fn check_word_chunker(keys: u64) -> usize {
+        let mut chunker = ColumnationChunker::<(Coarse, u64, i64)>::default();
+        let mut expected = Vec::new();
+        let mut chunks = Vec::new();
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..50 {
+            let mut batch: Vec<_> = (0..1000)
+                .map(|_| {
+                    let diff = [1, 2, -1][usize::try_from(random() % 3).expect("fits")];
+                    (Coarse(random() % keys), random() % 3, diff)
+                })
+                .collect();
+            expected.extend(batch.iter().copied());
+            chunker.push_into(&mut batch);
+            while let Some(chunk) = chunker.extract() {
+                chunks.push(std::mem::take(chunk));
+            }
+        }
+        let before_finish = chunks.len();
+        while let Some(chunk) = chunker.finish() {
+            chunks.push(std::mem::take(chunk));
+        }
+
+        let mut actual = Vec::new();
+        for chunk in &chunks {
+            assert!(
+                chunk
+                    .windows(2)
+                    .all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)),
+                "a chunk is sorted and holds each (data, time) once",
+            );
+            assert!(chunk.iter().all(|update| update.2 != 0));
+            actual.extend(chunk.iter().copied());
+        }
+        consolidate_updates(&mut actual);
+        consolidate_updates(&mut expected);
+        assert_eq!(actual, expected);
+        before_finish
+    }
+
+    #[mz_ore::test]
+    fn word_chunker_consolidates() {
+        assert!(check_word_chunker(1 << 20) > 0);
+    }
+
+    #[mz_ore::test]
+    fn word_chunker_holds_back_partial_chunks() {
+        // Sixty `(data, time)` groups never fill a chunk, so nothing ships before `finish`.
+        assert_eq!(check_word_chunker(20), 0);
     }
 }

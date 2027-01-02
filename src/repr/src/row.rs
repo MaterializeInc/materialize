@@ -317,6 +317,81 @@ impl Clone for Row {
     }
 }
 
+/// The length of the row and then its bytes, eight to a word. This is [`RowRef`]'s order,
+/// which compares lengths before bytes.
+///
+/// A length below [`Row::SORT_LONG`] shares the first word with the first six bytes, so that
+/// one word tells most short rows apart. Longer rows start with a word that sorts after all
+/// of those, then their length, then their bytes.
+impl mz_timely_util::columnation::SortWords for Row {
+    const SORTS_BY_WORDS: bool = true;
+
+    #[inline]
+    fn sort_words(&self) -> usize {
+        let len = self.data.len();
+        if len < Self::SORT_LONG {
+            1 + len.saturating_sub(6).div_ceil(8)
+        } else {
+            2 + len.div_ceil(8)
+        }
+    }
+
+    #[inline]
+    fn sort_word(&self, index: usize) -> u64 {
+        let bytes = self.data.as_slice();
+        // The eight bytes from `start`, padded with zeros. Rows compared by this word have
+        // the same length, so the padding of one meets the padding of the other.
+        let word = |start: usize| {
+            let rest = &bytes[start..];
+            let mut word = [0; 8];
+            let len = rest.len().min(8);
+            word[..len].copy_from_slice(&rest[..len]);
+            u64::from_be_bytes(word)
+        };
+        let len = u64::cast_from(bytes.len());
+        match (bytes.len() < Self::SORT_LONG, index) {
+            (true, 0) => (len << 48) | (word(0) >> 16),
+            (true, _) => word(8 * index - 2),
+            (false, 0) => u64::cast_from(Self::SORT_LONG) << 48,
+            (false, 1) => len,
+            (false, _) => word(8 * (index - 2)),
+        }
+    }
+
+    #[inline]
+    fn sort_words_shared(&self, other: &Self, from: usize) -> usize {
+        let (a, b) = (self.data.as_slice(), other.data.as_slice());
+        // The leading words carry the length. Rows that agree on them have equal lengths,
+        // and so have their later words at the same bytes.
+        let (head, skip) = if a.len() < Self::SORT_LONG {
+            (1, 6)
+        } else {
+            (2, 0)
+        };
+        let mut index = from;
+        while index < head {
+            if self.sort_word(index) != other.sort_word(index) {
+                return index - from;
+            }
+            index += 1;
+        }
+        let start = (skip + 8 * (index - head)).min(a.len());
+        let (a, b) = (&a[start..], &b[start..]);
+        let (a_words, a_rest) = a.as_chunks::<8>();
+        let (b_words, b_rest) = b.as_chunks::<8>();
+        let whole = std::iter::zip(a_words, b_words)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let rest = whole == a_words.len() && !a_rest.is_empty() && a_rest == b_rest;
+        index - from + whole + usize::from(rest)
+    }
+}
+
+impl Row {
+    /// The least length that does not fit in the first of a row's sort words.
+    const SORT_LONG: usize = (1 << 16) - 1;
+}
+
 // Row's `Hash` implementation defers to `RowRef` to ensure they hash equivalently.
 impl std::hash::Hash for Row {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -3695,6 +3770,106 @@ mod tests {
     use crate::SqlScalarType;
 
     use super::*;
+
+    fn sort_words(row: &Row) -> Vec<u64> {
+        use mz_timely_util::columnation::SortWords;
+        (0..row.sort_words()).map(|i| row.sort_word(i)).collect()
+    }
+
+    /// Checks `sort_words_shared` from every position at which its precondition holds.
+    fn check_sort_words_shared(a: &Row, b: &Row) {
+        use mz_timely_util::columnation::SortWords;
+        let (words_a, words_b) = (sort_words(a), sort_words(b));
+        let shared = std::iter::zip(&words_a, &words_b)
+            .take_while(|(a, b)| a == b)
+            .count();
+        for from in [0, shared / 2, shared] {
+            assert_eq!(a.sort_words_shared(b, from), shared - from);
+        }
+    }
+
+    proptest! {
+        #[mz_ore::test]
+        #[cfg_attr(miri, ignore)] // too slow
+        fn sort_words_follow_row_order(a in any::<Row>(), b in any::<Row>()) {
+            prop_assert_eq!(sort_words(&a).cmp(&sort_words(&b)), a.cmp(&b));
+            // A pair with a row of their own does not exercise shared leading words.
+            let mut c = a.clone();
+            c.packer().extend(b.iter());
+            prop_assert_eq!(sort_words(&a).cmp(&sort_words(&c)), a.cmp(&c));
+            check_sort_words_shared(&a, &b);
+            check_sort_words_shared(&a, &c);
+            check_sort_words_shared(&a, &a);
+        }
+    }
+
+    #[mz_ore::test]
+    fn sort_words_of_rows_by_length() {
+        let row = |len: usize, tail: &str| {
+            Row::pack_slice(&[Datum::String(&format!("{}{tail}", "a".repeat(len)))])
+        };
+        // Lengths around each change in the number of words, and on both sides of the
+        // length from which rows spell out their length in a word of its own.
+        let mut rows: Vec<Row> = [
+            0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 300, 65_520, 65_540, 70_000,
+        ]
+        .into_iter()
+        .flat_map(|len| [row(len, "ab"), row(len, "ba"), row(len, "bb")])
+        .chain([Row::default()])
+        .collect();
+        rows.sort();
+        for pair in rows.windows(2) {
+            assert!(sort_words(&pair[0]) < sort_words(&pair[1]));
+        }
+        for row in &rows {
+            for other in &rows {
+                let (a, b) = (sort_words(row), sort_words(other));
+                let shared = std::iter::zip(&a, &b).take_while(|(a, b)| a == b).count();
+                assert!(row == other || (shared < a.len() && shared < b.len()));
+                check_sort_words_shared(row, other);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[mz_ore::test]
+        #[cfg_attr(miri, ignore)] // too slow
+        fn chunker_consolidates_rows(
+            rows in prop::collection::vec(any::<Row>(), 1..8),
+            picks in prop::collection::vec((0..8usize, 0..8usize, 0..3u64, -1..2i64), 0..3000),
+        ) {
+            use differential_dataflow::consolidation::consolidate_updates;
+            use mz_timely_util::columnation::ColumnationChunker;
+            use timely::container::{ContainerBuilder, PushInto};
+
+            // Few rows and few times, so that keys, values and whole updates repeat.
+            let pick = |i: usize| rows[i % rows.len()].clone();
+            let mut expected: Vec<_> = picks
+                .iter()
+                .map(|(key, val, time, diff)| ((pick(*key), pick(*val)), *time, *diff))
+                .collect();
+            let mut chunker = ColumnationChunker::<((Row, Row), u64, i64)>::default();
+            let mut actual = Vec::new();
+            let mut check = |chunk: &[((Row, Row), u64, i64)]| {
+                assert!(chunk.windows(2).all(|w| (&w[0].0, w[0].1) < (&w[1].0, w[1].1)));
+                actual.extend(chunk.iter().cloned());
+            };
+            for batch in expected.chunks(700) {
+                chunker.push_into(&mut batch.to_vec());
+                while let Some(chunk) = chunker.extract() {
+                    check(chunk);
+                }
+            }
+            while let Some(chunk) = chunker.finish() {
+                check(chunk);
+            }
+            consolidate_updates(&mut actual);
+            consolidate_updates(&mut expected);
+            prop_assert_eq!(actual, expected);
+        }
+    }
 
     // StableRow's wire format is proto bytes, not the in-memory datum
     // encoding, so rows of every column type must roundtrip exactly through
