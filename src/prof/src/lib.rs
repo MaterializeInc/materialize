@@ -20,6 +20,8 @@ use std::sync::atomic::AtomicBool;
 use pprof_util::{StackProfile, WeightedStack};
 
 pub mod time;
+#[cfg(feature = "alloc-track")]
+pub mod tracking;
 
 #[cfg(feature = "jemalloc")]
 pub mod jemalloc;
