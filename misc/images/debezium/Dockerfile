@@ -26,6 +26,6 @@ RUN apt-get update \
     && curl -fsSL https://repo1.maven.org/maven2/io/debezium/debezium-connector-postgres/${DEBEZIUM_VERSION}/debezium-connector-postgres-${DEBEZIUM_VERSION}-plugin.tar.gz | tar -zxC /plugins \
     && curl -fsSL https://repo1.maven.org/maven2/io/debezium/debezium-connector-sqlserver/${DEBEZIUM_VERSION}/debezium-connector-sqlserver-${DEBEZIUM_VERSION}-plugin.tar.gz | tar -zxC /plugins
 
-FROM confluentinc/cp-kafka-connect-base:8.3.3@sha256:25b78138a18dc701776d346d861a1aae7646355c433e2d50a815680345ff381a
+FROM confluentinc/cp-kafka-connect-base:8.3.4@sha256:aab3300ce2ce5957da802cbda8a51049ca31278116f8cac01de5a95566ac86aa
 
 COPY --from=fetch /plugins/ /usr/share/java/
