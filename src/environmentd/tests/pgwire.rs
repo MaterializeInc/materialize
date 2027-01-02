@@ -220,6 +220,26 @@ fn test_bind_params() {
         let val: bool = client.query_one(&stmt, &[&"aa"]).unwrap().get(0);
         assert_eq!(val, true);
     }
+
+    // Test that the error for a changed result type names the routine.
+    {
+        client.batch_execute("CREATE TABLE r (a int)").unwrap();
+        let stmt = client.prepare("SELECT * FROM r").unwrap();
+        client.batch_execute("DROP TABLE r").unwrap();
+        client
+            .batch_execute("CREATE TABLE r (a int, b int)")
+            .unwrap();
+
+        let err = client.query(&stmt, &[]).unwrap_err();
+        let err = err.as_db_error().expect("expected a db error");
+        assert_eq!(*err.code(), SqlState::FEATURE_NOT_SUPPORTED);
+        assert_eq!(err.message(), "cached plan must not change result type");
+        assert_eq!(
+            err.routine(),
+            Some("RevalidateCachedQuery"),
+            "drivers re-prepare the statement only when they see this routine name"
+        );
+    }
 }
 
 #[mz_ore::test]

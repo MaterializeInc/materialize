@@ -73,11 +73,11 @@ Execute {"portal": "p"}
 Sync
 ----
 
-until
+until err_field_typs=SCMR
 ReadyForQuery
 ----
 BindComplete
-ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"0A000"},{"typ":"M","value":"cached plan must not change result type"}]}
+ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"0A000"},{"typ":"M","value":"cached plan must not change result type"},{"typ":"R","value":"RevalidateCachedQuery"}]}
 ReadyForQuery {"status":"I"}
 
 # A statement that runs between a portal's Bind and Execute can change the
@@ -100,7 +100,7 @@ Sync
 Query {"query": "ROLLBACK"}
 ----
 
-until
+until err_field_typs=SCMR
 ReadyForQuery
 ReadyForQuery
 ReadyForQuery
@@ -128,7 +128,7 @@ BindComplete
 BindComplete
 RowDescription {"fields":[{"name":"x"}]}
 CommandComplete {"tag":"SET"}
-ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"0A000"},{"typ":"M","value":"cached plan must not change result type"}]}
+ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"0A000"},{"typ":"M","value":"cached plan must not change result type"},{"typ":"R","value":"RevalidateCachedQuery"}]}
 ReadyForQuery {"status":"E"}
 CommandComplete {"tag":"ROLLBACK"}
 ReadyForQuery {"status":"I"}
@@ -144,7 +144,7 @@ Execute {"portal": "p"}
 Sync
 ----
 
-until
+until err_field_typs=SCMR
 ReadyForQuery
 ----
 ParseComplete
@@ -152,5 +152,5 @@ ParseComplete
 BindComplete
 RowDescription {"fields":[{"name":"?column?"}]}
 ParseComplete
-ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"0A000"},{"typ":"M","value":"cached plan must not change result type"}]}
+ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"0A000"},{"typ":"M","value":"cached plan must not change result type"},{"typ":"R","value":"RevalidateCachedQuery"}]}
 ReadyForQuery {"status":"I"}
