@@ -25,7 +25,7 @@ import React from "react";
 import { gte as semverGte, parse as semverParse, SemVer } from "semver";
 
 import { buildGlobalQueryKey } from "~/api/buildQueryKeySchema";
-import { getRegion, RegionInfo } from "~/api/cloudGlobalApi";
+import { DeploymentPhase, getRegion, RegionInfo } from "~/api/cloudGlobalApi";
 import {
   CATALOG_SERVER_CLUSTER,
   executeSql,
@@ -130,6 +130,8 @@ export type EnvironmentStatus =
  */
 export interface CreatingEnvironment {
   state: "creating";
+  /** How far the rollout has got, when the region API says. */
+  deploymentPhase?: DeploymentPhase;
   errors: EnvironmentError[];
 }
 
@@ -139,6 +141,12 @@ export interface EnabledEnvironment extends RegionInfo {
   httpAddress: string;
   state: "enabled";
   status: EnvironmentStatus;
+  /**
+   * How far the rollout has got, when the region API says. Only for showing
+   * progress: an upgrade goes through the same phases while the environment
+   * stays usable, so `status` says whether it is healthy.
+   */
+  deploymentPhase?: DeploymentPhase;
   errors: EnvironmentError[];
 }
 
@@ -228,9 +236,15 @@ export const fetchEnvironmentsWithHealth = async ({
             "regionInfo" in regionResult && regionResult.regionInfo;
           const regionState =
             "regionState" in regionResult && regionResult.regionState;
+          // Left off the environment when the API has no phase to report.
+          const deploymentPhase =
+            ("deploymentPhase" in regionResult &&
+              regionResult.deploymentPhase) ||
+            undefined;
           if (regionState === "enablement-pending") {
             const envResult: CreatingEnvironment = {
               state: "creating",
+              ...(deploymentPhase && { deploymentPhase }),
               errors: [],
             };
             result.set(regionId, envResult);
@@ -255,6 +269,7 @@ export const fetchEnvironmentsWithHealth = async ({
                 httpAddress,
                 state: "enabled",
                 status: { health: "pending", errors: [] },
+                ...(deploymentPhase && { deploymentPhase }),
                 errors: [],
               };
               result.set(regionId, envResult);

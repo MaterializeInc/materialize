@@ -201,57 +201,30 @@ for (const region of REGIONS) {
         }
         console.log(`Enabling ${region.id} tenant ${tenantId}`);
 
-        // Expect to see the pending region state fairly quickly
-        // This helps prevent tests from hanging for a long time if we get an error
-        await page.getByText("We’re creating your environment").waitFor({
-          // Console will retry this 5 times, and the region api has a 60 second timeout
-          timeout: ENABLE_REGION_TIMEOUT,
-        });
+        // Expect to see the region picked up fairly quickly. This helps
+        // prevent tests from hanging for a long time if we get an error. A
+        // region that is ready straight away skips the waiting screen.
+        await page
+          .getByRole("heading", {
+            name: /Creating your environment\.|Your environment is ready\./,
+          })
+          .or(page.getByTestId("shell"))
+          .first()
+          .waitFor({
+            // Console will retry this 5 times, and the region api has a 60 second timeout
+            timeout: ENABLE_REGION_TIMEOUT,
+          });
       },
       { retries: 5 },
     );
 
-    // Step through the onboarding guide. A click can be swallowed when the
-    // environment flips to healthy mid-transition (the slide content
-    // re-renders and the anchor briefly detaches), so verify each click
-    // landed on the next slide and retry it when it didn't.
-    const SLIDE_CLICK_TIMEOUT = 30_000;
-    const slideSteps = [
-      {
-        button: /get to know materialize →/i,
-        nextTitle: "Incremental updates",
-      },
-      {
-        button: /the materialize ecosystem →/i,
-        nextTitle: "Standard SQL support",
-      },
-      {
-        button: /learn about incremental updates →/i,
-        nextTitle: "Strong consistency guarantees",
-      },
-      {
-        button: /integrate with your data stack →/i,
-        nextTitle: "Integrate with your data stack",
-      },
-    ];
-    for (const step of slideSteps) {
-      await retry(
-        async () => {
-          await page
-            .getByRole("link", { name: step.button })
-            .click({ timeout: SLIDE_CLICK_TIMEOUT });
-          await page
-            .getByRole("heading", { name: step.nextTitle })
-            .waitFor({ timeout: 5_000 });
-        },
-        { retries: 3 },
-      );
+    if (!(await page.getByTestId("shell").isVisible())) {
+      await page.getByRole("link", { name: /open console →/i }).click({
+        // The link appears once the region is fully provisioned, which can
+        // take several minutes in production.
+        timeout: REGION_READY_TIMEOUT,
+      });
     }
-    await page.getByRole("link", { name: /open console →/i }).click({
-      // This button will be disabled until the region is fully provisioned,
-      // which can take several minutes in production.
-      timeout: REGION_READY_TIMEOUT,
-    });
     await expect(page.getByTestId("shell")).toBeVisible();
 
     // Close welcome dialog

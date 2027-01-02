@@ -8,7 +8,6 @@
 // by the Apache License, Version 2.0.
 
 import ConsistencyGuarantees from "~/img/consistency-guarantees.png";
-import CreatingEnvironment from "~/img/creating-environment.svg";
 import EcosystemCompatibility from "~/img/ecosystem-compatibility.png";
 import IncrementalUpdates from "~/img/incremental-updates.svg";
 import SQLSupport from "~/img/sql-support.png";
@@ -17,15 +16,6 @@ import docUrls from "~/mz-doc-urls.json";
 import { TutorialKey, TutorialSlide } from "./types";
 
 export const TUTORIAL_SLIDES: Record<TutorialKey, TutorialSlide> = {
-  "creating-environment": {
-    title: "We’re creating your environment",
-    text: "This might take a few minutes, so we’ve prepared some helpful resources for you to check out while you wait.",
-    buttonText: "Get to know Materialize",
-    image: {
-      src: CreatingEnvironment,
-      alt: "Get to know Materialize",
-    },
-  },
   "incremental-updates": {
     title: "Incremental updates",
     text: "Materialize ensures you stay up-to-date with fast-changing data. It does only what is necessary to keep your data current with incrementally maintained views.",

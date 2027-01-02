@@ -31,6 +31,7 @@ export type Region =
   | components["schemas"]["Region"]
   | { regionInfo?: null; regionState: "disabled" };
 export type RegionInfo = NonNullable<Region["regionInfo"]>;
+export type DeploymentPhase = components["schemas"]["DeploymentPhase"];
 export type RegionRequest = components["schemas"]["RegionRequest"];
 /** A BYOC stack: the customer's cluster. Not one of the console's own stacks. */
 export type ByocStack = components["schemas"]["StackResponse"];

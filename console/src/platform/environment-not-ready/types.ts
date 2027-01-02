@@ -19,7 +19,6 @@ export interface TutorialSlide {
 }
 
 export type TutorialKey =
-  | "creating-environment"
   | "standard-sql"
   | "incremental-updates"
   | "ecosystem-compatibility"
