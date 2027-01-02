@@ -55,7 +55,9 @@ class MaterializeApplication(CloudtestApplicationBase):
         aws_region: str | None = None,
         log_filter: str | None = None,
         apply_node_selectors: bool = False,
+        kafka_io_test: bool = False,
     ) -> None:
+        self.kafka_io_test = kafka_io_test
         self.tag = tag
         self.instance_identity = MzInstanceIdentity.generate()
         self.secret = EnvironmentdSecret()
@@ -78,6 +80,15 @@ class MaterializeApplication(CloudtestApplicationBase):
         self.create_resources_and_wait()
 
     def get_resources(self, log_filter: str | None) -> list[K8sResource]:
+        environmentd = EnvironmentdStatefulSet(
+            instance_identity=self.instance_identity,
+            release_mode=self.release_mode,
+            tag=self.tag,
+            log_filter=log_filter,
+            coverage_mode=self.coverage_mode(),
+            apply_node_selectors=self.apply_node_selectors,
+            env={"MZ_KAFKA_IO_ENDPOINT": "kafkad:19747"} if self.kafka_io_test else None,
+        )
         return [
             # Run first so it's available for Debezium, which gives up too quickly otherwise
             *redpanda_resources(apply_node_selectors=self.apply_node_selectors),
@@ -91,14 +102,7 @@ class MaterializeApplication(CloudtestApplicationBase):
             AdminRoleBinding(),
             self.secret,
             self.listeners_configmap,
-            EnvironmentdStatefulSet(
-                instance_identity=self.instance_identity,
-                release_mode=self.release_mode,
-                tag=self.tag,
-                log_filter=log_filter,
-                coverage_mode=self.coverage_mode(),
-                apply_node_selectors=self.apply_node_selectors,
-            ),
+            environmentd,
             PersistPubSubService(),
             self.environmentd,
             self.materialized_alias,
@@ -106,7 +110,10 @@ class MaterializeApplication(CloudtestApplicationBase):
         ]
 
     def get_images(self) -> list[str]:
-        return ["environmentd", "clusterd", "testdrive", "postgres", "minio", "mc"]
+        images = ["environmentd", "clusterd", "testdrive", "postgres", "minio", "mc"]
+        if self.kafka_io_test:
+            images.append("persistd")
+        return images
 
     def register_vpc_endpoint(self) -> None:
         self.kubectl(

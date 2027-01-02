@@ -7618,6 +7618,7 @@ dependencies = [
  "aws-sigv4",
  "aws-types",
  "base64 0.23.1",
+ "bincode",
  "chrono",
  "clap",
  "crossbeam",

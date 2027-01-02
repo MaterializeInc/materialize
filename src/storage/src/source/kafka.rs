@@ -26,6 +26,7 @@ use mz_dyncfg::{Config, ConfigSet};
 use mz_kafka_util::client::{
     GetPartitionsError, MzClientContext, PartitionId, TunnelingClientContext, get_partitions,
 };
+use mz_kafka_util::remote::{RemoteConsumer, RemoteError};
 use mz_ore::assert_none;
 use mz_ore::cast::CastFrom;
 use mz_ore::error::ErrorExt;
@@ -34,9 +35,12 @@ use mz_ore::iter::IteratorExt;
 use mz_repr::adt::timestamp::CheckedTimestamp;
 use mz_repr::{Datum, Diff, GlobalId, Row, adt::jsonb::Jsonb};
 use mz_ssh_util::tunnel::SshTunnelStatus;
-use mz_storage_types::connections::KafkaConnection;
+use mz_storage_types::configuration::StorageConfiguration;
+use mz_storage_types::connections::{KafkaConnection, Tunnel};
 use mz_storage_types::dyncfgs::{
-    KAFKA_SOURCE_FETCH_MESSAGE_MAX_BYTES, KAFKA_SOURCE_RECEIVE_MESSAGE_MAX_BYTES,
+    KAFKA_RECONNECT_BACKOFF, KAFKA_RECONNECT_BACKOFF_MAX, KAFKA_RETRY_BACKOFF,
+    KAFKA_RETRY_BACKOFF_MAX, KAFKA_SOURCE_FETCH_MESSAGE_MAX_BYTES,
+    KAFKA_SOURCE_RECEIVE_MESSAGE_MAX_BYTES,
 };
 use mz_storage_types::errors::{
     ContextCreationError, DataflowError, SourceError, SourceErrorDetails,
@@ -140,7 +144,106 @@ pub struct KafkaSourceReader {
     partition_capabilities: BTreeMap<PartitionId, PartitionCapability>,
 }
 
-type ReaderConsumer = BaseConsumer<TunnelingClientContext<GlueConsumerContext>>;
+type NativeReaderConsumer = BaseConsumer<TunnelingClientContext<GlueConsumerContext>>;
+
+enum ReaderConsumer {
+    Native(Arc<NativeReaderConsumer>),
+    Remote(Arc<RemoteConsumer>),
+}
+
+impl ReaderConsumer {
+    fn native(&self) -> Option<&Arc<NativeReaderConsumer>> {
+        match self {
+            Self::Native(consumer) => Some(consumer),
+            Self::Remote(_) => None,
+        }
+    }
+}
+
+/// Process-local development switch. Do not fall back to native clients if
+/// a remote endpoint was configured but cannot be used.
+fn remote_endpoint() -> Result<Option<String>, ContextCreationError> {
+    std::env::var_os("MZ_KAFKA_IO_ENDPOINT")
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| anyhow!("invalid Kafka I/O endpoint").into())
+        })
+        .transpose()
+}
+
+async fn connect_remote_consumer(
+    endpoint: &str,
+    connection: &KafkaConnection,
+    config: &StorageConfiguration,
+    topic: &str,
+    extra: &BTreeMap<&str, String>,
+) -> Result<RemoteConsumer, ContextCreationError> {
+    // The prototype only transports non-secret configuration, and has no
+    // equivalent of the trusted tunneling context. Reject other connections
+    // instead of silently weakening their security policy.
+    if connection.tls.is_some()
+        || connection.sasl.is_some()
+        || !matches!(&connection.default_tunnel, Tunnel::Direct)
+        || connection
+            .brokers
+            .iter()
+            .any(|broker| !matches!(&broker.tunnel, Tunnel::Direct))
+        || connection.brokers.is_empty()
+        || !connection.options.is_empty()
+        || mz_storage_types::dyncfgs::ENFORCE_EXTERNAL_ADDRESSES.get(config.config_set())
+    {
+        return Err(anyhow!("Kafka I/O prototype requires a direct, plaintext development Kafka connection with no extra options or external-address enforcement").into());
+    }
+    let brokers = connection
+        .brokers
+        .iter()
+        .map(|broker| &broker.address)
+        .join(",");
+    let mut options = BTreeMap::new();
+    for (&key, value) in extra {
+        if !matches!(key, "enable.auto.commit" | "auto.offset.reset") {
+            options.insert(key.to_owned(), value.clone());
+        }
+    }
+    let timeout = &config.parameters.kafka_timeout_config;
+    options.insert(
+        "socket.keepalive.enable".into(),
+        timeout.keepalive.to_string(),
+    );
+    options.insert(
+        "socket.timeout.ms".into(),
+        timeout.socket_timeout.as_millis().to_string(),
+    );
+    options.insert(
+        "socket.connection.setup.timeout.ms".into(),
+        timeout
+            .socket_connection_setup_timeout
+            .as_millis()
+            .to_string(),
+    );
+    for (key, setting) in [
+        ("retry.backoff.ms", &KAFKA_RETRY_BACKOFF),
+        ("retry.backoff.max.ms", &KAFKA_RETRY_BACKOFF_MAX),
+        ("reconnect.backoff.ms", &KAFKA_RECONNECT_BACKOFF),
+        ("reconnect.backoff.max.ms", &KAFKA_RECONNECT_BACKOFF_MAX),
+    ] {
+        options.insert(
+            key.into(),
+            setting.get(config.config_set()).as_millis().to_string(),
+        );
+    }
+    RemoteConsumer::connect(endpoint, brokers, topic.to_owned(), options)
+        .await
+        .map_err(|error| anyhow!(error).into())
+}
+
+fn remote_watermark_error(error: RemoteError) -> GetPartitionsError {
+    match error {
+        RemoteError::TopicDoesNotExist => GetPartitionsError::TopicDoesNotExist,
+        _ => GetPartitionsError::Other(anyhow!(error)),
+    }
+}
 
 struct PartitionCapability {
     /// The capability of the data produced
@@ -544,8 +647,12 @@ fn render_reader<'scope>(
             let mut metadata_update: Option<MetadataUpdate> = None;
             let mut snapshot_total = None;
 
-            let max_wait_time =
+            let mut max_wait_time =
                 mz_storage_types::dyncfgs::KAFKA_POLL_MAX_WAIT.get(config.config.config_set());
+            if std::env::var_os("MZ_KAFKA_IO_ENDPOINT").is_some() {
+                // The experimental pull protocol has no nonempty callback.
+                max_wait_time = max_wait_time.min(Duration::from_millis(10));
+            }
             loop {
                 // Wait for data or metadata events while also making progress with offset
                 // committing.
@@ -599,7 +706,9 @@ fn render_reader<'scope>(
                                     }
                                     ControlFlow::Break(()) => return,
                                 };
-                                reader.ensure_partition(&kafka_consumer, pid);
+                                if let Err(error) = reader.ensure_partition(&kafka_consumer, pid).await {
+                                    consumer_setup.halt_remote(error).await;
+                                }
                                 if let Entry::Vacant(entry) =
                                     reader.partition_capabilities.entry(pid)
                                 {
@@ -729,6 +838,52 @@ fn render_reader<'scope>(
                     None => {}
                 }
 
+                let mut remote_positions = None;
+                if let Some(consumer) = reader.consumer.get().map(Arc::clone) {
+                    if let ReaderConsumer::Remote(consumer) = consumer.as_ref() {
+                        let batch = match consumer.poll().await {
+                            Ok(batch) => batch,
+                            Err(error) => consumer_setup.halt_remote(error).await,
+                        };
+                        for error in batch.errors {
+                            consumer_setup.report_health(
+                                StatusNamespace::Kafka,
+                                HealthStatusUpdate::stalled(error, None),
+                            );
+                        }
+                        if let Some(statistics) = batch.statistics {
+                            if let Ok(stats) = Jsonb::from_slice(&statistics) {
+                                let _ = consumer_setup.stats_tx.send(stats);
+                            }
+                        }
+                        if !batch.records.is_empty() {
+                            notificator.notify_one();
+                        }
+                        for record in batch.records {
+                            for output in &outputs {
+                                let (msg, ts) =
+                                    construct_source_message(&record, &output.metadata_columns);
+                                if let Some((msg, time, diff)) =
+                                    reader.handle_message(msg, ts, &output.output_index)
+                                {
+                                    let pid = time.interval().singleton().unwrap().unwrap_exact();
+                                    let part_cap = &reader.partition_capabilities[pid].data;
+                                    let msg = msg.map_err(|e| {
+                                        DataflowError::SourceError(Box::new(SourceError {
+                                            error: SourceErrorDetails::Other(e.to_string().into()),
+                                            hint: None,
+                                        }))
+                                    });
+                                    let update = ((output.output_index, msg), time, diff);
+                                    let size = update.fuel_size();
+                                    data_output.give_fueled(part_cap, update, size).await;
+                                }
+                            }
+                        }
+                        remote_positions = Some(batch.positions);
+                    }
+                }
+
                 // Poll the consumer once. We split the consumer's partitions out into separate
                 // queues and poll those individually, but it's still necessary to drive logic that
                 // consumes from rdkafka's internal event queue, such as statistics callbacks.
@@ -739,6 +894,7 @@ fn render_reader<'scope>(
                 let polled_consumer = reader.consumer.get().map(Arc::clone);
                 while let Some(result) = polled_consumer
                     .as_ref()
+                    .and_then(|consumer| consumer.native())
                     .and_then(|consumer| consumer.poll(Duration::from_secs(0)))
                 {
                     match result {
@@ -896,53 +1052,56 @@ fn render_reader<'scope>(
                 assert!(reader.partition_consumers.is_empty());
                 reader.partition_consumers = consumers;
 
-                let positions = match reader.consumer.get() {
-                    Some(consumer) => consumer.position().unwrap(),
-                    None => TopicPartitionList::new(),
+                let positions: Vec<_> = if let Some(positions) = remote_positions {
+                    positions.into_iter().collect()
+                } else {
+                    let positions = match reader.consumer.get().and_then(|consumer| consumer.native()) {
+                        Some(consumer) => consumer.position().unwrap(),
+                        None => TopicPartitionList::new(),
+                    };
+                    positions.elements_for_topic(&reader.topic_name).into_iter().filter_map(|position| {
+                        match position.offset() {
+                            Offset::Offset(offset) => Some((position.partition(), offset)),
+                            _ => None,
+                        }
+                    }).collect()
                 };
-                let topic_positions = positions.elements_for_topic(&reader.topic_name);
                 let mut snapshot_staged = 0;
 
-                for position in topic_positions {
-                    // The offset begins in the `Offset::Invalid` state in which case we simply
-                    // skip this partition.
-                    if let Offset::Offset(offset) = position.offset() {
-                        let pid = position.partition();
-                        let upper_offset = MzOffset::from(u64::try_from(offset).unwrap());
-                        let upper =
-                            Partitioned::new_singleton(RangeBound::exact(pid), upper_offset);
+                for (pid, offset) in positions {
+                    let upper_offset = MzOffset::from(u64::try_from(offset).unwrap());
+                    let upper =
+                        Partitioned::new_singleton(RangeBound::exact(pid), upper_offset);
 
-                        let part_cap = reader.partition_capabilities.get_mut(&pid).unwrap();
-                        match part_cap.data.try_downgrade(&upper) {
-                            Ok(()) => {
-                                if !snapshot_export_stats.is_empty() {
-                                    // The `.position()` of the consumer represents what offset we have
-                                    // read up to.
-                                    snapshot_staged += offset.try_into().unwrap_or(0u64);
-                                    // This will always be `Some` at this point.
-                                    if let Some(snapshot_total) = snapshot_total {
-                                        // We will eventually read past the snapshot total, so we need
-                                        // to bound it here.
-                                        snapshot_staged =
-                                            std::cmp::min(snapshot_staged, snapshot_total);
-                                    }
+                    let part_cap = reader.partition_capabilities.get_mut(&pid).unwrap();
+                    match part_cap.data.try_downgrade(&upper) {
+                        Ok(()) => {
+                            if !snapshot_export_stats.is_empty() {
+                                // The `.position()` of the consumer represents what offset we have
+                                // read up to.
+                                snapshot_staged += offset.try_into().unwrap_or(0u64);
+                                // This will always be `Some` at this point.
+                                if let Some(snapshot_total) = snapshot_total {
+                                    // We will eventually read past the snapshot total, so we need
+                                    // to bound it here.
+                                    snapshot_staged =
+                                        std::cmp::min(snapshot_staged, snapshot_total);
                                 }
                             }
-                            Err(_) => {
-                                // If we can't downgrade, it means we have already seen this offset.
-                                // This is expected and we can safely ignore it.
-                                info!(
-                                    source_id = config.id.to_string(),
-                                    worker_id = config.worker_id,
-                                    num_workers = config.worker_count,
-                                    "kafka source frontier downgrade skipped due to already \
-                                     seen offset: {:?}",
-                                    upper
-                                );
-                            }
-                        };
-
-                    }
+                        }
+                        Err(_) => {
+                            // If we can't downgrade, it means we have already seen this offset.
+                            // This is expected and we can safely ignore it.
+                            info!(
+                                source_id = config.id.to_string(),
+                                worker_id = config.worker_id,
+                                num_workers = config.worker_count,
+                                "kafka source frontier downgrade skipped due to already \
+                                 seen offset: {:?}",
+                                upper
+                            );
+                        }
+                    };
                 }
 
                 if let (Some(snapshot_total), true) =
@@ -1027,6 +1186,30 @@ impl KafkaResumeUpperProcessor {
     ) -> Result<(), anyhow::Error> {
         use rdkafka::consumer::CommitMode;
 
+        let consumer = match consumer.as_ref() {
+            ReaderConsumer::Native(consumer) => consumer,
+            ReaderConsumer::Remote(consumer) => {
+                let offsets = offsets
+                    .iter()
+                    .map(|(pid, offset)| {
+                        (
+                            *pid,
+                            i64::try_from(offset.offset).expect("valid commit offset"),
+                        )
+                    })
+                    .collect();
+                // This future is only polled while the outer select is active.
+                // Run the RPC in an independent task so it cannot retain the
+                // session lock while the reader awaits a poll on that session.
+                let consumer = Arc::clone(consumer);
+                mz_ore::task::spawn(
+                    || format!("source({}) remote Kafka offset commit", self.config.id),
+                    async move { consumer.commit(offsets).await },
+                )
+                .await?;
+                return Ok(());
+            }
+        };
         let mut tpl = TopicPartitionList::new();
         for (pid, offset) in offsets {
             let offset_to_commit =
@@ -1057,36 +1240,46 @@ impl KafkaResumeUpperProcessor {
 
 impl KafkaSourceReader {
     /// Ensures that a partition queue for `pid` exists.
-    fn ensure_partition(&mut self, consumer: &Arc<ReaderConsumer>, pid: PartitionId) {
+    async fn ensure_partition(
+        &mut self,
+        consumer: &Arc<ReaderConsumer>,
+        pid: PartitionId,
+    ) -> Result<(), RemoteError> {
         if self.last_offsets.is_empty() {
             tracing::info!(
                 source_id = %self.id,
                 worker_id = %self.worker_id,
                 "kafka source does not have any outputs, not creating partition queue");
 
-            return;
+            return Ok(());
         }
         for last_offsets in self.last_offsets.values() {
             // early exit if we've already inserted this partition
             if last_offsets.contains_key(&pid) {
-                return;
+                return Ok(());
             }
         }
 
         let start_offset = self.start_offsets.get(&pid).copied().unwrap_or(0);
         let start_offset = i64::try_from(start_offset).expect("start offsets must fit into i64");
-        self.create_partition_queue(consumer, pid, Offset::Offset(start_offset));
+        match consumer.as_ref() {
+            ReaderConsumer::Native(consumer) => {
+                self.create_partition_queue(consumer, pid, Offset::Offset(start_offset))
+            }
+            ReaderConsumer::Remote(consumer) => consumer.assign(pid, start_offset).await?,
+        }
 
         for last_offsets in self.last_offsets.values_mut() {
             let prev = last_offsets.insert(pid, start_offset - 1);
             assert_none!(prev);
         }
+        Ok(())
     }
 
     /// Creates a new partition queue for `partition_id`.
     fn create_partition_queue(
         &mut self,
-        consumer: &Arc<ReaderConsumer>,
+        consumer: &Arc<NativeReaderConsumer>,
         partition_id: PartitionId,
         initial_offset: Offset,
     ) {
@@ -1533,7 +1726,57 @@ impl ReaderConsumerSetup {
 
     async fn create(&self) -> Result<Arc<ReaderConsumer>, ContextCreationError> {
         let config_set = self.config.config.config_set();
-        let consumer: ReaderConsumer = self
+        let options = btreemap! {
+            // Disable Kafka auto commit. We manually commit offsets
+            // to Kafka once we have reclocked those offsets, so
+            // that users can use standard Kafka tools for progress
+            // tracking.
+            "enable.auto.commit" => "false".into(),
+            // Always begin ingest at 0 when restarted, even if Kafka
+            // contains committed consumer read offsets
+            "auto.offset.reset" => "earliest".into(),
+            // Use the user-configured topic metadata refresh
+            // interval.
+            "topic.metadata.refresh.interval.ms" =>
+                self.topic_metadata_refresh_interval
+                .as_millis()
+                .to_string(),
+            "fetch.message.max.bytes" => clamp_to_librdkafka_range(
+                &KAFKA_SOURCE_FETCH_MESSAGE_MAX_BYTES,
+                config_set,
+                FETCH_MESSAGE_MAX_BYTES_RANGE,
+            )
+            .to_string(),
+            "fetch.max.bytes" => FETCH_MAX_BYTES.to_string(),
+            "queued.max.messages.kbytes" => QUEUED_MAX_MESSAGES_KBYTES.to_string(),
+            "receive.message.max.bytes" => clamp_to_librdkafka_range(
+                &KAFKA_SOURCE_RECEIVE_MESSAGE_MAX_BYTES,
+                config_set,
+                RECEIVE_MESSAGE_MAX_BYTES_RANGE,
+            )
+            .to_string(),
+            // Consumer group ID, which may have been overridden by
+            // the user. librdkafka requires this, and we use offset
+            // committing to provide a way for users to monitor
+            // ingest progress, though we do not rely on the
+            // committed offsets for any functionality.
+            "group.id" => self.group_id.clone(),
+            // Allow Kafka monitoring tools to identify this
+            // consumer.
+            "client.id" => self.client_id.clone(),
+        };
+        if let Some(endpoint) = remote_endpoint()? {
+            let consumer = connect_remote_consumer(
+                &endpoint,
+                &self.connection,
+                &self.config.config,
+                &self.topic,
+                &options,
+            )
+            .await?;
+            return Ok(Arc::new(ReaderConsumer::Remote(Arc::new(consumer))));
+        }
+        let consumer: NativeReaderConsumer = self
             .connection
             .create_with_context(
                 &self.config.config,
@@ -1542,49 +1785,21 @@ impl ReaderConsumerSetup {
                     stats_tx: self.stats_tx.clone(),
                     inner: MzClientContext::default(),
                 },
-                &btreemap! {
-                    // Disable Kafka auto commit. We manually commit offsets
-                    // to Kafka once we have reclocked those offsets, so
-                    // that users can use standard Kafka tools for progress
-                    // tracking.
-                    "enable.auto.commit" => "false".into(),
-                    // Always begin ingest at 0 when restarted, even if Kafka
-                    // contains committed consumer read offsets
-                    "auto.offset.reset" => "earliest".into(),
-                    // Use the user-configured topic metadata refresh
-                    // interval.
-                    "topic.metadata.refresh.interval.ms" =>
-                        self.topic_metadata_refresh_interval
-                        .as_millis()
-                        .to_string(),
-                    "fetch.message.max.bytes" => clamp_to_librdkafka_range(
-                        &KAFKA_SOURCE_FETCH_MESSAGE_MAX_BYTES,
-                        config_set,
-                        FETCH_MESSAGE_MAX_BYTES_RANGE,
-                    )
-                    .to_string(),
-                    "fetch.max.bytes" => FETCH_MAX_BYTES.to_string(),
-                    "queued.max.messages.kbytes" => QUEUED_MAX_MESSAGES_KBYTES.to_string(),
-                    "receive.message.max.bytes" => clamp_to_librdkafka_range(
-                        &KAFKA_SOURCE_RECEIVE_MESSAGE_MAX_BYTES,
-                        config_set,
-                        RECEIVE_MESSAGE_MAX_BYTES_RANGE,
-                    )
-                    .to_string(),
-                    // Consumer group ID, which may have been overridden by
-                    // the user. librdkafka requires this, and we use offset
-                    // committing to provide a way for users to monitor
-                    // ingest progress, though we do not rely on the
-                    // committed offsets for any functionality.
-                    "group.id" => self.group_id.clone(),
-                    // Allow Kafka monitoring tools to identify this
-                    // consumer.
-                    "client.id" => self.client_id.clone(),
-                },
+                &options,
                 InTask::Yes,
             )
             .await?;
-        Ok(Arc::new(consumer))
+        Ok(Arc::new(ReaderConsumer::Native(Arc::new(consumer))))
+    }
+
+    async fn halt_remote(&self, error: RemoteError) -> ! {
+        self.report_health(
+            StatusNamespace::Kafka,
+            HealthStatusUpdate::halting(error.to_string(), None),
+        );
+        // Do not drop capabilities or advance the remap frontier on RPC failure.
+        std::future::pending::<()>().await;
+        unreachable!("pending future never returns");
     }
 
     fn report_creation_failure(&self, e: &ContextCreationError) {
@@ -1647,16 +1862,21 @@ impl ReaderConsumerSetup {
     ) -> ControlFlow<()> {
         let config = &self.config;
         let topic = &self.topic;
-        let low_watermarks = match fetch_partition_info(
-            consumer,
-            topic,
-            config
-                .config
-                .parameters
-                .kafka_timeout_config
-                .fetch_metadata_timeout,
-            Offset::Beginning, // fetch the low watermark
-        ) {
+        let timeout = config
+            .config
+            .parameters
+            .kafka_timeout_config
+            .fetch_metadata_timeout;
+        let watermarks = match consumer {
+            ReaderConsumer::Native(consumer) => {
+                fetch_partition_info(consumer, topic, timeout, Offset::Beginning)
+            }
+            ReaderConsumer::Remote(consumer) => match consumer.watermarks(false, timeout).await {
+                Err(error @ RemoteError::Session(_)) => self.halt_remote(error).await,
+                result => result.map_err(remote_watermark_error),
+            },
+        };
+        let low_watermarks = match watermarks {
             Ok(low_watermarks) => low_watermarks,
             Err(e) => {
                 tracing::warn!(
@@ -1676,11 +1896,13 @@ impl ReaderConsumerSetup {
                         None,
                     ),
                 );
-                let ssh_update = match consumer.client().context().tunnel_status() {
-                    SshTunnelStatus::Running => HealthStatusUpdate::running(),
-                    SshTunnelStatus::Errored(e) => HealthStatusUpdate::stalled(e, None),
-                };
-                self.report_health(StatusNamespace::Ssh, ssh_update);
+                if let Some(consumer) = consumer.native() {
+                    let ssh_update = match consumer.client().context().tunnel_status() {
+                        SshTunnelStatus::Running => HealthStatusUpdate::running(),
+                        SshTunnelStatus::Errored(e) => HealthStatusUpdate::stalled(e, None),
+                    };
+                    self.report_health(StatusNamespace::Ssh, ssh_update);
+                }
                 if let GetPartitionsError::TopicDoesNotExist = e {
                     // If the topic doesn't exist, that is a definite error
                     self.emit_definite_error(
@@ -2063,27 +2285,42 @@ fn render_metadata_fetcher<'scope>(
             ..
         } = connection;
 
-        let consumer: Result<BaseConsumer<_>, _> = connection
-            .create_with_context(
-                &config.config,
-                MzClientContext::default(),
-                &btreemap! {
-                    // Use the user-configured topic metadata refresh
-                    // interval.
-                    "topic.metadata.refresh.interval.ms" =>
-                        topic_metadata_refresh_interval
-                        .as_millis()
-                        .to_string(),
-                    // Allow Kafka monitoring tools to identify this
-                    // consumer.
-                    "client.id" => format!("{client_id}-metadata"),
-                },
-                InTask::Yes,
-            )
-            .await;
+        let options = btreemap! {
+            "topic.metadata.refresh.interval.ms" =>
+                topic_metadata_refresh_interval.as_millis().to_string(),
+            "client.id" => format!("{client_id}-metadata"),
+        };
+        type MetadataStream =
+            std::pin::Pin<Box<dyn futures::Stream<Item = (mz_repr::Timestamp, MetadataUpdate)>>>;
+        let updates: Result<MetadataStream, ContextCreationError> = match remote_endpoint() {
+            Ok(Some(endpoint)) => {
+                connect_remote_consumer(&endpoint, &connection, &config.config, &topic, &options)
+                    .await
+                    .map(|consumer| {
+                        Box::pin(remote_metadata_stream(consumer, config.clone())) as MetadataStream
+                    })
+            }
+            Ok(None) => {
+                let consumer: Result<BaseConsumer<_>, _> = connection
+                    .create_with_context(
+                        &config.config,
+                        MzClientContext::default(),
+                        &options,
+                        InTask::Yes,
+                    )
+                    .await;
+                consumer.map(|consumer| {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    spawn_metadata_thread(config.clone(), consumer, topic, tx);
+                    Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
+                        as MetadataStream
+                })
+            }
+            Err(error) => Err(error),
+        };
 
-        let consumer = match consumer {
-            Ok(consumer) => consumer,
+        let mut updates = match updates {
+            Ok(updates) => updates,
             Err(e) => {
                 let msg = format!(
                     "failed creating kafka metadata consumer: {}",
@@ -2106,12 +2343,9 @@ fn render_metadata_fetcher<'scope>(
             }
         };
 
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        spawn_metadata_thread(config, consumer, topic, tx);
-
         let mut prev_upstream_frontier = resume_upper;
 
-        while let Some((timestamp, mut update)) = rx.recv().await {
+        while let Some((timestamp, mut update)) = updates.next().await {
             if prev_upstream_frontier.is_empty() {
                 return;
             }
@@ -2150,6 +2384,40 @@ fn render_metadata_fetcher<'scope>(
     });
 
     (metadata_stream, probe_stream, button.press_on_drop())
+}
+
+fn remote_metadata_stream(
+    consumer: RemoteConsumer,
+    config: RawSourceCreationConfig,
+) -> impl futures::Stream<Item = (mz_repr::Timestamp, MetadataUpdate)> {
+    async_stream::stream! {
+        let interval = config.timestamp_interval;
+        let mut ticker = probe::Ticker::new(move || interval, config.now_fn.clone());
+        let timeout = config.config.parameters.kafka_timeout_config.fetch_metadata_timeout;
+        loop {
+            let timestamp = ticker.tick().await;
+            let result = consumer.watermarks(true, timeout).await;
+            let update = match result {
+                Ok(partitions) => MetadataUpdate::Partitions(partitions),
+                Err(RemoteError::TopicDoesNotExist) => MetadataUpdate::DefiniteError(SourceError {
+                    error: SourceErrorDetails::Other("topic was deleted".into()),
+                    hint: None,
+                }),
+                Err(error @ RemoteError::Session(_)) => {
+                    yield (timestamp, MetadataUpdate::TransientError(HealthStatus::kafka(
+                        HealthStatusUpdate::halting(error.to_string(), None)
+                    )));
+                    // Keep the upstream frontier open until the supervisor restarts the source.
+                    std::future::pending::<()>().await;
+                    unreachable!("pending future never returns");
+                }
+                Err(error) => MetadataUpdate::TransientError(HealthStatus::kafka(
+                    HealthStatusUpdate::stalled(error.to_string(), None)
+                )),
+            };
+            yield (timestamp, update);
+        }
+    }
 }
 
 fn spawn_metadata_thread<C: ConsumerContext>(

@@ -14,3 +14,4 @@
 pub mod admin;
 pub mod aws;
 pub mod client;
+pub mod remote;
