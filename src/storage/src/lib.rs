@@ -38,7 +38,7 @@ pub mod fuzz_exports {
         FuzzUpsertParts, StateValue, UpsertValueAndSize, upsert_bincode_opts,
     };
     pub use crate::upsert::{UpsertKey, UpsertValue, fuzz_drain_staged_input};
-    pub use crate::upsert_continual_feedback_v2::{datum_seq_to_upsert_value, upsert_value_to_row};
+    pub use crate::upsert_continual_feedback_v2::{row_to_upsert_value, upsert_value_to_row};
 }
 
 pub(crate) mod healthcheck;

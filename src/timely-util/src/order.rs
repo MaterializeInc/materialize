@@ -19,7 +19,6 @@ use std::cmp::Ordering;
 use std::fmt::{self, Debug};
 use std::hash::Hash;
 
-use columnation::CopyRegion;
 use serde::{Deserialize, Serialize};
 use timely::order::Product;
 use timely::progress::Antichain;
@@ -150,10 +149,6 @@ impl<P: Clone, T: Timestamp> PathSummary<Partitioned<P, T>> for () {
     fn followed_by(&self, _other: &Self) -> Option<Self> {
         Some(())
     }
-}
-
-impl<P: Copy, T: Copy> columnation::Columnation for Partitioned<P, T> {
-    type InnerRegion = CopyRegion<Partitioned<P, T>>;
 }
 
 /// A trait defining the minimum and maximum values of a type.
