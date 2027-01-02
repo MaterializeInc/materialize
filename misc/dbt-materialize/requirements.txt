@@ -6,7 +6,7 @@ agate==1.9.1
     #   dbt-common
     #   dbt-core
     #   dbt-postgres
-annotated-types==0.8.0
+annotated-types==0.9.0
     # via pydantic
 attrs==26.1.0
     # via
@@ -111,7 +111,7 @@ packaging==26.4
     # via
     #   dbt-core
     #   pytest
-parsedatetime==2.7
+parsedatetime==2.8
     # via agate
 pathspec==1.0.4
     # via
@@ -146,9 +146,9 @@ python-dateutil==2.9.0.post0
     #   dbt-common
     #   freezegun
     #   metricflow
-python-dotenv==1.2.4
+python-dotenv==1.2.5
     # via dbt-core
-python-slugify==9.2.1
+python-slugify==10.0.1
     # via agate
 pytimeparse==1.1.10
     # via agate
@@ -173,7 +173,7 @@ requests==2.34.2
     #   dbt-common
     #   dbt-core
     #   snowplow-tracker
-rpds-py==2026.9.1
+rpds-py==2026.12.2
     # via
     #   jsonschema
     #   referencing

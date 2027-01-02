@@ -539,7 +539,7 @@ pynacl==1.6.2
     #   pygithub
 pyopenssl==26.5.1
     # via azure-cli-core
-pyreadline3==3.6.1 ; sys_platform == 'win32'
+pyreadline3==5.0.5 ; sys_platform == 'win32'
     # via humanfriendly
 pysocks==1.7.1
     # via requests
