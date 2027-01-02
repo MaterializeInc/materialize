@@ -168,7 +168,10 @@ const CreateEnvironmentButton = (props: Props) => {
   const onClick = () => {
     track("Enable Region Clicked", {
       regionId: selectedRegionId,
-      isFirstRegion,
+      // Left out if the only other regions have an unknown status.
+      isFirstRegion:
+        isFirstRegion ||
+        (numTotalEnvironments === numUnknownEnvironments ? undefined : false),
     });
     // Unless this is the first region for the organization, ask for additional
     // confirmation that the user intends to enable the region, to minimize the
