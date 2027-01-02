@@ -142,6 +142,18 @@ pub const ENABLE_EXPRESSION_CACHE: Config<bool> = Config::new(
     ParameterScope::Environment,
 );
 
+/// How long the pinned plan store retries one batch of writes before dropping it.
+pub const PINNED_PLAN_WRITE_RETRY_MAX_DURATION: Config<Duration> = Config::new(
+    "pinned_plan_write_retry_max_duration",
+    // Only the leader writes, so a conflict lasting this long means another
+    // writer, and dropping the batch, which the next boot reports as lost
+    // writes, beats stalling every queued write behind it.
+    Duration::from_secs(30),
+    "How long the pinned plan store retries a batch of writes that conflicts with another \
+     writer before dropping it.",
+    ParameterScope::Environment,
+);
+
 /// Whether to enable password authentication.
 pub const ENABLE_PASSWORD_AUTH: Config<bool> = Config::new(
     "enable_password_auth",
@@ -570,6 +582,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&ENABLE_INTROSPECTION_SUBSCRIBES)
         .add(&PLAN_INSIGHTS_NOTICE_FAST_PATH_CLUSTERS_OPTIMIZE_DURATION)
         .add(&ENABLE_EXPRESSION_CACHE)
+        .add(&PINNED_PLAN_WRITE_RETRY_MAX_DURATION)
         .add(&ENABLE_PASSWORD_AUTH)
         .add(&READ_THEN_WRITE_MAX_DEPENDENCIES)
         .add(&OIDC_ISSUER)

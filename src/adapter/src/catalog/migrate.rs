@@ -793,6 +793,11 @@ pub(crate) fn durable_migrate(
         tx.set_setting(MOCK_AUTHENTICATION_NONCE_KEY.to_string(), Some(nonce))?;
     }
 
+    // Catalogs initialized before pinned plans have no shard for them.
+    if tx.get_pinned_plan_shard().is_none() {
+        tx.set_pinned_plan_shard(ShardId::new())?;
+    }
+
     migrate_builtin_item_types(tx)?;
 
     Ok(())

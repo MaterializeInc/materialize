@@ -70,9 +70,14 @@ hex.workspace = true
 insta.workspace = true
 mz-catalog-protos = { path = "../catalog-protos", features = ["proptest"] }
 mz-expr = { path = "../expr", features = ["func-registry"] }
+mz-persist = { path = "../persist", features = ["turmoil"] }
+mz-persist-client = { path = "../persist-client", features = ["turmoil"] }
 mz-repr = { path = "../repr", features = ["proptest"] }
 proptest.workspace = true
 proptest-derive.workspace = true
+turmoil.workspace = true
 
 [features]
 default = []
+# Exposes `pinned_plans::testing` to other crates' tests.
+test = []

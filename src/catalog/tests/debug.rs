@@ -18,7 +18,8 @@ use mz_catalog::durable::objects::serialization::proto;
 use mz_catalog::durable::{
     BUILTIN_MIGRATION_SHARD_KEY, CATALOG_VERSION, CatalogError, DurableCatalogError,
     DurableCatalogState, EXPRESSION_CACHE_SHARD_KEY, Epoch, FenceError,
-    MOCK_AUTHENTICATION_NONCE_KEY, TestCatalogStateBuilder, test_bootstrap_args,
+    MOCK_AUTHENTICATION_NONCE_KEY, PINNED_PLAN_SHARD_KEY, TestCatalogStateBuilder,
+    test_bootstrap_args,
 };
 use mz_ore::now::{NOW_ZERO, SYSTEM_TIME};
 use mz_ore::{assert_none, assert_ok};
@@ -78,6 +79,22 @@ impl StableTrace<'_> {
         key.name == EXPRESSION_CACHE_SHARD_KEY
     }
 
+    fn pinned_plan_shard(
+        &self,
+    ) -> Option<&((proto::SettingKey, proto::SettingValue), Timestamp, Diff)> {
+        self.0
+            .settings
+            .values
+            .iter()
+            .find(|value| Self::is_pinned_plan_shard(value))
+    }
+
+    fn is_pinned_plan_shard(
+        ((key, _), _, _): &((proto::SettingKey, proto::SettingValue), Timestamp, Diff),
+    ) -> bool {
+        key.name == PINNED_PLAN_SHARD_KEY
+    }
+
     fn is_mock_authentication_nonce(
         ((key, _), _, _): &((proto::SettingKey, proto::SettingValue), Timestamp, Diff),
     ) -> bool {
@@ -132,6 +149,7 @@ impl Debug for StableTrace<'_> {
                 .filter(|value| {
                     !Self::is_builtin_migration_shard(value)
                         && !Self::is_expression_cache_shard(value)
+                        && !Self::is_pinned_plan_shard(value)
                         && !Self::is_mock_authentication_nonce(value)
                 })
                 .cloned()
@@ -249,6 +267,12 @@ async fn test_debug(state_builder: TestCatalogStateBuilder) {
         assert_eq!(expression_cache_shard_ts, &expected_ts);
         assert_eq!(*expression_cache_shard_diff, Diff::ONE);
 
+        let ((_, pinned_plan_shard_value), pinned_plan_shard_ts, pinned_plan_shard_diff) =
+            test_trace.pinned_plan_shard().unwrap();
+        let _shard_id: ShardId = pinned_plan_shard_value.value.parse().unwrap();
+        assert_eq!(pinned_plan_shard_ts, &expected_ts);
+        assert_eq!(*pinned_plan_shard_diff, Diff::ONE);
+
         insta::assert_debug_snapshot!("opened_trace".to_string(), test_trace);
     }
 
@@ -264,7 +288,7 @@ async fn test_debug(state_builder: TestCatalogStateBuilder) {
 
     // Check adding a new value via `edit`.
     let settings = unconsolidated_trace.settings.values;
-    assert_eq!(settings.len(), 4);
+    assert_eq!(settings.len(), 5);
 
     let prev = debug_state
         .edit::<SettingCollection>(
@@ -282,7 +306,7 @@ async fn test_debug(state_builder: TestCatalogStateBuilder) {
     let unconsolidated_trace = openable_state_reader.trace_unconsolidated().await.unwrap();
     let mut settings = unconsolidated_trace.settings.values;
     differential_dataflow::consolidation::consolidate_updates(&mut settings);
-    assert_eq!(settings.len(), 5);
+    assert_eq!(settings.len(), 6);
     let ((key, value), _ts, diff) = settings
         .into_iter()
         .find(|((key, _), _, _)| key.name == "debug-key")
@@ -323,7 +347,7 @@ async fn test_debug(state_builder: TestCatalogStateBuilder) {
     let unconsolidated_trace = openable_state_reader.trace_unconsolidated().await.unwrap();
     let mut settings = unconsolidated_trace.settings.values;
     differential_dataflow::consolidation::consolidate_updates(&mut settings);
-    assert_eq!(settings.len(), 5);
+    assert_eq!(settings.len(), 6);
     let ((key, value), _ts, diff) = settings
         .into_iter()
         .find(|((key, _), _, _)| key.name == "debug-key")
@@ -353,11 +377,11 @@ async fn test_debug(state_builder: TestCatalogStateBuilder) {
     let unconsolidated_trace = openable_state_reader.trace_unconsolidated().await.unwrap();
     let mut settings = unconsolidated_trace.settings.values;
     differential_dataflow::consolidation::consolidate_updates(&mut settings);
-    assert_eq!(settings.len(), 4);
+    assert_eq!(settings.len(), 5);
 
     let consolidated_trace = openable_state_reader.trace_consolidated().await.unwrap();
     let settings = consolidated_trace.settings.values;
-    assert_eq!(settings.len(), 4);
+    assert_eq!(settings.len(), 5);
 }
 
 #[mz_ore::test(tokio::test)]
