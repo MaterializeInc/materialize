@@ -153,6 +153,7 @@ def get_minimal_system_parameters(
             "true" if version >= MzVersion.parse_mz("v26.44.0-dev") else "false"
         ),
         "enable_s3_tables_region_check": "false",
+        "enable_ssh_key_mldsa87_p384": "true",
         "enable_statement_lifecycle_logging": "true",
         "enable_try_cast": "true",
         # Introspection goldens depend on the replica topology, so tests need

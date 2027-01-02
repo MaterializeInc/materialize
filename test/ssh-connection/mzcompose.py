@@ -107,6 +107,52 @@ def workflow_validate_connection(c: Composition) -> None:
     c.run_testdrive_files("--no-reset", "validate-success.td")
 
 
+def workflow_key_algorithms(c: Composition) -> None:
+    """Logs in with every supported key algorithm, before and after rotation."""
+    c.up("materialized", "ssh-bastion-host")
+
+    def public_keys() -> tuple[str, str]:
+        primary, secondary = c.sql_query("""
+            SELECT public_key_1, public_key_2
+            FROM mz_ssh_tunnel_connections
+            JOIN mz_connections USING (id)
+            WHERE name = 'key_algorithm_tunnel';
+            """)[0]
+        return primary, secondary
+
+    def validate_with(public_key: str) -> None:
+        c.exec(
+            "ssh-bastion-host",
+            "bash",
+            "-c",
+            f"echo '{public_key}' > /etc/authorized_keys/mz",
+        )
+        c.sql("VALIDATE CONNECTION key_algorithm_tunnel;")
+
+    for algorithm in ["ssh-ed25519", "ecdsa-sha2-nistp384", "ssh-mldsa87-p384"]:
+        with c.test_case(algorithm):
+            c.sql(f"""
+                CREATE CONNECTION key_algorithm_tunnel TO SSH TUNNEL (
+                    HOST 'ssh-bastion-host',
+                    USER 'mz',
+                    PORT 22,
+                    KEY ALGORITHM '{algorithm}'
+                );
+                """)
+            primary, secondary = public_keys()
+            validate_with(primary)
+
+            c.sql("ALTER CONNECTION key_algorithm_tunnel ROTATE KEYS;")
+            rotated_primary, rotated_secondary = public_keys()
+            assert rotated_primary == secondary
+            validate_with(rotated_primary)
+
+            for key in (primary, secondary, rotated_secondary):
+                assert key.startswith(f"{algorithm} "), key
+
+            c.sql("DROP CONNECTION key_algorithm_tunnel;")
+
+
 def workflow_pg(c: Composition) -> None:
     c.up("materialized", "ssh-bastion-host", "postgres")
 
@@ -799,6 +845,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
         (workflow_hidden_hosts, (False,), True),
         # These tests core functionality related to pg with ssh and error reporting.
         (workflow_basic_ssh_features, (), False),
+        (workflow_key_algorithms, (), False),
         (workflow_pg, (), True),
         # (workflow_kafka_restart_replica, (), True),  # TODO: Reenable when https://linear.app/materializeinc/issue/SS-287 is fixed
         (workflow_kafka_restart_broker, (False,), True),
