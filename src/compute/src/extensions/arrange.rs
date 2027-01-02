@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
+use columnar::Columnar;
 use differential_dataflow::batcher::Batcher;
+use differential_dataflow::columnar::layout::OrdContainer;
 use differential_dataflow::difference::Semigroup;
 use differential_dataflow::lattice::Lattice;
 use differential_dataflow::operators::arrange::arrangement::arrange_core;
@@ -36,7 +38,7 @@ use crate::logging::compute::{
     ArrangementHeapSizeOperator, ComputeEvent, ComputeEventBuilder,
 };
 use crate::typedefs::{
-    KeyAgent, KeyValAgent, MzArrangeData, MzData, MzTimestamp, RowAgent, RowRowAgent, RowValAgent,
+    KeyAgent, MzArrangeData, MzData, MzTimestamp, RowAgent, RowRowAgent, RowValAgent,
 };
 
 /// Which merge batcher an arrange site should instantiate.
@@ -360,32 +362,6 @@ where
     }
 }
 
-impl<'scope, T, K, V, R> ArrangementSize for Arranged<'scope, KeyValAgent<K, V, T, R>>
-where
-    T: MzTimestamp,
-    K: Data + MzData,
-    V: Data + MzData,
-    R: Semigroup + Ord + MzData + 'static,
-{
-    fn log_arrangement_size(self) -> Self {
-        log_arrangement_size_inner(self, |batch| {
-            let (mut size, mut capacity, mut allocations) = (0, 0, 0);
-            let mut callback = |siz, cap| {
-                size += siz;
-                capacity += cap;
-                allocations += usize::from(cap > 0);
-            };
-            batch.storage.keys.heap_size(&mut callback);
-            batch.storage.vals.offs.heap_size(&mut callback);
-            batch.storage.vals.vals.heap_size(&mut callback);
-            batch.storage.upds.offs.heap_size(&mut callback);
-            batch.storage.upds.times.heap_size(&mut callback);
-            batch.storage.upds.diffs.heap_size(&mut callback);
-            (size, capacity, allocations)
-        })
-    }
-}
-
 impl<'scope, T, K, R> ArrangementSize for Arranged<'scope, KeyAgent<K, T, R>>
 where
     T: MzTimestamp,
@@ -413,7 +389,7 @@ impl<'scope, T, V, R> ArrangementSize for Arranged<'scope, RowValAgent<V, T, R>>
 where
     T: MzTimestamp,
     V: Data + MzArrangeData,
-    R: Semigroup + Ord + MzArrangeData + 'static,
+    R: Semigroup + Ord + MzArrangeData + Columnar<Container: OrdContainer> + 'static,
 {
     fn log_arrangement_size(self) -> Self {
         log_arrangement_size_inner(self, |batch| {
@@ -437,7 +413,7 @@ where
 impl<'scope, T, R> ArrangementSize for Arranged<'scope, RowRowAgent<T, R>>
 where
     T: MzTimestamp,
-    R: Semigroup + Ord + MzArrangeData + 'static,
+    R: Semigroup + Ord + MzArrangeData + Columnar<Container: OrdContainer> + 'static,
 {
     fn log_arrangement_size(self) -> Self {
         log_arrangement_size_inner(self, |batch| {

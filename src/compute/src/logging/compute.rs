@@ -1602,7 +1602,7 @@ impl<'scope, T, B> LogDataflowErrors for StreamVec<'scope, T, Span<T, B>>
 where
     T: timely::progress::Timestamp,
     B: Navigable + Clone + 'static,
-    for<'a> B::Cursor: Cursor<DiffGat<'a> = &'a Diff>,
+    B::Cursor: Cursor<Diff = Diff>,
 {
     fn log_dataflow_errors(self, logger: Logger, export_id: GlobalId) -> Self {
         self.unary(Pipeline, "LogDataflowErrorsStream", |_cap, _info| {
@@ -1631,14 +1631,14 @@ where
 fn sum_batch_diffs<B>(batch: &B) -> Diff
 where
     B: Navigable,
-    for<'a> B::Cursor: Cursor<DiffGat<'a> = &'a Diff>,
+    B::Cursor: Cursor<Diff = Diff>,
 {
     let mut sum = Diff::ZERO;
     let mut cursor = batch.cursor();
 
     while cursor.key_valid(batch) {
         while cursor.val_valid(batch) {
-            cursor.map_times(batch, |_t, r| sum += r);
+            cursor.map_times(batch, |_t, r| sum += B::Cursor::owned_diff(r));
             cursor.step_val(batch);
         }
         cursor.step_key(batch);

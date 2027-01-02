@@ -40,6 +40,7 @@ use mz_row_spine::{
     DatumContainer, DatumSeq, RowBatcher, RowRowBatcher, RowRowBuilder, RowValBuilder, RowValSpine,
 };
 use mz_timely_util::columnar::builder::ColumnBuilder;
+use mz_timely_util::columnation::ColumnationStack;
 use mz_timely_util::operator::CollectionExt;
 use timely::Container;
 use timely::container::{CapacityContainerBuilder, PushInto};
@@ -577,8 +578,9 @@ impl<'scope, T: crate::render::RenderTimestamp + crate::render::MaybeBucketByTim
                 )
             })
             .into();
+        type MonoidStack = ColumnationStack<monoids::Top1Monoid>;
         let result = partial
-            .mz_arrange::<RowBatcher<_, _>, RowSpine<_, _>>(
+            .mz_arrange::<RowBatcher<_, _, MonoidStack>, RowSpine<_, _, MonoidStack>>(
                 "Arranged MonotonicTop1 partial [val: empty]",
             )
             .mz_reduce_abelian::<_, RowRowBuilder<_, _>, RowRowSpine<_, _>, _>("MonotonicTop1", {

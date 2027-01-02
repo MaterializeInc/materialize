@@ -203,7 +203,7 @@ where
             KeyContainer: BatchContainer<Owned = Row>,
             Val<'a>: ExtendDatums,
             TimeGat<'a>: PartialOrder<Timestamp>,
-            DiffGat<'a> = &'a Diff,
+            Diff = Diff,
         >,
 {
     /// Opens a scan of `peek` over the traces that answer it.
