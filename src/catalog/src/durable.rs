@@ -79,6 +79,8 @@ pub const BUILTIN_MIGRATION_SHARD_KEY: &str = "builtin_migration_shard";
 pub const EXPRESSION_CACHE_SHARD_KEY: &str = "expression_cache_shard";
 pub const MOCK_AUTHENTICATION_NONCE_KEY: &str = "mock_authentication_nonce";
 pub const WEBHOOK_HOST_NAME_KEY: &str = "webhook_host_name";
+pub const EGRESS_ADDRESSES_KEY: &str = "egress_addresses";
+pub const LICENSE_KEYS_KEY: &str = "license_keys";
 
 #[derive(Clone, Debug)]
 pub struct BootstrapArgs {

@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use futures::future::{BoxFuture, FutureExt};
+use ipnet::IpNet;
 use itertools::{Either, Itertools};
 use mz_adapter_types::bootstrap_builtin_cluster_config::BootstrapBuiltinClusterConfig;
 use mz_adapter_types::dyncfgs::ENABLE_EXPRESSION_CACHE;
@@ -34,8 +35,9 @@ use mz_catalog::durable::objects::{
     SystemObjectDescription, SystemObjectMapping, SystemObjectUniqueIdentifier,
 };
 use mz_catalog::durable::{
-    ClusterReplica, ClusterReplicaSize, ClusterVariant, ClusterVariantManaged, ReplicaConfig,
-    ReplicaLocation, Transaction, WEBHOOK_HOST_NAME_KEY, managed_cluster_replica_name,
+    ClusterReplica, ClusterReplicaSize, ClusterVariant, ClusterVariantManaged,
+    EGRESS_ADDRESSES_KEY, LICENSE_KEYS_KEY, ReplicaConfig, ReplicaLocation, Transaction,
+    WEBHOOK_HOST_NAME_KEY, managed_cluster_replica_name,
 };
 use mz_catalog::expr_cache::{
     ExpressionCacheConfig, ExpressionCacheHandle, GlobalExpressions, LocalExpressions,
@@ -47,6 +49,7 @@ use mz_catalog::memory::objects::{
 };
 use mz_controller::clusters::ReplicaLogging;
 use mz_controller_types::ClusterId;
+use mz_license_keys::ValidatedLicenseKey;
 use mz_ore::cast::usize_to_u64;
 use mz_ore::collections::HashSet;
 use mz_ore::now::{SYSTEM_TIME, to_datetime};
@@ -62,6 +65,7 @@ use mz_sql::session::vars::{SessionVars, SystemVars, VarError, VarInput};
 use mz_storage_client::controller::{StorageMetadata, StorageTxn};
 use mz_storage_client::storage_collections::StorageCollections;
 use semver::Version;
+use serde_json::json;
 use tracing::{Instrument, info, warn};
 use uuid::Uuid;
 
@@ -249,6 +253,8 @@ impl Catalog {
                     &mut txn,
                     &config.cluster_replica_sizes,
                     state.webhook_host_name(),
+                    &state.egress_addresses,
+                    &state.license_key,
                 )?;
             }
             remove_invalid_config_param_role_defaults_migration(&mut txn)?;
@@ -605,7 +611,7 @@ impl Catalog {
                 state,
                 migrated_storage_collections_0dt,
                 new_builtin_collections,
-                mut builtin_table_updates,
+                builtin_table_updates,
                 last_seen_version,
                 expr_cache_handle,
                 cached_global_exprs,
@@ -626,24 +632,6 @@ impl Catalog {
                 shared_transient_revision: Arc::new(AtomicU64::new(1)),
                 storage: Arc::new(tokio::sync::Mutex::new(storage)),
             };
-
-            for ip in &catalog.state.egress_addresses {
-                builtin_table_updates.push(
-                    catalog
-                        .state
-                        .resolve_builtin_table_update(catalog.state.pack_egress_ip_update(ip)?),
-                );
-            }
-
-            if !catalog.state.license_key.id.is_empty() {
-                builtin_table_updates.push(
-                    catalog.state.resolve_builtin_table_update(
-                        catalog
-                            .state
-                            .pack_license_key_update(&catalog.state.license_key)?,
-                    ),
-                );
-            }
 
             catalog.storage().await.mark_bootstrap_complete().await;
 
@@ -1161,6 +1149,8 @@ fn sync_settings(
     txn: &mut Transaction<'_>,
     cluster_replica_sizes: &ClusterReplicaSizeMap,
     webhook_host_name: &str,
+    egress_addresses: &[IpNet],
+    license_key: &ValidatedLicenseKey,
 ) -> Result<(), AdapterError> {
     sync_builtin_cluster_replica_sizes(txn, cluster_replica_sizes)?;
     // `mz_webhook_sources` joins against this setting.
@@ -1168,6 +1158,41 @@ fn sync_settings(
         WEBHOOK_HOST_NAME_KEY.to_string(),
         Some(webhook_host_name.to_string()),
     )?;
+
+    // `mz_egress_ips` and `mz_license_keys` each unnest a setting that holds a
+    // JSON array with one object per row.
+    let egress_addresses: Vec<_> = egress_addresses
+        .iter()
+        .map(|ip| {
+            let addr = ip.network();
+            let prefix_length = ip.prefix_len();
+            json!({
+                "egress_ip": addr.to_string(),
+                "prefix_length": prefix_length,
+                "cidr": format!("{addr}/{prefix_length}"),
+            })
+        })
+        .collect();
+    txn.set_setting(
+        EGRESS_ADDRESSES_KEY.to_string(),
+        Some(serde_json::Value::from(egress_addresses).to_string()),
+    )?;
+
+    // An environment without a license key carries one with an empty id.
+    let license_keys = if license_key.id.is_empty() {
+        json!([])
+    } else {
+        // `expiration` and `not_before` are in seconds since the Unix epoch.
+        json!([{
+            "id": license_key.id,
+            "organization": license_key.organization,
+            "environment_id": license_key.environment_id,
+            "expiration": license_key.expiration,
+            "not_before": license_key.not_before,
+        }])
+    };
+    txn.set_setting(LICENSE_KEYS_KEY.to_string(), Some(license_keys.to_string()))?;
+
     Ok(())
 }
 
