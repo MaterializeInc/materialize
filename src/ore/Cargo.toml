@@ -38,6 +38,7 @@ ipnet.workspace = true
 itertools.workspace = true
 lgalloc = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
+mz-alloc-track = { path = "../alloc-track", optional = true }
 mz-ore-proc = { path = "../ore-proc", default-features = false }
 num.workspace = true
 num-traits = { workspace = true, optional = true }
@@ -162,10 +163,16 @@ assert = ["assert-no-tracing", "ctor", "tracing"]
 proptest = ["dep:proptest", "proptest-derive"]
 overflowing = ["assert"]
 pool = ["dep:bytemuck", "dep:crc32fast", "libc", "dep:tracing"]
+# Whether the buffer pool reports its allocations to the allocation tracker.
+alloc-track = ["dep:mz-alloc-track"]
 
 [[test]]
 name = "future"
 required-features = ["async", "panic"]
+
+[[test]]
+name = "alloc_track"
+required-features = ["alloc-track", "pool"]
 
 [[test]]
 name = "panic"

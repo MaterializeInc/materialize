@@ -249,6 +249,7 @@ impl ArenaSlot {
     ///
     /// The caller owned the slot, and no reference into it exists.
     unsafe fn free(&self, alloc_size: usize) {
+        super::track_free(self.ptr);
         // SAFETY: per the function contract.
         unsafe {
             region::dontneed(self.ptr, alloc_size);
@@ -362,7 +363,11 @@ impl Extent {
                         arena: Arc::clone(arena),
                         class,
                         slot,
-                        ptr: arena.regions[class].slot_ptr(slot),
+                        ptr: {
+                            let ptr = arena.regions[class].slot_ptr(slot);
+                            super::track_alloc(ptr, comp_len, true);
+                            ptr
+                        },
                     }),
                     arena.classes[class],
                 ),
