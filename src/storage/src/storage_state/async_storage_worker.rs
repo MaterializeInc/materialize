@@ -38,6 +38,7 @@ use timely::order::{PartialOrder, TotalOrder};
 use timely::progress::frontier::MutableAntichain;
 use timely::progress::{Antichain, Timestamp};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::source::types::SourceRender;
 
@@ -62,6 +63,9 @@ pub enum AsyncStorageWorkerCommand<T> {
     /// This command is used to properly order create and drop of dataflows.
     /// Currently, this is a no-op in AsyncStorageWorker.
     ForwardDropDataflow(GlobalId),
+
+    /// Respond with `RestartDue` at the given time, echoing the dataflow epoch.
+    ScheduleRestart(GlobalId, Option<u64>, Instant),
 }
 
 /// Responses from [AsyncStorageWorker].
@@ -93,6 +97,9 @@ pub enum AsyncStorageWorkerResponse<T: Timestamp + Lattice + Codec64> {
 
     /// Indicates data flow can be dropped.
     DropDataflow(GlobalId),
+
+    /// A restart scheduled for the dataflow at the given epoch is due.
+    RestartDue(GlobalId, Option<u64>),
 }
 
 /// Test-only delay of a sink's as-of lookup. Configuring the failpoint as
@@ -223,7 +230,7 @@ impl<T: Timestamp + TimestampManipulation + Lattice + Codec64 + Display + Sync>
         let (command_tx, mut command_rx) = mpsc::unbounded_channel();
         let (response_tx, response_rx) = crossbeam_channel::unbounded();
 
-        let response_tx = ActivatingSender::new(response_tx, thread);
+        let response_tx = Arc::new(ActivatingSender::new(response_tx, thread));
 
         mz_ore::task::spawn(|| "AsyncStorageWorker", async move {
             while let Some(command) = command_rx.recv().await {
@@ -459,6 +466,15 @@ impl<T: Timestamp + TimestampManipulation + Lattice + Codec64 + Display + Sync>
                             break;
                         }
                     }
+                    AsyncStorageWorkerCommand::ScheduleRestart(id, epoch, at) => {
+                        let response_tx = Arc::clone(&response_tx);
+                        // Waits in its own task, because waiting here would hold up later commands.
+                        mz_ore::task::spawn(|| "scheduled_restart", async move {
+                            tokio::time::sleep_until(at).await;
+                            let _ =
+                                response_tx.send(AsyncStorageWorkerResponse::RestartDue(id, epoch));
+                        });
+                    }
                 }
             }
             tracing::trace!("shutting down async storage worker task");
@@ -497,6 +513,11 @@ impl<T: Timestamp + TimestampManipulation + Lattice + Codec64 + Display + Sync>
     /// ordering of creating and dropping data flows.
     pub fn drop_dataflow(&self, id: GlobalId) {
         self.send(AsyncStorageWorkerCommand::ForwardDropDataflow(id))
+    }
+
+    /// Requests a `RestartDue` response for `id` and `epoch` at the given time.
+    pub fn schedule_restart(&self, id: GlobalId, epoch: Option<u64>, at: Instant) {
+        self.send(AsyncStorageWorkerCommand::ScheduleRestart(id, epoch, at))
     }
 
     fn send(&self, cmd: AsyncStorageWorkerCommand<T>) {
