@@ -3559,6 +3559,7 @@ class FlipFlagsAction(Action):
             "kafka_source_fetch_message_max_bytes",
             "kafka_source_receive_message_max_bytes",
             "pg_source_validate_timeline",
+            "storage_freeze_on_definite_error",
             "sql_server_source_validate_restore_history",
             "oidc_issuer",
             "oidc_audience",
