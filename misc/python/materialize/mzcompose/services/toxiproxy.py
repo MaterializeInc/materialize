@@ -23,12 +23,14 @@ class Toxiproxy(Service):
         image: str = "jauderho/toxiproxy:v2.13.0@sha256:9777a973d983f660ebfe112a3644e5b77c957e7acb1ddcc825b4c93d7afe23b5",
         port: int = 8474,
         seed: int = random.randrange(2**63),
+        restart: str = "no",
     ) -> None:
         super().__init__(
             name=name,
             config={
                 "image": image,
                 "command": ["-host=0.0.0.0", f"-seed={seed}"],
+                "restart": restart,
                 "ports": [port],
                 "healthcheck": {
                     "test": ["CMD", "/toxiproxy-cli", "list"],
