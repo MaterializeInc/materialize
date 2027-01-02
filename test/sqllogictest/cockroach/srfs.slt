@@ -1185,7 +1185,6 @@ mz_cluster_replica_resource_usage  3
 mz_cluster_replica_resource_usage  3
 mz_cluster_replica_resource_usage  3
 mz_cluster_replica_resource_usage  3
-mz_cluster_replica_size_internal  1
 mz_cluster_replica_sizes  1
 mz_cluster_replica_status_history  1
 mz_cluster_replica_statuses  1

@@ -3951,34 +3951,41 @@ def workflow_test_metrics_retention_across_restart(c: Composition) -> None:
     """
 
     # There are three kinds of retained-metrics objects currently:
-    #  * tables (like `mz_cluster_replicas`)
-    #  * indexes (like `mz_cluster_replicas_ind`)
+    #  * tables (like `mz_object_arrangement_size_history`)
+    #  * indexes (like `mz_object_arrangement_size_history_ts_ind`)
 
     # Generally, metrics tables are indexed in `mz_catalog_server` and
     # not indexed in the `quickstart` cluster, so we can use that to
-    # collect the `since` frontiers we want.
-    def collect_sinces() -> tuple[int, int]:
+    # collect the `since` frontiers we want. Catalog queries are routed to
+    # `mz_catalog_server` regardless of the session's cluster, so the table
+    # query turns that routing off.
+    def collect_sinces() -> dict[str, int]:
         with c.sql_cursor() as cur:
             cur.execute("SET cluster = default;")
-            cur.execute("EXPLAIN TIMESTAMP FOR SELECT * FROM mz_cluster_replicas;")
-            explain = cur.fetchall()[0][0]
-        table_since = parse_since_from_explain(explain)
+            cur.execute("SET auto_route_catalog_queries = false;")
+            table_sinces = explain_sinces(cur, "storage")
 
         with c.sql_cursor() as cur:
             cur.execute("SET cluster = mz_catalog_server;")
-            cur.execute("EXPLAIN TIMESTAMP FOR SELECT * FROM mz_cluster_replicas;")
-            explain = cur.fetchall()[0][0]
-        index_since = parse_since_from_explain(explain)
+            index_sinces = explain_sinces(cur, "compute")
 
-        return table_since, index_since
+        return table_sinces | index_sinces
 
-    def parse_since_from_explain(explain: str) -> int:
-        since_line = re.compile(r"\s*read frontier:\[(?P<since>\d+) \(.+\)\]")
-        for line in explain.splitlines():
-            if match := since_line.match(line):
-                return int(match.group("since"))
-
-        raise AssertionError(f"since not found in explain: {explain}")
+    # The indexed query reads both of the table's indexes, and either one
+    # losing its history moves the query's since, so check every input.
+    def explain_sinces(cur: Cursor, kind: str) -> dict[str, int]:
+        cur.execute(
+            "EXPLAIN TIMESTAMP AS JSON FOR SELECT * FROM mz_internal.mz_object_arrangement_size_history;"
+        )
+        explain = cur.fetchall()[0][0]
+        sinces = {}
+        for source in json.loads(explain)["sources"]:
+            name = source["name"]
+            assert name.endswith(f", {kind})"), f"expected {kind} inputs: {explain}"
+            (since,) = source["read_frontier"]
+            sinces[name] = int(since)
+        assert sinces, f"no inputs in explain: {explain}"
+        return sinces
 
     def validate_since(since: int, name: str) -> None:
         now = datetime.now(UTC)
@@ -3992,23 +3999,18 @@ def workflow_test_metrics_retention_across_restart(c: Composition) -> None:
 
     c.up("materialized")
 
-    table_since1, index_since1 = collect_sinces()
-    validate_since(table_since1, "table_since1")
-    validate_since(index_since1, "index_since1")
+    sinces1 = collect_sinces()
+    for name, since in sinces1.items():
+        validate_since(since, name)
 
     # Restart Materialize.
     c.kill("materialized")
     c.up("materialized")
 
-    # The env has been up for less than 30d, so the since should not have
+    # The env has been up for less than 30d, so the sinces should not have
     # changed.
-    table_since2, index_since2 = collect_sinces()
-    assert (
-        table_since1 == table_since2
-    ), f"table sinces did not match {table_since1} vs {table_since2})"
-    assert (
-        index_since1 == index_since2
-    ), f"index sinces did not match {index_since1} vs {index_since2})"
+    sinces2 = collect_sinces()
+    assert sinces1 == sinces2, f"sinces did not match: {sinces1} vs {sinces2}"
 
 
 def find_proxy_port(logs: str, cluster_id: str, port_name: str) -> int | None:
@@ -8442,11 +8444,11 @@ def workflow_test_sql_cluster_disk(c: Composition) -> None:
                 noswap_nonzero true
                 """))
 
-    # Restart with `noswap,nonzero` flipped to `disabled: True`. The catalog
-    # writes every size to `mz_cluster_replica_size_internal`, including
+    # Restart with `noswap,nonzero` flipped to `disabled: True`.
+    # `mz_cluster_replica_size_internal` lists every size, including
     # disabled ones, so `disk` for the existing `noswap_nonzero` cluster and
     # its replica should still resolve to `true`. The public
-    # `mz_cluster_replica_sizes` table lists the disabled row as disabled,
+    # `mz_cluster_replica_sizes` view lists the disabled row as disabled,
     # which the final assertion checks.
     c.kill("materialized")
     sizes_with_disabled = dict(sizes)

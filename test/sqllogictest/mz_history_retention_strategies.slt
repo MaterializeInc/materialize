@@ -73,16 +73,15 @@ SELECT DISTINCT strategy FROM mz_internal.mz_history_retention_strategies
 ----
 FOR
 
-# A retained-metrics builtin table, source or index follows metrics_retention,
-# whose default is 30 days (2592000000ms). Any other builtin has the default
-# window (1000ms).
+# A retained-metrics builtin source or index follows metrics_retention, whose
+# default is 30 days (2592000000ms). Any other builtin has the default window
+# (1000ms).
 query TT
 SELECT o.name, h.value
 FROM mz_internal.mz_history_retention_strategies h
 JOIN mz_catalog.mz_objects o ON o.id = h.id
 WHERE
     o.name IN (
-        'mz_cluster_replica_sizes',
         'mz_source_statistics_raw',
         'mz_cluster_replicas_ind',
         'mz_tables',
@@ -94,7 +93,6 @@ WHERE
 ORDER BY o.name
 ----
 mz_catalog_raw  1000
-mz_cluster_replica_sizes  2592000000
 mz_cluster_replicas_ind  2592000000
 mz_columns  1000
 mz_object_dependencies_ind  2592000000
@@ -120,11 +118,11 @@ query TT
 SELECT o.name, h.value
 FROM mz_internal.mz_history_retention_strategies h
 JOIN mz_catalog.mz_objects o ON o.id = h.id
-WHERE o.id LIKE 's%' AND o.name IN ('mz_cluster_replica_sizes', 'mz_columns')
+WHERE o.id LIKE 's%' AND o.name IN ('mz_source_statistics_raw', 'mz_columns')
 ORDER BY o.name
 ----
-mz_cluster_replica_sizes  5400000
 mz_columns  1000
+mz_source_statistics_raw  5400000
 
 simple conn=mz_system,user=mz_system
 ALTER SYSTEM RESET metrics_retention
@@ -136,7 +134,7 @@ query T
 SELECT h.value
 FROM mz_internal.mz_history_retention_strategies h
 JOIN mz_catalog.mz_objects o ON o.id = h.id
-WHERE o.id LIKE 's%' AND o.name = 'mz_cluster_replica_sizes'
+WHERE o.id LIKE 's%' AND o.name = 'mz_source_statistics_raw'
 ----
 2592000000
 
