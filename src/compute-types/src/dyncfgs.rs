@@ -13,6 +13,15 @@ use std::time::Duration;
 
 use mz_dyncfg::{Config, ConfigSet, ParameterScope};
 
+/// Opt-in experimental DDIR renderer. Unsupported plans always use the
+/// existing renderer and no durable plan representation is changed.
+pub const ENABLE_DDIR_RENDERER: Config<bool> = Config::new(
+    "enable_compute_ddir_renderer",
+    false,
+    "Enable the experimental DDIR renderer on supported dataflows.",
+    ParameterScope::Environment,
+);
+
 /// Whether rendering should collapse error multiplicities to one where it arranges errors.
 ///
 /// Error semantics depend only on whether an error is present, so its multiplicity carries no
@@ -891,6 +900,7 @@ pub const MV_SINK_ADVANCE_PERSIST_FRONTIERS: Config<bool> = Config::new(
 /// Adds the full set of all compute `Config`s.
 pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
     configs
+        .add(&ENABLE_DDIR_RENDERER)
         .add(&ENABLE_ERROR_DISTINCT)
         .add(&ENABLE_MZ_JOIN_CORE)
         .add(&ENABLE_SYNC_MV_SINK)
