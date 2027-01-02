@@ -180,6 +180,8 @@ use mz_timely_util::columnar::consolidate::ConsolidatingColumnBuilder;
 pub(crate) mod columnar;
 pub mod context;
 mod ddir;
+#[cfg(test)]
+mod ddir_bench;
 pub(crate) mod errors;
 mod flat_map;
 mod join;
