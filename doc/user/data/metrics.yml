@@ -1085,6 +1085,12 @@ metrics:
   - instance_id
   source: src/compute-client/src/metrics.rs
   visibility: internal
+- name: mz_compute_ddir_renderer_decisions_total
+  help: Per-worker DDIR renderer preflight decisions for newly built dataflows.
+  labels:
+  - outcome
+  source: src/compute/src/metrics.rs
+  visibility: internal
 - name: mz_compute_logging_records_total
   help: The number of log records handed to the logging dataflow, by log.
   labels:

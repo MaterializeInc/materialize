@@ -977,6 +977,15 @@
       "dyncfg": true
     },
     {
+      "name": "enable_compute_ddir_renderer",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Enable the experimental DDIR renderer on supported dataflows.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "enable_compute_error_distinct",
       "typeName": "boolean",
       "default": "on",

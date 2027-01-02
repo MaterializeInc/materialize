@@ -94,6 +94,9 @@ pub struct ComputeMetrics {
     // subscribes
     subscribe_snapshots_skipped_total: IntCounter,
 
+    // Experimental renderer selection. Fixed labels allow process-lifetime counters.
+    ddir_renderer_decisions_total: raw::IntCounterVec,
+
     // metric sinks
     metric_sink_registration_retries_total: IntCounter,
 }
@@ -322,6 +325,11 @@ impl ComputeMetrics {
             subscribe_snapshots_skipped_total: registry.register(with_role(metric!(
                 name: "mz_subscribe_snapshots_skipped_total",
                 help: "The number of collection snapshots that were skipped by the subscribe snapshot optimization.",
+            ), role)),
+            ddir_renderer_decisions_total: registry.register(with_role(metric!(
+                name: "mz_compute_ddir_renderer_decisions_total",
+                help: "Per-worker DDIR renderer preflight decisions for newly built dataflows.",
+                var_labels: ["outcome"],
             ), role)),
             metric_sink_registration_retries_total: registry.register(with_role(metric!(
                 name: "mz_compute_metric_sink_registration_retries_total",
@@ -602,6 +610,16 @@ impl WorkerMetrics {
             .collection_count
             .with_label_values(&[self.worker_label.as_ref(), collection_type, hydrated])
             .dec();
+    }
+
+    /// Count an attempted DDIR selection; detailed refusal reasons are logged,
+    /// not metric labels, to keep the label set bounded.
+    pub fn inc_ddir_renderer_decision(&self, accepted: bool) {
+        let outcome = if accepted { "accepted" } else { "refused" };
+        self.metrics
+            .ddir_renderer_decisions_total
+            .with_label_values(&[outcome])
+            .inc();
     }
 
     pub fn inc_subscribe_snapshot_optimization(&self) {

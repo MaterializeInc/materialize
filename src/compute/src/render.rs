@@ -179,7 +179,6 @@ use mz_timely_util::columnar::consolidate::ConsolidatingColumnBuilder;
 
 pub(crate) mod columnar;
 pub mod context;
-#[cfg(test)]
 mod ddir;
 pub(crate) mod errors;
 mod flat_map;
@@ -235,6 +234,31 @@ pub fn build_compute_dataflow(
         .iter()
         .map(|(sink_id, sink)| (*sink_id, dataflow.depends_on(sink.from), sink.clone()))
         .collect::<Vec<_>>();
+
+    // Selection and validation occur before installing any graph. A refusal
+    // leaves the original RenderPlans untouched and permits legacy rendering.
+    let ddir_plan = if mz_compute_types::dyncfgs::ENABLE_DDIR_RENDERER
+        .get(&compute_state.worker_config)
+    {
+        match ddir::prepare_dataflow(
+            &dataflow,
+            ENABLE_ERROR_DISTINCT.get(&compute_state.worker_config),
+            timely_worker.peers(),
+        ) {
+            Ok(prepared) => {
+                compute_state.metrics.inc_ddir_renderer_decision(true);
+                tracing::debug!(dataflow = %dataflow.debug_name, "DDIR renderer accepted dataflow");
+                Some(prepared)
+            }
+            Err(reason) => {
+                compute_state.metrics.inc_ddir_renderer_decision(false);
+                tracing::debug!(dataflow = %dataflow.debug_name, %reason, "DDIR renderer refused dataflow");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let worker_logging = timely_worker.logger_for("timely").map(Into::into);
     let apply_demands = COMPUTE_APPLY_COLUMN_DEMANDS.get(&compute_state.worker_config);
@@ -513,28 +537,37 @@ pub fn build_compute_dataflow(
                     );
                 }
 
-                // Build declared objects.
-                for object in dataflow.objects_to_build {
-                    let bundle = context.scope.clone().region_named(
-                        &format!("BuildingObject({:?})", object.id),
-                        |region| {
-                            let depends = object.plan.depends();
-                            context
-                                .enter_region(region, Some(&depends))
-                                .render_plan(object.id, object.plan)
-                                .leave_region(context.scope)
-                        },
-                    );
-                    let global_id = object.id;
-                    context.log_dataflow_global_id(
-                        *bundle
-                            .scope()
-                            .addr()
-                            .first()
-                            .expect("Dataflow root id must exist"),
-                        global_id,
-                    );
-                    context.insert_id(Id::Global(object.id), bundle);
+                let rendered_ddir = if let Some(prepared) = ddir_plan.as_ref() {
+                    prepared.render_dataflow(&mut context);
+                    true
+                } else {
+                    false
+                };
+
+                if !rendered_ddir {
+                    // Build declared objects.
+                    for object in dataflow.objects_to_build {
+                        let bundle = context.scope.clone().region_named(
+                            &format!("BuildingObject({:?})", object.id),
+                            |region| {
+                                let depends = object.plan.depends();
+                                context
+                                    .enter_region(region, Some(&depends))
+                                    .render_plan(object.id, object.plan)
+                                    .leave_region(context.scope)
+                            },
+                        );
+                        let global_id = object.id;
+                        context.log_dataflow_global_id(
+                            *bundle
+                                .scope()
+                                .addr()
+                                .first()
+                                .expect("Dataflow root id must exist"),
+                            global_id,
+                        );
+                        context.insert_id(Id::Global(object.id), bundle);
+                    }
                 }
 
                 // Export declared indexes.

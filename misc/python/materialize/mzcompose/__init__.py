@@ -430,6 +430,9 @@ def get_variable_system_parameters(
         VariableSystemParameter(
             "enable_compute_correction_v2_spill", "true", ["true", "false"]
         ),
+        VariableSystemParameter(
+            "enable_compute_ddir_renderer", "false", ["true", "false"]
+        ),
         *(
             [
                 VariableSystemParameter(
