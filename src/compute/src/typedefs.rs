@@ -9,7 +9,7 @@
 
 //! Convience typedefs for differential types.
 
-#![allow(dead_code, missing_docs)]
+#![allow(missing_docs)]
 
 use columnar::{Container, Ref};
 use differential_dataflow::operators::arrange::Arranged;
@@ -26,29 +26,23 @@ use mz_timely_util::columnation::{ColInternalMerger, ColumnationChunker, Columna
 use mz_timely_util::operator::ConsolidatingBatcher;
 
 use crate::render::errors::DataflowErrorSer;
-use crate::typedefs::spines::{ColKeyBatcher, ColKeyBuilder, ColValBatcher, ColValBuilder};
+use crate::typedefs::spines::{ColKeyBatcher, ColKeyBuilder};
 
-pub use crate::typedefs::spines::{ColKeySpine, ColValSpine};
-pub use mz_row_spine::{RowRowSpine, RowSpine, RowValBatcher, RowValSpine};
+pub use crate::typedefs::spines::ColKeySpine;
+pub use mz_row_spine::{RowRowSpine, RowSpine, RowValSpine};
 
 pub(crate) mod spines {
+    use columnar::Columnar;
     use columnation::Columnation;
-    use differential_dataflow::trace::implementations::ord_neu::{
-        OrdKeyBatch, OrdKeyBuilder, OrdValBatch, OrdValBuilder,
-    };
+    use differential_dataflow::columnar::layout::{Coltainer, OrdContainer};
+    use differential_dataflow::trace::implementations::ord_neu::{OrdKeyBatch, OrdKeyBuilder};
     use differential_dataflow::trace::implementations::spine_fueled::Spine;
     use differential_dataflow::trace::implementations::{Layout, Update};
     use mz_timely_util::columnation::ColumnationStack;
 
     use mz_row_spine::{ArcBatch, ArcBuilder, OffsetOptimized};
 
-    use crate::typedefs::{KeyBatcher, KeyValBatcher};
-
-    /// A spine for generic keys and values.
-    pub type ColValSpine<K, V, T, R> = Spine<ArcBatch<OrdValBatch<MzStack<((K, V), T, R)>>>>;
-    pub type ColValBatcher<K, V, T, R> = KeyValBatcher<K, V, T, R, ColValBuilder<K, V, T, R>>;
-    pub type ColValBuilder<K, V, T, R> =
-        ArcBuilder<OrdValBuilder<MzStack<((K, V), T, R)>, ColumnationStack<((K, V), T, R)>>>;
+    use crate::typedefs::KeyBatcher;
 
     /// A spine for generic keys
     pub type ColKeySpine<K, T, R> = Spine<ArcBatch<OrdKeyBatch<MzStack<((K, ()), T, R)>>>>;
@@ -65,12 +59,12 @@ pub(crate) mod spines {
     where
         U::Key: Columnation + 'static,
         U::Val: Columnation + 'static,
-        U::Time: Columnation,
+        U::Time: Columnar<Container: OrdContainer>,
         U::Diff: Columnation,
     {
         type KeyContainer = ColumnationStack<U::Key>;
         type ValContainer = ColumnationStack<U::Val>;
-        type TimeContainer = ColumnationStack<U::Time>;
+        type TimeContainer = Coltainer<U::Time>;
         type DiffContainer = ColumnationStack<U::Diff>;
         type OffsetContainer = OffsetOptimized;
     }
@@ -79,29 +73,18 @@ pub(crate) mod spines {
 // Spines are data structures that collect and maintain updates.
 // Agents are wrappers around spines that allow shared read access.
 
-// Fully generic spines and agents.
-pub type KeyValSpine<K, V, T, R> = ColValSpine<K, V, T, R>;
-pub type KeyValAgent<K, V, T, R> = TraceAgent<KeyValSpine<K, V, T, R>>;
-pub type KeyValEnter<K, V, T, R, TEnter> =
-    TraceEnter<TraceFrontier<KeyValAgent<K, V, T, R>>, TEnter>;
-
 // Fully generic key-only spines and agents
 pub type KeySpine<K, T, R> = ColKeySpine<K, T, R>;
 pub type KeyAgent<K, T, R> = TraceAgent<KeySpine<K, T, R>>;
-pub type KeyEnter<K, T, R, TEnter> = TraceEnter<TraceFrontier<KeyAgent<K, T, R>>, TEnter>;
 
 // Row specialized spines and agents.
 pub type RowValAgent<V, T, R> = TraceAgent<RowValSpine<V, T, R>>;
-pub type RowValArrangement<'scope, T, V> = Arranged<'scope, RowValAgent<V, T, Diff>>;
-pub type RowValEnter<V, T, R, TEnter> = TraceEnter<TraceFrontier<RowValAgent<V, T, R>>, TEnter>;
 // Row specialized spines and agents.
 pub type RowRowAgent<T, R> = TraceAgent<RowRowSpine<T, R>>;
 pub type RowRowArrangement<'scope, T> = Arranged<'scope, RowRowAgent<T, Diff>>;
 pub type RowRowEnter<T, R, TEnter> = TraceEnter<TraceFrontier<RowRowAgent<T, R>>, TEnter>;
 // Row specialized spines and agents.
 pub type RowAgent<T, R, DC = ColumnationStack<R>> = TraceAgent<RowSpine<T, R, DC>>;
-pub type RowArrangement<'scope, T> = Arranged<'scope, RowAgent<T, Diff>>;
-pub type RowEnter<T, R, TEnter> = TraceEnter<TraceFrontier<RowAgent<T, R>>, TEnter>;
 
 // Error specialized spines and agents.
 pub type ErrSpine<T, R> = ColKeySpine<DataflowErrorSer, T, R>;
@@ -111,12 +94,7 @@ pub type ErrBuilder<T, R> = ColKeyBuilder<DataflowErrorSer, T, R>;
 pub type ErrAgent<T, R> = TraceAgent<ErrSpine<T, R>>;
 pub type ErrEnter<T, TEnter> = TraceEnter<TraceFrontier<ErrAgent<T, Diff>>, TEnter>;
 
-pub type KeyErrSpine<K, T, R> = ColValSpine<K, DataflowErrorSer, T, R>;
-pub type KeyErrBatcher<K, T, R> = ColValBatcher<K, DataflowErrorSer, T, R>;
-pub type KeyErrBuilder<K, T, R> = ColValBuilder<K, DataflowErrorSer, T, R>;
-
 pub type RowErrSpine<T, R> = RowValSpine<DataflowErrorSer, T, R>;
-pub type RowErrBatcher<T, R> = RowValBatcher<DataflowErrorSer, T, R>;
 pub type RowErrBuilder<T, R> = RowValBuilder<DataflowErrorSer, T, R>;
 
 // Batchers that chunk `Vec` input into columnation chains. `Se`, a spine builder, seals an
