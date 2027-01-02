@@ -1217,137 +1217,12 @@ impl CatalogState {
     ) -> Result<(), CatalogError> {
         match diff {
             StateDiff::Addition => {
-                let key = item.key();
-                let mz_catalog::durable::Item {
-                    id,
-                    oid,
-                    global_id,
-                    schema_id,
-                    name,
-                    create_sql,
-                    owner_id,
-                    privileges,
-                    extra_versions,
-                    ephemeral_owner_session,
-                } = item;
-
-                // Temporary items live in the temporary schema of the owning
-                // session's connection, not in the schema named by
-                // `schema_id` (which is the temporary schema sentinel).
-                // Updates for sessions not connected to this process are
-                // filtered out in `apply_updates_inner`, so the mapping must
-                // exist here.
-                let conn_id = ephemeral_owner_session.map(|owner| {
-                    self.temporary_namespaces
-                        .conn_for_uuid(&owner)
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            panic!("no session record applied for temporary item owner {owner}")
-                        })
-                });
-                let name = match &conn_id {
-                    Some(_) => QualifiedItemName {
-                        qualifiers: ItemQualifiers {
-                            database_spec: ResolvedDatabaseSpecifier::Ambient,
-                            schema_spec: SchemaSpecifier::Temporary,
-                        },
-                        item: name.clone(),
-                    },
-                    None => {
-                        let schema = self.find_non_temp_schema(&schema_id);
-                        QualifiedItemName {
-                            qualifiers: ItemQualifiers {
-                                database_spec: schema.database().clone(),
-                                schema_spec: schema.id().clone(),
-                            },
-                            item: name.clone(),
-                        }
-                    }
-                };
-                let entry = match retractions.items.remove(&key) {
-                    Some(mut retraction) => {
-                        assert_eq!(retraction.id, id);
-
-                        // We only reparse the SQL if it's changed. Otherwise, we use the existing
-                        // item. This is a performance optimization and not needed for correctness.
-                        // This makes it difficult to use the `UpdateFrom` trait, but the structure
-                        // is still the same as the trait.
-                        if retraction.create_sql() != create_sql {
-                            let mut catalog_item = self
-                                .deserialize_item(
-                                    global_id,
-                                    &create_sql,
-                                    &extra_versions,
-                                    local_expression_cache,
-                                    Some(retraction.item),
-                                )
-                                .unwrap_or_else(|e| {
-                                    panic!("{e:?}: invalid persisted SQL: {create_sql}")
-                                });
-                            if conn_id.is_some() {
-                                // Have to patch up the item because parsing
-                                // doesn't take into account temporary
-                                // schemas/conn_id.
-                                // NOTE(aljoscha): I don't like how we're patching
-                                // this in here, but it's but one of the ways in
-                                // which temporary items are a bit weird. So, here
-                                // we are ...
-                                catalog_item.set_conn_id(conn_id.clone());
-                                // Deserializing replans the SQL, and the
-                                // planner's canonical printing can differ from
-                                // `create_sql`, for example when a feature flag
-                                // changed how references are printed since
-                                // `create_sql` was produced. Keep the exact
-                                // input. A later op in the same transaction
-                                // retracts this item by re-serializing it, and
-                                // that retraction must cancel byte-for-byte
-                                // against this addition during consolidation,
-                                // else two retractions of the same id survive
-                                // and applying them panics.
-                                catalog_item.set_create_sql(create_sql);
-                            }
-                            retraction.item = catalog_item;
-                        }
-
-                        retraction.id = id;
-                        retraction.oid = oid;
-                        retraction.name = name;
-                        retraction.owner_id = owner_id;
-                        retraction.privileges = PrivilegeMap::from_mz_acl_items(privileges);
-                        retraction
-                    }
-                    None => {
-                        let mut catalog_item = self
-                            .deserialize_item(
-                                global_id,
-                                &create_sql,
-                                &extra_versions,
-                                local_expression_cache,
-                                None,
-                            )
-                            .unwrap_or_else(|e| {
-                                panic!("{e:?}: invalid persisted SQL: {create_sql}")
-                            });
-
-                        if conn_id.is_some() {
-                            // See the patch-up comments on the reparse above.
-                            catalog_item.set_conn_id(conn_id.clone());
-                            catalog_item.set_create_sql(create_sql);
-                        }
-
-                        CatalogEntry {
-                            item: catalog_item,
-                            referenced_by: Vec::new(),
-                            used_by: Vec::new(),
-                            id,
-                            oid,
-                            name,
-                            owner_id,
-                            privileges: PrivilegeMap::from_mz_acl_items(privileges),
-                        }
-                    }
-                };
-
+                let retraction = retractions.items.remove(&item.key());
+                let entry = self
+                    .plan_item_addition(&item, retraction, local_expression_cache)
+                    .unwrap_or_else(|e| {
+                        panic!("{e:?}: invalid persisted SQL: {}", item.create_sql)
+                    });
                 self.insert_entry(entry);
             }
             StateDiff::Retraction => {
@@ -1357,6 +1232,139 @@ impl CatalogState {
             }
         }
         Ok(())
+    }
+
+    /// Builds the entry that a durable item addition inserts.
+    ///
+    /// `retraction` is the entry that the addition replaces, if any.
+    fn plan_item_addition(
+        &self,
+        item: &mz_catalog::durable::Item,
+        retraction: Option<CatalogEntry>,
+        local_expression_cache: &mut LocalExpressionCache,
+    ) -> Result<CatalogEntry, AdapterError> {
+        let mz_catalog::durable::Item {
+            id,
+            oid,
+            global_id,
+            schema_id,
+            name,
+            create_sql,
+            owner_id,
+            privileges,
+            extra_versions,
+            ephemeral_owner_session,
+        } = item;
+
+        // Temporary items live in the temporary schema of the owning
+        // session's connection, not in the schema named by
+        // `schema_id` (which is the temporary schema sentinel).
+        // Updates for sessions not connected to this process are
+        // filtered out in `apply_updates_inner`, so the mapping must
+        // exist here.
+        let conn_id = ephemeral_owner_session.map(|owner| {
+            self.temporary_namespaces
+                .conn_for_uuid(&owner)
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!("no session record applied for temporary item owner {owner}")
+                })
+        });
+        let name = match &conn_id {
+            Some(_) => QualifiedItemName {
+                qualifiers: ItemQualifiers {
+                    database_spec: ResolvedDatabaseSpecifier::Ambient,
+                    schema_spec: SchemaSpecifier::Temporary,
+                },
+                item: name.clone(),
+            },
+            None => {
+                let schema = self.find_non_temp_schema(schema_id);
+                QualifiedItemName {
+                    qualifiers: ItemQualifiers {
+                        database_spec: schema.database().clone(),
+                        schema_spec: schema.id().clone(),
+                    },
+                    item: name.clone(),
+                }
+            }
+        };
+        let entry = match retraction {
+            Some(mut retraction) => {
+                assert_eq!(retraction.id, *id);
+
+                // We only reparse the SQL if it's changed. Otherwise, we use the existing
+                // item. This is a performance optimization and not needed for correctness.
+                // This makes it difficult to use the `UpdateFrom` trait, but the structure
+                // is still the same as the trait.
+                if retraction.create_sql() != create_sql.as_str() {
+                    let mut catalog_item = self.deserialize_item(
+                        *global_id,
+                        create_sql,
+                        extra_versions,
+                        local_expression_cache,
+                        Some(retraction.item),
+                    )?;
+                    if conn_id.is_some() {
+                        // Have to patch up the item because parsing
+                        // doesn't take into account temporary
+                        // schemas/conn_id.
+                        // NOTE(aljoscha): I don't like how we're patching
+                        // this in here, but it's but one of the ways in
+                        // which temporary items are a bit weird. So, here
+                        // we are ...
+                        catalog_item.set_conn_id(conn_id.clone());
+                        // Deserializing replans the SQL, and the
+                        // planner's canonical printing can differ from
+                        // `create_sql`, for example when a feature flag
+                        // changed how references are printed since
+                        // `create_sql` was produced. Keep the exact
+                        // input. A later op in the same transaction
+                        // retracts this item by re-serializing it, and
+                        // that retraction must cancel byte-for-byte
+                        // against this addition during consolidation,
+                        // else two retractions of the same id survive
+                        // and applying them panics.
+                        catalog_item.set_create_sql(create_sql.clone());
+                    }
+                    retraction.item = catalog_item;
+                }
+
+                retraction.id = *id;
+                retraction.oid = *oid;
+                retraction.name = name;
+                retraction.owner_id = *owner_id;
+                retraction.privileges = PrivilegeMap::from_mz_acl_items(privileges.clone());
+                retraction
+            }
+            None => {
+                let mut catalog_item = self.deserialize_item(
+                    *global_id,
+                    create_sql,
+                    extra_versions,
+                    local_expression_cache,
+                    None,
+                )?;
+
+                if conn_id.is_some() {
+                    // See the patch-up comments on the reparse above.
+                    catalog_item.set_conn_id(conn_id.clone());
+                    catalog_item.set_create_sql(create_sql.clone());
+                }
+
+                CatalogEntry {
+                    item: catalog_item,
+                    referenced_by: Vec::new(),
+                    used_by: Vec::new(),
+                    id: *id,
+                    oid: *oid,
+                    name,
+                    owner_id: *owner_id,
+                    privileges: PrivilegeMap::from_mz_acl_items(privileges.clone()),
+                }
+            }
+        };
+        Ok(entry)
     }
 
     #[instrument(level = "debug")]
