@@ -13,7 +13,7 @@
 use differential_dataflow::hashable::Hashable;
 use differential_dataflow::trace::chunk::ChunkBatch;
 use differential_dataflow::{AsCollection, VecCollection};
-use mz_repr::{Datum, Diff, Row};
+use mz_repr::{Datum, Diff, Row, RowRef};
 // Only the fuzzing-gated `datum_seq_to_upsert_value` takes a `DatumSeq`.
 #[cfg(feature = "fuzzing")]
 use mz_row_spine::DatumSeq;
@@ -98,22 +98,18 @@ pub(super) fn upsert_value_byte_len(value: &UpsertValue) -> usize {
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub fn datum_seq_to_upsert_value(seq: DatumSeq<'_>) -> UpsertValue {
-    decode_upsert_value(seq)
+    decode_upsert_value(&seq.to_row())
 }
 
-/// Decode an [`UpsertValue`] produced by [`upsert_value_to_row`] from any
-/// datum iterator, whether over a columnar `Row` reference or an owned `Row`.
-pub(super) fn decode_upsert_value<'a>(mut iter: impl Iterator<Item = Datum<'a>>) -> UpsertValue {
+/// Decode an [`UpsertValue`] produced by [`upsert_value_to_row`].
+pub(super) fn decode_upsert_value(row: &RowRef) -> UpsertValue {
+    let mut iter = row.iter();
     let tag = match iter.next() {
         Some(Datum::UInt8(tag)) => tag,
         other => panic!("upsert value missing UInt8 tag, got {:?}", other),
     };
     match tag {
-        0 => {
-            let mut row = Row::default();
-            row.packer().extend(iter);
-            Ok(row)
-        }
+        0 => Ok(iter.to_row()),
         1 => {
             let bytes = match iter.next() {
                 Some(Datum::Bytes(b)) => b,
