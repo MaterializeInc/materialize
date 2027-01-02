@@ -18,6 +18,7 @@
 //! * A [BasicTopKPlan] maintains up to K rows per key and can handle retractions.
 
 use mz_expr::ColumnOrder;
+use mz_repr::{Datum, ReprScalarType};
 use serde::{Deserialize, Serialize};
 
 use crate::plan::bucketing_of_expected_group_size;
@@ -69,10 +70,6 @@ impl TopKPlan {
             // as outputs. Any inputs beyond `offset + limit` will never again be produced as
             // outputs, and can be removed. The simplest form of this is when `offset == 0` and
             // these removable records are those in the input not produced in the output.
-            // TODO: consider broadening this optimization to `offset > 0` by first filtering
-            // down to `offset = 0` and `limit = offset + limit`, followed by a finishing act
-            // of `offset` and `limit`, discarding only the records not produced in the intermediate
-            // stage.
             TopKPlan::MonotonicTopK(MonotonicTopKPlan {
                 group_key,
                 order_key,
@@ -91,6 +88,36 @@ impl TopKPlan {
                 buckets: bucketing_of_expected_group_size(expected_group_size),
             })
         }
+    }
+
+    /// For monotonic input, retain only the candidates that can ever appear in
+    /// the result of a bounded TopK with an offset.
+    ///
+    /// Returns a prefix TopK to run before this plan and adjusts the finishing
+    /// plan's bucket count to reflect the bound on its input size.
+    pub(super) fn split_monotonic_offset(&mut self) -> Option<Self> {
+        let TopKPlan::Basic(plan) = self else {
+            return None;
+        };
+        if plan.offset == 0 {
+            return None;
+        }
+        let limit = plan.limit.as_ref()?.as_literal_int64()?;
+        if limit <= 0 {
+            return None;
+        }
+        let candidate_limit = limit.checked_add(i64::try_from(plan.offset).ok()?)?;
+        plan.buckets.retain(|b| *b < candidate_limit.unsigned_abs());
+        Some(TopKPlan::MonotonicTopK(MonotonicTopKPlan {
+            group_key: plan.group_key.clone(),
+            order_key: plan.order_key.clone(),
+            limit: Some(LirScalarExpr::literal_ok(
+                Datum::Int64(candidate_limit),
+                ReprScalarType::Int64,
+            )),
+            arity: plan.arity,
+            must_consolidate: false,
+        }))
     }
 
     /// Upgrades from a basic topk plan to a monotonic plan, if necessary, and

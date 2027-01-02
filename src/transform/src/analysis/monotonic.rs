@@ -10,15 +10,16 @@
 //! Analysis that determines the logical monotonicity of an expression.
 //!
 //! Expressions are logically monotonic if their inputs are monotonic, and they
-//! do not introduce any retractions.
+//! do not introduce any retractions. This analysis conservatively requires
+//! monotonicity at individual iteration timestamps as well, as operators can
+//! observe those updates before consolidation.
 
 use std::collections::BTreeSet;
 
 use mz_expr::{Id, MirRelationExpr};
 use mz_repr::GlobalId;
 
-use crate::analysis::common_lattice::BoolLattice;
-use crate::analysis::{Analysis, Derived, Lattice};
+use crate::analysis::{Analysis, Derived};
 
 /// Determines the logical monotonicity of an expression.
 #[derive(Debug)]
@@ -47,6 +48,8 @@ impl Monotonic {
     }
 }
 
+// No lattice or fixpoint iteration is needed, since recursive references always
+// return false. Ordinary Let bindings precede their Gets in analysis order.
 impl Analysis for Monotonic {
     type Value = bool;
 
@@ -61,6 +64,13 @@ impl Analysis for Monotonic {
         match expr {
             MirRelationExpr::Get { id: Global(id), .. } => self.global_monotonic_ids.contains(id),
             MirRelationExpr::Get { id: Local(id), .. } => {
+                // New data can cause an existing row to be derived in an earlier
+                // iteration, retracting it at a later iteration. The retraction
+                // can reach downstream operators even outside the recursive scope,
+                // so logical monotonicity at the outer timestamp is not sufficient.
+                if depends.is_recursive_binding(id) {
+                    return false;
+                }
                 let index = *depends
                     .bindings()
                     .get(id)
@@ -105,8 +115,53 @@ impl Analysis for Monotonic {
             MirRelationExpr::Constant { rows: Err(_), .. } => false,
         }
     }
+}
 
-    fn lattice() -> Option<Box<dyn Lattice<Self::Value>>> {
-        Some(Box::new(BoolLattice))
+#[cfg(test)]
+mod tests {
+    use mz_expr::LocalId;
+    use mz_repr::ReprRelationType;
+    use mz_repr::optimize::OptimizerFeatures;
+
+    use super::*;
+    use crate::analysis::DerivedBuilder;
+
+    #[mz_ore::test]
+    fn recursive_get_breaks_monotonicity() {
+        let id = LocalId::new(0);
+        let source_id = GlobalId::User(1);
+        let typ = ReprRelationType::new(vec![]);
+        let source = MirRelationExpr::global_get(source_id, typ.clone());
+        let get = MirRelationExpr::local_get(id, typ);
+        let features = OptimizerFeatures {
+            enable_letrec_fixpoint_analysis: true,
+            ..Default::default()
+        };
+
+        // Ordinary local bindings still pass on monotonicity.
+        let expr = MirRelationExpr::Let {
+            id,
+            value: Box::new(source.clone()),
+            body: Box::new(get.clone()),
+        };
+        let mut builder = DerivedBuilder::new(&features);
+        builder.require(Monotonic::new(BTreeSet::from([source_id])));
+        let derived = builder.visit(&expr);
+        assert_eq!(derived.as_view().value::<Monotonic>(), Some(&true));
+
+        // Both the recursive value and the body depend on the recursive Get.
+        let expr = MirRelationExpr::LetRec {
+            ids: vec![id],
+            values: vec![source.union(get.clone()).distinct()],
+            limits: vec![None],
+            body: Box::new(get),
+        };
+        let mut builder = DerivedBuilder::new(&features);
+        builder.require(Monotonic::new(BTreeSet::from([source_id])));
+        let derived = builder.visit(&expr);
+        assert_eq!(derived.as_view().value::<Monotonic>(), Some(&false));
+        for child in derived.as_view().children_rev() {
+            assert_eq!(child.value::<Monotonic>(), Some(&false));
+        }
     }
 }
