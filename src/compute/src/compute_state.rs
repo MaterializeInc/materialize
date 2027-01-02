@@ -487,7 +487,8 @@ impl ComputeState {
                 None => file_dir.is_some(),
             };
             let can_swap = self.context.swap_available && !mz_ore::memory::cgroup_forbids_swap();
-            let sink_spill = ENABLE_CORRECTION_V2_SPILL.get(config) && (can_swap || file_backed);
+            let extents_leave_ram = can_swap || file_backed;
+            let sink_spill = ENABLE_CORRECTION_V2_SPILL.get(config) && extents_leave_ram;
             // Storage's config application sets the storage chunk gate.
             mz_timely_util::columnar::chunk::set_compute_spill_enabled(compute_spill);
             mz_timely_util::columnar::chunk::set_sink_spill_enabled(sink_spill);
@@ -526,14 +527,23 @@ impl ComputeState {
                 // problem and is not detected here. The `materialized` image
                 // runs every replica in one container, so its entrypoint turns
                 // the flag off.
+                //
+                // Extents that stay in RAM are not part of the heap reading, so
+                // the budget would grow into memory they already hold. What the
+                // target leaves free is also too little for memory neither
+                // side reports, which the kernel can otherwise swap. An upsert
+                // source hydrating on such a replica gets it OOM-killed at a
+                // size where the static budget fits.
                 let cgroup_limited = mz_ore::memory::cgroup_memory_limit_bytes().is_some();
                 let adaptive_enabled = COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET.get(config);
-                if adaptive_enabled && !cgroup_limited {
+                let adaptive_supported = cgroup_limited && extents_leave_ram;
+                if adaptive_enabled && !adaptive_supported {
                     debug!(
-                        "adaptive pool budget: no cgroup memory limit, keeping the static budget"
+                        cgroup_limited,
+                        extents_leave_ram, "adaptive pool budget: keeping the static budget"
                     );
                 }
-                let adaptive = (adaptive_enabled && cgroup_limited).then(|| AdaptiveBudget {
+                let adaptive = (adaptive_enabled && adaptive_supported).then(|| AdaptiveBudget {
                     ram_bytes: ram,
                     target_fraction: COLUMN_PAGED_BATCHER_ADAPTIVE_TARGET_FRACTION.get(config),
                     ceiling_fraction: COLUMN_PAGED_BATCHER_ADAPTIVE_CEILING_FRACTION.get(config),
