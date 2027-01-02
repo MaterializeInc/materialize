@@ -160,7 +160,7 @@ runs in Nightly. To activate and delete the user, it needs the API credentials
 of staging Frontegg:
 
 ```shell
-export E2E_TEST_PASSWORD=<any password, for the new user>
+export E2E_TEST_PASSWORD="Aa1-$(openssl rand -hex 16)" # for the new user
 export E2E_FRONTEGG_CLIENT_ID=<client-id>
 export E2E_FRONTEGG_SECRET_KEY=<secret-key>
 CONSOLE_ADDR=https://staging.console.materialize.com yarn test:e2e:signup

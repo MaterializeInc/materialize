@@ -12,7 +12,6 @@
 # signup.sh — Sign up on staging as a new user, and delete the user again.
 #
 # Required environment variables:
-#   CONSOLE_E2E_TEST_STAGING_PASSWORD      — Password for the new user
 #   E2E_TEST_STAGING_FRONTEGG_CLIENT_ID    — Frontegg API client ID (staging)
 #   E2E_TEST_STAGING_FRONTEGG_SECRET_KEY   — Frontegg API secret key (staging)
 
@@ -20,7 +19,9 @@ set -euo pipefail
 
 . misc/shlib/shlib.bash
 
-export E2E_TEST_PASSWORD="$CONSOLE_E2E_TEST_STAGING_PASSWORD"
+# A new password, because a failed run uploads traces that contain it.
+E2E_TEST_PASSWORD="Aa1-$(openssl rand -hex 16)"
+export E2E_TEST_PASSWORD
 export E2E_FRONTEGG_CLIENT_ID="$E2E_TEST_STAGING_FRONTEGG_CLIENT_ID"
 export E2E_FRONTEGG_SECRET_KEY="$E2E_TEST_STAGING_FRONTEGG_SECRET_KEY"
 export CONSOLE_ADDR=https://staging.console.materialize.com

@@ -28,7 +28,7 @@ const config = defineConfig({
     {
       name: "chromium",
       use: { ...devices["Desktop Chrome"] },
-      testIgnore: ["**/scalability/**", "**/signup/**"],
+      testIgnore: ["**/scalability/**", "**/e2e-tests/signup/**"],
     },
     // For some reason, Firefox runs into CORS issues consistently the 3rd time it loads
     // the app:
@@ -40,7 +40,7 @@ const config = defineConfig({
     {
       name: "webkit",
       use: { ...devices["Desktop Safari"] },
-      testIgnore: ["**/scalability/**", "**/signup/**"],
+      testIgnore: ["**/scalability/**", "**/e2e-tests/signup/**"],
     },
     {
       name: "scalability",
@@ -50,7 +50,7 @@ const config = defineConfig({
     {
       name: "signup",
       use: { ...devices["Desktop Chrome"] },
-      testMatch: "**/signup/**/*.spec.ts",
+      testMatch: "**/e2e-tests/signup/**/*.spec.ts",
     },
     {
       name: "teardown",

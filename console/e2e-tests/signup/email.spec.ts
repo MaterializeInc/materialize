@@ -12,6 +12,7 @@ import assert from "node:assert";
 // eslint-disable-next-line no-restricted-imports
 import { FronteggAuthenticator, HttpClient } from "@frontegg/client";
 import { APIRequestContext, expect, test } from "@playwright/test";
+import retry from "p-retry";
 
 import { buildFronteggUrl } from "~/api/frontegg/index";
 import { appConfig } from "~/config/AppConfig";
@@ -32,6 +33,9 @@ const REGION = REGIONS[0];
 /** The key of the Organization Admin role, from the cloud repo's `infra/frontegg.py`. */
 const ADMIN_ROLE = "MaterializePlatformAdmin";
 
+// Requests to Frontegg sometimes fail or hang.
+const RETRIES = { retries: 4 };
+const REQUEST_TIMEOUT = 10_000;
 const PLAN_TIMEOUT = 60_000;
 const REGION_READY_TIMEOUT = 5 * 60_000;
 const REGION_DELETED_TIMEOUT = 8 * 60_000;
@@ -42,13 +46,27 @@ let regionRequested = false;
 
 /** Signs in again on each call, because access tokens expire after 10 minutes. */
 async function authorization(request: APIRequestContext) {
-  const response = await request.post(
-    buildFronteggUrl("/identity/resources/auth/v1/user"),
-    { data: { email: EMAIL, password: PASSWORD } },
-  );
-  expect(response, "the new user can sign in").toBeOK();
-  const { accessToken } = await response.json();
+  const { accessToken } = await retry(async () => {
+    const response = await request.post(
+      buildFronteggUrl("/identity/resources/auth/v1/user"),
+      { data: { email: EMAIL, password: PASSWORD }, timeout: REQUEST_TIMEOUT },
+    );
+    await expect(response, "the new user can sign in").toBeOK();
+    return response.json();
+  }, RETRIES);
   return { authorization: `Bearer ${accessToken}` };
+}
+
+async function deleteFromFrontegg(path: string) {
+  await retry(async () => {
+    try {
+      await frontegg.delete(path);
+    } catch (error) {
+      // An earlier attempt can succeed even though its response got lost.
+      const { response } = error as { response?: { status: number } };
+      if (response?.status !== 404) throw error;
+    }
+  }, RETRIES);
 }
 
 test.beforeAll(async () => {
@@ -60,6 +78,7 @@ test.beforeAll(async () => {
   await authenticator.init(FRONTEGG_CLIENT_ID, FRONTEGG_SECRET_KEY);
   frontegg = new HttpClient(authenticator, {
     baseURL: "https://api.frontegg.com",
+    timeout: REQUEST_TIMEOUT,
   });
 });
 
@@ -78,19 +97,25 @@ test.afterEach(async ({ request }) => {
   if (regionRequested) {
     // NOTE: The region has to be gone before the organization is. Nobody can
     // delete an environment whose organization no longer exists.
-    await expect(async () => {
-      const headers = await authorization(request);
-      await request.delete(regionUrl(REGION), {
+    const headers = await authorization(request);
+    await retry(async () => {
+      const response = await request.delete(regionUrl(REGION), {
         headers,
         params: { hardDelete: "true" },
-        timeout: 90_000,
+        timeout: REQUEST_TIMEOUT,
       });
-      const region = await request.get(regionUrl(REGION), { headers });
+      expect([202, 404], "the deletion starts").toContain(response.status());
+    }, RETRIES);
+    await expect(async () => {
+      const region = await request.get(regionUrl(REGION), {
+        headers,
+        timeout: REQUEST_TIMEOUT,
+      });
       expect(region.status(), "the region is deleted").toBe(204);
-    }).toPass({ timeout: REGION_DELETED_TIMEOUT });
+    }).toPass({ timeout: REGION_DELETED_TIMEOUT, intervals: [2_000] });
   }
-  await frontegg.delete(`identity/resources/users/v1/${userId}`);
-  await frontegg.delete(`tenants/resources/tenants/v1/${tenantId}`);
+  await deleteFromFrontegg(`identity/resources/users/v1/${userId}`);
+  await deleteFromFrontegg(`tenants/resources/tenants/v1/${tenantId}`);
 });
 
 test("an email sign-up can enable a region", async ({ page, request }) => {
@@ -123,30 +148,36 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
 
   await test.step("activate the user", async () => {
     // The same link that the activation email has.
-    const { data } = await frontegg.post(
-      `identity/resources/users/v1/${userId}/links/generate-activation-token`,
-      {},
+    const { data } = await retry(
+      () =>
+        frontegg.post(
+          `identity/resources/users/v1/${userId}/links/generate-activation-token`,
+          {},
+        ),
+      RETRIES,
     );
     const query = new URLSearchParams({ userId, token: data.token });
     await page.goto(`${CONSOLE_ADDR}/account/activate?${query}`);
-    const passwords = page.locator("input[type=password]");
-    await passwords.first().waitFor({ timeout: FRONTEGG_LOADING_TIMEOUT });
-    for (const password of await passwords.all()) {
-      await password.fill(PASSWORD);
-    }
-    await page.locator("button[type=submit]").click();
+    await page
+      .locator("[name=password]")
+      .fill(PASSWORD, { timeout: FRONTEGG_LOADING_TIMEOUT });
+    await page.locator("[name=confirmPassword]").fill(PASSWORD);
+    await page.locator("[data-test-id=activate-btn]").click();
     await page
       .getByTestId("enable-region")
       .waitFor({ timeout: FRONTEGG_LOADING_TIMEOUT });
   });
 
   await test.step("the first user is an admin", async () => {
-    const response = await request.get(
-      buildFronteggUrl("/identity/resources/users/v2/me"),
-      { headers: await authorization(request) },
-    );
-    expect(response).toBeOK();
-    const { roles } = await response.json();
+    const headers = await authorization(request);
+    const { roles } = await retry(async () => {
+      const response = await request.get(
+        buildFronteggUrl("/identity/resources/users/v2/me"),
+        { headers, timeout: REQUEST_TIMEOUT },
+      );
+      await expect(response).toBeOK();
+      return response.json();
+    }, RETRIES);
     expect(roles.map(({ key }: { key: string }) => key)).toContain(ADMIN_ROLE);
   });
 
@@ -155,8 +186,11 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
     const url = `${appConfig.cloudGlobalApiUrl}/api/organization`;
     const headers = await authorization(request);
     await expect(async () => {
-      const response = await request.get(url, { headers });
-      expect(response).toBeOK();
+      const response = await request.get(url, {
+        headers,
+        timeout: REQUEST_TIMEOUT,
+      });
+      await expect(response).toBeOK();
       expect(await response.json()).toMatchObject({
         blocked: false,
         subscription: expect.anything(),
@@ -170,16 +204,9 @@ test("an email sign-up can enable a region", async ({ page, request }) => {
     await page
       .getByRole("button", { name: "Get started with Materialize" })
       .click();
+    // The Console shows this once it can run a query in the new environment.
     await page
-      .getByText("We’re creating your environment")
-      .waitFor({ timeout: 60_000 });
-    const headers = await authorization(request);
-    await expect(async () => {
-      const response = await request.get(regionUrl(REGION), { headers });
-      expect(await response.json()).toMatchObject({
-        regionState: "enabled",
-        regionInfo: { resolvable: true },
-      });
-    }).toPass({ timeout: REGION_READY_TIMEOUT });
+      .getByText(`${REGION.id} is ready!`)
+      .waitFor({ timeout: REGION_READY_TIMEOUT });
   });
 });
